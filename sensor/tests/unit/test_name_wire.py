@@ -7,12 +7,15 @@ are documentation values only.
 from __future__ import annotations
 
 import asyncio
+import socket
 import struct
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from squirrelops_home_sensor.security import name_wire
 from squirrelops_home_sensor.security.name_wire import (
     LINUX_WIRE,
     MACOS_WIRE,
@@ -29,6 +32,8 @@ from squirrelops_home_sensor.security.name_wire import (
     build_nbns_query,
     encode_dns_name,
     fixed_schedule,
+    linux_ipv6_scope_id,
+    linux_local_transport,
     linux_resolver_protocols,
     nbns_encode_name,
     parse_llmnr_answers,
@@ -157,7 +162,12 @@ def test_nbns_negative_response_is_not_positive() -> None:
 
 
 def test_nbns_answer_for_another_suffix_or_name_is_ignored() -> None:
-    assert parse_nbns_answers(nbns_answer(5, "files", POISON, suffix=0x00), RESPONDER, "files", 5, 0x20) == []
+    assert (
+        parse_nbns_answers(
+            nbns_answer(5, "files", POISON, suffix=0x00), RESPONDER, "files", 5, 0x20
+        )
+        == []
+    )
     assert parse_nbns_answers(nbns_answer(5, "other", POISON), RESPONDER, "files", 5, 0x20) == []
 
 
@@ -329,9 +339,7 @@ FAST_WIRE = replace(
 
 
 def _decode_nbns_query_name(query: bytes) -> str:
-    raw = bytes(
-        ((query[13 + i] - 65) << 4) | (query[14 + i] - 65) for i in range(0, 32, 2)
-    )
+    raw = bytes(((query[13 + i] - 65) << 4) | (query[14 + i] - 65) for i in range(0, 32, 2))
     return raw[:15].decode().rstrip()
 
 
@@ -397,3 +405,240 @@ async def test_negative_nbns_answers_are_not_reported() -> None:
         assert await transport.probe("files", {PROTOCOL_NBNS}) == []
     finally:
         nbns_t.close()
+
+
+# -- IPv6 on Linux --------------------------------------------------------------
+
+
+def test_linux_sends_each_lookup_over_ipv6_too() -> None:
+    # Avahi asks the same A question over IPv6; resolved asks AAAA over IPv6.
+    assert LINUX_WIRE.mdns_qtypes_v6 == (QTYPE_A,)
+    assert LINUX_WIRE.llmnr_qtypes_v6 == (QTYPE_AAAA,)
+    assert {skew for _, skew in LINUX_WIRE.llmnr_family_skew} == {0.0, 0.25}
+    assert MACOS_WIRE.mdns_qtypes_v6 == () and MACOS_WIRE.llmnr_qtypes_v6 == ()
+
+
+@pytest.mark.parametrize("skew", [(), ((0, 0.0),), ((1, -0.25),)])
+def test_profile_rejects_bad_family_skew(skew) -> None:
+    with pytest.raises(ValueError):
+        replace(LINUX_WIRE, llmnr_family_skew=skew)
+
+
+def test_profile_rejects_a_late_family_outside_the_window() -> None:
+    with pytest.raises(ValueError):
+        replace(
+            LINUX_WIRE,
+            llmnr_family_skew=((1, LINUX_WIRE.window_seconds),),
+        )
+
+
+def _if_inet6(tmp_path: Path, rows: list[tuple[int, int, int]]) -> Path:
+    (tmp_path / "net").mkdir(exist_ok=True)
+    lines = [
+        f"fe800000000000000000000000000001 {index:08x} 40 {scope:02x} {flags:02x}     eth{index}\n"
+        for index, scope, flags in rows
+    ]
+    (tmp_path / "net" / "if_inet6").write_text("".join(lines))
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([(3, 0x20, 0x80)], 3),  # usable link-local address
+        ([(3, 0x20, 0xC0)], None),  # still tentative
+        ([(3, 0x20, 0x88)], None),  # failed duplicate address detection
+        ([(3, 0x00, 0x00)], None),  # global address only
+        ([(4, 0x20, 0x80)], None),  # link-local on another interface
+        ([(3, 0x00, 0x00), (3, 0x20, 0x80)], 3),
+    ],
+)
+def test_linux_ipv6_scope_needs_a_usable_link_local_address(tmp_path: Path, rows, expected) -> None:
+    proc = _if_inet6(tmp_path, rows)
+    assert linux_ipv6_scope_id("192.0.2.10", proc, interface_index=lambda ip: 3) == expected
+
+
+def test_linux_ipv6_scope_without_an_interface(tmp_path: Path) -> None:
+    proc = _if_inet6(tmp_path, [(3, 0x20, 0x80)])
+    assert linux_ipv6_scope_id(None, proc, interface_index=lambda ip: 3) is None
+    assert linux_ipv6_scope_id("192.0.2.10", proc, interface_index=lambda ip: None) is None
+    assert (
+        linux_ipv6_scope_id("192.0.2.10", tmp_path / "missing", interface_index=lambda ip: 3)
+        is None
+    )
+
+
+def test_linux_detection_reads_one_family_when_asked(tmp_path: Path) -> None:
+    proc = _proc(tmp_path, [(5353, "200")], [])
+    udp = (proc / "net" / "udp").read_text().splitlines()
+    (proc / "net" / "udp6").write_text(
+        udp[0]
+        + "\n   0: 00000000000000000000000000000000:14EB 00000000000000000000000000000000:0000 07 "
+        "00000000:00000000 00:00000000 00000000   101        0 100 2 0000000000000000 0\n"
+    )
+    assert linux_resolver_protocols(proc) == {PROTOCOL_LLMNR, PROTOCOL_MDNS}
+    assert linux_resolver_protocols(proc, tables=("udp6",)) == {PROTOCOL_LLMNR}
+
+
+def test_linux_local_transport_reads_the_host(tmp_path: Path, monkeypatch) -> None:
+    proc = _if_inet6(_proc(tmp_path, [(5353, "200")], []), [(3, 0x20, 0x80)])
+    (proc / "net" / "udp6").write_text((proc / "net" / "udp").read_text())
+    monkeypatch.setattr(name_wire, "_linux_interface_index", lambda ip: 3)
+    transport = linux_local_transport("192.0.2.10", proc)
+    assert transport.wire is LINUX_WIRE
+    assert transport.interface_ip == "192.0.2.10"
+    assert transport.ipv6_scope_id == 3
+    assert transport.ipv6_protocols == {PROTOCOL_MDNS}
+
+
+class _DualStub(asyncio.DatagramProtocol):
+    """One socket for both families, so arrival order is send order."""
+
+    def __init__(self, reply) -> None:
+        self.reply = reply
+        self.received: list[tuple[int, float, bytes]] = []
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport) -> None:  # type: ignore[override]
+        self.transport = transport
+
+    def datagram_received(self, data: bytes, addr) -> None:  # type: ignore[override]
+        family = 4 if addr[0].startswith("::ffff:") else 6
+        self.received.append((family, asyncio.get_running_loop().time(), data))
+        response = self.reply(family, data)
+        if response is not None and self.transport is not None:
+            self.transport.sendto(response, addr)
+
+    def sent(self, family: int) -> list[bytes]:
+        return [data for fam, _, data in self.received if fam == family]
+
+    def first(self, family: int) -> float:
+        return next(when for fam, when, _ in self.received if fam == family)
+
+
+async def _dual_stub(reply) -> tuple[asyncio.DatagramTransport, _DualStub, int]:
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    sock.bind(("::", 0))
+    sock.setblocking(False)
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.create_datagram_endpoint(lambda: _DualStub(reply), sock=sock)
+    return transport, protocol, sock.getsockname()[1]
+
+
+def _v6_transport(port: int, protocols: frozenset[str], wire=FAST_WIRE) -> LocalNameProbeTransport:
+    return LocalNameProbeTransport(
+        wire=wire,
+        destinations=Destinations(
+            mdns=("127.0.0.1", port),
+            llmnr=("127.0.0.1", port),
+            mdns_v6=("::1", port),
+            llmnr_v6=("::1", port),
+            mdns_listen_port=0,
+            join_groups=False,
+        ),
+        ipv6_scope_id=socket.if_nametoindex("lo0" if sys.platform == "darwin" else "lo"),
+        ipv6_protocols=protocols,
+    )
+
+
+def _qtype(query: bytes) -> int:
+    offset = 12
+    while query[offset]:
+        offset += query[offset] + 1
+    return struct.unpack("!H", query[offset + 1 : offset + 3])[0]
+
+
+@pytest.mark.asyncio
+async def test_mdns_goes_out_over_ipv6_first_in_one_transaction() -> None:
+    t, stub, port = await _dual_stub(lambda family, q: None)
+    try:
+        answers = await _v6_transport(port, frozenset({PROTOCOL_MDNS})).probe(
+            "files", {PROTOCOL_MDNS}
+        )
+    finally:
+        t.close()
+    assert answers == []
+    assert [family for family, _, _ in stub.received] == [6, 4, 6, 4]
+    assert stub.sent(6) == stub.sent(4)
+    assert {_qtype(q) for q in stub.sent(6)} == {QTYPE_A}
+
+
+@pytest.mark.asyncio
+async def test_an_ipv6_mdns_answer_stops_resends_but_is_not_reported() -> None:
+    t, stub, port = await _dual_stub(
+        lambda family, q: mdns_answer((_qname(q), "local"), POISON) if family == 6 else None
+    )
+    try:
+        answers = await _v6_transport(port, frozenset({PROTOCOL_MDNS})).probe(
+            "files", {PROTOCOL_MDNS}
+        )
+    finally:
+        t.close()
+    assert answers == []
+    assert len(stub.sent(6)) == len(stub.sent(4)) == 1
+
+
+@pytest.mark.asyncio
+async def test_llmnr_runs_one_transaction_per_family() -> None:
+    t, stub, port = await _dual_stub(
+        lambda family, q: llmnr_answer(q, "2001:db8::66") if family == 6 else None
+    )
+    try:
+        answers = await _v6_transport(port, frozenset({PROTOCOL_LLMNR})).probe(
+            "files", {PROTOCOL_LLMNR}
+        )
+    finally:
+        t.close()
+    assert answers == []
+    v4, v6 = stub.sent(4), stub.sent(6)
+    # The IPv6 answer ends only the IPv6 transaction.
+    assert len(v6) == 1
+    assert len(v4) == len(FAST_WIRE.llmnr_retransmit.draw())
+    assert {_qtype(q) for q in v4} == {QTYPE_A}
+    assert {_qtype(q) for q in v6} == {QTYPE_AAAA}
+    assert v4[0][:2] != v6[0][:2]
+
+
+@pytest.mark.asyncio
+async def test_llmnr_family_may_start_late() -> None:
+    wire = replace(FAST_WIRE, llmnr_family_skew=((1, 0.3),))
+    t, stub, port = await _dual_stub(lambda family, q: None)
+    try:
+        await _v6_transport(port, frozenset({PROTOCOL_LLMNR}), wire).probe(
+            "files", {PROTOCOL_LLMNR}
+        )
+    finally:
+        t.close()
+    assert abs(stub.first(6) - stub.first(4)) == pytest.approx(0.3, abs=0.08)
+
+
+@pytest.mark.asyncio
+async def test_ipv6_only_for_the_protocols_the_host_speaks_over_it() -> None:
+    t, stub, port = await _dual_stub(lambda family, q: None)
+    try:
+        await _v6_transport(port, frozenset({PROTOCOL_MDNS})).probe("files", {PROTOCOL_LLMNR})
+        no_scope = replace(_v6_transport(port, frozenset({PROTOCOL_MDNS})), ipv6_scope_id=None)
+        await no_scope.probe("files", {PROTOCOL_MDNS})
+    finally:
+        t.close()
+    assert stub.sent(6) == []
+    assert stub.sent(4)
+
+
+@pytest.mark.asyncio
+async def test_lookup_still_goes_out_over_ipv4_if_ipv6_fails(monkeypatch, caplog) -> None:
+    def refuse(self, **options):
+        raise OSError("no IPv6 here")
+
+    monkeypatch.setattr(LocalNameProbeTransport, "_multicast_socket_v6", refuse)
+    t, stub, port = await _dual_stub(lambda family, q: None)
+    try:
+        await _v6_transport(port, frozenset({PROTOCOL_MDNS, PROTOCOL_LLMNR})).probe(
+            "files", {PROTOCOL_MDNS, PROTOCOL_LLMNR}
+        )
+    finally:
+        t.close()
+    assert stub.sent(6) == []
+    assert len(stub.sent(4)) == 4
+    assert "over IPv6 not sent" in caplog.text

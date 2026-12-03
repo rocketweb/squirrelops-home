@@ -22,11 +22,14 @@ import os
 import secrets
 import socket
 import struct
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 PROTOCOL_MDNS = "mdns"
 PROTOCOL_LLMNR = "llmnr"
@@ -35,8 +38,10 @@ ALL_PROTOCOLS = frozenset({PROTOCOL_MDNS, PROTOCOL_LLMNR, PROTOCOL_NBNS})
 
 MDNS_GROUP = "224.0.0.251"
 MDNS_PORT = 5353
+MDNS_GROUP_V6 = "ff02::fb"
 LLMNR_GROUP = "224.0.0.252"
 LLMNR_PORT = 5355
+LLMNR_GROUP_V6 = "ff02::1:3"
 NBNS_PORT = 137
 
 QTYPE_A = 1
@@ -93,14 +98,17 @@ class RetransmitSchedule:
         return max((offsets[-1] for _, offsets in self.choices), default=0.0)
 
     def draw(self) -> tuple[float, ...]:
-        if not self.choices:
-            return ()
-        pick = secrets.randbelow(sum(weight for weight, _ in self.choices))
-        for weight, offsets in self.choices:
-            if pick < weight:
-                return offsets
-            pick -= weight
-        raise AssertionError("unreachable")
+        return weighted_choice(self.choices) if self.choices else ()
+
+
+def weighted_choice(choices: tuple[tuple[int, _T], ...]) -> _T:
+    """One value from (weight, value) pairs, drawn with the CSPRNG."""
+    pick = secrets.randbelow(sum(weight for weight, _ in choices))
+    for weight, value in choices:
+        if pick < weight:
+            return value
+        pick -= weight
+    raise AssertionError("unreachable")
 
 
 def fixed_schedule(*offsets: float) -> RetransmitSchedule:
@@ -114,14 +122,23 @@ class WireProfile:
 
     Offsets are seconds from the start of the lookup. Retransmission stops as
     soon as a positive answer arrives, as a resolver's does.
+
+    The ``_v6`` question types are what the resolver asks over IPv6 on a link
+    that has an IPv6 address; empty means it never does. mDNS sends both
+    families as one transaction, IPv6 first. LLMNR runs one transaction per
+    family, each with its own IDs and resend draw; ``llmnr_family_skew`` is
+    how late one of them, picked at random, starts.
     """
 
     mdns_qtypes: tuple[int, ...]
+    mdns_qtypes_v6: tuple[int, ...]
     mdns_from_responder_port: bool
     mdns_retransmit: RetransmitSchedule
     llmnr_qtypes: tuple[int, ...]
+    llmnr_qtypes_v6: tuple[int, ...]
     llmnr_multicast_ttl: int
     llmnr_retransmit: RetransmitSchedule
+    llmnr_family_skew: tuple[tuple[int, float], ...]
     nbns_suffix: int
     nbns_flags: int
     nbns_retransmit: RetransmitSchedule
@@ -131,21 +148,34 @@ class WireProfile:
     one_protocol_per_lookup: bool
 
     def __post_init__(self) -> None:
-        for schedule in (self.mdns_retransmit, self.llmnr_retransmit, self.nbns_retransmit):
-            if schedule.longest >= self.window_seconds:
+        if not self.llmnr_family_skew or any(
+            weight < 1 or skew < 0 for weight, skew in self.llmnr_family_skew
+        ):
+            raise ValueError("family skew needs positive weights and non-negative delays")
+        latest_skew = max(skew for _, skew in self.llmnr_family_skew)
+        for schedule, extra in (
+            (self.mdns_retransmit, 0.0),
+            (self.llmnr_retransmit, latest_skew),
+            (self.nbns_retransmit, 0.0),
+        ):
+            if schedule.longest + extra >= self.window_seconds:
                 raise ValueError("every send must fall inside the listen window")
 
 
 # Values below follow the platform resolvers as documented and observed; the
 # differential capture review (spec checklist item 5) is the authority and
 # may change any of them. They are protocol behaviour, not identity.
+# macOS over IPv6 is not measured yet, so it sends IPv4 only for now.
 MACOS_WIRE = WireProfile(
     mdns_qtypes=(QTYPE_A, QTYPE_AAAA),
+    mdns_qtypes_v6=(),
     mdns_from_responder_port=True,
     mdns_retransmit=fixed_schedule(0.0, 1.0, 3.0),
     llmnr_qtypes=(),
+    llmnr_qtypes_v6=(),
     llmnr_multicast_ttl=1,
     llmnr_retransmit=fixed_schedule(),
+    llmnr_family_skew=((1, 0.0),),
     nbns_suffix=0x20,
     nbns_flags=0x0110,
     nbns_retransmit=fixed_schedule(0.0, 0.75, 1.5),
@@ -158,13 +188,19 @@ MACOS_WIRE = WireProfile(
 # retransmit timer is coalesced onto a quarter-second grid: for lookups made
 # through NSS the first resend lands 1.25 s after the query about nine times
 # in ten and 1 s after it otherwise, and the second always 1.25 s later.
+# On a link with IPv6, Avahi sends the same mDNS query to ff02::fb just before
+# the IPv4 one, and resolved runs a second LLMNR transaction over IPv6 for
+# AAAA, which about one time in ten starts a grid step after the other.
 LINUX_WIRE = WireProfile(
     mdns_qtypes=(QTYPE_A,),
+    mdns_qtypes_v6=(QTYPE_A,),
     mdns_from_responder_port=True,
     mdns_retransmit=fixed_schedule(0.0, 1.0, 3.0),
     llmnr_qtypes=(QTYPE_A,),
+    llmnr_qtypes_v6=(QTYPE_AAAA,),
     llmnr_multicast_ttl=255,
     llmnr_retransmit=RetransmitSchedule(((9, (0.0, 1.25, 2.5)), (1, (0.0, 1.0, 2.25)))),
+    llmnr_family_skew=((9, 0.0), (1, 0.25)),
     nbns_suffix=0x20,
     nbns_flags=0x0110,
     nbns_retransmit=fixed_schedule(),
@@ -438,14 +474,23 @@ class Destinations:
     mdns: tuple[str, int] = (MDNS_GROUP, MDNS_PORT)
     llmnr: tuple[str, int] = (LLMNR_GROUP, LLMNR_PORT)
     nbns: tuple[str, int] | None = None
+    mdns_v6: tuple[str, int] = (MDNS_GROUP_V6, MDNS_PORT)
+    llmnr_v6: tuple[str, int] = (LLMNR_GROUP_V6, LLMNR_PORT)
     mdns_listen_port: int = MDNS_PORT
     join_groups: bool = True
 
 
 class _Collector(asyncio.DatagramProtocol):
-    def __init__(self, parse, answered: asyncio.Event) -> None:
+    """Parses what one socket receives.
+
+    A collector that does not report still marks its transaction answered, so
+    resends stop as a resolver's would, but keeps no answers.
+    """
+
+    def __init__(self, parse, answered: asyncio.Event, *, report: bool) -> None:
         self._parse = parse
         self._answered = answered
+        self._report = report
         self.answers: list[NameAnswer] = []
         self.transport: asyncio.DatagramTransport | None = None
 
@@ -457,7 +502,8 @@ class _Collector(asyncio.DatagramProtocol):
             return
         found = self._parse(data, addr[0])
         if found:
-            self.answers.extend(found)
+            if self._report:
+                self.answers.extend(found)
             self._answered.set()
 
     def error_received(self, exc: Exception) -> None:
@@ -465,12 +511,40 @@ class _Collector(asyncio.DatagramProtocol):
 
 
 @dataclass
+class _Channel:
+    """One socket of a lookup and how to read what it receives."""
+
+    sock: socket.socket
+    parse: Callable[[bytes, str], list[NameAnswer]]
+    answered: asyncio.Event
+    # IPv6 answers are not attributed to a device yet (no neighbour lookup),
+    # so they stop resends but are not reported.
+    report: bool = True
+
+
+@dataclass
+class _Leg:
+    """One resolver transaction: at each offset, every send in order, until answered."""
+
+    offsets: tuple[float, ...]
+    sends: list[tuple[int, list[bytes], tuple[Any, ...]]]
+    answered: asyncio.Event
+    delay: float = 0.0
+
+
+@dataclass
 class LocalNameProbeTransport:
-    """Send lookups from this network namespace and collect positive answers."""
+    """Send lookups from this network namespace and collect positive answers.
+
+    ``ipv6_scope_id`` is the index of the interface to also send over IPv6 on,
+    for the protocols in ``ipv6_protocols``; without it, IPv4 only.
+    """
 
     wire: WireProfile
     destinations: Destinations = field(default_factory=Destinations)
     interface_ip: str | None = None
+    ipv6_scope_id: int | None = None
+    ipv6_protocols: frozenset[str] = frozenset()
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
         tasks = []
@@ -490,38 +564,64 @@ class LocalNameProbeTransport:
             answers.extend(result)
         return answers
 
-    async def _exchange(
-        self,
-        sock: socket.socket,
-        parse,
-        sends: list[tuple[float, list[bytes]]],
-        destination: tuple[str, int],
-    ) -> list[NameAnswer]:
+    def _sends_ipv6(self, protocol: str) -> bool:
+        return self.ipv6_scope_id is not None and protocol in self.ipv6_protocols
+
+    def _v6_destination(self, destination: tuple[str, int]) -> tuple[str, int, int, int]:
+        host, port = destination
+        address = ipaddress.IPv6Address(host)
+        scoped = address.is_link_local or address.is_multicast
+        return (host, port, 0, self.ipv6_scope_id if scoped and self.ipv6_scope_id else 0)
+
+    async def _exchange(self, channels: list[_Channel], legs: list[_Leg]) -> list[NameAnswer]:
         loop = asyncio.get_running_loop()
-        answered = asyncio.Event()
-        sock.setblocking(False)
-        transport, collector = await loop.create_datagram_endpoint(
-            lambda: _Collector(parse, answered), sock=sock
-        )
+        opened: list[tuple[asyncio.DatagramTransport, _Collector]] = []
+        try:
+            for channel in channels:
+                channel.sock.setblocking(False)
+                transport, collector = await loop.create_datagram_endpoint(
+                    lambda channel=channel: _Collector(
+                        channel.parse, channel.answered, report=channel.report
+                    ),
+                    sock=channel.sock,
+                )
+                opened.append((transport, collector))
+        except BaseException:
+            for transport, _ in opened:
+                transport.close()
+            for channel in channels[len(opened) :]:
+                channel.sock.close()
+            raise
         try:
             started = loop.time()
-            for offset, packets in sends:
-                delay = started + offset - loop.time()
-                if delay > 0:
-                    try:
-                        await asyncio.wait_for(answered.wait(), timeout=delay)
-                    except TimeoutError:
-                        pass
-                if answered.is_set():
-                    break
-                for packet in packets:
-                    transport.sendto(packet, destination)
+            await asyncio.gather(*(self._run_leg(leg, opened, started) for leg in legs))
             remaining = started + self.wire.window_seconds - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
-            return list(collector.answers)
+            return [answer for _, collector in opened for answer in collector.answers]
         finally:
-            transport.close()
+            for transport, _ in opened:
+                transport.close()
+
+    @staticmethod
+    async def _run_leg(
+        leg: _Leg,
+        opened: list[tuple[asyncio.DatagramTransport, _Collector]],
+        started: float,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        for offset in leg.offsets:
+            delay = started + leg.delay + offset - loop.time()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(leg.answered.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+            if leg.answered.is_set():
+                return
+            for index, packets, destination in leg.sends:
+                for packet in packets:
+                    opened[index][0].sendto(packet, destination)
 
     def _multicast_socket(self, *, port: int, reuse_port: bool, ttl: int) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -542,6 +642,41 @@ class LocalNameProbeTransport:
             raise
         return sock
 
+    def _multicast_socket_v6(
+        self, *, port: int, reuse_port: bool, hops: int, join: str | None
+    ) -> socket.socket:
+        scope = self.ipv6_scope_id or 0
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if reuse_port and hasattr(socket, "SO_REUSEPORT"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, hops)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, scope)
+            sock.bind(("::", port, 0, 0))
+            if join is not None:
+                membership = socket.inet_pton(socket.AF_INET6, join) + struct.pack("@I", scope)
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, membership)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    def _optional_v6_socket(self, protocol: str, **options: Any) -> socket.socket | None:
+        """The IPv6 socket for a lookup, or None if the host can't send one now.
+
+        A lookup still goes out over IPv4 if the IPv6 socket fails: losing a
+        whole lookup would cost detection, and the failure is logged.
+        """
+        if not self._sends_ipv6(protocol):
+            return None
+        try:
+            return self._multicast_socket_v6(**options)
+        except OSError as exc:
+            logger.warning("Name lookup over IPv6 not sent: %s", type(exc).__name__)
+            return None
+
     async def _probe_mdns(self, name: str) -> list[NameAnswer]:
         port = self.destinations.mdns_listen_port if self.wire.mdns_from_responder_port else 0
         sock = self._multicast_socket(port=port, reuse_port=True, ttl=255)
@@ -556,31 +691,91 @@ class LocalNameProbeTransport:
             except OSError:
                 sock.close()
                 raise
-        packet = build_mdns_query(name, self.wire.mdns_qtypes)
-        sends = [(offset, [packet]) for offset in self.wire.mdns_retransmit.draw()]
-        return await self._exchange(
-            sock,
-            lambda data, source: parse_mdns_answers(data, source, name),
-            sends,
-            self.destinations.mdns,
+
+        def parse(data: bytes, source: str) -> list[NameAnswer]:
+            return parse_mdns_answers(data, source, name)
+
+        answered = asyncio.Event()
+        channels = [_Channel(sock, parse, answered)]
+        sends: list[tuple[int, list[bytes], tuple[Any, ...]]] = [
+            (0, [build_mdns_query(name, self.wire.mdns_qtypes)], self.destinations.mdns)
+        ]
+        v6 = (
+            self._optional_v6_socket(
+                PROTOCOL_MDNS,
+                port=port,
+                reuse_port=True,
+                hops=255,
+                join=self.destinations.mdns_v6[0] if self.destinations.join_groups else None,
+            )
+            if self.wire.mdns_qtypes_v6
+            else None
         )
+        if v6 is not None:
+            # One transaction for both families, IPv6 first, as Avahi sends it.
+            channels.append(_Channel(v6, parse, answered, report=False))
+            sends.insert(
+                0,
+                (
+                    1,
+                    [build_mdns_query(name, self.wire.mdns_qtypes_v6)],
+                    self._v6_destination(self.destinations.mdns_v6),
+                ),
+            )
+        leg = _Leg(self.wire.mdns_retransmit.draw(), sends, answered)
+        return await self._exchange(channels, [leg])
+
+    def _llmnr_channel_and_leg(
+        self, sock: socket.socket, index: int, name: str, qtypes: tuple[int, ...], destination
+    ) -> tuple[_Channel, _Leg]:
+        txids = [secrets.randbelow(0x10000) for _ in qtypes]
+        packets = [
+            build_llmnr_query(name, qtype, txid) for qtype, txid in zip(qtypes, txids, strict=True)
+        ]
+
+        def parse(data: bytes, source: str) -> list[NameAnswer]:
+            return parse_llmnr_answers(data, source, name, txids)
+
+        answered = asyncio.Event()
+        # One query per question type, each with its own ID, sent together; a
+        # retransmission repeats them with the same IDs.
+        leg = _Leg(self.wire.llmnr_retransmit.draw(), [(index, packets, destination)], answered)
+        return _Channel(sock, parse, answered), leg
 
     async def _probe_llmnr(self, name: str) -> list[NameAnswer]:
         sock = self._multicast_socket(port=0, reuse_port=False, ttl=self.wire.llmnr_multicast_ttl)
-        txids = [secrets.randbelow(0x10000) for _ in self.wire.llmnr_qtypes]
-        packets = [
-            build_llmnr_query(name, qtype, txid)
-            for qtype, txid in zip(self.wire.llmnr_qtypes, txids, strict=True)
-        ]
-        # One query per question type, each with its own ID, sent together;
-        # a retransmission repeats them with the same IDs.
-        sends = [(offset, packets) for offset in self.wire.llmnr_retransmit.draw()]
-        return await self._exchange(
-            sock,
-            lambda data, source: parse_llmnr_answers(data, source, name, txids),
-            sends,
-            self.destinations.llmnr,
+        channel, leg = self._llmnr_channel_and_leg(
+            sock, 0, name, self.wire.llmnr_qtypes, self.destinations.llmnr
         )
+        channels, legs = [channel], [leg]
+        v6 = (
+            self._optional_v6_socket(
+                PROTOCOL_LLMNR,
+                port=0,
+                reuse_port=False,
+                hops=self.wire.llmnr_multicast_ttl,
+                join=None,
+            )
+            if self.wire.llmnr_qtypes_v6
+            else None
+        )
+        if v6 is not None:
+            # A separate transaction per family, in either order, one of them
+            # sometimes a grid step late, as resolved runs them.
+            channel6, leg6 = self._llmnr_channel_and_leg(
+                v6,
+                1,
+                name,
+                self.wire.llmnr_qtypes_v6,
+                self._v6_destination(self.destinations.llmnr_v6),
+            )
+            channel6.report = False
+            channels.append(channel6)
+            legs.append(leg6)
+            if secrets.randbelow(2):
+                legs.reverse()
+            legs[1].delay = weighted_choice(self.wire.llmnr_family_skew)
+        return await self._exchange(channels, legs)
 
     async def _probe_nbns(self, name: str) -> list[NameAnswer]:
         destination = self.destinations.nbns
@@ -597,15 +792,13 @@ class LocalNameProbeTransport:
         packet = build_nbns_query(
             name, txid, suffix=self.wire.nbns_suffix, flags=self.wire.nbns_flags
         )
-        sends = [(offset, [packet]) for offset in self.wire.nbns_retransmit.draw()]
-        return await self._exchange(
-            sock,
-            lambda data, source: parse_nbns_answers(
-                data, source, name, txid, self.wire.nbns_suffix
-            ),
-            sends,
-            destination,
-        )
+
+        def parse(data: bytes, source: str) -> list[NameAnswer]:
+            return parse_nbns_answers(data, source, name, txid, self.wire.nbns_suffix)
+
+        answered = asyncio.Event()
+        leg = _Leg(self.wire.nbns_retransmit.draw(), [(0, [packet], destination)], answered)
+        return await self._exchange([_Channel(sock, parse, answered)], [leg])
 
 
 def subnet_broadcast(subnet: str) -> str | None:
@@ -639,16 +832,19 @@ def _own_socket_inodes(proc_root: Path) -> set[str]:
     return inodes
 
 
-def linux_resolver_protocols(proc_root: Path = Path("/proc")) -> frozenset[str]:
+def linux_resolver_protocols(
+    proc_root: Path = Path("/proc"), *, tables: tuple[str, ...] = ("udp", "udp6")
+) -> frozenset[str]:
     """Protocols this Linux host's own resolver speaks, judged by its listeners.
 
     systemd-resolved listens on the LLMNR port when LLMNR is on; Avahi or
     resolved listen on the mDNS port when mDNS is on. Sockets this process
-    owns (its own mDNS advertisement) do not count.
+    owns (its own mDNS advertisement) do not count. ``tables=("udp6",)`` asks
+    which of them the resolver also speaks over IPv6.
     """
     own = _own_socket_inodes(proc_root)
     ports: set[int] = set()
-    for table in ("udp", "udp6"):
+    for table in tables:
         try:
             lines = (proc_root / "net" / table).read_text("ascii").splitlines()[1:]
         except OSError:
@@ -671,3 +867,79 @@ def linux_resolver_protocols(proc_root: Path = Path("/proc")) -> frozenset[str]:
     if MDNS_PORT in ports:
         protocols.add(PROTOCOL_MDNS)
     return frozenset(protocols)
+
+
+_SIOCGIFADDR = 0x8915
+_IPV6_SCOPE_LINK = 0x20
+_IFA_F_DADFAILED = 0x08
+_IFA_F_TENTATIVE = 0x40
+
+
+def _linux_interface_index(interface_ip: str) -> int | None:
+    """The index of the interface whose primary IPv4 address is ``interface_ip``."""
+    import fcntl
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for index, name in socket.if_nameindex():
+            request = struct.pack("256s", name.encode("ascii", "replace")[:15])
+            try:
+                reply = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, request)
+            except OSError:
+                continue
+            if socket.inet_ntoa(reply[20:24]) == interface_ip:
+                return index
+    return None
+
+
+def linux_ipv6_scope_id(
+    interface_ip: str | None,
+    proc_root: Path = Path("/proc"),
+    *,
+    interface_index: Callable[[str], int | None] | None = None,
+) -> int | None:
+    """The interface to send IPv6 lookups on, if the sensor's interface can.
+
+    That is the interface holding ``interface_ip``, and only if it has a
+    usable IPv6 link-local address: without one, the host's own resolver
+    sends nothing over IPv6 there either.
+    """
+    if not interface_ip:
+        return None
+    index = (interface_index or _linux_interface_index)(interface_ip)
+    if index is None:
+        return None
+    try:
+        lines = (proc_root / "net" / "if_inet6").read_text("ascii").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        try:
+            ifindex, scope, flags = int(fields[1], 16), int(fields[3], 16), int(fields[4], 16)
+        except ValueError:
+            continue
+        if (
+            ifindex == index
+            and scope == _IPV6_SCOPE_LINK
+            and not flags & (_IFA_F_TENTATIVE | _IFA_F_DADFAILED)
+        ):
+            return index
+    return None
+
+
+def linux_local_transport(
+    interface_ip: str | None, proc_root: Path = Path("/proc")
+) -> LocalNameProbeTransport:
+    """A transport that sends what this Linux host's resolver would send.
+
+    Read on every lookup, so the host enabling or disabling IPv6, Avahi, or
+    LLMNR takes effect without a restart.
+    """
+    return LocalNameProbeTransport(
+        wire=LINUX_WIRE,
+        interface_ip=interface_ip,
+        ipv6_scope_id=linux_ipv6_scope_id(interface_ip, proc_root),
+        ipv6_protocols=linux_resolver_protocols(proc_root, tables=("udp6",)),
+    )

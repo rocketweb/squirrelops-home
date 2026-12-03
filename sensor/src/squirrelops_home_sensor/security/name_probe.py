@@ -50,6 +50,7 @@ from squirrelops_home_sensor.security.name_wire import (
     Destinations,
     LocalNameProbeTransport,
     NameAnswer,
+    linux_local_transport,
     linux_resolver_protocols,
     subnet_broadcast,
 )
@@ -120,13 +121,13 @@ class LinuxLocalNameProbeTransport:
     one_protocol_per_lookup = LINUX_WIRE.one_protocol_per_lookup
 
     def __init__(self, *, interface_ip: str | None = None) -> None:
-        self._local = LocalNameProbeTransport(wire=LINUX_WIRE, interface_ip=interface_ip)
+        self._interface_ip = interface_ip
 
     async def protocols(self) -> frozenset[str]:
         return linux_resolver_protocols()
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
-        return await self._local.probe(name, protocols)
+        return await linux_local_transport(self._interface_ip).probe(name, protocols)
 
 
 class SidecarNameProbeTransport:

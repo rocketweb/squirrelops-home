@@ -349,7 +349,7 @@ async def test_name_probe_returns_only_lan_answers_from_other_hosts() -> None:
         ),
         patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
         patch(
-            "squirrelops_home_sensor.privileged.linux_sidecar.LocalNameProbeTransport.probe",
+            "squirrelops_home_sensor.security.name_wire.LocalNameProbeTransport.probe",
             AsyncMock(return_value=answers),
         ),
     ):

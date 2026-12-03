@@ -44,9 +44,8 @@ from squirrelops_home_sensor.privileged.helper import (
 )
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
 from squirrelops_home_sensor.security.name_wire import (
-    LINUX_WIRE,
-    LocalNameProbeTransport,
     NameAnswer,
+    linux_local_transport,
     linux_resolver_protocols,
 )
 from squirrelops_home_sensor.subprocess_security import trusted_executable
@@ -983,7 +982,7 @@ class LinuxNetworkHelperServer:
         if not set(protocols) <= allowed:
             raise ValueError("protocol is not used by this host's resolver")
         host_ip = self._host_lan_ip()
-        transport = LocalNameProbeTransport(wire=LINUX_WIRE, interface_ip=host_ip)
+        transport = linux_local_transport(host_ip)
         answers = await transport.probe(name, protocols)
         own = {host_ip, *self._owned_aliases}
         results: list[dict[str, str]] = []
