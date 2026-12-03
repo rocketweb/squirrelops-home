@@ -214,6 +214,54 @@ def replay_llmnr_lookup(
     return sends
 
 
+# -- How the host's programs ask resolved ----------------------------------------
+
+# Where glibc's dynamic loader finds NSS modules, directly or one multiarch
+# directory down (``/usr/lib/x86_64-linux-gnu``).
+_NSS_LIBRARY_DIRS = ("lib", "lib64", "usr/lib", "usr/lib64")
+_NSS_ACTION_RE = re.compile(r"\[[^\]]*\]")
+
+
+def _nss_module_installed(root: Path, module: str) -> bool:
+    library = f"libnss_{module}.so.2"
+    for directory in _NSS_LIBRARY_DIRS:
+        base = root / directory
+        if (base / library).exists() or any(base.glob(f"*/{library}")):
+            return True
+    return False
+
+
+def llmnr_answer_ends_both_families(root: Path = Path("/")) -> bool:
+    """Whether one answer ends a lookup's LLMNR resends in both families.
+
+    resolved asks A over IPv4 and AAAA over IPv6, and an answered query stops
+    its own transactions only. Through nss-resolve, a lookup is one query
+    carrying both questions, so the first answer in either family ends both.
+    Through glibc's ``dns`` module, it reaches resolved's stub as two queries,
+    A and AAAA, so an answer over IPv4 leaves the IPv6 resends running.
+
+    The ``hosts:`` line decides, in its order. glibc skips a module that is
+    not installed, so nss-resolve counts only where its library is present.
+    Without the line, glibc's default sends lookups to ``dns``. ``root`` is
+    the host's filesystem root.
+    """
+    try:
+        lines = (root / "etc" / "nsswitch.conf").read_text("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    for line in lines:
+        key, _, sources = line.partition("#")[0].partition(":")
+        if key.strip() != "hosts":
+            continue
+        for module in _NSS_ACTION_RE.sub(" ", sources).split():
+            if module == "dns":
+                return False
+            if module == "resolve" and _nss_module_installed(root, "resolve"):
+                return True
+        return False
+    return False
+
+
 # -- What resolved runs on this host ---------------------------------------------
 
 

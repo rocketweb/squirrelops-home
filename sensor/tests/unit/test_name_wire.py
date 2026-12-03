@@ -496,13 +496,20 @@ async def test_linux_local_transport_reads_the_host(tmp_path: Path) -> None:
         asked.append(index)
         return host
 
-    def build(protocols):
+    root = tmp_path / "root"
+    (root / "etc").mkdir(parents=True)
+    (root / "etc" / "nsswitch.conf").write_text("hosts: files resolve [!UNAVAIL=return] dns\n")
+    (root / "usr" / "lib64").mkdir(parents=True)
+    (root / "usr" / "lib64" / "libnss_resolve.so.2").write_bytes(b"")
+
+    def build(protocols, host_root=root):
         return linux_local_transport(
             "192.0.2.10",
             protocols,
             proc,
             interface_index=lambda ip: 3,
             read_llmnr_host=read_llmnr_host,
+            host_root=host_root,
         )
 
     transport = await build({PROTOCOL_MDNS})
@@ -512,8 +519,13 @@ async def test_linux_local_transport_reads_the_host(tmp_path: Path) -> None:
     assert transport.ipv6_protocols == {PROTOCOL_MDNS}
     # resolved is asked only for a lookup that uses LLMNR.
     assert transport.llmnr_host is None and asked == []
-    assert (await build({PROTOCOL_LLMNR})).llmnr_host is host
+    assert not transport.llmnr_answer_ends_both
+    llmnr = await build({PROTOCOL_LLMNR})
+    assert llmnr.llmnr_host is host
     assert asked == [3]
+    assert llmnr.llmnr_answer_ends_both
+    # Where the host's files cannot be seen, each family stops on its own.
+    assert not (await build({PROTOCOL_LLMNR}, host_root=None)).llmnr_answer_ends_both
 
 
 class _DualStub(asyncio.DatagramProtocol):
@@ -605,21 +617,24 @@ async def test_an_ipv6_mdns_answer_stops_resends_but_is_not_reported() -> None:
 
 
 @pytest.mark.asyncio
-async def test_llmnr_runs_one_transaction_per_family() -> None:
+@pytest.mark.parametrize(("ends_both", "v4_sends"), [(False, 2), (True, 1)])
+async def test_llmnr_runs_one_transaction_per_family(ends_both, v4_sends) -> None:
     t, stub, port = await _dual_stub(
         lambda family, q: llmnr_answer(q, "2001:db8::66") if family == 6 else None
     )
     try:
-        answers = await _v6_transport(port, frozenset({PROTOCOL_LLMNR})).probe(
-            "files", {PROTOCOL_LLMNR}
+        transport = replace(
+            _v6_transport(port, frozenset({PROTOCOL_LLMNR})), llmnr_answer_ends_both=ends_both
         )
+        answers = await transport.probe("files", {PROTOCOL_LLMNR})
     finally:
         t.close()
     assert answers == []
     v4, v6 = stub.sent(4), stub.sent(6)
-    # resolved finishes the query on an answer in either family, which ends
-    # both transactions' resends.
-    assert len(v6) == len(v4) == 1
+    # Through resolved's stub, A and AAAA are separate queries and the IPv6
+    # answer ends only AAAA; through nss-resolve it ends the one query.
+    assert len(v6) == 1
+    assert len(v4) == v4_sends
     assert {_qtype(q) for q in v4} == {QTYPE_A}
     assert {_qtype(q) for q in v6} == {QTYPE_AAAA}
     assert v4[0][:2] != v6[0][:2]
@@ -680,6 +695,26 @@ async def test_llmnr_lands_on_the_hosts_wake_grid() -> None:
     v4 = sorted(when for family, when, _ in stub.received if family == 4)
     v6 = sorted(when for family, when, _ in stub.received if family == 6)
     assert abs(v4[-1] - v6[-1]) < 0.015
+
+
+@pytest.mark.asyncio
+async def test_an_ipv4_answer_leaves_the_ipv6_resends_on_the_grid() -> None:
+    # The lab host's victim lookup: answered over IPv4 at once, while its
+    # AAAA query went on resending over IPv6.
+    t, stub, port = await _dual_stub(
+        lambda family, q: llmnr_answer(q, POISON) if family == 4 else None
+    )
+    try:
+        transport = replace(
+            _v6_transport(port, frozenset({PROTOCOL_LLMNR}), GRID_WIRE),
+            llmnr_host=ResolvedLlmnrHost(perturb=0, transactions=2, link_ipv4=True, link_ipv6=True),
+        )
+        answers = await transport.probe("files", {PROTOCOL_LLMNR})
+    finally:
+        t.close()
+    assert [answer.address for answer in answers] == [POISON]
+    assert len(stub.sent(4)) == 1
+    assert len(stub.sent(6)) == GRID_LOOP.attempts
 
 
 @pytest.mark.asyncio

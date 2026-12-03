@@ -982,7 +982,9 @@ class LinuxNetworkHelperServer:
         if not set(protocols) <= allowed:
             raise ValueError("protocol is not used by this host's resolver")
         host_ip = self._host_lan_ip()
-        transport = await linux_local_transport(host_ip, protocols)
+        # The container's /etc is not the host's, so the host's hosts line is
+        # unknown here.
+        transport = await linux_local_transport(host_ip, protocols, host_root=None)
         answers = await transport.probe(name, protocols)
         own = {host_ip, *self._owned_aliases}
         results: list[dict[str, str]] = []

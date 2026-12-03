@@ -34,6 +34,7 @@ from squirrelops_home_sensor.security.resolved_timing import (
     ResolvedLlmnrHost,
     boottime_usec,
     event_loop_perturb,
+    llmnr_answer_ends_both_families,
     read_resolved_llmnr_host,
     replay_llmnr_lookup,
 )
@@ -560,6 +561,10 @@ class LocalNameProbeTransport:
     ``llmnr_host`` is what systemd-resolved runs on this host, for profiles
     that time LLMNR on its event loop; without it, the grid is still the
     host's, but only this lookup's own transactions are replayed.
+    ``llmnr_answer_ends_both`` says whether an answer in one family stops
+    the other family's LLMNR resends too, as it does on a host whose programs
+    reach resolved through nss-resolve; otherwise each family stops on its
+    own answer.
     """
 
     wire: WireProfile
@@ -568,6 +573,7 @@ class LocalNameProbeTransport:
     ipv6_scope_id: int | None = None
     ipv6_protocols: frozenset[str] = frozenset()
     llmnr_host: ResolvedLlmnrHost | None = None
+    llmnr_answer_ends_both: bool = False
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
         tasks = []
@@ -802,15 +808,24 @@ class LocalNameProbeTransport:
         send_v4, send_v6 = self._llmnr_families()
         channels: list[_Channel] = []
         sends: list[tuple[int, list[bytes], tuple[Any, ...]]] = []
-        # resolved finishes the whole query on the first answer in any family,
-        # which stops every transaction's resends.
-        answered = asyncio.Event()
+        # Each family stops resending on its own answer, or on any answer
+        # where the host's lookups are one query to resolved.
+        shared = asyncio.Event() if self.llmnr_answer_ends_both else None
+
+        def stop() -> asyncio.Event:
+            return shared if shared is not None else asyncio.Event()
+
         if send_v4:
             sock = self._multicast_socket(
                 port=0, reuse_port=False, ttl=self.wire.llmnr_multicast_ttl
             )
             channel, send = self._llmnr_family(
-                sock, len(channels), name, self.wire.llmnr_qtypes, self.destinations.llmnr, answered
+                sock,
+                len(channels),
+                name,
+                self.wire.llmnr_qtypes,
+                self.destinations.llmnr,
+                stop(),
             )
             channels.append(channel)
             sends.append(send)
@@ -831,7 +846,7 @@ class LocalNameProbeTransport:
                 name,
                 self.wire.llmnr_qtypes_v6,
                 self._v6_destination(self.destinations.llmnr_v6),
-                answered,
+                stop(),
             )
             channel.report = False
             channels.append(channel)
@@ -842,7 +857,11 @@ class LocalNameProbeTransport:
         if loop_timing is None:
             offsets = self.wire.llmnr_retransmit.draw()
             return await self._exchange(
-                channels, [_Leg(offsets, [send], answered) for send in sends]
+                channels,
+                [
+                    _Leg(offsets, [send], channel.answered)
+                    for channel, send in zip(channels, sends, strict=True)
+                ],
             )
 
         host = self.llmnr_host
@@ -860,10 +879,10 @@ class LocalNameProbeTransport:
                 _Leg(
                     tuple((moment - start) / 1e6 for moment in replay[index]),
                     [send],
-                    answered,
+                    channel.answered,
                     precise=True,
                 )
-                for index, send in zip(ours, sends, strict=True)
+                for index, channel, send in zip(ours, channels, sends, strict=True)
             ]
 
         return await self._exchange(channels, legs)
@@ -1027,19 +1046,20 @@ async def linux_local_transport(
     *,
     interface_index: Callable[[str], int | None] | None = None,
     read_llmnr_host: Callable[..., Awaitable[ResolvedLlmnrHost | None]] = read_resolved_llmnr_host,
+    host_root: Path | None = Path("/"),
 ) -> LocalNameProbeTransport:
     """A transport that sends what this Linux host's resolver would send.
 
     Read on every lookup, so the host enabling or disabling IPv6, Avahi, or
     LLMNR takes effect without a restart. resolved is asked about its LLMNR
-    links only for a lookup that uses LLMNR.
+    links only for a lookup that uses LLMNR. ``host_root`` is where the
+    host's own files are, or None where they cannot be seen (a container),
+    and each LLMNR family then stops on its own answer, as on a stock Ubuntu
+    or Debian host.
     """
     index = (interface_index or _linux_interface_index)(interface_ip) if interface_ip else None
-    llmnr_host = (
-        await read_llmnr_host(index, proc_root=proc_root)
-        if PROTOCOL_LLMNR in set(protocols)
-        else None
-    )
+    uses_llmnr = PROTOCOL_LLMNR in set(protocols)
+    llmnr_host = await read_llmnr_host(index, proc_root=proc_root) if uses_llmnr else None
     return LocalNameProbeTransport(
         wire=LINUX_WIRE,
         interface_ip=interface_ip,
@@ -1048,4 +1068,7 @@ async def linux_local_transport(
         ),
         ipv6_protocols=linux_resolver_protocols(proc_root, tables=("udp6",)),
         llmnr_host=llmnr_host,
+        llmnr_answer_ends_both=(
+            uses_llmnr and host_root is not None and llmnr_answer_ends_both_families(host_root)
+        ),
     )

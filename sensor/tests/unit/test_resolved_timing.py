@@ -19,6 +19,7 @@ from squirrelops_home_sensor.security.resolved_timing import (
     USEC_PER_SEC,
     LlmnrLoopTiming,
     event_loop_perturb,
+    llmnr_answer_ends_both_families,
     read_resolved_llmnr_host,
     replay_llmnr_lookup,
     sleep_between,
@@ -260,3 +261,48 @@ async def test_read_gives_up_without_a_trusted_busctl(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(resolved_timing, "trusted_executable", refuse)
     assert await read_resolved_llmnr_host(2, sys_root=tmp_path) is None
+
+
+# -- How the host's programs ask resolved ------------------------------------------
+
+UBUNTU_HOSTS = "hosts:          files mdns4_minimal [NOTFOUND=return] dns\n"
+FEDORA_HOSTS = "hosts:      files myhostname resolve [!UNAVAIL=return] dns\n"
+
+
+def _host(tmp_path: Path, nsswitch: str | None, library: str | None = None) -> Path:
+    (tmp_path / "etc").mkdir()
+    if nsswitch is not None:
+        (tmp_path / "etc" / "nsswitch.conf").write_text(nsswitch)
+    if library is not None:
+        path = tmp_path / library
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("nsswitch", "library", "ends_both"),
+    [
+        # Through glibc's dns module: two queries to resolved's stub.
+        (UBUNTU_HOSTS, None, False),
+        (UBUNTU_HOSTS, "usr/lib/x86_64-linux-gnu/libnss_resolve.so.2", False),
+        # Through nss-resolve: one query for both families.
+        (FEDORA_HOSTS, "usr/lib64/libnss_resolve.so.2", True),
+        (FEDORA_HOSTS, "usr/lib/x86_64-linux-gnu/libnss_resolve.so.2", True),
+        # glibc skips a module that is not installed and goes on to dns.
+        (FEDORA_HOSTS, None, False),
+        ("hosts: files dns resolve\n", "usr/lib64/libnss_resolve.so.2", False),
+        (
+            "# hosts: resolve\nhosts: files [ NOTFOUND=return ] resolve # dns\n",
+            "lib/libnss_resolve.so.2",
+            True,
+        ),
+        # No hosts line, or no file: glibc's default goes to dns.
+        ("passwd: files\n", "usr/lib64/libnss_resolve.so.2", False),
+        (None, "usr/lib64/libnss_resolve.so.2", False),
+    ],
+)
+def test_the_hosts_line_decides_whether_one_answer_ends_both_families(
+    tmp_path: Path, nsswitch, library, ends_both
+) -> None:
+    assert llmnr_answer_ends_both_families(_host(tmp_path, nsswitch, library)) is ends_both
