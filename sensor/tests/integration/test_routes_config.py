@@ -876,3 +876,33 @@ class TestSecretWriteBack:
             json={"slack": {"enabled": True, "webhook_url": REDACTED}},
         )
         assert "webhook_url" not in sensor_config["alert_methods"]["slack"]
+
+
+class TestTripwireConfig:
+    """The name-poisoning tripwire is off by default and the app can turn it on."""
+
+    def test_enabling_is_persisted_and_applied_to_the_live_config(self, client, sensor_config):
+        response = client.put("/config", json={"tripwires": {"name_poisoning": True}})
+
+        assert response.status_code == 200
+        assert response.json()["tripwires"] == {"name_poisoning": True}
+        # The probe reads this live dictionary before every round.
+        assert sensor_config["tripwires"]["name_poisoning"] is True
+        saved = (Path(sensor_config["sensor"]["data_dir"]) / "config.yaml").read_text()
+        assert "name_poisoning: true" in saved
+
+    def test_unknown_tripwire_keys_and_non_boolean_values_are_rejected(self, client, sensor_config):
+        original = deepcopy(sensor_config)
+
+        unknown = client.put("/config", json={"tripwires": {"name_poisoning": True, "x": 1}})
+        not_bool = client.put("/config", json={"tripwires": {"name_poisoning": "yes"}})
+
+        assert unknown.status_code == 422
+        assert not_bool.status_code == 422
+        assert sensor_config == original
+
+
+def test_tripwire_defaults_off() -> None:
+    from squirrelops_home_sensor.config import Settings
+
+    assert Settings().model_dump()["tripwires"] == {"name_poisoning": False}

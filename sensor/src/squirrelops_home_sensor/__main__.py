@@ -421,6 +421,15 @@ class _ScanLoopWrapper:
         """Apply a profile scan interval to the running loop."""
         self._loop.set_scan_interval(scan_interval)
 
+    @property
+    def subnet(self) -> str:
+        """The resolved LAN CIDR the loop scans."""
+        return self._loop.subnet
+
+    def latest_mac_for(self, ip: str) -> str | None:
+        """The hardware address the last ARP sweep saw at ``ip``."""
+        return self._loop.latest_mac_for(ip)
+
     def set_classifier_mode(self, mode: str, config: dict[str, Any]) -> None:
         """Rebuild the optional LLM fallback for a live profile change."""
         classifier_config = dict(config.get("classifier", {}))
@@ -516,6 +525,42 @@ class _ScanLoopWrapper:
             raise
         finally:
             await self._close_classifier_clients()
+
+
+def create_name_probe(
+    *,
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    scan_loop: Any,
+    ip_manager: Any | None,
+    deployment_secret: bytes,
+) -> Any:
+    """Build the name-poisoning tripwire and its alert recorder."""
+    from squirrelops_home_sensor.alerts.name_poisoning import NamePoisoningAlertRecorder
+    from squirrelops_home_sensor.security.name_probe import (
+        NameProbe,
+        create_name_probe_transport,
+    )
+
+    subnet = scan_loop.subnet
+    sensor_ip = _sensor_ip_for_config(config, "")
+
+    def self_addresses() -> set[str]:
+        addresses = {sensor_ip} if sensor_ip else set()
+        if ip_manager is not None:
+            addresses |= set(getattr(ip_manager, "active_ips", ()) or ())
+        return addresses
+
+    return NameProbe(
+        db=db,
+        config=config,
+        seed=deployment_secret,
+        transport=create_name_probe_transport(subnet=subnet, sensor_ip=sensor_ip or None),
+        recorder=NamePoisoningAlertRecorder(db=db, event_bus=event_bus),
+        self_addresses=self_addresses,
+        arp_mac=scan_loop.latest_mac_for,
+    )
 
 
 def create_secret_store(config: dict[str, Any]) -> Any:
@@ -935,6 +980,8 @@ class _RuntimeResources:
         self.orchestrator_start_attempted = False
         self.scan_loop: Any | None = None
         self.scan_start_attempted = False
+        self.name_probe: Any | None = None
+        self.name_probe_start_attempted = False
         self.scout_scheduler: Any | None = None
         self.scout_scheduler_start_attempted = False
         self.mimic_orchestrator: Any | None = None
@@ -998,6 +1045,9 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
 
     if runtime.mdns is not None and runtime.mdns_start_attempted:
         await stop_step("Stopping mDNS advertisement", runtime.mdns.stop)
+
+    if runtime.name_probe is not None and runtime.name_probe_start_attempted:
+        await stop_step("Stopping name-poisoning tripwire", runtime.name_probe.stop)
 
     if runtime.scan_loop is not None and runtime.scan_start_attempted:
         await stop_step("Stopping scan loop", runtime.scan_loop.stop)
@@ -1445,6 +1495,19 @@ async def run_sensor(
         device_alert_handler = DeviceAlertHandler(db=db, event_bus=event_bus)
         device_alert_handler.subscribe_to(event_bus)
 
+        # 7c3. Name-poisoning tripwire. It always runs its own schedule and
+        # reads the live configuration before every probe, so turning it on
+        # or off in the app takes effect without a restart. Off by default.
+        name_probe = create_name_probe(
+            config=config,
+            db=db,
+            event_bus=event_bus,
+            scan_loop=scan_loop,
+            ip_manager=ip_manager,
+            deployment_secret=deployment_secret,
+        )
+        runtime.name_probe = name_probe
+
         # 7d. Wire orchestrator into scan loop for auto-deploy
         scan_loop.set_orchestrator(orchestrator.inner)
         logger.info("Decoy orchestrator wired to scan loop for auto-deploy")
@@ -1507,6 +1570,9 @@ async def run_sensor(
 
         runtime.scan_start_attempted = True
         await scan_loop.start()
+
+        runtime.name_probe_start_attempted = True
+        await name_probe.start()
 
         # 9. Configure and start uvicorn
         uvicorn_kwargs: dict[str, Any] = {}

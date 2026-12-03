@@ -42,6 +42,7 @@ public enum AlertType: String, Codable, Sendable {
     case securityARPConflict = "security.arp_conflict"
     case securityPortRisk = "security.port_risk"
     case securityVendorAdvisory = "security.vendor_advisory"
+    case securityNamePoisoning = "security.name_poisoning"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()

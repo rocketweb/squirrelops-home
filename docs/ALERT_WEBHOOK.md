@@ -60,8 +60,17 @@ Field notes:
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
   `device.new`, `device.verification_needed`, `device.mac_changed`,
-  `security.arp_conflict`, `security.port_risk`, and
-  `security.vendor_advisory`. Automate blocks only on the types you mean to.
+  `security.arp_conflict`, `security.name_poisoning`, `security.port_risk`,
+  and `security.vendor_advisory`. Automate blocks only on the types you mean
+  to.
+- `security.name_poisoning` is Critical and names a device that answered name
+  lookups no device on the network owns, which is how credential-capture tools
+  intercept other devices' connections. It is raised only when the operator has
+  turned on **Detect name poisoning** in Settings. Isolating `source.mac`
+  automatically on this type is a reasonable policy: a device that does this is
+  either compromised or running an attack tool, and devices marked as trusted
+  scanners still raise it. Later confirmations from the same device update the
+  existing alert rather than open a new one.
 - `source.mac` and `source.device_id` are present only when device identifiers
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;

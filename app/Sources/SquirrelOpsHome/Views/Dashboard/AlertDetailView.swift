@@ -380,6 +380,7 @@ struct AlertDetailView: View {
         case "security.arp_conflict": return "ARP Identity Conflict"
         case "security.port_risk": return "Port Risk"
         case "security.vendor_advisory": return "Vendor Advisory"
+        case "security.name_poisoning": return "Name Poisoning"
         case "system.sensor_offline": return "Sensor Offline"
         case "system.learning_complete": return "Learning Complete"
         default: return alert.alertType

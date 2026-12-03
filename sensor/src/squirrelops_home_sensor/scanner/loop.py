@@ -246,6 +246,18 @@ class ScanLoop:
         self._ip_conflict_handler: (
             Callable[[list[tuple[str, str]]], Awaitable[Any]] | None
         ) = None
+        # The last raw ARP snapshot, unfiltered: an address-to-hardware map
+        # for attributing traffic from hosts that are not in inventory yet.
+        self._latest_arp: dict[str, str] = {}
+
+    @property
+    def subnet(self) -> str:
+        """The resolved LAN CIDR this loop scans."""
+        return self._subnet
+
+    def latest_mac_for(self, ip: str) -> str | None:
+        """The hardware address the last ARP sweep saw at ``ip``, if any."""
+        return self._latest_arp.get(ip)
 
     @property
     def scan_interval(self) -> int:
@@ -364,6 +376,14 @@ class ScanLoop:
         try:
             arp_results = await self._ops.arp_scan(self._subnet)
             logger.info("ARP scan found %d hosts", len(arp_results))
+            if arp_results:
+                snapshot: dict[str, str] = {}
+                for ip, mac in arp_results:
+                    try:
+                        snapshot[ip] = normalize_mac(mac)
+                    except (TypeError, ValueError):
+                        continue
+                self._latest_arp = snapshot
         except Exception:
             logger.exception("ARP scan failed")
 

@@ -1,0 +1,344 @@
+"""Name-poisoning tripwire, end to end against a stub responder.
+
+The transport is replaced by a responder stub so the detection rule, storage,
+and alert are exercised without multicast. The wire itself is covered in
+``tests/unit/test_name_wire.py``. Addresses are documentation values.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import statistics
+from typing import Any
+
+import pytest
+
+from squirrelops_home_sensor.alerts.name_poisoning import TITLE, NamePoisoningAlertRecorder
+from squirrelops_home_sensor.alerts.types import AlertType
+from squirrelops_home_sensor.decoys.profile import compile_name_probe_profile
+from squirrelops_home_sensor.security.name_probe import NameProbe
+from squirrelops_home_sensor.security.name_wire import NameAnswer
+
+SEED = hashlib.sha256(b"name-probe-integration").digest()
+SENSOR_IP = "192.0.2.10"
+POISONER_IP = "192.0.2.66"
+POISONER_MAC = "00:00:5E:00:53:66"
+OTHER_IP = "192.0.2.77"
+PROTOCOLS = frozenset({"mdns", "nbns"})
+
+
+class StubNetwork:
+    """Answers lookups the way the configured hosts on a LAN would."""
+
+    def __init__(self, answerers_per_call: list[list[str]] | None = None, *, poison_all: str | None = None):
+        self._per_call = answerers_per_call or []
+        self._poison_all = poison_all
+        self.names: list[str] = []
+
+    async def protocols(self) -> frozenset[str]:
+        return PROTOCOLS
+
+    async def probe(self, name: str, protocols) -> list[NameAnswer]:
+        index = len(self.names)
+        self.names.append(name)
+        if self._poison_all:
+            sources = [self._poison_all]
+        else:
+            sources = self._per_call[index] if index < len(self._per_call) else []
+        return [NameAnswer(protocol, source, source) for source in sources for protocol in sorted(protocols)]
+
+
+class NoSleep:
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.delays.append(delay)
+
+
+def _config(enabled: bool = True) -> dict[str, Any]:
+    return {"tripwires": {"name_poisoning": enabled}}
+
+
+async def _device(db, ip: str, mac: str, *, hostname: str = "test-host-a", trusted: bool = False) -> int:
+    cursor = await db.execute(
+        "INSERT INTO devices (ip_address, mac_address, hostname, vendor, first_seen, last_seen, "
+        "trusted_scanner) VALUES (?, ?, ?, 'Example Vendor', '2026-01-01T00:00:00Z', "
+        "'2026-01-01T00:00:00Z', ?)",
+        (ip, mac, hostname, 1 if trusted else 0),
+    )
+    await db.commit()
+    return cursor.lastrowid
+
+
+def _probe(db, event_bus, network, *, config=None, sleep=None, arp=None) -> NameProbe:
+    return NameProbe(
+        db=db,
+        config=config or _config(),
+        seed=SEED,
+        transport=network,
+        recorder=NamePoisoningAlertRecorder(db=db, event_bus=event_bus),
+        self_addresses=lambda: {SENSOR_IP},
+        arp_mac=arp,
+        sleep=sleep or NoSleep(),
+    )
+
+
+async def _alerts(db) -> list[Any]:
+    cursor = await db.execute(
+        "SELECT * FROM home_alerts WHERE alert_type = ? ORDER BY id",
+        (AlertType.SECURITY_NAME_POISONING.value,),
+    )
+    return await cursor.fetchall()
+
+
+async def _observations(db) -> list[Any]:
+    cursor = await db.execute("SELECT * FROM name_probe_observations ORDER BY id")
+    return await cursor.fetchall()
+
+
+def _capture(event_bus) -> list[tuple[str, dict]]:
+    seen: list[tuple[str, dict]] = []
+
+    async def collect(event: dict) -> None:
+        seen.append((event["event_type"], event["payload"]))
+
+    event_bus.subscribe(["alert.new", "alert.updated"], collect)
+    return seen
+
+
+async def _drain() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+# -- Detection rule ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_source_answering_two_invented_names_raises_one_critical_alert(db, event_bus) -> None:
+    device_id = await _device(db, POISONER_IP, POISONER_MAC)
+    seen = _capture(event_bus)
+    network = StubNetwork(poison_all=POISONER_IP)
+
+    findings = await _probe(db, event_bus, network).run_round()
+    await _drain()
+
+    assert len(findings) == 1
+    [alert] = await _alerts(db)
+    assert alert["severity"] == "critical"
+    assert alert["title"] == TITLE
+    assert alert["source_ip"] == POISONER_IP
+    assert alert["source_mac"] == POISONER_MAC
+    assert alert["device_id"] == device_id
+    assert alert["issue_key"] == f"poison:{POISONER_MAC.lower()}"
+    detail = json.loads(alert["detail"])
+    assert detail["protocols"] == sorted(PROTOCOLS)
+    assert detail["confirmation_count"] == 1
+    # The alert never carries the names that were looked up.
+    assert not any(name in alert["detail"] for name in network.names)
+    assert [event for event, _ in seen] == ["alert.new"]
+
+    # Two different, unrelated names were used.
+    first, second = network.names
+    assert first.casefold() != second.casefold()
+
+
+@pytest.mark.asyncio
+async def test_a_single_answer_is_evidence_only(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    network = StubNetwork([[POISONER_IP], []])
+
+    assert await _probe(db, event_bus, network).run_round() == []
+    assert await _alerts(db) == []
+    answered = [row for row in await _observations(db) if row["answered_by_ip"]]
+    assert {row["stage"] for row in answered} == {"probe"}
+    assert all(row["confirmed"] == 0 for row in answered)
+    assert all(row["probed_name"] == network.names[0] for row in answered)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_network_records_probes_without_names(db, event_bus) -> None:
+    network = StubNetwork([[]])
+
+    assert await _probe(db, event_bus, network).run_round() == []
+    rows = await _observations(db)
+    assert {row["protocol"] for row in rows} == set(PROTOCOLS)
+    assert all(row["answered_by_ip"] is None and row["probed_name"] is None for row in rows)
+    assert len(network.names) == 1  # no confirmation probe without a positive
+    assert await _alerts(db) == []
+
+
+@pytest.mark.asyncio
+async def test_two_different_sources_do_not_confirm_each_other(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    await _device(db, OTHER_IP, "00:00:5E:00:53:77", hostname="test-host-b")
+    network = StubNetwork([[POISONER_IP], [OTHER_IP]])
+
+    assert await _probe(db, event_bus, network).run_round() == []
+    assert await _alerts(db) == []
+
+
+@pytest.mark.asyncio
+async def test_answers_from_this_sensor_are_ignored(db, event_bus) -> None:
+    network = StubNetwork(poison_all=SENSOR_IP)
+
+    assert await _probe(db, event_bus, network).run_round() == []
+    assert await _alerts(db) == []
+    assert all(row["answered_by_ip"] is None for row in await _observations(db))
+
+
+@pytest.mark.asyncio
+async def test_a_later_confirmation_updates_the_open_alert(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    seen = _capture(event_bus)
+    probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP))
+
+    await probe.run_round()
+    await db.execute("UPDATE home_alerts SET read_at = '2026-12-01T00:00:00Z'")
+    await db.commit()
+    await probe.run_round()
+    await _drain()
+
+    [alert] = await _alerts(db)
+    assert json.loads(alert["detail"])["confirmation_count"] == 2
+    assert alert["read_at"] is None
+    assert [event for event, _ in seen] == ["alert.new", "alert.updated"]
+
+
+@pytest.mark.asyncio
+async def test_a_confirmation_after_the_alert_was_actioned_opens_a_new_one(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP))
+
+    await probe.run_round()
+    await db.execute("UPDATE home_alerts SET actioned_at = '2026-12-01T00:00:00Z'")
+    await db.commit()
+    await probe.run_round()
+
+    assert len(await _alerts(db)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_scanner_still_alerts_and_is_marked(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC, trusted=True)
+
+    await _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP)).run_round()
+
+    [alert] = await _alerts(db)
+    assert json.loads(alert["detail"])["trusted_scanner"] is True
+
+
+@pytest.mark.asyncio
+async def test_unknown_device_is_keyed_by_address_then_joined_once_its_mac_is_known(db, event_bus) -> None:
+    probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP))
+    await probe.run_round()
+    [alert] = await _alerts(db)
+    assert alert["issue_key"] == f"poison:ip:{POISONER_IP}"
+
+    await _device(db, POISONER_IP, POISONER_MAC)
+    await probe.run_round()
+
+    [alert] = await _alerts(db)
+    assert alert["issue_key"] == f"poison:{POISONER_MAC.lower()}"
+    assert alert["source_mac"] == POISONER_MAC
+    assert json.loads(alert["detail"])["confirmation_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_latest_arp_snapshot_attributes_a_host_not_yet_in_inventory(db, event_bus) -> None:
+    probe = _probe(
+        db,
+        event_bus,
+        StubNetwork(poison_all=POISONER_IP),
+        arp=lambda ip: "0:0:5e:0:53:66" if ip == POISONER_IP else None,
+    )
+    await probe.run_round()
+    [alert] = await _alerts(db)
+    assert alert["source_mac"] == POISONER_MAC
+
+
+# -- Names and history ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_probe_never_uses_a_name_that_exists_on_this_lan(db, event_bus) -> None:
+    await _device(db, OTHER_IP, "00:00:5E:00:53:77", hostname="test-host-b")
+    await db.execute(
+        "INSERT INTO decoys (name, decoy_type, bind_address, port, status, created_at, updated_at) "
+        "VALUES ('files-backup', 'file_share', '192.0.2.20', 8080, 'active', '2026-01-01', '2026-01-01')"
+    )
+    await db.commit()
+    network = StubNetwork([[] for _ in range(300)])
+    probe = _probe(db, event_bus, network)
+    for _ in range(300):
+        await probe.run_round()
+    keys = [name.casefold() for name in network.names]
+    assert "test-host-b" not in keys and "files-backup" not in keys
+    assert len(set(keys)) == len(keys)
+
+
+@pytest.mark.asyncio
+async def test_history_holds_digests_not_names_and_survives_a_restart(db, event_bus) -> None:
+    first_network = StubNetwork([[]])
+    await _probe(db, event_bus, first_network).run_round()
+    cursor = await db.execute("SELECT digest FROM name_probe_history")
+    digests = [row[0] for row in await cursor.fetchall()]
+    assert len(digests) == 1
+    assert first_network.names[0].casefold() not in digests[0]
+
+    # A new process with the same seed refuses the same name.
+    second = _probe(db, event_bus, StubNetwork())
+    assert second._digest(first_network.names[0]) in await second._used_digests()
+
+
+# -- Schedule -----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_schedule_has_no_fixed_interval(db, event_bus) -> None:
+    probe = _probe(db, event_bus, StubNetwork())
+    profile = compile_name_probe_profile(SEED)
+    gaps = [probe.next_delay() for _ in range(2000)]
+
+    assert min(gaps) >= profile.min_interval_seconds
+    assert max(gaps) <= 24 * 3600
+    assert len({round(gap) for gap in gaps}) > 1500
+    # Memoryless gaps: spread comparable to the mean, nothing to phase-lock to.
+    assert statistics.pstdev(gaps) > 0.5 * statistics.mean(gaps)
+    assert 0.5 * profile.mean_interval_seconds < statistics.mean(gaps) < 1.6 * profile.mean_interval_seconds
+
+
+@pytest.mark.asyncio
+async def test_confirmation_delay_is_randomised_within_the_profile(db, event_bus) -> None:
+    probe = _probe(db, event_bus, StubNetwork())
+    low, high = compile_name_probe_profile(SEED).confirm_delay_seconds
+    delays = [probe.confirm_delay() for _ in range(500)]
+    assert all(low <= delay <= high for delay in delays)
+    assert len({round(delay, 3) for delay in delays}) > 450
+
+
+@pytest.mark.asyncio
+async def test_disabled_tripwire_sends_nothing_and_enabling_takes_effect_live(db, event_bus) -> None:
+    config = _config(enabled=False)
+    network = StubNetwork(poison_all=POISONER_IP)
+    ticks = 0
+
+    async def sleep(_delay: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 3:
+            config["tripwires"]["name_poisoning"] = True
+        if ticks == 5:
+            raise asyncio.CancelledError
+
+    probe = _probe(db, event_bus, network, config=config, sleep=sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await probe._run()
+
+    # Rounds ran only after the operator turned the tripwire on.
+    assert network.names
+    assert ticks == 5
+    assert len(network.names) <= 2 * 2

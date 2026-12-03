@@ -1,0 +1,534 @@
+"""Name-poisoning tripwire.
+
+Now and then the sensor host looks up a short name that nothing on the LAN
+uses, the way a host does when someone mistypes a name or an old shortcut
+points at a retired device. On an honest network nobody answers. A device that
+returns an address for it is answering lookups for names it does not own.
+
+One answer is kept as evidence and raises nothing. The probe then looks up a
+second, unrelated name after a randomised delay, and only a source that
+answers both with an address is reported.
+
+The feature is off unless the operator turns it on, because it adds traffic
+from the sensor host. The schedule, names, and per-platform protocol choice
+come from the install's profile and the CSPRNG; nothing here is aligned to
+the ARP sweep.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import math
+import os
+import secrets
+import socket
+import sys
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+import aiosqlite
+
+from squirrelops_home_sensor.decoys.profile import (
+    NameProbeProfile,
+    compile_name_probe_profile,
+    derive_key,
+)
+from squirrelops_home_sensor.fingerprint.signals import normalize_mac
+from squirrelops_home_sensor.security.name_wire import (
+    LINUX_WIRE,
+    MACOS_WIRE,
+    NBNS_PORT,
+    PROTOCOL_MDNS,
+    PROTOCOL_NBNS,
+    Destinations,
+    LocalNameProbeTransport,
+    NameAnswer,
+    linux_resolver_protocols,
+    subnet_broadcast,
+)
+from squirrelops_home_sensor.security.probe_names import (
+    DEFAULT_MAX_LENGTH,
+    NETBIOS_MAX_LENGTH,
+    LanVocabulary,
+    NoNameAvailableError,
+    ProbeNameGenerator,
+    canonical,
+    host_label,
+)
+
+logger = logging.getLogger(__name__)
+
+CONFIG_SECTION = "tripwires"
+CONFIG_KEY = "name_poisoning"
+
+_MAX_GAP_SECONDS = 24 * 3600
+_STAGE_PROBE = "probe"
+_STAGE_CONFIRM = "confirm"
+
+
+def name_probe_enabled(config: dict[str, Any]) -> bool:
+    section = config.get(CONFIG_SECTION)
+    return isinstance(section, dict) and section.get(CONFIG_KEY) is True
+
+
+# -- Transports ---------------------------------------------------------------
+
+
+class NameProbeTransport(Protocol):
+    async def protocols(self) -> frozenset[str]: ...
+
+    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]: ...
+
+
+class MacOSNameProbeTransport:
+    """macOS resolves short names over mDNS and NetBIOS, never LLMNR."""
+
+    def __init__(self, *, subnet: str | None, interface_ip: str | None) -> None:
+        broadcast = subnet_broadcast(subnet) if subnet else None
+        self._local = LocalNameProbeTransport(
+            wire=MACOS_WIRE,
+            destinations=Destinations(nbns=(broadcast, NBNS_PORT) if broadcast else None),
+            interface_ip=interface_ip,
+        )
+        self._protocols = frozenset(
+            {PROTOCOL_MDNS} | ({PROTOCOL_NBNS} if broadcast else set())
+        )
+
+    async def protocols(self) -> frozenset[str]:
+        return self._protocols
+
+    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
+        return await self._local.probe(name, protocols)
+
+
+class LinuxLocalNameProbeTransport:
+    """A Linux sensor on the host network: speak what the host resolver speaks."""
+
+    def __init__(self, *, interface_ip: str | None = None) -> None:
+        self._local = LocalNameProbeTransport(wire=LINUX_WIRE, interface_ip=interface_ip)
+
+    async def protocols(self) -> frozenset[str]:
+        return linux_resolver_protocols()
+
+    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
+        return await self._local.probe(name, protocols)
+
+
+class SidecarNameProbeTransport:
+    """A containerised Linux sensor: the host-network sidecar sends and listens."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    async def protocols(self) -> frozenset[str]:
+        return frozenset(await self._client.name_probe_protocols())
+
+    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
+        return await self._client.name_probe(name, sorted(protocols))
+
+
+def create_name_probe_transport(
+    *, subnet: str | None, sensor_ip: str | None
+) -> NameProbeTransport:
+    helper_socket = os.environ.get("SQUIRRELOPS_NETWORK_HELPER_SOCKET", "")
+    if helper_socket:
+        from squirrelops_home_sensor.privileged.linux_sidecar import (
+            LinuxNetworkHelperClient,
+        )
+
+        return SidecarNameProbeTransport(LinuxNetworkHelperClient(helper_socket))
+    if sys.platform == "darwin":
+        return MacOSNameProbeTransport(subnet=subnet, interface_ip=sensor_ip)
+    return LinuxLocalNameProbeTransport(interface_ip=sensor_ip)
+
+
+# -- Findings -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Source:
+    ip: str
+    mac: str | None
+
+    def same_as(self, other: _Source) -> bool:
+        if self.mac and other.mac:
+            return self.mac == other.mac
+        return self.ip == other.ip
+
+
+@dataclass
+class PoisoningFinding:
+    """A source that answered two unrelated invented names with an address."""
+
+    source_ip: str
+    source_mac: str | None
+    protocols: set[str] = field(default_factory=set)
+    addresses: set[str] = field(default_factory=set)
+    first_answered_at: str = ""
+    confirmed_at: str = ""
+    round_id: str = ""
+
+
+class FindingRecorder(Protocol):
+    async def record(self, finding: PoisoningFinding) -> None: ...
+
+
+# -- Probe --------------------------------------------------------------------
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class NameProbe:
+    """Run the tripwire on its own schedule until stopped."""
+
+    def __init__(
+        self,
+        *,
+        db: aiosqlite.Connection,
+        config: dict[str, Any],
+        seed: bytes,
+        transport: NameProbeTransport,
+        recorder: FindingRecorder,
+        self_addresses: Callable[[], Iterable[str]],
+        arp_mac: Callable[[str], str | None] | None = None,
+        extra_reserved: Callable[[], Awaitable[Iterable[str]]] | None = None,
+        rng: secrets.SystemRandom | None = None,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> None:
+        self._db = db
+        self._config = config
+        self._profile: NameProbeProfile = compile_name_probe_profile(seed)
+        self._history_key = derive_key(seed, "name_probe", "history")
+        self._transport = transport
+        self._recorder = recorder
+        self._self_addresses = self_addresses
+        self._arp_mac = arp_mac
+        self._extra_reserved = extra_reserved
+        self._rng = rng or secrets.SystemRandom()
+        self._names = ProbeNameGenerator(self._profile, rng=self._rng)
+        self._sleep = sleep
+        self._task: asyncio.Task[None] | None = None
+
+    # -- Lifecycle -------------------------------------------------------------
+
+    async def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run(), name="name-probe")
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def _run(self) -> None:
+        while True:
+            await self._sleep(self.next_delay())
+            if not name_probe_enabled(self._config):
+                continue
+            try:
+                await self.run_round()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Name-probe round failed")
+
+    def next_delay(self) -> float:
+        """Gap to the next probe: a Poisson process with a floor and a ceiling.
+
+        Memoryless gaps carry no interval to learn and no phase relative to
+        anything else the sensor does.
+        """
+        draw = self._rng.random()
+        gap = -math.log(1.0 - draw) * self._profile.mean_interval_seconds
+        return float(min(max(gap, self._profile.min_interval_seconds), _MAX_GAP_SECONDS))
+
+    def confirm_delay(self) -> float:
+        low, high = self._profile.confirm_delay_seconds
+        return self._rng.uniform(low, high)
+
+    # -- One round ---------------------------------------------------------------
+
+    async def run_round(self) -> list[PoisoningFinding]:
+        protocols = await self._transport.protocols()
+        if not protocols:
+            logger.debug("Name-probe skipped: this host sends no multicast name lookups")
+            return []
+        max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
+        vocabulary, reserved = await self._name_context()
+        used = await self._used_digests()
+
+        try:
+            first_name = await self._draw(vocabulary, reserved, used, max_length)
+        except NoNameAvailableError:
+            logger.warning("Name-probe skipped: no acceptable name this round")
+            return []
+        round_id = secrets.token_hex(8)
+        first_at = _now()
+        first = await self._positives(await self._transport.probe(first_name, protocols))
+        await self._record(round_id, _STAGE_PROBE, first_at, first_name, protocols, first)
+        if not first:
+            return []
+
+        logger.info("Name-probe: an unexpected answer is held as evidence pending confirmation")
+        await self._sleep(self.confirm_delay())
+        # The second name must share no word with the first.
+        try:
+            second_name = await self._draw(
+                vocabulary, reserved, used, max_length, avoid_parts=_parts(first_name)
+            )
+        except NoNameAvailableError:
+            logger.warning("Name-probe confirmation skipped: no acceptable name")
+            return []
+        second_at = _now()
+        second = await self._positives(await self._transport.probe(second_name, protocols))
+        await self._record(round_id, _STAGE_CONFIRM, second_at, second_name, protocols, second)
+
+        findings = self._match(first, second, first_at, second_at, round_id)
+        for finding in findings:
+            await self._mark_confirmed(round_id, finding.source_ip)
+            await self._recorder.record(finding)
+        return findings
+
+    # -- Names -----------------------------------------------------------------
+
+    async def _draw(
+        self,
+        vocabulary: LanVocabulary,
+        reserved: set[str],
+        used: set[str],
+        max_length: int,
+        *,
+        avoid_parts: set[str] | None = None,
+    ) -> str:
+        avoid = {canonical(part) for part in (avoid_parts or set())}
+
+        def is_used(name: str) -> bool:
+            if self._digest(name) in used:
+                return True
+            return bool(avoid & {canonical(part) for part in _parts(name)})
+
+        name = self._names.draw(
+            vocabulary, reserved=reserved, max_length=max_length, is_used=is_used
+        )
+        digest = self._digest(name)
+        used.add(digest)
+        await self._db.execute(
+            "INSERT OR IGNORE INTO name_probe_history (digest, probed_at) VALUES (?, ?)",
+            (digest, _now()),
+        )
+        await self._db.commit()
+        return name
+
+    def _digest(self, name: str) -> str:
+        return hmac.new(
+            self._history_key, canonical(name).encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+    async def _used_digests(self) -> set[str]:
+        async with self._db.execute("SELECT digest FROM name_probe_history") as cursor:
+            return {row[0] for row in await cursor.fetchall()}
+
+    async def _name_context(self) -> tuple[LanVocabulary, set[str]]:
+        """This LAN's naming style, and every name a probe must never use."""
+        lan_names: list[str] = []
+        reserved_raw: list[str] = []
+
+        async def column(sql: str) -> list[str]:
+            async with self._db.execute(sql) as cursor:
+                return [row[0] for row in await cursor.fetchall() if isinstance(row[0], str)]
+
+        lan_names += await column("SELECT hostname FROM devices WHERE hostname IS NOT NULL")
+        lan_names += await column(
+            "SELECT mdns_hostname FROM device_fingerprints WHERE mdns_hostname IS NOT NULL"
+        )
+        reserved_raw += lan_names
+        reserved_raw += await column("SELECT custom_name FROM devices WHERE custom_name IS NOT NULL")
+        reserved_raw += await column("SELECT name FROM decoys")
+        reserved_raw += await column("SELECT hostname FROM decoy_hosts")
+        reserved_raw += await column("SELECT mdns_name FROM mimic_templates WHERE mdns_name IS NOT NULL")
+        reserved_raw += await column(
+            "SELECT canary_hostname FROM planted_credentials WHERE canary_hostname IS NOT NULL"
+        )
+        reserved_raw += await column("SELECT canary_hostname FROM canary_observations")
+        for raw in await column("SELECT config FROM decoys WHERE config IS NOT NULL"):
+            reserved_raw += _config_names(raw)
+        if self._extra_reserved is not None:
+            reserved_raw += [name for name in await self._extra_reserved() if isinstance(name, str)]
+        reserved_raw.append(socket.gethostname())
+
+        reserved: set[str] = set()
+        for raw in reserved_raw:
+            reserved |= _reserved_forms(raw)
+        return LanVocabulary.from_names(lan_names), reserved
+
+    # -- Answers ----------------------------------------------------------------
+
+    async def _positives(self, answers: list[NameAnswer]) -> list[tuple[_Source, NameAnswer]]:
+        own = {str(address) for address in self._self_addresses()}
+        positives: list[tuple[_Source, NameAnswer]] = []
+        for answer in answers:
+            try:
+                source = ipaddress.ip_address(answer.source_ip)
+                ipaddress.ip_address(answer.address)
+            except ValueError:
+                continue
+            if answer.source_ip in own or source.is_loopback or source.is_unspecified:
+                continue
+            mac = await self._mac_for(answer.source_ip)
+            positives.append((_Source(answer.source_ip, mac), answer))
+        return positives
+
+    async def _mac_for(self, ip: str) -> str | None:
+        candidates: list[str] = []
+        if self._arp_mac is not None:
+            mac = self._arp_mac(ip)
+            if mac:
+                candidates.append(mac)
+        if not candidates:
+            async with self._db.execute(
+                "SELECT mac_address FROM devices WHERE ip_address = ? "
+                "AND mac_address IS NOT NULL ORDER BY last_seen DESC LIMIT 1",
+                (ip,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                candidates.append(str(row[0]))
+        for candidate in candidates:
+            try:
+                return normalize_mac(candidate)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _match(
+        first: list[tuple[_Source, NameAnswer]],
+        second: list[tuple[_Source, NameAnswer]],
+        first_at: str,
+        second_at: str,
+        round_id: str,
+    ) -> list[PoisoningFinding]:
+        findings: list[PoisoningFinding] = []
+        for source, _answer in first:
+            if any(source.same_as(_Source(f.source_ip, f.source_mac)) for f in findings):
+                continue
+            confirming = [(s, a) for s, a in second if s.same_as(source)]
+            if not confirming:
+                continue
+            mac = source.mac or next((s.mac for s, _ in confirming if s.mac), None)
+            finding = PoisoningFinding(
+                source_ip=source.ip,
+                source_mac=mac,
+                first_answered_at=first_at,
+                confirmed_at=second_at,
+                round_id=round_id,
+            )
+            for s, a in first + confirming:
+                if s.same_as(source):
+                    finding.protocols.add(a.protocol)
+                    finding.addresses.add(a.address)
+            findings.append(finding)
+        return findings
+
+    # -- Persistence --------------------------------------------------------------
+
+    async def _record(
+        self,
+        round_id: str,
+        stage: str,
+        probed_at: str,
+        name: str,
+        protocols: frozenset[str],
+        positives: list[tuple[_Source, NameAnswer]],
+    ) -> None:
+        rows: list[tuple[Any, ...]] = []
+        for protocol in sorted(protocols):
+            answered = [(s, a) for s, a in positives if a.protocol == protocol]
+            if not answered:
+                rows.append((probed_at, protocol, None, None, None, round_id, stage, None))
+                continue
+            for source, answer in answered:
+                # The name is kept only when something answered it.
+                rows.append(
+                    (
+                        probed_at,
+                        protocol,
+                        source.ip,
+                        source.mac,
+                        answer.address,
+                        round_id,
+                        stage,
+                        name,
+                    )
+                )
+        await self._db.executemany(
+            """INSERT INTO name_probe_observations
+               (probed_at, protocol, answered_by_ip, answered_by_mac, answer,
+                probe_round, stage, probed_name)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+        await self._db.commit()
+
+    async def _mark_confirmed(self, round_id: str, source_ip: str) -> None:
+        await self._db.execute(
+            "UPDATE name_probe_observations SET confirmed = 1 "
+            "WHERE probe_round = ? AND answered_by_ip = ?",
+            (round_id, source_ip),
+        )
+        await self._db.commit()
+
+
+def _parts(name: str) -> set[str]:
+    return {part for part in name.replace("_", "-").split("-") if len(part) >= 3}
+
+
+def _reserved_forms(raw: str) -> set[str]:
+    """Every form in which a stored name could collide with a probe name."""
+    forms: set[str] = set()
+    label = host_label(raw)
+    if label is not None:
+        forms.add(canonical(label))
+    text = raw.strip().casefold()
+    if text:
+        forms.add(text)
+        forms.add(text.replace(" ", "-"))
+        forms.add(text.replace(" ", ""))
+        forms.add(canonical(text))
+    return forms
+
+
+def _config_names(raw: str) -> list[str]:
+    """Host-like strings in a decoy's stored config (mimic hostnames and similar)."""
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    found: list[str] = []
+
+    def walk(value: Any, key: str = "") -> None:
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                walk(child, str(child_key).lower())
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, key)
+        elif isinstance(value, str) and ("host" in key or "name" in key) and len(value) <= 253:
+            found.append(value)
+
+    walk(decoded)
+    return found

@@ -972,6 +972,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity or ransomware intent is reached and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
 | Security Insight | Medium–High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
 | ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing |
+| Name Poisoning | Critical | A device answered name lookups for names that no device on the network owns, a common first step for an attacker capturing credentials on a home network. Raised only when **Detect name poisoning** is on (see Tripwires in Settings). One alert per answering device; later confirmations update it and bring it back if you had read it. Devices marked as trusted scanners still raise it. Opening the alert shows which lookup protocols the device answered over (mDNS, LLMNR, NetBIOS), the addresses it gave, and how many times it has been confirmed |
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
@@ -1157,6 +1158,15 @@ When a returning device's fingerprint confidence falls between 0.50 and the
 threshold, the device manager publishes a verification-needed event instead of
 auto-approval. That event raises a Device Needs Verification alert unless the
 device is approved; review device identity and trust in Devices.
+
+### Tripwires
+
+**Detect name poisoning** watches for a device that answers name lookups meant
+for other devices, a common first step for an attacker on a home network. It is
+off by default because it adds a small amount of network traffic from the
+sensor. When it is on, a device caught doing this raises a Critical **Name
+Poisoning** alert naming the device. The change takes effect without a sensor
+restart.
 
 ### Credential Decoys
 

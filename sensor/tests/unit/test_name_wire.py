@@ -1,0 +1,337 @@
+"""Codec and transport for the name-probe's multicast lookups.
+
+Responses are built here the way a poisoning responder builds them. Addresses
+are documentation values only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from squirrelops_home_sensor.security.name_wire import (
+    LINUX_WIRE,
+    MACOS_WIRE,
+    PROTOCOL_LLMNR,
+    PROTOCOL_MDNS,
+    PROTOCOL_NBNS,
+    QTYPE_A,
+    QTYPE_AAAA,
+    Destinations,
+    LocalNameProbeTransport,
+    build_llmnr_query,
+    build_mdns_query,
+    build_nbns_query,
+    encode_dns_name,
+    linux_resolver_protocols,
+    nbns_encode_name,
+    parse_llmnr_answers,
+    parse_mdns_answers,
+    parse_nbns_answers,
+    subnet_broadcast,
+)
+
+RESPONDER = "192.0.2.66"
+POISON = "192.0.2.66"
+
+
+# -- Responder-side builders ---------------------------------------------------
+
+
+def _ip(address: str) -> bytes:
+    return bytes(int(part) for part in address.split("."))
+
+
+def mdns_answer(fqdn_labels: tuple[str, ...], address: str, *, flags: int = 0x8400) -> bytes:
+    header = struct.pack("!HHHHHH", 0, flags, 0, 1, 0, 0)
+    record = encode_dns_name(fqdn_labels) + struct.pack("!HHIH", QTYPE_A, 0x8001, 120, 4)
+    return header + record + _ip(address)
+
+
+def llmnr_answer(query: bytes, address: str, *, rcode: int = 0) -> bytes:
+    txid = struct.unpack("!H", query[:2])[0]
+    question = query[12:]
+    header = struct.pack("!HHHHHH", txid, 0x8000 | rcode, 1, 1, 0, 0)
+    qtype = struct.unpack("!H", question[-4:-2])[0]
+    rdata = _ip(address) if qtype == QTYPE_A else bytes(15) + b"\x01"
+    record = b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, 30, len(rdata)) + rdata
+    return header + question + record
+
+
+def nbns_answer(txid: int, name: str, address: str, *, suffix: int = 0x20, rcode: int = 0) -> bytes:
+    header = struct.pack("!HHHHHH", txid, 0x8500 | rcode, 0, 1, 0, 0)
+    record = nbns_encode_name(name, suffix) + struct.pack("!HHIH", 0x20, 1, 165, 6)
+    return header + record + b"\x00\x00" + _ip(address)
+
+
+# -- Encoding ------------------------------------------------------------------
+
+
+def test_mdns_query_matches_rfc6762_shape() -> None:
+    packet = build_mdns_query("hostname", (QTYPE_A, QTYPE_AAAA))
+    txid, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", packet[:12])
+    assert (txid, flags, qdcount, ancount, nscount, arcount) == (0, 0, 2, 0, 0, 0)
+    assert packet[12:].startswith(b"\x08hostname\x05local\x00")
+
+
+def test_mdns_unicast_bit_only_when_asked() -> None:
+    qm = build_mdns_query("hostname", (QTYPE_A,))
+    qu = build_mdns_query("hostname", (QTYPE_A,), unicast_response=True)
+    assert struct.unpack("!H", qm[-2:])[0] == 1
+    assert struct.unpack("!H", qu[-2:])[0] == 0x8001
+
+
+def test_nbns_name_is_first_level_encoded_upper_case() -> None:
+    encoded = nbns_encode_name("files", 0x20)
+    assert len(encoded) == 34 and encoded[0] == 0x20 and encoded[-1] == 0
+    # "F" is 0x46, encoded as "E" (4) and "G" (6).
+    assert encoded[1:3] == b"EG"
+    # Space padding (0x20) is "CA"; the suffix byte 0x20 also encodes as "CA".
+    assert encoded[-3:-1] == b"CA"
+
+
+def test_nbns_query_is_a_broadcast_query_for_the_file_server_name() -> None:
+    packet = build_nbns_query("files", 0x1234, suffix=0x20, flags=0x0110)
+    txid, flags, qdcount = struct.unpack("!HHH", packet[:6])
+    assert (txid, flags, qdcount) == (0x1234, 0x0110, 1)
+    assert packet[-4:] == struct.pack("!HH", 0x20, 1)
+
+
+@pytest.mark.parametrize("bad", ["", "x" * 16])
+def test_nbns_rejects_names_outside_the_netbios_length(bad: str) -> None:
+    with pytest.raises(ValueError):
+        nbns_encode_name(bad, 0x20)
+
+
+# -- Decoding ------------------------------------------------------------------
+
+
+def test_mdns_positive_answer_for_the_name_is_reported() -> None:
+    answers = parse_mdns_answers(mdns_answer(("Files", "local"), POISON), RESPONDER, "files")
+    assert [(a.protocol, a.source_ip, a.address) for a in answers] == [
+        (PROTOCOL_MDNS, RESPONDER, POISON)
+    ]
+
+
+def test_mdns_answer_for_another_name_is_ignored() -> None:
+    assert parse_mdns_answers(mdns_answer(("printer", "local"), POISON), RESPONDER, "files") == []
+
+
+def test_mdns_query_seen_on_the_group_is_not_an_answer() -> None:
+    query = build_mdns_query("files", (QTYPE_A,))
+    assert parse_mdns_answers(query, RESPONDER, "files") == []
+
+
+def test_llmnr_answer_must_carry_one_of_our_transaction_ids() -> None:
+    query = build_llmnr_query("files", QTYPE_A, 0x4242)
+    response = llmnr_answer(query, POISON)
+    assert parse_llmnr_answers(response, RESPONDER, "files", [0x4242])[0].address == POISON
+    assert parse_llmnr_answers(response, RESPONDER, "files", [0x4243]) == []
+
+
+def test_llmnr_aaaa_answer_is_an_address() -> None:
+    query = build_llmnr_query("files", QTYPE_AAAA, 7)
+    [answer] = parse_llmnr_answers(llmnr_answer(query, POISON), RESPONDER, "files", [7])
+    assert answer.address == "::1"
+
+
+def test_llmnr_error_response_is_not_positive() -> None:
+    query = build_llmnr_query("files", QTYPE_A, 9)
+    assert parse_llmnr_answers(llmnr_answer(query, POISON, rcode=3), RESPONDER, "files", [9]) == []
+
+
+def test_nbns_positive_response_is_reported() -> None:
+    [answer] = parse_nbns_answers(nbns_answer(77, "files", POISON), RESPONDER, "files", 77, 0x20)
+    assert (answer.protocol, answer.address) == (PROTOCOL_NBNS, POISON)
+
+
+def test_nbns_negative_response_is_not_positive() -> None:
+    negative = nbns_answer(77, "files", POISON, rcode=3)
+    assert parse_nbns_answers(negative, RESPONDER, "files", 77, 0x20) == []
+
+
+def test_nbns_answer_for_another_suffix_or_name_is_ignored() -> None:
+    assert parse_nbns_answers(nbns_answer(5, "files", POISON, suffix=0x00), RESPONDER, "files", 5, 0x20) == []
+    assert parse_nbns_answers(nbns_answer(5, "other", POISON), RESPONDER, "files", 5, 0x20) == []
+
+
+def test_nbns_answer_may_point_back_to_the_question() -> None:
+    question = nbns_encode_name("files", 0x20) + struct.pack("!HH", 0x20, 1)
+    header = struct.pack("!HHHHHH", 3, 0x8500, 1, 1, 0, 0)
+    record = b"\xc0\x0c" + struct.pack("!HHIH", 0x20, 1, 165, 6) + b"\x00\x00" + _ip(POISON)
+    [answer] = parse_nbns_answers(header + question + record, RESPONDER, "files", 3, 0x20)
+    assert answer.address == POISON
+
+
+@pytest.mark.parametrize(
+    "garbage",
+    [
+        b"",
+        b"\x00" * 11,
+        struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + b"\xc0\x0c",  # pointer loop
+        struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + b"\x3f" + b"a" * 10,  # runs past end
+        struct.pack("!HHHHHH", 0, 0x8400, 0, 60000, 0, 0),  # absurd count
+        b"\xff" * 9000,
+    ],
+)
+def test_malformed_datagrams_yield_nothing(garbage: bytes) -> None:
+    assert parse_mdns_answers(garbage, RESPONDER, "files") == []
+    assert parse_llmnr_answers(garbage, RESPONDER, "files", [0]) == []
+    assert parse_nbns_answers(garbage, RESPONDER, "files", 0, 0x20) == []
+
+
+def test_subnet_broadcast() -> None:
+    assert subnet_broadcast("192.0.2.0/24") == "192.0.2.255"
+    assert subnet_broadcast("192.0.2.7/32") is None
+    assert subnet_broadcast("auto") is None
+
+
+def test_platform_profiles_follow_the_platform_table() -> None:
+    # macOS: mDNS and NetBIOS, never LLMNR. Linux: no NetBIOS.
+    assert MACOS_WIRE.llmnr_qtypes == () and MACOS_WIRE.nbns_retransmit
+    assert LINUX_WIRE.nbns_retransmit == () and LINUX_WIRE.llmnr_qtypes
+
+
+# -- Linux resolver detection --------------------------------------------------
+
+
+def _proc(tmp_path: Path, ports: list[tuple[int, str]], own_inodes: list[str]) -> Path:
+    (tmp_path / "net").mkdir()
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    lines = [
+        f"  {i}: 00000000:{port:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000   101        0 {inode} 2 0000000000000000 0\n"
+        for i, (port, inode) in enumerate(ports)
+    ]
+    (tmp_path / "net" / "udp").write_text(header + "".join(lines))
+    fd = tmp_path / "self" / "fd"
+    fd.mkdir(parents=True)
+    for index, inode in enumerate(own_inodes):
+        (fd / str(index)).symlink_to(f"socket:[{inode}]")
+    return tmp_path
+
+
+def test_linux_detection_reads_host_listeners(tmp_path: Path) -> None:
+    proc = _proc(tmp_path, [(5355, "100"), (5353, "200")], [])
+    assert linux_resolver_protocols(proc) == {PROTOCOL_LLMNR, PROTOCOL_MDNS}
+
+
+def test_linux_detection_ignores_this_process_own_mdns_socket(tmp_path: Path) -> None:
+    proc = _proc(tmp_path, [(5353, "300")], ["300"])
+    assert linux_resolver_protocols(proc) == frozenset()
+
+
+# -- Transport against a local stub responder ---------------------------------
+
+
+class _Stub(asyncio.DatagramProtocol):
+    def __init__(self, reply) -> None:
+        self.reply = reply
+        self.received: list[bytes] = []
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport) -> None:  # type: ignore[override]
+        self.transport = transport
+
+    def datagram_received(self, data: bytes, addr) -> None:  # type: ignore[override]
+        self.received.append(data)
+        response = self.reply(data)
+        if response is not None and self.transport is not None:
+            self.transport.sendto(response, addr)
+
+
+async def _stub(reply) -> tuple[asyncio.DatagramTransport, _Stub, int]:
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.create_datagram_endpoint(
+        lambda: _Stub(reply), local_addr=("127.0.0.1", 0)
+    )
+    return transport, protocol, transport.get_extra_info("sockname")[1]
+
+
+def _qname(query: bytes) -> str:
+    length = query[12]
+    return query[13 : 13 + length].decode()
+
+
+FAST_WIRE = replace(
+    LINUX_WIRE,
+    mdns_from_responder_port=False,
+    mdns_retransmit=(0.0, 0.1),
+    llmnr_retransmit=(0.0, 0.1),
+    nbns_retransmit=(0.0, 0.1, 0.2),
+    window_seconds=0.6,
+)
+
+
+def _decode_nbns_query_name(query: bytes) -> str:
+    raw = bytes(
+        ((query[13 + i] - 65) << 4) | (query[14 + i] - 65) for i in range(0, 32, 2)
+    )
+    return raw[:15].decode().rstrip()
+
+
+@pytest.mark.asyncio
+async def test_poisoning_stub_is_seen_over_every_protocol() -> None:
+    mdns_t, mdns_stub, mdns_port = await _stub(lambda q: mdns_answer((_qname(q), "local"), POISON))
+    llmnr_t, llmnr_stub, llmnr_port = await _stub(lambda q: llmnr_answer(q, POISON))
+    nbns_t, nbns_stub, nbns_port = await _stub(
+        lambda q: nbns_answer(struct.unpack("!H", q[:2])[0], _decode_nbns_query_name(q), POISON)
+    )
+    try:
+        transport = LocalNameProbeTransport(
+            wire=FAST_WIRE,
+            destinations=Destinations(
+                mdns=("127.0.0.1", mdns_port),
+                llmnr=("127.0.0.1", llmnr_port),
+                nbns=("127.0.0.1", nbns_port),
+                mdns_listen_port=0,
+                join_groups=False,
+            ),
+        )
+        answers = await transport.probe("files", {PROTOCOL_MDNS, PROTOCOL_LLMNR, PROTOCOL_NBNS})
+    finally:
+        for t in (mdns_t, llmnr_t, nbns_t):
+            t.close()
+    assert {a.protocol for a in answers if a.address == POISON} == {
+        PROTOCOL_MDNS,
+        PROTOCOL_LLMNR,
+        PROTOCOL_NBNS,
+    }
+    # Retransmission stops once answered, as a resolver's does.
+    assert len(nbns_stub.received) == 1
+    assert len(mdns_stub.received) == 1
+
+
+@pytest.mark.asyncio
+async def test_silent_network_sees_full_retransmission_and_no_answers() -> None:
+    nbns_t, nbns_stub, nbns_port = await _stub(lambda q: None)
+    try:
+        transport = LocalNameProbeTransport(
+            wire=FAST_WIRE,
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        answers = await transport.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    assert answers == []
+    assert len(nbns_stub.received) == len(FAST_WIRE.nbns_retransmit)
+    # Every retransmission repeats the same transaction.
+    assert len({packet for packet in nbns_stub.received}) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_nbns_answers_are_not_reported() -> None:
+    nbns_t, _stub_proto, nbns_port = await _stub(
+        lambda q: nbns_answer(struct.unpack("!H", q[:2])[0], "files", POISON, rcode=3)
+    )
+    try:
+        transport = LocalNameProbeTransport(
+            wire=FAST_WIRE,
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        assert await transport.probe("files", {PROTOCOL_NBNS}) == []
+    finally:
+        nbns_t.close()

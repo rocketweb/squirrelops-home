@@ -89,6 +89,7 @@ ALLOWED_CONFIG_KEYS = {
     # Settings model sections
     "sensor", "network", "decoys", "alerts", "classifier",
     "fingerprint", "profiles", "home_assistant", "scouts", "learning_mode",
+    "tripwires",
     # Legacy flat keys (from config.yaml)
     "sensor_name", "profile", "scan_interval_seconds",
     "max_decoys", "alert_methods", "subnet", "credential_filename",

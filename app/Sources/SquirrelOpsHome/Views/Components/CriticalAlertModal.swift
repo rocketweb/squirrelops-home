@@ -134,7 +134,7 @@ struct CriticalAlertModal: View {
 
     private func alertIcon(for alertType: String) -> String {
         switch alertType {
-        case "decoy.trip", "decoy.credential_trip":
+        case "decoy.trip", "decoy.credential_trip", "security.name_poisoning":
             return "exclamationmark.shield.fill"
         case "device.new", "device.verification_needed":
             return "desktopcomputer.trianglebadge.exclamationmark"

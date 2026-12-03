@@ -43,6 +43,12 @@ from squirrelops_home_sensor.privileged.helper import (
     ServiceResult,
 )
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+from squirrelops_home_sensor.security.name_wire import (
+    LINUX_WIRE,
+    LocalNameProbeTransport,
+    NameAnswer,
+    linux_resolver_protocols,
+)
 from squirrelops_home_sensor.subprocess_security import trusted_executable
 
 logger = logging.getLogger(__name__)
@@ -65,6 +71,10 @@ CAPABILITIES = (
     "multicast_discovery",
     "mdns_advertisement",
 )
+# Advertised but not required: a sensor paired with an older helper keeps
+# every required feature and simply has no name-probe transport.
+OPTIONAL_CAPABILITIES = ("name_probe",)
+MAX_NAME_PROBE_ANSWERS = 64
 
 _SERVICE_TYPE_RE = re.compile(r"^_[a-z0-9-]{1,32}\._(?:tcp|udp)(?:\.local\.)?$")
 _HOST_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
@@ -379,6 +389,31 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             responses.append((item["raw"], item["source_ip"]))
         return responses
 
+    async def name_probe_protocols(self) -> list[str]:
+        result = await self._call("name_probe_protocols", {})
+        if not isinstance(result, list) or not all(isinstance(item, str) for item in result):
+            raise SidecarProtocolError("invalid name-probe protocol list")
+        return result
+
+    async def name_probe(self, name: str, protocols: list[str]) -> list[NameAnswer]:
+        result = await self._call(
+            "name_probe",
+            {"name": name, "protocols": protocols},
+            timeout=RPC_TIMEOUT_SECONDS,
+        )
+        if not isinstance(result, list) or len(result) > MAX_NAME_PROBE_ANSWERS:
+            raise SidecarProtocolError("invalid name-probe result")
+        answers: list[NameAnswer] = []
+        for item in result:
+            if not isinstance(item, dict) or not all(
+                isinstance(item.get(key), str) for key in ("protocol", "source_ip", "address")
+            ):
+                raise SidecarProtocolError("invalid name-probe answer")
+            ipaddress.ip_address(item["source_ip"])
+            ipaddress.ip_address(item["address"])
+            answers.append(NameAnswer(item["protocol"], item["source_ip"], item["address"]))
+        return answers
+
     async def register_mdns(
         self,
         *,
@@ -528,7 +563,7 @@ class LinuxNetworkHelperServer:
             return {
                 "status": "ok",
                 "protocol_version": PROTOCOL_VERSION,
-                "capabilities": list(CAPABILITIES),
+                "capabilities": list(CAPABILITIES) + list(OPTIONAL_CAPABILITIES),
             }
         if method == "arp_scan":
             subnet = self._lan_subnet(params.get("subnet"))
@@ -617,6 +652,12 @@ class LinuxNetworkHelperServer:
             return await self._mdns_browse(params)
         if method == "ssdp_msearch":
             return await self._ssdp_msearch(params)
+        if method == "name_probe_protocols":
+            if params:
+                raise ValueError("name_probe_protocols does not accept parameters")
+            return sorted(self._name_probe_protocols())
+        if method == "name_probe":
+            return await self._name_probe(params)
         if method == "register_mdns":
             return await self._register_mdns(params)
         if method == "unregister_mdns":
@@ -917,6 +958,52 @@ class LinuxNetworkHelperServer:
             for item in results
             if ipaddress.IPv4Address(item.ip) in self.allowed_subnet
         ]
+
+    def _name_probe_protocols(self) -> frozenset[str]:
+        """What this host's own resolver sends, so the probe matches it.
+
+        Read from the host's listening sockets on every call, so enabling or
+        disabling Avahi or LLMNR on the host takes effect without a restart.
+        This helper's own mDNS advertisement sockets are excluded.
+        """
+        return linux_resolver_protocols()
+
+    async def _name_probe(self, params: dict[str, Any]) -> list[dict[str, str]]:
+        name = params.get("name")
+        if not isinstance(name, str) or not _HOST_LABEL_RE.fullmatch(name) or len(name) > 24:
+            raise ValueError("invalid probe name")
+        protocols = params.get("protocols")
+        if (
+            not isinstance(protocols, list)
+            or not protocols
+            or not all(isinstance(item, str) for item in protocols)
+        ):
+            raise ValueError("protocols must be a non-empty list")
+        allowed = self._name_probe_protocols()
+        if not set(protocols) <= allowed:
+            raise ValueError("protocol is not used by this host's resolver")
+        host_ip = self._host_lan_ip()
+        transport = LocalNameProbeTransport(wire=LINUX_WIRE, interface_ip=host_ip)
+        answers = await transport.probe(name, protocols)
+        own = {host_ip, *self._owned_aliases}
+        results: list[dict[str, str]] = []
+        for answer in answers:
+            try:
+                source = ipaddress.IPv4Address(answer.source_ip)
+            except ValueError:
+                continue
+            if answer.source_ip in own or source not in self.allowed_subnet:
+                continue
+            results.append(
+                {
+                    "protocol": answer.protocol,
+                    "source_ip": answer.source_ip,
+                    "address": answer.address,
+                }
+            )
+            if len(results) >= MAX_NAME_PROBE_ANSWERS:
+                break
+        return results
 
     async def _ssdp_msearch(self, params: dict[str, Any]) -> list[dict[str, str]]:
         timeout = self._bounded_timeout(params.get("timeout"))

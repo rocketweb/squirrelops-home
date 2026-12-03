@@ -48,6 +48,7 @@ struct AlertFeedView: View {
                 "security.arp_conflict",
                 "security.port_risk",
                 "security.vendor_advisory",
+                "security.name_poisoning",
             ]
         ),
         ("System", ["system.sensor_offline", "system.learning_complete"]),
