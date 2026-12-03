@@ -82,6 +82,10 @@ def name_probe_enabled(config: dict[str, Any]) -> bool:
 
 
 class NameProbeTransport(Protocol):
+    # Whether one lookup uses a single protocol, as on Linux, or every
+    # protocol the host sends at once, as on macOS.
+    one_protocol_per_lookup: bool
+
     async def protocols(self) -> frozenset[str]: ...
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]: ...
@@ -89,6 +93,8 @@ class NameProbeTransport(Protocol):
 
 class MacOSNameProbeTransport:
     """macOS resolves short names over mDNS and NetBIOS, never LLMNR."""
+
+    one_protocol_per_lookup = MACOS_WIRE.one_protocol_per_lookup
 
     def __init__(self, *, subnet: str | None, interface_ip: str | None) -> None:
         broadcast = subnet_broadcast(subnet) if subnet else None
@@ -111,6 +117,8 @@ class MacOSNameProbeTransport:
 class LinuxLocalNameProbeTransport:
     """A Linux sensor on the host network: speak what the host resolver speaks."""
 
+    one_protocol_per_lookup = LINUX_WIRE.one_protocol_per_lookup
+
     def __init__(self, *, interface_ip: str | None = None) -> None:
         self._local = LocalNameProbeTransport(wire=LINUX_WIRE, interface_ip=interface_ip)
 
@@ -124,6 +132,9 @@ class LinuxLocalNameProbeTransport:
 class SidecarNameProbeTransport:
     """A containerised Linux sensor: the host-network sidecar sends and listens."""
 
+    # The sidecar sends with LINUX_WIRE.
+    one_protocol_per_lookup = LINUX_WIRE.one_protocol_per_lookup
+
     def __init__(self, client: Any) -> None:
         self._client = client
 
@@ -132,6 +143,15 @@ class SidecarNameProbeTransport:
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
         return await self._client.name_probe(name, sorted(protocols))
+
+
+def lookup_protocols(
+    available: frozenset[str], *, one_per_lookup: bool, rng: secrets.SystemRandom | None = None
+) -> frozenset[str]:
+    """The protocols one lookup uses: all of them, or one drawn at random."""
+    if not one_per_lookup or len(available) <= 1:
+        return available
+    return frozenset({(rng or secrets.SystemRandom()).choice(sorted(available))})
 
 
 def create_name_probe_transport(
@@ -280,10 +300,15 @@ class NameProbe:
     # -- One round ---------------------------------------------------------------
 
     async def run_round(self) -> list[PoisoningFinding]:
-        protocols = await self._transport.protocols()
-        if not protocols:
+        available = await self._transport.protocols()
+        if not available:
             logger.debug("Name-probe skipped: this host sends no multicast name lookups")
             return []
+        # Both lookups of a round use the same protocols, so a responder that
+        # answers only one protocol is confirmed over that protocol.
+        protocols = lookup_protocols(
+            available, one_per_lookup=self._transport.one_protocol_per_lookup, rng=self._rng
+        )
         max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
         vocabulary, reserved = await self._name_context()
         used = await self._used_digests()

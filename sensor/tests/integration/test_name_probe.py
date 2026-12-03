@@ -18,7 +18,13 @@ import pytest
 from squirrelops_home_sensor.alerts.name_poisoning import TITLE, NamePoisoningAlertRecorder
 from squirrelops_home_sensor.alerts.types import AlertType
 from squirrelops_home_sensor.decoys.profile import compile_name_probe_profile
-from squirrelops_home_sensor.security.name_probe import NameProbe
+from squirrelops_home_sensor.security.name_probe import (
+    LinuxLocalNameProbeTransport,
+    MacOSNameProbeTransport,
+    NameProbe,
+    SidecarNameProbeTransport,
+    lookup_protocols,
+)
 from squirrelops_home_sensor.security.name_wire import NameAnswer
 
 SEED = hashlib.sha256(b"name-probe-integration").digest()
@@ -32,17 +38,28 @@ PROTOCOLS = frozenset({"mdns", "nbns"})
 class StubNetwork:
     """Answers lookups the way the configured hosts on a LAN would."""
 
-    def __init__(self, answerers_per_call: list[list[str]] | None = None, *, poison_all: str | None = None):
+    def __init__(
+        self,
+        answerers_per_call: list[list[str]] | None = None,
+        *,
+        poison_all: str | None = None,
+        protocols: frozenset[str] = PROTOCOLS,
+        one_protocol_per_lookup: bool = False,
+    ):
         self._per_call = answerers_per_call or []
         self._poison_all = poison_all
+        self._protocols = protocols
+        self.one_protocol_per_lookup = one_protocol_per_lookup
         self.names: list[str] = []
+        self.sent: list[frozenset[str]] = []
 
     async def protocols(self) -> frozenset[str]:
-        return PROTOCOLS
+        return self._protocols
 
     async def probe(self, name: str, protocols) -> list[NameAnswer]:
         index = len(self.names)
         self.names.append(name)
+        self.sent.append(frozenset(protocols))
         if self._poison_all:
             sources = [self._poison_all]
         else:
@@ -144,6 +161,55 @@ async def test_a_source_answering_two_invented_names_raises_one_critical_alert(d
     # Two different, unrelated names were used.
     first, second = network.names
     assert first.casefold() != second.casefold()
+
+
+@pytest.mark.asyncio
+async def test_macos_style_lookups_send_every_protocol_together(db, event_bus) -> None:
+    network = StubNetwork(poison_all=POISONER_IP)
+    await _probe(db, event_bus, network).run_round()
+    assert network.sent == [PROTOCOLS, PROTOCOLS]
+
+
+@pytest.mark.asyncio
+async def test_linux_style_round_uses_one_protocol_for_both_lookups(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    network = StubNetwork(
+        poison_all=POISONER_IP,
+        protocols=frozenset({"llmnr", "mdns"}),
+        one_protocol_per_lookup=True,
+    )
+
+    findings = await _probe(db, event_bus, network).run_round()
+
+    assert len(findings) == 1
+    first, second = network.sent
+    assert len(first) == 1 and first == second
+    [alert] = await _alerts(db)
+    assert json.loads(alert["detail"])["protocols"] == sorted(first)
+
+
+@pytest.mark.asyncio
+async def test_linux_style_rounds_cover_every_protocol(db, event_bus) -> None:
+    network = StubNetwork(protocols=frozenset({"llmnr", "mdns"}), one_protocol_per_lookup=True)
+    probe = _probe(db, event_bus, network)
+    for _ in range(40):
+        await probe.run_round()
+    assert all(len(sent) == 1 for sent in network.sent)
+    assert set().union(*network.sent) == {"llmnr", "mdns"}
+
+
+def test_lookup_protocols() -> None:
+    both = frozenset({"llmnr", "mdns"})
+    assert lookup_protocols(both, one_per_lookup=False) == both
+    assert lookup_protocols(frozenset({"mdns"}), one_per_lookup=True) == {"mdns"}
+    assert lookup_protocols(frozenset(), one_per_lookup=True) == frozenset()
+    assert len(lookup_protocols(both, one_per_lookup=True)) == 1
+
+
+def test_platform_transports_say_how_a_lookup_groups_protocols() -> None:
+    assert MacOSNameProbeTransport.one_protocol_per_lookup is False
+    assert LinuxLocalNameProbeTransport.one_protocol_per_lookup is True
+    assert SidecarNameProbeTransport.one_protocol_per_lookup is True
 
 
 @pytest.mark.asyncio

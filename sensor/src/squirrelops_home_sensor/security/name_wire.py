@@ -126,6 +126,9 @@ class WireProfile:
     nbns_flags: int
     nbns_retransmit: RetransmitSchedule
     window_seconds: float
+    # True where a real lookup uses one protocol: a name is either looked up
+    # bare (LLMNR) or as NAME.local (mDNS), never both at once.
+    one_protocol_per_lookup: bool
 
     def __post_init__(self) -> None:
         for schedule in (self.mdns_retransmit, self.llmnr_retransmit, self.nbns_retransmit):
@@ -147,6 +150,7 @@ MACOS_WIRE = WireProfile(
     nbns_flags=0x0110,
     nbns_retransmit=fixed_schedule(0.0, 0.75, 1.5),
     window_seconds=4.0,
+    one_protocol_per_lookup=False,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's
 # mdns4_minimal, which asks one question per packet, A only. systemd-resolved
@@ -165,6 +169,7 @@ LINUX_WIRE = WireProfile(
     nbns_flags=0x0110,
     nbns_retransmit=fixed_schedule(),
     window_seconds=4.0,
+    one_protocol_per_lookup=True,
 )
 
 
