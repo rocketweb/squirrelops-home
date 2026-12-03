@@ -180,6 +180,21 @@ class FindingRecorder(Protocol):
     async def record(self, finding: PoisoningFinding) -> None: ...
 
 
+@dataclass(frozen=True)
+class ProbeEvent:
+    """One lookup a round sent, for a lab observer. Never persisted."""
+
+    stage: str
+    name: str
+    protocols: tuple[str, ...]
+    started_at: str
+    ended_at: str
+    answers: tuple[NameAnswer, ...]
+
+
+ProbeObserver = Callable[[ProbeEvent], None]
+
+
 # -- Probe --------------------------------------------------------------------
 
 
@@ -203,6 +218,7 @@ class NameProbe:
         extra_reserved: Callable[[], Awaitable[Iterable[str]]] | None = None,
         rng: secrets.SystemRandom | None = None,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        observer: ProbeObserver | None = None,
     ) -> None:
         self._db = db
         self._config = config
@@ -216,6 +232,7 @@ class NameProbe:
         self._rng = rng or secrets.SystemRandom()
         self._names = ProbeNameGenerator(self._profile, rng=self._rng)
         self._sleep = sleep
+        self._observer = observer
         self._task: asyncio.Task[None] | None = None
 
     # -- Lifecycle -------------------------------------------------------------
@@ -278,7 +295,9 @@ class NameProbe:
             return []
         round_id = secrets.token_hex(8)
         first_at = _now()
-        first = await self._positives(await self._transport.probe(first_name, protocols))
+        first = await self._positives(
+            await self._lookup(_STAGE_PROBE, first_name, protocols, first_at)
+        )
         await self._record(round_id, _STAGE_PROBE, first_at, first_name, protocols, first)
         if not first:
             return []
@@ -294,7 +313,9 @@ class NameProbe:
             logger.warning("Name-probe confirmation skipped: no acceptable name")
             return []
         second_at = _now()
-        second = await self._positives(await self._transport.probe(second_name, protocols))
+        second = await self._positives(
+            await self._lookup(_STAGE_CONFIRM, second_name, protocols, second_at)
+        )
         await self._record(round_id, _STAGE_CONFIRM, second_at, second_name, protocols, second)
 
         findings = self._match(first, second, first_at, second_at, round_id)
@@ -303,7 +324,38 @@ class NameProbe:
             await self._recorder.record(finding)
         return findings
 
+    async def _lookup(
+        self, stage: str, name: str, protocols: frozenset[str], started_at: str
+    ) -> list[NameAnswer]:
+        answers = await self._transport.probe(name, protocols)
+        if self._observer is not None:
+            self._observer(
+                ProbeEvent(
+                    stage=stage,
+                    name=name,
+                    protocols=tuple(sorted(protocols)),
+                    started_at=started_at,
+                    ended_at=_now(),
+                    answers=tuple(answers),
+                )
+            )
+        return answers
+
     # -- Names -----------------------------------------------------------------
+
+    async def draw_names(self, count: int) -> list[str]:
+        """Draw ``count`` fresh names as a round would, marking each as used.
+
+        For lab work: the names come from this install's profile and this
+        LAN's vocabulary, so a reference host can look up the same shapes.
+        """
+        if count < 1:
+            raise ValueError("count must be at least 1")
+        protocols = await self._transport.protocols()
+        max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
+        vocabulary, reserved = await self._name_context()
+        used = await self._used_digests()
+        return [await self._draw(vocabulary, reserved, used, max_length) for _ in range(count)]
 
     async def _draw(
         self,

@@ -111,11 +111,13 @@ def _canonicalize_profile_runtime(config: dict[str, Any]) -> None:
     scouts["max_virtual_ips"] = settings.max_virtual_ips
 
 
-def load_config(config_path: str | None) -> dict[str, Any]:
-    """Load configuration from a YAML file or return defaults.
+def read_config(config_path: str | None) -> dict[str, Any]:
+    """Read configuration without creating or changing anything on disk.
 
     Wraps the real config loader, converting the pydantic Settings model
-    into a plain dict for downstream consumption.
+    into a plain dict, and resolves the data directory. ``load_config`` adds
+    the install's identity on top; tools that must leave an install untouched
+    use this directly.
     """
     from squirrelops_home_sensor.config import load_settings
 
@@ -132,6 +134,13 @@ def load_config(config_path: str | None) -> dict[str, Any]:
     else:
         data_dir = data_dir.resolve()
     config["sensor"]["data_dir"] = str(data_dir)
+    return config
+
+
+def load_config(config_path: str | None) -> dict[str, Any]:
+    """Load configuration from a YAML file or return defaults."""
+    config = read_config(config_path)
+    data_dir = Path(config["sensor"]["data_dir"])
 
     # Sensor identity is generated once per installation and kept in a private
     # runtime file. A stable ID is required for pairing key derivation and app
@@ -563,6 +572,28 @@ def create_name_probe(
     )
 
 
+def existing_secret_passphrase(config: dict[str, Any]) -> str | None:
+    """The secret store passphrase this install already has, if any.
+
+    Checks, in order: the ``SQUIRRELOPS_SECRET_PASSPHRASE`` environment
+    variable (injected at service start and never persisted), an explicit
+    ``sensor.secret_passphrase`` that is not the legacy default, and the
+    auto-generated ``data_dir/.secret_passphrase`` file. Reads only.
+    """
+    import os as _os
+
+    env_passphrase = _os.environ.get("SQUIRRELOPS_SECRET_PASSPHRASE")
+    if env_passphrase:
+        return env_passphrase
+    explicit = config.get("sensor", {}).get("secret_passphrase")
+    if explicit and explicit != "squirrelops-default":
+        return str(explicit)
+    passphrase_file = Path(config.get("sensor", {}).get("data_dir", "./data")) / ".secret_passphrase"
+    if passphrase_file.exists():
+        return passphrase_file.read_text().strip()
+    return None
+
+
 def create_secret_store(config: dict[str, Any]) -> Any:
     """Create the platform-appropriate secret store.
 
@@ -579,7 +610,6 @@ def create_secret_store(config: dict[str, Any]) -> Any:
        random passphrase. If it cannot be decrypted with the legacy default, we
        fail closed rather than silently using a constant key.
     """
-    import os as _os
     import secrets as _secrets
 
     from cryptography.fernet import InvalidToken
@@ -594,21 +624,12 @@ def create_secret_store(config: dict[str, Any]) -> Any:
     secrets_file = data_dir / "secrets.enc"
     passphrase_file = data_dir / ".secret_passphrase"
 
-    env_passphrase = _os.environ.get("SQUIRRELOPS_SECRET_PASSPHRASE")
-    explicit = config.get("sensor", {}).get("secret_passphrase")
-
     def _persist_passphrase(value: str) -> None:
         write_text_atomic(passphrase_file, value, mode=0o600)
 
-    if env_passphrase:
-        # Injected at runtime; do not persist it next to the ciphertext.
-        passphrase = env_passphrase
-    elif explicit and explicit != "squirrelops-default":
-        # User provided an explicit passphrase — use it directly
-        passphrase = explicit
-    elif passphrase_file.exists():
-        # Auto-generated passphrase from a previous run
-        passphrase = passphrase_file.read_text().strip()
+    existing = existing_secret_passphrase(config)
+    if existing is not None:
+        passphrase = existing
     elif not secrets_file.exists():
         # Fresh install — generate a strong passphrase and persist it
         passphrase = _secrets.token_urlsafe(32)
