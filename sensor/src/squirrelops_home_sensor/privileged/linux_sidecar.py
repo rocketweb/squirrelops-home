@@ -982,7 +982,7 @@ class LinuxNetworkHelperServer:
         if not set(protocols) <= allowed:
             raise ValueError("protocol is not used by this host's resolver")
         host_ip = self._host_lan_ip()
-        transport = linux_local_transport(host_ip)
+        transport = await linux_local_transport(host_ip, protocols)
         answers = await transport.probe(name, protocols)
         own = {host_ip, *self._owned_aliases}
         results: list[dict[str, str]] = []

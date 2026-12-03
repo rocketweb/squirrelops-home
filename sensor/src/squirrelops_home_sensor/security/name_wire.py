@@ -22,10 +22,21 @@ import os
 import secrets
 import socket
 import struct
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+
+from squirrelops_home_sensor.security.resolved_timing import (
+    SYSTEMD_V255_LLMNR,
+    LlmnrLoopTiming,
+    ResolvedLlmnrHost,
+    boottime_usec,
+    event_loop_perturb,
+    read_resolved_llmnr_host,
+    replay_llmnr_lookup,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +137,11 @@ class WireProfile:
     The ``_v6`` question types are what the resolver asks over IPv6 on a link
     that has an IPv6 address; empty means it never does. mDNS sends both
     families as one transaction, IPv6 first. LLMNR runs one transaction per
-    family, each with its own IDs and resend draw; ``llmnr_family_skew`` is
-    how late one of them, picked at random, starts.
+    family, each with its own IDs.
+
+    LLMNR is timed one of two ways. ``llmnr_retransmit`` is a schedule drawn
+    per lookup. ``llmnr_loop`` instead replays systemd-resolved's event loop
+    on the host's own timer grid (``resolved_timing``); a profile sets one.
     """
 
     mdns_qtypes: tuple[int, ...]
@@ -138,7 +152,7 @@ class WireProfile:
     llmnr_qtypes_v6: tuple[int, ...]
     llmnr_multicast_ttl: int
     llmnr_retransmit: RetransmitSchedule
-    llmnr_family_skew: tuple[tuple[int, float], ...]
+    llmnr_loop: LlmnrLoopTiming | None
     nbns_suffix: int
     nbns_flags: int
     nbns_retransmit: RetransmitSchedule
@@ -148,18 +162,16 @@ class WireProfile:
     one_protocol_per_lookup: bool
 
     def __post_init__(self) -> None:
-        if not self.llmnr_family_skew or any(
-            weight < 1 or skew < 0 for weight, skew in self.llmnr_family_skew
-        ):
-            raise ValueError("family skew needs positive weights and non-negative delays")
-        latest_skew = max(skew for _, skew in self.llmnr_family_skew)
-        for schedule, extra in (
-            (self.mdns_retransmit, 0.0),
-            (self.llmnr_retransmit, latest_skew),
-            (self.nbns_retransmit, 0.0),
-        ):
-            if schedule.longest + extra >= self.window_seconds:
+        if self.llmnr_qtypes and bool(self.llmnr_retransmit) == (self.llmnr_loop is not None):
+            raise ValueError("LLMNR needs exactly one of a schedule or an event-loop timing")
+        for schedule in (self.mdns_retransmit, self.llmnr_retransmit, self.nbns_retransmit):
+            if schedule.longest >= self.window_seconds:
                 raise ValueError("every send must fall inside the listen window")
+        if (
+            self.llmnr_loop is not None
+            and self.llmnr_loop.longest_usec >= self.window_seconds * 1e6
+        ):
+            raise ValueError("every send must fall inside the listen window")
 
 
 # Values below follow the platform resolvers as documented and observed; the
@@ -175,7 +187,7 @@ MACOS_WIRE = WireProfile(
     llmnr_qtypes_v6=(),
     llmnr_multicast_ttl=1,
     llmnr_retransmit=fixed_schedule(),
-    llmnr_family_skew=((1, 0.0),),
+    llmnr_loop=None,
     nbns_suffix=0x20,
     nbns_flags=0x0110,
     nbns_retransmit=fixed_schedule(0.0, 0.75, 1.5),
@@ -183,14 +195,11 @@ MACOS_WIRE = WireProfile(
     one_protocol_per_lookup=False,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's
-# mdns4_minimal, which asks one question per packet, A only. systemd-resolved
-# asks LLMNR over IPv4 for A only, with a multicast TTL of 255, and its
-# retransmit timer is coalesced onto a quarter-second grid: for lookups made
-# through NSS the first resend lands 1.25 s after the query about nine times
-# in ten and 1 s after it otherwise, and the second always 1.25 s later.
-# On a link with IPv6, Avahi sends the same mDNS query to ff02::fb just before
-# the IPv4 one, and resolved runs a second LLMNR transaction over IPv6 for
-# AAAA, which about one time in ten starts a grid step after the other.
+# mdns4_minimal, which asks one question per packet, A only. On a link with
+# IPv6, Avahi sends the same query to ff02::fb just before the IPv4 one.
+# systemd-resolved asks LLMNR over IPv4 for A only and over IPv6 for AAAA
+# only, with a multicast TTL of 255, at moments set by its event loop on the
+# host's timer grid; resolved_timing replays that loop.
 LINUX_WIRE = WireProfile(
     mdns_qtypes=(QTYPE_A,),
     mdns_qtypes_v6=(QTYPE_A,),
@@ -199,8 +208,8 @@ LINUX_WIRE = WireProfile(
     llmnr_qtypes=(QTYPE_A,),
     llmnr_qtypes_v6=(QTYPE_AAAA,),
     llmnr_multicast_ttl=255,
-    llmnr_retransmit=RetransmitSchedule(((9, (0.0, 1.25, 2.5)), (1, (0.0, 1.0, 2.25)))),
-    llmnr_family_skew=((9, 0.0), (1, 0.25)),
+    llmnr_retransmit=fixed_schedule(),
+    llmnr_loop=SYSTEMD_V255_LLMNR,
     nbns_suffix=0x20,
     nbns_flags=0x0110,
     nbns_retransmit=fixed_schedule(),
@@ -524,12 +533,22 @@ class _Channel:
 
 @dataclass
 class _Leg:
-    """One resolver transaction: at each offset, every send in order, until answered."""
+    """One resolver transaction: at each offset, every send in order, until answered.
+
+    A precise leg is one whose moments are the host's own timer grid: it is
+    sent within a fraction of a millisecond of each offset, not within the
+    event loop's millisecond.
+    """
 
     offsets: tuple[float, ...]
     sends: list[tuple[int, list[bytes], tuple[Any, ...]]]
     answered: asyncio.Event
-    delay: float = 0.0
+    precise: bool = False
+
+
+# How early a precise leg stops waiting on the event loop and sleeps the
+# remainder in a thread, which wakes far closer to the deadline.
+_PRECISE_LEAD_SECONDS = 0.003
 
 
 @dataclass
@@ -538,6 +557,9 @@ class LocalNameProbeTransport:
 
     ``ipv6_scope_id`` is the index of the interface to also send over IPv6 on,
     for the protocols in ``ipv6_protocols``; without it, IPv4 only.
+    ``llmnr_host`` is what systemd-resolved runs on this host, for profiles
+    that time LLMNR on its event loop; without it, the grid is still the
+    host's, but only this lookup's own transactions are replayed.
     """
 
     wire: WireProfile
@@ -545,6 +567,7 @@ class LocalNameProbeTransport:
     interface_ip: str | None = None
     ipv6_scope_id: int | None = None
     ipv6_protocols: frozenset[str] = frozenset()
+    llmnr_host: ResolvedLlmnrHost | None = None
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
         tasks = []
@@ -573,7 +596,17 @@ class LocalNameProbeTransport:
         scoped = address.is_link_local or address.is_multicast
         return (host, port, 0, self.ipv6_scope_id if scoped and self.ipv6_scope_id else 0)
 
-    async def _exchange(self, channels: list[_Channel], legs: list[_Leg]) -> list[NameAnswer]:
+    async def _exchange(
+        self,
+        channels: list[_Channel],
+        legs: list[_Leg] | Callable[[int], list[_Leg]],
+    ) -> list[NameAnswer]:
+        """Open the channels, run the legs, and collect answers for the window.
+
+        ``legs`` may be a function of the moment the exchange starts, in
+        microseconds on CLOCK_BOOTTIME, for legs that must land on the host's
+        timer grid; their offsets then count from that same moment.
+        """
         loop = asyncio.get_running_loop()
         opened: list[tuple[asyncio.DatagramTransport, _Collector]] = []
         try:
@@ -594,6 +627,8 @@ class LocalNameProbeTransport:
             raise
         try:
             started = loop.time()
+            if callable(legs):
+                legs = legs(boottime_usec())
             await asyncio.gather(*(self._run_leg(leg, opened, started) for leg in legs))
             remaining = started + self.wire.window_seconds - loop.time()
             if remaining > 0:
@@ -611,7 +646,9 @@ class LocalNameProbeTransport:
     ) -> None:
         loop = asyncio.get_running_loop()
         for offset in leg.offsets:
-            delay = started + leg.delay + offset - loop.time()
+            deadline = started + offset
+            lead = _PRECISE_LEAD_SECONDS if leg.precise else 0.0
+            delay = deadline - lead - loop.time()
             if delay > 0:
                 try:
                     await asyncio.wait_for(leg.answered.wait(), timeout=delay)
@@ -619,6 +656,12 @@ class LocalNameProbeTransport:
                     pass
             if leg.answered.is_set():
                 return
+            if leg.precise:
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    await asyncio.to_thread(time.sleep, remaining)
+                if leg.answered.is_set():
+                    return
             for index, packets, destination in leg.sends:
                 for packet in packets:
                     opened[index][0].sendto(packet, destination)
@@ -663,14 +706,12 @@ class LocalNameProbeTransport:
             raise
         return sock
 
-    def _optional_v6_socket(self, protocol: str, **options: Any) -> socket.socket | None:
-        """The IPv6 socket for a lookup, or None if the host can't send one now.
+    def _optional_v6_socket(self, **options: Any) -> socket.socket | None:
+        """The IPv6 socket for a lookup, or None if the host can't open one now.
 
         A lookup still goes out over IPv4 if the IPv6 socket fails: losing a
         whole lookup would cost detection, and the failure is logged.
         """
-        if not self._sends_ipv6(protocol):
-            return None
         try:
             return self._multicast_socket_v6(**options)
         except OSError as exc:
@@ -702,13 +743,12 @@ class LocalNameProbeTransport:
         ]
         v6 = (
             self._optional_v6_socket(
-                PROTOCOL_MDNS,
                 port=port,
                 reuse_port=True,
                 hops=255,
                 join=self.destinations.mdns_v6[0] if self.destinations.join_groups else None,
             )
-            if self.wire.mdns_qtypes_v6
+            if self.wire.mdns_qtypes_v6 and self._sends_ipv6(PROTOCOL_MDNS)
             else None
         )
         if v6 is not None:
@@ -725,9 +765,17 @@ class LocalNameProbeTransport:
         leg = _Leg(self.wire.mdns_retransmit.draw(), sends, answered)
         return await self._exchange(channels, [leg])
 
-    def _llmnr_channel_and_leg(
-        self, sock: socket.socket, index: int, name: str, qtypes: tuple[int, ...], destination
-    ) -> tuple[_Channel, _Leg]:
+    def _llmnr_family(
+        self,
+        sock: socket.socket,
+        index: int,
+        name: str,
+        qtypes: tuple[int, ...],
+        destination: tuple[Any, ...],
+        answered: asyncio.Event,
+    ) -> tuple[_Channel, tuple[int, list[bytes], tuple[Any, ...]]]:
+        """One family's socket and query: one packet per question type, each
+        with its own ID, sent together; a resend repeats them with the same IDs."""
         txids = [secrets.randbelow(0x10000) for _ in qtypes]
         packets = [
             build_llmnr_query(name, qtype, txid) for qtype, txid in zip(qtypes, txids, strict=True)
@@ -736,45 +784,88 @@ class LocalNameProbeTransport:
         def parse(data: bytes, source: str) -> list[NameAnswer]:
             return parse_llmnr_answers(data, source, name, txids)
 
-        answered = asyncio.Event()
-        # One query per question type, each with its own ID, sent together; a
-        # retransmission repeats them with the same IDs.
-        leg = _Leg(self.wire.llmnr_retransmit.draw(), [(index, packets, destination)], answered)
-        return _Channel(sock, parse, answered), leg
+        return _Channel(sock, parse, answered), (index, packets, destination)
+
+    def _llmnr_families(self) -> tuple[bool, bool]:
+        """Whether to send over IPv4 and over IPv6, as the host's resolver would.
+
+        resolved reports which families it runs LLMNR in on this link; without
+        that report, IPv4 always and IPv6 where the host's resolver listens.
+        """
+        host = self.llmnr_host
+        v4 = host.link_ipv4 if host is not None else True
+        v6_wanted = host.link_ipv6 if host is not None else self._sends_ipv6(PROTOCOL_LLMNR)
+        v6 = bool(self.wire.llmnr_qtypes_v6) and self.ipv6_scope_id is not None and v6_wanted
+        return v4, v6
 
     async def _probe_llmnr(self, name: str) -> list[NameAnswer]:
-        sock = self._multicast_socket(port=0, reuse_port=False, ttl=self.wire.llmnr_multicast_ttl)
-        channel, leg = self._llmnr_channel_and_leg(
-            sock, 0, name, self.wire.llmnr_qtypes, self.destinations.llmnr
-        )
-        channels, legs = [channel], [leg]
+        send_v4, send_v6 = self._llmnr_families()
+        channels: list[_Channel] = []
+        sends: list[tuple[int, list[bytes], tuple[Any, ...]]] = []
+        # resolved finishes the whole query on the first answer in any family,
+        # which stops every transaction's resends.
+        answered = asyncio.Event()
+        if send_v4:
+            sock = self._multicast_socket(
+                port=0, reuse_port=False, ttl=self.wire.llmnr_multicast_ttl
+            )
+            channel, send = self._llmnr_family(
+                sock, len(channels), name, self.wire.llmnr_qtypes, self.destinations.llmnr, answered
+            )
+            channels.append(channel)
+            sends.append(send)
         v6 = (
             self._optional_v6_socket(
-                PROTOCOL_LLMNR,
                 port=0,
                 reuse_port=False,
                 hops=self.wire.llmnr_multicast_ttl,
                 join=None,
             )
-            if self.wire.llmnr_qtypes_v6
+            if send_v6
             else None
         )
         if v6 is not None:
-            # A separate transaction per family, in either order, one of them
-            # sometimes a grid step late, as resolved runs them.
-            channel6, leg6 = self._llmnr_channel_and_leg(
+            channel, send = self._llmnr_family(
                 v6,
-                1,
+                len(channels),
                 name,
                 self.wire.llmnr_qtypes_v6,
                 self._v6_destination(self.destinations.llmnr_v6),
+                answered,
             )
-            channel6.report = False
-            channels.append(channel6)
-            legs.append(leg6)
-            if secrets.randbelow(2):
-                legs.reverse()
-            legs[1].delay = weighted_choice(self.wire.llmnr_family_skew)
+            channel.report = False
+            channels.append(channel)
+            sends.append(send)
+        if not sends:
+            return []
+        loop_timing = self.wire.llmnr_loop
+        if loop_timing is None:
+            offsets = self.wire.llmnr_retransmit.draw()
+            return await self._exchange(
+                channels, [_Leg(offsets, [send], answered) for send in sends]
+            )
+
+        host = self.llmnr_host
+        perturb = host.perturb if host is not None else event_loop_perturb()
+        total = max(host.transactions if host is not None else 0, len(sends))
+        # Which of the host's transactions are this link's is arbitrary; it
+        # only decides ties within a wake.
+        ours = secrets.SystemRandom().sample(range(total), len(sends))
+
+        def legs(start: int) -> list[_Leg]:
+            replay = replay_llmnr_lookup(
+                loop_timing, perturb=perturb, start=start, transactions=total
+            )
+            return [
+                _Leg(
+                    tuple((moment - start) / 1e6 for moment in replay[index]),
+                    [send],
+                    answered,
+                    precise=True,
+                )
+                for index, send in zip(ours, sends, strict=True)
+            ]
+
         return await self._exchange(channels, legs)
 
     async def _probe_nbns(self, name: str) -> list[NameAnswer]:
@@ -929,17 +1020,32 @@ def linux_ipv6_scope_id(
     return None
 
 
-def linux_local_transport(
-    interface_ip: str | None, proc_root: Path = Path("/proc")
+async def linux_local_transport(
+    interface_ip: str | None,
+    protocols: Iterable[str],
+    proc_root: Path = Path("/proc"),
+    *,
+    interface_index: Callable[[str], int | None] | None = None,
+    read_llmnr_host: Callable[..., Awaitable[ResolvedLlmnrHost | None]] = read_resolved_llmnr_host,
 ) -> LocalNameProbeTransport:
     """A transport that sends what this Linux host's resolver would send.
 
     Read on every lookup, so the host enabling or disabling IPv6, Avahi, or
-    LLMNR takes effect without a restart.
+    LLMNR takes effect without a restart. resolved is asked about its LLMNR
+    links only for a lookup that uses LLMNR.
     """
+    index = (interface_index or _linux_interface_index)(interface_ip) if interface_ip else None
+    llmnr_host = (
+        await read_llmnr_host(index, proc_root=proc_root)
+        if PROTOCOL_LLMNR in set(protocols)
+        else None
+    )
     return LocalNameProbeTransport(
         wire=LINUX_WIRE,
         interface_ip=interface_ip,
-        ipv6_scope_id=linux_ipv6_scope_id(interface_ip, proc_root),
+        ipv6_scope_id=linux_ipv6_scope_id(
+            interface_ip, proc_root, interface_index=lambda _ip: index
+        ),
         ipv6_protocols=linux_resolver_protocols(proc_root, tables=("udp6",)),
+        llmnr_host=llmnr_host,
     )

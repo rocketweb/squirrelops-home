@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from squirrelops_home_sensor.security import name_wire
 from squirrelops_home_sensor.security.name_wire import (
     LINUX_WIRE,
     MACOS_WIRE,
@@ -26,6 +25,7 @@ from squirrelops_home_sensor.security.name_wire import (
     QTYPE_AAAA,
     Destinations,
     LocalNameProbeTransport,
+    ResolvedLlmnrHost,
     RetransmitSchedule,
     build_llmnr_query,
     build_mdns_query,
@@ -40,6 +40,11 @@ from squirrelops_home_sensor.security.name_wire import (
     parse_mdns_answers,
     parse_nbns_answers,
     subnet_broadcast,
+)
+from squirrelops_home_sensor.security.resolved_timing import (
+    SYSTEMD_V255_LLMNR,
+    LlmnrLoopTiming,
+    boottime_usec,
 )
 
 RESPONDER = "192.0.2.66"
@@ -209,12 +214,12 @@ def test_platform_profiles_follow_the_platform_table() -> None:
 
 
 def test_linux_llmnr_follows_systemd_resolved() -> None:
-    # One A question per packet over IPv4, multicast TTL 255, and resends on
-    # a quarter-second grid: 1.25 s then 1.25 s, or now and then 1 s then 1.25 s.
+    # One A question per packet over IPv4, multicast TTL 255, timed by
+    # replaying resolved's event loop rather than by a drawn schedule.
     assert LINUX_WIRE.llmnr_qtypes == (QTYPE_A,)
     assert LINUX_WIRE.llmnr_multicast_ttl == 255
-    choices = dict((offsets, weight) for weight, offsets in LINUX_WIRE.llmnr_retransmit.choices)
-    assert choices == {(0.0, 1.25, 2.5): 9, (0.0, 1.0, 2.25): 1}
+    assert LINUX_WIRE.llmnr_loop is SYSTEMD_V255_LLMNR
+    assert not LINUX_WIRE.llmnr_retransmit
 
 
 def test_schedule_draws_every_choice_in_proportion() -> None:
@@ -243,7 +248,21 @@ def test_schedule_rejects_bad_choices(choices) -> None:
 
 def test_profile_rejects_a_send_outside_the_window() -> None:
     with pytest.raises(ValueError):
-        replace(LINUX_WIRE, llmnr_retransmit=fixed_schedule(0.0, 4.0))
+        replace(LINUX_WIRE, mdns_retransmit=fixed_schedule(0.0, 4.0))
+    with pytest.raises(ValueError):
+        replace(LINUX_WIRE, window_seconds=2.0)
+
+
+@pytest.mark.parametrize(
+    "timing",
+    [
+        {"llmnr_retransmit": fixed_schedule(0.0, 1.0)},  # both
+        {"llmnr_loop": None},  # neither
+    ],
+)
+def test_profile_times_llmnr_exactly_one_way(timing) -> None:
+    with pytest.raises(ValueError):
+        replace(LINUX_WIRE, **timing)
 
 
 def test_linux_mdns_asks_one_a_question_like_nss_mdns() -> None:
@@ -334,6 +353,7 @@ FAST_WIRE = replace(
     mdns_retransmit=fixed_schedule(0.0, 0.1),
     llmnr_retransmit=fixed_schedule(0.0, 0.1),
     nbns_retransmit=fixed_schedule(0.0, 0.1, 0.2),
+    llmnr_loop=None,
     window_seconds=0.6,
 )
 
@@ -414,22 +434,7 @@ def test_linux_sends_each_lookup_over_ipv6_too() -> None:
     # Avahi asks the same A question over IPv6; resolved asks AAAA over IPv6.
     assert LINUX_WIRE.mdns_qtypes_v6 == (QTYPE_A,)
     assert LINUX_WIRE.llmnr_qtypes_v6 == (QTYPE_AAAA,)
-    assert {skew for _, skew in LINUX_WIRE.llmnr_family_skew} == {0.0, 0.25}
     assert MACOS_WIRE.mdns_qtypes_v6 == () and MACOS_WIRE.llmnr_qtypes_v6 == ()
-
-
-@pytest.mark.parametrize("skew", [(), ((0, 0.0),), ((1, -0.25),)])
-def test_profile_rejects_bad_family_skew(skew) -> None:
-    with pytest.raises(ValueError):
-        replace(LINUX_WIRE, llmnr_family_skew=skew)
-
-
-def test_profile_rejects_a_late_family_outside_the_window() -> None:
-    with pytest.raises(ValueError):
-        replace(
-            LINUX_WIRE,
-            llmnr_family_skew=((1, LINUX_WIRE.window_seconds),),
-        )
 
 
 def _if_inet6(tmp_path: Path, rows: list[tuple[int, int, int]]) -> Path:
@@ -480,15 +485,35 @@ def test_linux_detection_reads_one_family_when_asked(tmp_path: Path) -> None:
     assert linux_resolver_protocols(proc, tables=("udp6",)) == {PROTOCOL_LLMNR}
 
 
-def test_linux_local_transport_reads_the_host(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.asyncio
+async def test_linux_local_transport_reads_the_host(tmp_path: Path) -> None:
     proc = _if_inet6(_proc(tmp_path, [(5353, "200")], []), [(3, 0x20, 0x80)])
     (proc / "net" / "udp6").write_text((proc / "net" / "udp").read_text())
-    monkeypatch.setattr(name_wire, "_linux_interface_index", lambda ip: 3)
-    transport = linux_local_transport("192.0.2.10", proc)
+    host = ResolvedLlmnrHost(perturb=7, transactions=4, link_ipv4=True, link_ipv6=False)
+    asked: list[int | None] = []
+
+    async def read_llmnr_host(index, **_kwargs):
+        asked.append(index)
+        return host
+
+    def build(protocols):
+        return linux_local_transport(
+            "192.0.2.10",
+            protocols,
+            proc,
+            interface_index=lambda ip: 3,
+            read_llmnr_host=read_llmnr_host,
+        )
+
+    transport = await build({PROTOCOL_MDNS})
     assert transport.wire is LINUX_WIRE
     assert transport.interface_ip == "192.0.2.10"
     assert transport.ipv6_scope_id == 3
     assert transport.ipv6_protocols == {PROTOCOL_MDNS}
+    # resolved is asked only for a lookup that uses LLMNR.
+    assert transport.llmnr_host is None and asked == []
+    assert (await build({PROTOCOL_LLMNR})).llmnr_host is host
+    assert asked == [3]
 
 
 class _DualStub(asyncio.DatagramProtocol):
@@ -592,25 +617,91 @@ async def test_llmnr_runs_one_transaction_per_family() -> None:
         t.close()
     assert answers == []
     v4, v6 = stub.sent(4), stub.sent(6)
-    # The IPv6 answer ends only the IPv6 transaction.
-    assert len(v6) == 1
-    assert len(v4) == len(FAST_WIRE.llmnr_retransmit.draw())
+    # resolved finishes the query on an answer in either family, which ends
+    # both transactions' resends.
+    assert len(v6) == len(v4) == 1
     assert {_qtype(q) for q in v4} == {QTYPE_A}
     assert {_qtype(q) for q in v6} == {QTYPE_AAAA}
     assert v4[0][:2] != v6[0][:2]
 
 
+# A short loop on the real wake grid: the grid points are a quarter second
+# apart, so a resend timeout of 0.1 s lands on the next one.
+GRID_LOOP = LlmnrLoopTiming(
+    jitter_usec=100_000,
+    resend_timeout_usec=100_000,
+    accuracy_usec=250_000,
+    attempts=3,
+    first_send_usec=(300, 900),
+    next_send_usec=(30, 450),
+)
+GRID_WIRE = replace(
+    FAST_WIRE, llmnr_retransmit=fixed_schedule(), llmnr_loop=GRID_LOOP, window_seconds=1.4
+)
+
+
+class _ClockedStub(_DualStub):
+    """Records arrivals on the clock resolved's timers use."""
+
+    def datagram_received(self, data: bytes, addr) -> None:  # type: ignore[override]
+        super().datagram_received(data, addr)
+        family, _, data = self.received[-1]
+        self.received[-1] = (family, boottime_usec() / 1e6, data)
+
+
 @pytest.mark.asyncio
-async def test_llmnr_family_may_start_late() -> None:
-    wire = replace(FAST_WIRE, llmnr_family_skew=((1, 0.3),))
-    t, stub, port = await _dual_stub(lambda family, q: None)
+async def test_llmnr_lands_on_the_hosts_wake_grid() -> None:
+    perturb = 171_400
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    sock.bind(("::", 0))
+    sock.setblocking(False)
+    t, stub = await loop.create_datagram_endpoint(
+        lambda: _ClockedStub(lambda f, q: None), sock=sock
+    )
+    port = sock.getsockname()[1]
     try:
-        await _v6_transport(port, frozenset({PROTOCOL_LLMNR}), wire).probe(
-            "files", {PROTOCOL_LLMNR}
+        transport = replace(
+            _v6_transport(port, frozenset({PROTOCOL_LLMNR}), GRID_WIRE),
+            llmnr_host=ResolvedLlmnrHost(
+                perturb=perturb, transactions=4, link_ipv4=True, link_ipv6=True
+            ),
         )
+        await transport.probe("files", {PROTOCOL_LLMNR})
     finally:
         t.close()
-    assert abs(stub.first(6) - stub.first(4)) == pytest.approx(0.3, abs=0.08)
+    assert len(stub.sent(4)) == len(stub.sent(6)) == 3
+    for _, when, _ in stub.received:
+        past_grid = (when * 1e6 - perturb) % 250_000
+        # The loop's own latency plus this test host's scheduling.
+        assert past_grid < 15_000, past_grid
+    # The two families resend in the same wake, whenever they started.
+    v4 = sorted(when for family, when, _ in stub.received if family == 4)
+    v6 = sorted(when for family, when, _ in stub.received if family == 6)
+    assert abs(v4[-1] - v6[-1]) < 0.015
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("link_ipv4", "link_ipv6", "families"),
+    [(True, False, {4}), (False, True, {6}), (False, False, set())],
+)
+async def test_llmnr_only_in_the_families_resolved_runs_on_this_link(
+    link_ipv4, link_ipv6, families
+) -> None:
+    t, stub, port = await _dual_stub(lambda family, q: None)
+    try:
+        transport = replace(
+            _v6_transport(port, frozenset({PROTOCOL_LLMNR}), GRID_WIRE),
+            llmnr_host=ResolvedLlmnrHost(
+                perturb=0, transactions=2, link_ipv4=link_ipv4, link_ipv6=link_ipv6
+            ),
+        )
+        assert await transport.probe("files", {PROTOCOL_LLMNR}) == []
+    finally:
+        t.close()
+    assert {family for family, _, _ in stub.received} == families
 
 
 @pytest.mark.asyncio

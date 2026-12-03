@@ -127,7 +127,9 @@ class LinuxLocalNameProbeTransport:
         return linux_resolver_protocols()
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
-        return await linux_local_transport(self._interface_ip).probe(name, protocols)
+        protocols = frozenset(protocols)
+        transport = await linux_local_transport(self._interface_ip, protocols)
+        return await transport.probe(name, protocols)
 
 
 class SidecarNameProbeTransport:
