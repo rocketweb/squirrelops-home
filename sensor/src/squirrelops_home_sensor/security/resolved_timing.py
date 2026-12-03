@@ -168,8 +168,10 @@ SYSTEMD_V255_LLMNR = LlmnrLoopTiming(
     resend_timeout_usec=USEC_PER_SEC,  # MULTICAST_RESEND_TIMEOUT_MAX_USEC
     accuracy_usec=250 * USEC_PER_MSEC,  # DEFAULT_ACCURACY_USEC
     attempts=3,  # LLMNR_TRANSACTION_ATTEMPTS_MAX
-    first_send_usec=(200, 600),
-    next_send_usec=(20, 40),
+    # Fitted to resolved's own sends on a lab host, measured against the grid
+    # point: the first send of a wake, then each later one in the same wake.
+    first_send_usec=(100, 500),
+    next_send_usec=(20, 55),
 )
 
 
