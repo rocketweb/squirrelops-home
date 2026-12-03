@@ -196,6 +196,28 @@ def test_platform_profiles_follow_the_platform_table() -> None:
     assert LINUX_WIRE.nbns_retransmit == () and LINUX_WIRE.llmnr_qtypes
 
 
+def test_linux_mdns_asks_one_a_question_like_nss_mdns() -> None:
+    packet = build_mdns_query("hostname", LINUX_WIRE.mdns_qtypes)
+    assert struct.unpack("!H", packet[4:6])[0] == 1
+    assert packet[12:] == b"\x08hostname\x05local\x00" + struct.pack("!HH", QTYPE_A, 1)
+
+
+def test_linux_mdns_query_is_answerable_by_an_echoing_responder() -> None:
+    # A responder that copies the question's name into its answer, without
+    # parsing it: everything after the header except the terminator, type and
+    # class, then its own terminator.
+    query = build_mdns_query("hostname", LINUX_WIRE.mdns_qtypes)
+    echoed_name = query[12:-5]
+    answer = (
+        struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0)
+        + echoed_name
+        + b"\x00"
+        + struct.pack("!HHIH", QTYPE_A, 1, 120, 4)
+        + _ip(POISON)
+    )
+    assert [a.address for a in parse_mdns_answers(answer, RESPONDER, "hostname")] == [POISON]
+
+
 # -- Linux resolver detection --------------------------------------------------
 
 

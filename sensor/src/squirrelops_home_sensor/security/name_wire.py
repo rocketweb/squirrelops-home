@@ -102,8 +102,10 @@ MACOS_WIRE = WireProfile(
     nbns_retransmit=(0.0, 0.75, 1.5),
     window_seconds=4.0,
 )
+# Programs that resolve through glibc reach Avahi through nss-mdns's
+# mdns4_minimal, which asks one question per packet, A only.
 LINUX_WIRE = WireProfile(
-    mdns_qtypes=(QTYPE_A, QTYPE_AAAA),
+    mdns_qtypes=(QTYPE_A,),
     mdns_from_responder_port=True,
     mdns_retransmit=(0.0, 1.0, 3.0),
     llmnr_qtypes=(QTYPE_A, QTYPE_AAAA),
