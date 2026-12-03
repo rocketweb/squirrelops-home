@@ -68,6 +68,47 @@ class NameAnswer:
 
 
 @dataclass(frozen=True)
+class RetransmitSchedule:
+    """When a lookup's packets go out, in seconds from the start of the lookup.
+
+    A resolver's timing is not always one fixed set of offsets: a timer that
+    the event loop coalesces onto a coarse grid lands at one of a few points.
+    Each choice is a weight and a set of offsets; every lookup draws one.
+    """
+
+    choices: tuple[tuple[int, tuple[float, ...]], ...]
+
+    def __post_init__(self) -> None:
+        for weight, offsets in self.choices:
+            if weight < 1:
+                raise ValueError("retransmit weights must be positive")
+            if not offsets or offsets[0] != 0.0 or list(offsets) != sorted(offsets):
+                raise ValueError("retransmit offsets must start at 0 and never go back")
+
+    def __bool__(self) -> bool:
+        return bool(self.choices)
+
+    @property
+    def longest(self) -> float:
+        return max((offsets[-1] for _, offsets in self.choices), default=0.0)
+
+    def draw(self) -> tuple[float, ...]:
+        if not self.choices:
+            return ()
+        pick = secrets.randbelow(sum(weight for weight, _ in self.choices))
+        for weight, offsets in self.choices:
+            if pick < weight:
+                return offsets
+            pick -= weight
+        raise AssertionError("unreachable")
+
+
+def fixed_schedule(*offsets: float) -> RetransmitSchedule:
+    """One set of offsets, used for every lookup. No offsets: never sent."""
+    return RetransmitSchedule(((1, tuple(offsets)),) if offsets else ())
+
+
+@dataclass(frozen=True)
 class WireProfile:
     """What one platform's resolver puts on the wire for a short-name lookup.
 
@@ -77,14 +118,19 @@ class WireProfile:
 
     mdns_qtypes: tuple[int, ...]
     mdns_from_responder_port: bool
-    mdns_retransmit: tuple[float, ...]
+    mdns_retransmit: RetransmitSchedule
     llmnr_qtypes: tuple[int, ...]
     llmnr_multicast_ttl: int
-    llmnr_retransmit: tuple[float, ...]
+    llmnr_retransmit: RetransmitSchedule
     nbns_suffix: int
     nbns_flags: int
-    nbns_retransmit: tuple[float, ...]
+    nbns_retransmit: RetransmitSchedule
     window_seconds: float
+
+    def __post_init__(self) -> None:
+        for schedule in (self.mdns_retransmit, self.llmnr_retransmit, self.nbns_retransmit):
+            if schedule.longest >= self.window_seconds:
+                raise ValueError("every send must fall inside the listen window")
 
 
 # Values below follow the platform resolvers as documented and observed; the
@@ -93,27 +139,31 @@ class WireProfile:
 MACOS_WIRE = WireProfile(
     mdns_qtypes=(QTYPE_A, QTYPE_AAAA),
     mdns_from_responder_port=True,
-    mdns_retransmit=(0.0, 1.0, 3.0),
+    mdns_retransmit=fixed_schedule(0.0, 1.0, 3.0),
     llmnr_qtypes=(),
     llmnr_multicast_ttl=1,
-    llmnr_retransmit=(),
+    llmnr_retransmit=fixed_schedule(),
     nbns_suffix=0x20,
     nbns_flags=0x0110,
-    nbns_retransmit=(0.0, 0.75, 1.5),
+    nbns_retransmit=fixed_schedule(0.0, 0.75, 1.5),
     window_seconds=4.0,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's
-# mdns4_minimal, which asks one question per packet, A only.
+# mdns4_minimal, which asks one question per packet, A only. systemd-resolved
+# asks LLMNR over IPv4 for A only, with a multicast TTL of 255, and its
+# retransmit timer is coalesced onto a quarter-second grid: for lookups made
+# through NSS the first resend lands 1.25 s after the query about nine times
+# in ten and 1 s after it otherwise, and the second always 1.25 s later.
 LINUX_WIRE = WireProfile(
     mdns_qtypes=(QTYPE_A,),
     mdns_from_responder_port=True,
-    mdns_retransmit=(0.0, 1.0, 3.0),
-    llmnr_qtypes=(QTYPE_A, QTYPE_AAAA),
-    llmnr_multicast_ttl=1,
-    llmnr_retransmit=(0.0, 1.0, 2.0),
+    mdns_retransmit=fixed_schedule(0.0, 1.0, 3.0),
+    llmnr_qtypes=(QTYPE_A,),
+    llmnr_multicast_ttl=255,
+    llmnr_retransmit=RetransmitSchedule(((9, (0.0, 1.25, 2.5)), (1, (0.0, 1.0, 2.25)))),
     nbns_suffix=0x20,
     nbns_flags=0x0110,
-    nbns_retransmit=(),
+    nbns_retransmit=fixed_schedule(),
     window_seconds=4.0,
 )
 
@@ -502,7 +552,7 @@ class LocalNameProbeTransport:
                 sock.close()
                 raise
         packet = build_mdns_query(name, self.wire.mdns_qtypes)
-        sends = [(offset, [packet]) for offset in self.wire.mdns_retransmit]
+        sends = [(offset, [packet]) for offset in self.wire.mdns_retransmit.draw()]
         return await self._exchange(
             sock,
             lambda data, source: parse_mdns_answers(data, source, name),
@@ -519,7 +569,7 @@ class LocalNameProbeTransport:
         ]
         # One query per question type, each with its own ID, sent together;
         # a retransmission repeats them with the same IDs.
-        sends = [(offset, packets) for offset in self.wire.llmnr_retransmit]
+        sends = [(offset, packets) for offset in self.wire.llmnr_retransmit.draw()]
         return await self._exchange(
             sock,
             lambda data, source: parse_llmnr_answers(data, source, name, txids),
@@ -542,7 +592,7 @@ class LocalNameProbeTransport:
         packet = build_nbns_query(
             name, txid, suffix=self.wire.nbns_suffix, flags=self.wire.nbns_flags
         )
-        sends = [(offset, [packet]) for offset in self.wire.nbns_retransmit]
+        sends = [(offset, [packet]) for offset in self.wire.nbns_retransmit.draw()]
         return await self._exchange(
             sock,
             lambda data, source: parse_nbns_answers(

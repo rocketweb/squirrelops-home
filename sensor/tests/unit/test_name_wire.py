@@ -23,10 +23,12 @@ from squirrelops_home_sensor.security.name_wire import (
     QTYPE_AAAA,
     Destinations,
     LocalNameProbeTransport,
+    RetransmitSchedule,
     build_llmnr_query,
     build_mdns_query,
     build_nbns_query,
     encode_dns_name,
+    fixed_schedule,
     linux_resolver_protocols,
     nbns_encode_name,
     parse_llmnr_answers,
@@ -193,7 +195,45 @@ def test_subnet_broadcast() -> None:
 def test_platform_profiles_follow_the_platform_table() -> None:
     # macOS: mDNS and NetBIOS, never LLMNR. Linux: no NetBIOS.
     assert MACOS_WIRE.llmnr_qtypes == () and MACOS_WIRE.nbns_retransmit
-    assert LINUX_WIRE.nbns_retransmit == () and LINUX_WIRE.llmnr_qtypes
+    assert not LINUX_WIRE.nbns_retransmit and LINUX_WIRE.llmnr_qtypes
+
+
+def test_linux_llmnr_follows_systemd_resolved() -> None:
+    # One A question per packet over IPv4, multicast TTL 255, and resends on
+    # a quarter-second grid: 1.25 s then 1.25 s, or now and then 1 s then 1.25 s.
+    assert LINUX_WIRE.llmnr_qtypes == (QTYPE_A,)
+    assert LINUX_WIRE.llmnr_multicast_ttl == 255
+    choices = dict((offsets, weight) for weight, offsets in LINUX_WIRE.llmnr_retransmit.choices)
+    assert choices == {(0.0, 1.25, 2.5): 9, (0.0, 1.0, 2.25): 1}
+
+
+def test_schedule_draws_every_choice_in_proportion() -> None:
+    schedule = RetransmitSchedule(((9, (0.0, 1.25, 2.5)), (1, (0.0, 1.0, 2.25))))
+    draws = [schedule.draw() for _ in range(4000)]
+    rare = draws.count((0.0, 1.0, 2.25))
+    assert set(draws) == {(0.0, 1.25, 2.5), (0.0, 1.0, 2.25)}
+    assert 250 < rare < 550
+    assert schedule.longest == 2.5
+
+
+def test_fixed_schedule_and_empty_schedule() -> None:
+    assert fixed_schedule(0.0, 1.0).draw() == (0.0, 1.0)
+    assert fixed_schedule().draw() == ()
+    assert not fixed_schedule() and fixed_schedule(0.0)
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [((0, (0.0, 1.0)),), ((1, ()),), ((1, (0.5, 1.0)),), ((1, (0.0, 2.0, 1.0)),)],
+)
+def test_schedule_rejects_bad_choices(choices) -> None:
+    with pytest.raises(ValueError):
+        RetransmitSchedule(choices)
+
+
+def test_profile_rejects_a_send_outside_the_window() -> None:
+    with pytest.raises(ValueError):
+        replace(LINUX_WIRE, llmnr_retransmit=fixed_schedule(0.0, 4.0))
 
 
 def test_linux_mdns_asks_one_a_question_like_nss_mdns() -> None:
@@ -281,9 +321,9 @@ def _qname(query: bytes) -> str:
 FAST_WIRE = replace(
     LINUX_WIRE,
     mdns_from_responder_port=False,
-    mdns_retransmit=(0.0, 0.1),
-    llmnr_retransmit=(0.0, 0.1),
-    nbns_retransmit=(0.0, 0.1, 0.2),
+    mdns_retransmit=fixed_schedule(0.0, 0.1),
+    llmnr_retransmit=fixed_schedule(0.0, 0.1),
+    nbns_retransmit=fixed_schedule(0.0, 0.1, 0.2),
     window_seconds=0.6,
 )
 
@@ -339,7 +379,7 @@ async def test_silent_network_sees_full_retransmission_and_no_answers() -> None:
     finally:
         nbns_t.close()
     assert answers == []
-    assert len(nbns_stub.received) == len(FAST_WIRE.nbns_retransmit)
+    assert len(nbns_stub.received) == len(FAST_WIRE.nbns_retransmit.draw())
     # Every retransmission repeats the same transaction.
     assert len({packet for packet in nbns_stub.received}) == 1
 
