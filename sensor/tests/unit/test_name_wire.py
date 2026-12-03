@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from squirrelops_home_sensor.security import name_wire
 from squirrelops_home_sensor.security.name_wire import (
     LINUX_WIRE,
     MACOS_WIRE,
@@ -44,6 +45,7 @@ from squirrelops_home_sensor.security.name_wire import (
 from squirrelops_home_sensor.security.resolved_timing import (
     SYSTEMD_V255_LLMNR,
     LlmnrLoopTiming,
+    boottime_ns,
     boottime_usec,
 )
 
@@ -691,10 +693,13 @@ async def test_llmnr_lands_on_the_hosts_wake_grid() -> None:
         past_grid = (when * 1e6 - perturb) % 250_000
         # The loop's own latency plus this test host's scheduling.
         assert past_grid < 15_000, past_grid
-    # The two families resend in the same wake, whenever they started.
-    v4 = sorted(when for family, when, _ in stub.received if family == 4)
-    v6 = sorted(when for family, when, _ in stub.received if family == 6)
-    assert abs(v4[-1] - v6[-1]) < 0.015
+    # Each family moves from grid point to grid point. Whether the two share
+    # a wake depends on where they started; the replay tests cover that.
+    for family in (4, 6):
+        sends = sorted(when for fam, when, _ in stub.received if fam == family)
+        for gap in (b - a for a, b in zip(sends, sends[1:])):
+            steps = round(gap / 0.25)
+            assert steps >= 1 and abs(gap - steps * 0.25) < 0.015, gap
 
 
 @pytest.mark.asyncio
@@ -768,3 +773,58 @@ async def test_lookup_still_goes_out_over_ipv4_if_ipv6_fails(monkeypatch, caplog
     assert stub.sent(6) == []
     assert len(stub.sent(4)) == 4
     assert "over IPv6 not sent" in caplog.text
+
+
+# -- Precise sends ------------------------------------------------------------------
+
+
+class _RecordingSocket:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.sent: list[tuple[int, str, bytes]] = []
+
+    def sendto(self, packet: bytes, destination) -> None:
+        self.sent.append((boottime_ns(), self.name, packet))
+
+
+def _precise_leg(offsets: tuple[float, ...], index: int, packet: bytes) -> name_wire._Leg:
+    return name_wire._Leg(offsets, [(index, [packet], ("192.0.2.1", 5355))], asyncio.Event(), True)
+
+
+@pytest.mark.asyncio
+async def test_precise_legs_go_out_in_moment_order_on_their_moments() -> None:
+    socks = [_RecordingSocket("v4"), _RecordingSocket("v6")]
+    legs = [_precise_leg((0.02, 0.06), 0, b"a"), _precise_leg((0.020030, 0.04), 1, b"aaaa")]
+    start = boottime_ns()
+    await name_wire._PreciseSender(legs, socks, start).run()
+    sent = sorted(socks[0].sent + socks[1].sent)
+    assert [packet for _, _, packet in sent] == [b"a", b"aaaa", b"aaaa", b"a"]
+    moments = [start + round(offset * 1e9) for offset in (0.02, 0.02003, 0.04, 0.06)]
+    for (when, _, _), moment in zip(sent, moments, strict=True):
+        # Never early; late only by what this test host's scheduler adds.
+        assert 0 <= when - moment < 5_000_000, when - moment
+
+
+@pytest.mark.asyncio
+async def test_precise_sender_skips_an_answered_leg() -> None:
+    socks = [_RecordingSocket("v4"), _RecordingSocket("v6")]
+    legs = [_precise_leg((0.0, 0.05), 0, b"a"), _precise_leg((0.0, 0.05), 1, b"aaaa")]
+    asyncio.get_running_loop().call_later(0.02, legs[1].answered.set)
+    await name_wire._PreciseSender(legs, socks, boottime_ns()).run()
+    assert [packet for _, _, packet in socks[0].sent] == [b"a", b"a"]
+    assert [packet for _, _, packet in socks[1].sent] == [b"aaaa"]
+
+
+@pytest.mark.asyncio
+async def test_precise_sender_sends_nothing_after_it_is_cancelled() -> None:
+    socks = [_RecordingSocket("v4")]
+    sender = name_wire._PreciseSender(
+        [_precise_leg((0.0, 0.1, 0.2), 0, b"a")], socks, boottime_ns()
+    )
+    task = asyncio.create_task(sender.run())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.25)
+    assert [packet for _, _, packet in socks[0].sent] == [b"a"]

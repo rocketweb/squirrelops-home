@@ -22,7 +22,7 @@ import os
 import secrets
 import socket
 import struct
-import time
+import threading
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +32,7 @@ from squirrelops_home_sensor.security.resolved_timing import (
     SYSTEMD_V255_LLMNR,
     LlmnrLoopTiming,
     ResolvedLlmnrHost,
+    boottime_ns,
     boottime_usec,
     event_loop_perturb,
     llmnr_answer_ends_both_families,
@@ -537,8 +538,8 @@ class _Leg:
     """One resolver transaction: at each offset, every send in order, until answered.
 
     A precise leg is one whose moments are the host's own timer grid: it is
-    sent within a fraction of a millisecond of each offset, not within the
-    event loop's millisecond.
+    sent within microseconds of each offset by ``_PreciseSender``, not within
+    the event loop's millisecond.
     """
 
     offsets: tuple[float, ...]
@@ -547,9 +548,96 @@ class _Leg:
     precise: bool = False
 
 
-# How early a precise leg stops waiting on the event loop and sleeps the
-# remainder in a thread, which wakes far closer to the deadline.
-_PRECISE_LEAD_SECONDS = 0.003
+# How long before a precise send its thread stops sleeping and spins on the
+# clock: longer than a sleep's usual overshoot, short enough to cost little.
+_PRECISE_SPIN_NS = 400_000
+
+
+class _PreciseSender:
+    """Sends precise legs from one thread of their own, at their exact moments.
+
+    Waking the event loop for each send, or hopping back to it from a sleeping
+    thread, lands about a millisecond late, which is visible against resolved's
+    sends at the same grid point. This thread sleeps until just before each
+    moment, spins the rest, and sends from the socket itself, in moment order.
+    It still needs the GIL to send, so a process busy in Python at that moment
+    can delay it.
+    """
+
+    def __init__(
+        self,
+        legs: list[_Leg],
+        socks: list[socket.socket],
+        start_ns: int,
+    ) -> None:
+        self._legs = legs
+        self._socks = socks
+        self._schedule = sorted(
+            (start_ns + round(offset * 1e9), number, leg_number, send)
+            for leg_number, leg in enumerate(legs)
+            for offset in leg.offsets
+            for number, send in enumerate(leg.sends)
+        )
+        self._stopped = threading.Event()
+        # Held around each send, so that once stop() returns nothing more is
+        # sent and the sockets can be closed.
+        self._sending = threading.Lock()
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[None] = loop.create_future()
+
+        def settle(error: BaseException | None) -> None:
+            if done.done():
+                return
+            if error is None:
+                done.set_result(None)
+            else:
+                done.set_exception(error)
+
+        def work() -> None:
+            error: BaseException | None = None
+            try:
+                self._send_all()
+            except BaseException as exc:  # noqa: BLE001 - handed to the awaiting task
+                error = exc
+            try:
+                loop.call_soon_threadsafe(settle, error)
+            except RuntimeError:
+                pass  # The loop has closed; nothing is waiting any more.
+
+        threading.Thread(target=work, name="name-probe-sender", daemon=True).start()
+        try:
+            await done
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        with self._sending:
+            self._stopped.set()
+
+    def _send_all(self) -> None:
+        for moment, _number, leg_number, (index, packets, destination) in self._schedule:
+            leg = self._legs[leg_number]
+            if leg.answered.is_set():
+                continue
+            if all(each.answered.is_set() for each in self._legs):
+                return
+            while (remaining := moment - boottime_ns()) > _PRECISE_SPIN_NS:
+                if self._stopped.wait((remaining - _PRECISE_SPIN_NS) / 1e9):
+                    return
+            while boottime_ns() < moment:
+                pass
+            with self._sending:
+                if self._stopped.is_set():
+                    return
+                if leg.answered.is_set():
+                    continue
+                for packet in packets:
+                    try:
+                        self._socks[index].sendto(packet, destination)
+                    except OSError as exc:
+                        logger.debug("Name lookup send failed: %s", type(exc).__name__)
 
 
 @dataclass
@@ -633,9 +721,17 @@ class LocalNameProbeTransport:
             raise
         try:
             started = loop.time()
+            start_usec = boottime_usec()
             if callable(legs):
-                legs = legs(boottime_usec())
-            await asyncio.gather(*(self._run_leg(leg, opened, started) for leg in legs))
+                legs = legs(start_usec)
+            runs = [self._run_leg(leg, opened, started) for leg in legs if not leg.precise]
+            precise = [leg for leg in legs if leg.precise]
+            if precise:
+                sender = _PreciseSender(
+                    precise, [channel.sock for channel in channels], start_usec * 1_000
+                )
+                runs.append(sender.run())
+            await asyncio.gather(*runs)
             remaining = started + self.wire.window_seconds - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
@@ -652,9 +748,7 @@ class LocalNameProbeTransport:
     ) -> None:
         loop = asyncio.get_running_loop()
         for offset in leg.offsets:
-            deadline = started + offset
-            lead = _PRECISE_LEAD_SECONDS if leg.precise else 0.0
-            delay = deadline - lead - loop.time()
+            delay = started + offset - loop.time()
             if delay > 0:
                 try:
                     await asyncio.wait_for(leg.answered.wait(), timeout=delay)
@@ -662,12 +756,6 @@ class LocalNameProbeTransport:
                     pass
             if leg.answered.is_set():
                 return
-            if leg.precise:
-                remaining = deadline - loop.time()
-                if remaining > 0:
-                    await asyncio.to_thread(time.sleep, remaining)
-                if leg.answered.is_set():
-                    return
             for index, packets, destination in leg.sends:
                 for packet in packets:
                     opened[index][0].sendto(packet, destination)

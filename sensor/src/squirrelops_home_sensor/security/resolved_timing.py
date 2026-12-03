@@ -104,14 +104,21 @@ def sleep_between(perturb: int, a: int, b: int) -> int:
     return b
 
 
-def boottime_usec() -> int:
-    """Now on CLOCK_BOOTTIME, the clock resolved's timers use.
+_BOOTTIME = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+
+
+def boottime_ns() -> int:
+    """Now on CLOCK_BOOTTIME, the clock resolved's timers use, in nanoseconds.
 
     Platforms without it (macOS, where this only runs in tests) use the
     monotonic clock; only the grid's phase depends on the choice.
     """
-    clock = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
-    return time.clock_gettime_ns(clock) // 1_000
+    return time.clock_gettime_ns(_BOOTTIME)
+
+
+def boottime_usec() -> int:
+    """Now on CLOCK_BOOTTIME, in microseconds."""
+    return boottime_ns() // 1_000
 
 
 # -- One lookup's transactions ---------------------------------------------------
