@@ -1,0 +1,1572 @@
+"""Router Guard: pin the network's own infrastructure and alert when it changes.
+
+A visitor who touches a decoy is caught by the decoy. An attacker who never
+touches one, and instead impersonates the default gateway, a DHCP server, the
+DNS resolvers, or an IPv6 router, sits in the path of every device without
+opening a single decoy connection. This module watches those four identities.
+
+Each identity has one *pin*: the value the operator accepted, or the value the
+sensor saw on first use. Every scan cycle produces an *observation* per kind.
+The monitor compares the two:
+
+* the observation matches the pin: any open alert for the kind is resolved;
+* the observation differs: one alert per kind is raised or updated;
+* the observation is unknown (a command failed, output did not parse, nothing
+  answered): nothing is raised and nothing is cleared.
+
+The last rule matters most. A missing tool or an empty probe window is not
+evidence that the network changed, and it is not evidence that an attack
+stopped either.
+
+Platform sources:
+
+* macOS runs read-only queries of the sensor host's own state in the sensor
+  process, through ``trusted_executable``: ``route`` for the live gateway,
+  ``ipconfig getpacket`` for the DHCP lease, ``scutil --dns`` for resolvers,
+  and ``ndp`` for IPv6 routers and their link-layer addresses. No helper RPC
+  is used; the helper is single-threaded and ARP scans already starve it.
+* Linux asks the constrained network helper (the sidecar), which holds
+  ``CAP_NET_RAW`` and sees the host network namespace.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import re
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
+
+import aiosqlite
+
+from squirrelops_home_sensor.alerts.types import (
+    AlertType,
+    Severity,
+    severity_for_alert_type,
+)
+from squirrelops_home_sensor.fingerprint.signals import normalize_mac
+
+logger = logging.getLogger(__name__)
+
+# -- Kinds ------------------------------------------------------------
+
+GATEWAY = "gateway"
+DHCP_SERVER = "dhcp_server"
+DNS_RESOLVER = "dns_resolver"
+IPV6_ROUTER = "ipv6_router"
+
+PIN_KINDS: tuple[str, ...] = (GATEWAY, DHCP_SERVER, DNS_RESOLVER, IPV6_ROUTER)
+
+ALERT_TYPE_FOR_KIND: dict[str, AlertType] = {
+    GATEWAY: AlertType.SECURITY_ROUTER_IMPERSONATION,
+    DHCP_SERVER: AlertType.SECURITY_ROGUE_DHCP,
+    DNS_RESOLVER: AlertType.SECURITY_DNS_CHANGED,
+    IPV6_ROUTER: AlertType.SECURITY_ROGUE_IPV6_ROUTER,
+}
+
+ISSUE_KEY_FOR_KIND: dict[str, str] = {
+    GATEWAY: "netid:gateway",
+    DHCP_SERVER: "netid:dhcp",
+    DNS_RESOLVER: "netid:dns",
+    IPV6_ROUTER: "netid:ipv6-router",
+}
+
+# A resolver change together with a new DHCP server or IPv6 router from the
+# same MAC is the shape of a DHCP or DHCPv6 takeover. Either half alone can be
+# an ordinary reconfiguration.
+_CORRELATED_KINDS: dict[str, frozenset[str]] = {
+    DNS_RESOLVER: frozenset({DHCP_SERVER, IPV6_ROUTER}),
+    DHCP_SERVER: frozenset({DNS_RESOLVER}),
+    IPV6_ROUTER: frozenset({DNS_RESOLVER}),
+}
+
+_RISK_DESCRIPTION: dict[str, str] = {
+    GATEWAY: (
+        "The default gateway's address is answering from a device other than "
+        "the router you accepted. A device that impersonates the gateway sits "
+        "in the path of every device on the network."
+    ),
+    DHCP_SERVER: (
+        "A DHCP server you have not accepted is handing out leases. A rogue "
+        "DHCP server can give devices a malicious gateway or DNS resolver."
+    ),
+    DNS_RESOLVER: (
+        "The sensor host is now told to use a DNS resolver you have not "
+        "accepted. Whoever answers DNS can redirect any name lookup."
+    ),
+    IPV6_ROUTER: (
+        "A device you have not accepted is advertising itself as an IPv6 "
+        "router. Devices prefer IPv6 when it is offered, so a rogue router "
+        "can take over traffic even on a network that never used IPv6."
+    ),
+}
+
+_REMEDIATION: dict[str, str] = {
+    GATEWAY: (
+        "If you replaced or reconfigured your router, choose This was me. "
+        "Otherwise find the device behind the new MAC address and disconnect "
+        "it. Do not block the MAC automatically: if it is a legitimately "
+        "replaced router, blocking it takes the network down."
+    ),
+    DHCP_SERVER: (
+        "If you added or replaced a router, choose This was me. Otherwise "
+        "find and disconnect the device behind the server address, then "
+        "renew leases on affected devices."
+    ),
+    DNS_RESOLVER: (
+        "If you changed your router's DNS settings, choose This was me. "
+        "Otherwise check the router's DHCP and DNS settings and look for a "
+        "rogue DHCP or IPv6 router alert from the same device."
+    ),
+    IPV6_ROUTER: (
+        "If you enabled IPv6 or added a router, choose This was me. Otherwise "
+        "find and disconnect the advertising device. Turning on RA Guard on "
+        "managed switches stops rogue advertisements."
+    ),
+}
+
+_INCIDENT_WINDOW = timedelta(minutes=15)
+
+# -- Observations -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Claimant:
+    """One address that answered for an identity, as the sensor saw it."""
+
+    ip: str | None
+    mac: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ip": self.ip, "mac": self.mac}
+
+
+@dataclass(frozen=True)
+class Observation:
+    """What one source said about one identity in this cycle.
+
+    ``value`` is None when the observation is unknown. ``absence_reliable`` is
+    False when an empty set may only mean nothing answered in time: an empty
+    observation from such a source may establish a first-use pin, but never
+    resolves an open alert.
+    """
+
+    kind: str
+    value: dict[str, Any] | None
+    claimants: tuple[Claimant, ...] = ()
+    absence_reliable: bool = True
+    reason: str | None = None
+
+    @property
+    def known(self) -> bool:
+        return self.value is not None
+
+    @classmethod
+    def unknown(cls, kind: str, reason: str) -> Observation:
+        return cls(kind=kind, value=None, reason=reason)
+
+
+@dataclass(frozen=True)
+class HostSnapshot:
+    """Everything a host observer can say in one cycle."""
+
+    gateway_ip: str | None
+    dhcp: Observation
+    dns: Observation
+    ipv6: Observation
+
+    @classmethod
+    def unknown(cls, reason: str, gateway_ip: str | None = None) -> HostSnapshot:
+        return cls(
+            gateway_ip=gateway_ip,
+            dhcp=Observation.unknown(DHCP_SERVER, reason),
+            dns=Observation.unknown(DNS_RESOLVER, reason),
+            ipv6=Observation.unknown(IPV6_ROUTER, reason),
+        )
+
+
+class HostObserver(Protocol):
+    async def observe(self, neighbors: Mapping[str, str]) -> HostSnapshot: ...
+
+
+# -- Canonical values -------------------------------------------------
+
+
+def canonical_json(value: Mapping[str, Any]) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _canonical_ip(raw: str) -> str:
+    """Compressed address text without an IPv6 zone suffix."""
+    text = raw.strip().split("%", 1)[0]
+    return ipaddress.ip_address(text).compressed
+
+
+def _ip_sort_key(text: str) -> tuple[int, int]:
+    address = ipaddress.ip_address(text)
+    return (address.version, int(address))
+
+
+def _canonical_ip_list(values: Iterable[str]) -> list[str]:
+    return sorted({_canonical_ip(value) for value in values}, key=_ip_sort_key)
+
+
+def _canonical_mac(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    return normalize_mac(raw)
+
+
+def gateway_value(ip: str, mac: str) -> dict[str, Any]:
+    return {"ip": _canonical_ip(ip), "mac": normalize_mac(mac)}
+
+
+def dhcp_value(servers: Iterable[str]) -> dict[str, Any]:
+    return {"servers": _canonical_ip_list(servers)}
+
+
+def dns_value(resolvers: Iterable[str]) -> dict[str, Any]:
+    return {"resolvers": _canonical_ip_list(resolvers)}
+
+
+def ipv6_value(routers: Iterable[tuple[str, str | None]]) -> dict[str, Any]:
+    by_address: dict[str, str | None] = {}
+    for address, mac in routers:
+        canonical = _canonical_ip(address)
+        if ipaddress.ip_address(canonical).version != 6:
+            raise ValueError(f"not an IPv6 router address: {address!r}")
+        normalized = _canonical_mac(mac)
+        # A router seen once with and once without a link-layer address is
+        # one router; keep the address that is known.
+        by_address[canonical] = by_address.get(canonical) or normalized
+    return {
+        "routers": [
+            {"address": address, "mac": by_address[address]}
+            for address in sorted(by_address, key=_ip_sort_key)
+        ]
+    }
+
+
+def validate_pin_value(kind: str, value: Any) -> dict[str, Any]:
+    """Return the canonical form of a client-supplied value, or raise."""
+    if not isinstance(value, dict):
+        raise ValueError("value must be an object")
+    if kind == GATEWAY:
+        if set(value) != {"ip", "mac"}:
+            raise ValueError("a gateway value has exactly ip and mac")
+        if not isinstance(value["ip"], str) or not isinstance(value["mac"], str):
+            raise ValueError("gateway ip and mac must be strings")
+        canonical = gateway_value(value["ip"], value["mac"])
+        if ipaddress.ip_address(canonical["ip"]).version != 4:
+            raise ValueError("the gateway is an IPv4 address")
+        return canonical
+    if kind == DHCP_SERVER:
+        if set(value) != {"servers"} or not _is_str_list(value["servers"]):
+            raise ValueError("a DHCP value has exactly a servers list")
+        return dhcp_value(value["servers"])
+    if kind == DNS_RESOLVER:
+        if set(value) != {"resolvers"} or not _is_str_list(value["resolvers"]):
+            raise ValueError("a DNS value has exactly a resolvers list")
+        return dns_value(value["resolvers"])
+    if kind == IPV6_ROUTER:
+        routers = value.get("routers") if set(value) == {"routers"} else None
+        if not isinstance(routers, list) or len(routers) > 64:
+            raise ValueError("an IPv6 router value has exactly a routers list")
+        pairs: list[tuple[str, str | None]] = []
+        for router in routers:
+            if (
+                not isinstance(router, dict)
+                or set(router) != {"address", "mac"}
+                or not isinstance(router["address"], str)
+                or not (router["mac"] is None or isinstance(router["mac"], str))
+            ):
+                raise ValueError("each IPv6 router has exactly address and mac")
+            pairs.append((router["address"], router["mac"]))
+        return ipv6_value(pairs)
+    raise ValueError(f"unknown pin kind: {kind!r}")
+
+
+def _is_str_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= 64
+        and all(isinstance(item, str) for item in value)
+    )
+
+
+# -- Comparison -------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Difference:
+    """How an observation departs from its pin. Empty ``entries`` means none."""
+
+    entries: tuple[str, ...]
+    title: str
+
+
+def compare(kind: str, pinned: Mapping[str, Any], observed: Mapping[str, Any]) -> Difference:
+    """Return what in ``observed`` the pin does not account for."""
+    if kind == GATEWAY:
+        return _compare_gateway(pinned, observed)
+    if kind == DHCP_SERVER:
+        new = sorted(set(observed["servers"]) - set(pinned["servers"]), key=_ip_sort_key)
+        if not new:
+            return Difference((), "")
+        title = (
+            f"Unrecognized DHCP server {new[0]}"
+            if len(new) == 1
+            else f"{len(new)} unrecognized DHCP servers"
+        )
+        return Difference(tuple(new), title)
+    if kind == DNS_RESOLVER:
+        new = sorted(set(observed["resolvers"]) - set(pinned["resolvers"]), key=_ip_sort_key)
+        if not new:
+            return Difference((), "")
+        pin_has_ipv6 = any(
+            ipaddress.ip_address(resolver).version == 6 for resolver in pinned["resolvers"]
+        )
+        link_local_v6 = [
+            resolver
+            for resolver in new
+            if ipaddress.ip_address(resolver).version == 6
+            and ipaddress.ip_address(resolver).is_link_local
+        ]
+        if link_local_v6 and not pin_has_ipv6:
+            # The signature of a DHCPv6 takeover: an attacker answers DHCPv6
+            # on a network that never had an IPv6 resolver and names itself.
+            title = (
+                f"IPv6 link-local DNS resolver {link_local_v6[0]} appeared on a "
+                "network with no IPv6 resolver"
+            )
+        elif len(new) == 1:
+            title = f"DNS resolver changed to {new[0]}"
+        else:
+            title = f"DNS resolvers changed to {', '.join(new)}"
+        return Difference(tuple(new), title)
+    if kind == IPV6_ROUTER:
+        pinned_routers = pinned["routers"]
+        new = [
+            router
+            for router in observed["routers"]
+            if not any(_router_matches(router, pin) for pin in pinned_routers)
+        ]
+        if not new:
+            return Difference((), "")
+        first = new[0]["address"]
+        if not pinned_routers:
+            title = (
+                f"IPv6 router {first} appeared on a network that had none"
+                if len(new) == 1
+                else f"{len(new)} IPv6 routers appeared on a network that had none"
+            )
+        elif len(new) == 1:
+            title = f"Unrecognized IPv6 router {first}"
+        else:
+            title = f"{len(new)} unrecognized IPv6 routers"
+        return Difference(tuple(router["address"] for router in new), title)
+    raise ValueError(f"unknown pin kind: {kind!r}")
+
+
+def _router_matches(observed: Mapping[str, Any], pinned: Mapping[str, Any]) -> bool:
+    if observed["address"] != pinned["address"]:
+        return False
+    # An unresolved link-layer address on either side is not a difference.
+    return observed["mac"] is None or pinned["mac"] is None or observed["mac"] == pinned["mac"]
+
+
+# Gateway titles name the claiming MAC addresses. The dispatcher re-notifies
+# an updated alert only when its title or severity changes, so a new claimant
+# has to change the title or the operator is never told about it.
+_TITLE_MAX_MACS = 4
+
+
+def _mac_list(macs: Sequence[str]) -> str:
+    shown = list(macs[:_TITLE_MAX_MACS])
+    if len(macs) > _TITLE_MAX_MACS:
+        shown.append(f"{len(macs) - _TITLE_MAX_MACS} more")
+    return ", ".join(shown)
+
+
+def _contested_title(ip: str, macs: Sequence[str]) -> str:
+    return f"Gateway {ip} is answering from {len(macs)} MAC addresses: {_mac_list(macs)}"
+
+
+def _compare_gateway(pinned: Mapping[str, Any], observed: Mapping[str, Any]) -> Difference:
+    ip = observed["ip"]
+    if "macs" in observed:
+        macs = observed["macs"]
+        return Difference(tuple(macs), _contested_title(ip, macs))
+    mac = observed["mac"]
+    if observed["ip"] != pinned["ip"]:
+        at = f" at {mac}" if mac else ""
+        return Difference((mac,), f"Default gateway moved from {pinned['ip']} to {ip}{at}")
+    if mac != pinned["mac"]:
+        return Difference((mac,), f"Gateway {ip} now answers from unrecognized MAC {mac}")
+    return Difference((), "")
+
+
+def _contested_gateway_without_pin(observed: Mapping[str, Any]) -> Difference:
+    return Difference(tuple(observed["macs"]), _contested_title(observed["ip"], observed["macs"]))
+
+
+# -- Gateway observation from one ARP cycle --------------------------
+
+
+def partition_gateway_conflicts(
+    conflicts: list[dict[str, Any]],
+    gateway_ip: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split ARP conflicts into those that involve the gateway and the rest.
+
+    Both conflict shapes count. Several MACs claiming the gateway IP is the
+    broadcast spoof seen by an active ARP sweep. One MAC answering at the
+    gateway IP and at its own address is what a poisoned host ARP cache looks
+    like, because a cache holds one MAC per IP.
+    """
+    if gateway_ip is None:
+        return [], list(conflicts)
+    gateway: list[dict[str, Any]] = []
+    others: list[dict[str, Any]] = []
+    for conflict in conflicts:
+        if gateway_ip in conflict.get("ip_addresses", []):
+            gateway.append(conflict)
+        else:
+            others.append(conflict)
+    return gateway, others
+
+
+def observe_gateway(
+    gateway_ip: str | None,
+    inventory: list[tuple[str, str]],
+    gateway_conflicts: list[dict[str, Any]],
+    *,
+    arp_trusted: bool,
+) -> Observation:
+    """Turn one cycle's ARP results into a gateway observation."""
+    if gateway_ip is None:
+        return Observation.unknown(GATEWAY, "gateway address is not known")
+    if not arp_trusted:
+        return Observation.unknown(GATEWAY, "ARP inventory is degraded this cycle")
+
+    if gateway_conflicts:
+        macs: set[str] = set()
+        claimants: list[Claimant] = []
+        for conflict in gateway_conflicts:
+            for mac in conflict.get("mac_addresses", []):
+                macs.add(normalize_mac(mac))
+            if conflict.get("kind") == "mac_observed_at_multiple_ips":
+                # The claimant's own address is the other IP it answered at.
+                for ip in conflict.get("ip_addresses", []):
+                    if ip != gateway_ip:
+                        for mac in conflict.get("mac_addresses", []):
+                            claimants.append(Claimant(ip=ip, mac=normalize_mac(mac)))
+        for mac in sorted(macs):
+            if not any(claimant.mac == mac for claimant in claimants):
+                claimants.append(Claimant(ip=gateway_ip, mac=mac))
+        if len(macs) == 1:
+            # One MAC, several IPs: the gateway answers from a single MAC that
+            # also owns another address. Compare that MAC with the pin.
+            mac = next(iter(macs))
+            return Observation(
+                kind=GATEWAY,
+                value=gateway_value(gateway_ip, mac),
+                claimants=tuple(claimants),
+            )
+        return Observation(
+            kind=GATEWAY,
+            value={"ip": _canonical_ip(gateway_ip), "macs": sorted(macs)},
+            claimants=tuple(claimants),
+        )
+
+    for ip, mac in inventory:
+        if ip == gateway_ip:
+            return Observation(
+                kind=GATEWAY,
+                value=gateway_value(ip, mac),
+                claimants=(Claimant(ip=ip, mac=normalize_mac(mac)),),
+            )
+    return Observation.unknown(GATEWAY, "the gateway did not answer ARP this cycle")
+
+
+# -- macOS command-output parsers -------------------------------------
+
+
+@dataclass(frozen=True)
+class LeaseInfo:
+    server_identifier: str
+    routers: tuple[str, ...]
+    dns_servers: tuple[str, ...]
+
+
+_OPTION_RE = re.compile(r"^(?P<name>[a-z_]+) \((?P<type>[a-z_0-9]+)\): ?(?P<value>.*)$")
+
+
+def parse_ipconfig_getpacket(text: str) -> LeaseInfo | None:
+    """Parse ``ipconfig getpacket <interface>``; None when there is no lease."""
+    options: dict[str, str] = {}
+    for line in text.splitlines():
+        match = _OPTION_RE.match(line.strip())
+        if match:
+            options[match["name"]] = match["value"].strip()
+    server = options.get("server_identifier")
+    if not server:
+        return None
+    try:
+        server_ip = _canonical_ip(server)
+        routers = _ip_mult(options.get("router", ""))
+        dns = _ip_mult(options.get("domain_name_server", ""))
+    except ValueError:
+        return None
+    return LeaseInfo(server_identifier=server_ip, routers=routers, dns_servers=dns)
+
+
+def _ip_mult(value: str) -> tuple[str, ...]:
+    value = value.strip()
+    if not value:
+        return ()
+    if not (value.startswith("{") and value.endswith("}")):
+        raise ValueError(f"unexpected ip_mult value: {value!r}")
+    inner = value[1:-1].strip()
+    if not inner:
+        return ()
+    return tuple(_canonical_ip(part) for part in inner.split(","))
+
+
+def parse_scutil_dns(text: str, interface: str) -> list[str] | None:
+    """Return the scoped resolvers for ``interface`` from ``scutil --dns``.
+
+    Only the "for scoped queries" section is used: it lists the resolvers
+    each interface was configured with, so a VPN's resolvers on another
+    interface do not mask a change on the LAN. A resolver block with a
+    ``domain`` is a split-DNS or mDNS resolver, not the LAN default.
+    """
+    sections = re.split(r"^DNS configuration", text, flags=re.MULTILINE)
+    scoped = [
+        section for section in sections if section.lstrip().startswith("(for scoped queries)")
+    ]
+    if not scoped:
+        return None
+    resolvers: list[str] = []
+    found_block = False
+    for block in re.split(r"^resolver #\d+\s*$", scoped[0], flags=re.MULTILINE)[1:]:
+        fields: list[tuple[str, str]] = []
+        for line in block.splitlines():
+            if ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            fields.append((key.strip(), value.strip()))
+        if_index = next((value for key, value in fields if key == "if_index"), "")
+        if not if_index.endswith(f"({interface})"):
+            continue
+        if any(key == "domain" for key, _ in fields):
+            continue
+        found_block = True
+        for key, value in fields:
+            if key.startswith("nameserver["):
+                try:
+                    resolvers.append(_canonical_ip(value))
+                except ValueError:
+                    return None
+    if not found_block or not resolvers:
+        return None
+    return _canonical_ip_list(resolvers)
+
+
+_NDP_ROUTER_RE = re.compile(
+    r"^(?P<address>[0-9a-fA-F:.]+)(?:%(?P<zone>\S+))? if=(?P<iface>[^,\s]+),"
+)
+
+
+def parse_ndp_routers(text: str, interface: str) -> list[str] | None:
+    """Parse ``ndp -rn``: the kernel's default-router list."""
+    routers: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.lower().startswith("routing table"):
+            continue
+        match = _NDP_ROUTER_RE.match(stripped)
+        if match is None:
+            return None
+        if match["iface"] != interface:
+            continue
+        try:
+            routers.append(_canonical_ip(match["address"]))
+        except ValueError:
+            return None
+    return sorted(set(routers), key=_ip_sort_key)
+
+
+def parse_ndp_neighbors(text: str, interface: str) -> dict[str, str | None] | None:
+    """Parse ``ndp -an`` into address -> link-layer address on ``interface``."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or not lines[0].lstrip().startswith("Neighbor"):
+        return None
+    neighbors: dict[str, str | None] = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 3:
+            return None
+        address, linklayer, netif = fields[0], fields[1], fields[2]
+        if netif != interface:
+            continue
+        try:
+            canonical = _canonical_ip(address)
+        except ValueError:
+            return None
+        if linklayer.startswith("("):
+            neighbors[canonical] = None
+            continue
+        try:
+            neighbors[canonical] = normalize_mac(linklayer)
+        except ValueError:
+            return None
+    return neighbors
+
+
+_ROUTE_GATEWAY_RE = re.compile(r"^\s*gateway:\s*(\S+)\s*$", re.MULTILINE)
+
+
+def parse_route_get(text: str) -> str | None:
+    """Parse ``route -n get -ifscope <if> default`` for the gateway address."""
+    match = _ROUTE_GATEWAY_RE.search(text)
+    if match is None:
+        return None
+    try:
+        address = ipaddress.ip_address(match[1])
+    except ValueError:
+        return None
+    return address.compressed if address.version == 4 else None
+
+
+def parse_resolv_conf(text: str) -> list[str] | None:
+    """Nameservers from a resolv.conf; None when only loopback stubs are listed."""
+    resolvers: list[str] = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "nameserver":
+            try:
+                resolvers.append(_canonical_ip(fields[1]))
+            except ValueError:
+                continue
+    useful = [r for r in resolvers if not ipaddress.ip_address(r).is_loopback]
+    if not useful:
+        return None
+    return _canonical_ip_list(useful)
+
+
+# -- Host observers ---------------------------------------------------
+
+CommandRunner = Callable[[list[str]], Awaitable[str | None]]
+
+_INTERFACE_RE = re.compile(r"^[a-z]{1,8}[0-9]{1,3}$")
+
+
+async def run_trusted_command(argv: list[str], *, timeout: float = 5.0) -> str | None:
+    """Run an allow-listed tool and return stdout, or None on any failure."""
+    from squirrelops_home_sensor.subprocess_security import trusted_executable
+
+    try:
+        executable = trusted_executable(argv[0])
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            *argv[1:],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except (OSError, ValueError) as exc:
+        logger.debug("Network identity command %s unavailable: %s", argv[0], exc)
+        return None
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        logger.warning("Network identity command %s timed out", argv[0])
+        return None
+    if process.returncode != 0:
+        return None
+    return stdout.decode("utf-8", errors="replace")
+
+
+class MacOSHostObserver:
+    """Read the sensor host's own network identity on macOS."""
+
+    def __init__(
+        self,
+        *,
+        interface: str,
+        subnet: str,
+        fallback_gateway_ip: str | None,
+        runner: CommandRunner = run_trusted_command,
+    ) -> None:
+        if not _INTERFACE_RE.match(interface):
+            raise ValueError(f"invalid interface name: {interface!r}")
+        self._interface = interface
+        self._subnet = ipaddress.IPv4Network(subnet, strict=False)
+        self._fallback_gateway_ip = fallback_gateway_ip
+        self._run = runner
+
+    async def observe(self, neighbors: Mapping[str, str]) -> HostSnapshot:
+        route_out, lease_out, dns_out, routers_out, ndp_out = await asyncio.gather(
+            self._run(["route", "-n", "get", "-ifscope", self._interface, "default"]),
+            self._run(["ipconfig", "getpacket", self._interface]),
+            self._run(["scutil", "--dns"]),
+            self._run(["ndp", "-rn"]),
+            self._run(["ndp", "-an"]),
+        )
+        gateway_ip = self._gateway(route_out)
+
+        ndp_neighbors = parse_ndp_neighbors(ndp_out, self._interface) if ndp_out else None
+        lookup: dict[str, str | None] = dict(neighbors)
+        if ndp_neighbors:
+            lookup.update(ndp_neighbors)
+
+        return HostSnapshot(
+            gateway_ip=gateway_ip,
+            dhcp=self._dhcp(lease_out, lookup),
+            dns=self._dns(dns_out, lookup),
+            ipv6=self._ipv6(routers_out, ndp_out, ndp_neighbors),
+        )
+
+    def _gateway(self, route_out: str | None) -> str | None:
+        live = parse_route_get(route_out) if route_out else None
+        if live is not None and ipaddress.IPv4Address(live) in self._subnet:
+            return live
+        return self._fallback_gateway_ip
+
+    @staticmethod
+    def _dhcp(lease_out: str | None, lookup: Mapping[str, str | None]) -> Observation:
+        if lease_out is None:
+            return Observation.unknown(DHCP_SERVER, "ipconfig getpacket failed")
+        lease = parse_ipconfig_getpacket(lease_out)
+        if lease is None:
+            return Observation.unknown(DHCP_SERVER, "no DHCP lease on the LAN interface")
+        server = lease.server_identifier
+        return Observation(
+            kind=DHCP_SERVER,
+            value=dhcp_value([server]),
+            claimants=(Claimant(ip=server, mac=lookup.get(server)),),
+        )
+
+    def _dns(self, dns_out: str | None, lookup: Mapping[str, str | None]) -> Observation:
+        if dns_out is None:
+            return Observation.unknown(DNS_RESOLVER, "scutil --dns failed")
+        resolvers = parse_scutil_dns(dns_out, self._interface)
+        if resolvers is None:
+            return Observation.unknown(DNS_RESOLVER, "no scoped resolvers for the LAN interface")
+        return Observation(
+            kind=DNS_RESOLVER,
+            value=dns_value(resolvers),
+            claimants=tuple(Claimant(ip=r, mac=lookup.get(r)) for r in resolvers),
+        )
+
+    def _ipv6(
+        self,
+        routers_out: str | None,
+        ndp_out: str | None,
+        ndp_neighbors: Mapping[str, str | None] | None,
+    ) -> Observation:
+        if routers_out is None or ndp_out is None or ndp_neighbors is None:
+            return Observation.unknown(IPV6_ROUTER, "ndp failed or did not parse")
+        routers = parse_ndp_routers(routers_out, self._interface)
+        if routers is None:
+            return Observation.unknown(IPV6_ROUTER, "ndp -rn did not parse")
+        pairs = [(router, ndp_neighbors.get(router)) for router in routers]
+        return Observation(
+            kind=IPV6_ROUTER,
+            value=ipv6_value(pairs),
+            claimants=tuple(Claimant(ip=address, mac=mac) for address, mac in pairs),
+        )
+
+
+class SidecarHostObserver:
+    """Ask the Linux network helper, which sees the host network namespace."""
+
+    def __init__(self, privileged_ops: Any) -> None:
+        self._ops = privileged_ops
+
+    async def observe(self, neighbors: Mapping[str, str]) -> HostSnapshot:
+        try:
+            raw = await self._ops.observe_network_identity()
+        except NotImplementedError:
+            return HostSnapshot.unknown("network helper does not support identity observation")
+        except Exception as exc:
+            logger.warning("Network identity observation failed: %s", type(exc).__name__)
+            return HostSnapshot.unknown("network helper call failed")
+        return snapshot_from_sidecar(raw, neighbors)
+
+
+def snapshot_from_sidecar(raw: Any, neighbors: Mapping[str, str]) -> HostSnapshot:
+    """Validate the sidecar's answer field by field; any bad field is unknown."""
+    if not isinstance(raw, dict):
+        return HostSnapshot.unknown("malformed network helper answer")
+
+    gateway_ip: str | None = None
+    if isinstance(raw.get("gateway_ip"), str):
+        try:
+            candidate = ipaddress.ip_address(raw["gateway_ip"])
+            if candidate.version == 4:
+                gateway_ip = candidate.compressed
+        except ValueError:
+            gateway_ip = None
+
+    dhcp = Observation.unknown(DHCP_SERVER, "no DHCP offers observed")
+    raw_dhcp = raw.get("dhcp")
+    if isinstance(raw_dhcp, dict) and isinstance(raw_dhcp.get("offers"), list):
+        try:
+            offers = [
+                (offer["server_id"], offer.get("mac"))
+                for offer in raw_dhcp["offers"]
+                if isinstance(offer, dict) and isinstance(offer.get("server_id"), str)
+            ]
+            if offers:
+                dhcp = Observation(
+                    kind=DHCP_SERVER,
+                    value=dhcp_value(server for server, _ in offers),
+                    claimants=tuple(
+                        Claimant(
+                            ip=_canonical_ip(server),
+                            mac=_canonical_mac(mac) if isinstance(mac, str) else None,
+                        )
+                        for server, mac in offers
+                    ),
+                )
+        except (ValueError, KeyError):
+            dhcp = Observation.unknown(DHCP_SERVER, "malformed DHCP offers")
+
+    dns = Observation.unknown(DNS_RESOLVER, "no resolvers reported")
+    if _is_str_list(raw.get("resolvers")) and raw["resolvers"]:
+        try:
+            value = dns_value(raw["resolvers"])
+            dns = Observation(
+                kind=DNS_RESOLVER,
+                value=value,
+                claimants=tuple(Claimant(ip=r, mac=neighbors.get(r)) for r in value["resolvers"]),
+            )
+        except ValueError:
+            dns = Observation.unknown(DNS_RESOLVER, "malformed resolvers")
+
+    ipv6 = Observation.unknown(IPV6_ROUTER, "no router solicitation result")
+    raw_routers = raw.get("ipv6_routers")
+    if isinstance(raw_routers, list):
+        try:
+            pairs = [
+                (router["address"], router.get("mac"))
+                for router in raw_routers
+                if isinstance(router, dict) and isinstance(router.get("address"), str)
+            ]
+            value = ipv6_value(pairs)
+            ipv6 = Observation(
+                kind=IPV6_ROUTER,
+                value=value,
+                claimants=tuple(
+                    Claimant(ip=router["address"], mac=router["mac"]) for router in value["routers"]
+                ),
+                # One solicitation window can miss a router; an empty answer
+                # may pin "no router" on first use but never clears an alert.
+                absence_reliable=False,
+            )
+        except (ValueError, KeyError):
+            ipv6 = Observation.unknown(IPV6_ROUTER, "malformed router list")
+
+    return HostSnapshot(gateway_ip=gateway_ip, dhcp=dhcp, dns=dns, ipv6=ipv6)
+
+
+# -- Pin store --------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Pin:
+    id: int
+    kind: str
+    value: dict[str, Any]
+    accepted_by: str | None
+    accepted_at: str
+
+    @property
+    def confirmed(self) -> bool:
+        return self.accepted_by is not None
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class PinStore:
+    """The accepted identity per kind, with superseded rows kept as history."""
+
+    def __init__(self, db: aiosqlite.Connection) -> None:
+        self._db = db
+
+    async def active(self, kind: str) -> Pin | None:
+        cursor = await self._db.execute(
+            """SELECT id, kind, value, accepted_by, accepted_at
+               FROM network_identity_pins
+               WHERE kind = ? AND superseded_at IS NULL""",
+            (kind,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        try:
+            value = validate_pin_value(kind, json.loads(row[2]))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            # A corrupt pin must not silently become "no pin", which would
+            # re-pin whatever is on the network now. Surface it instead.
+            raise RuntimeError(f"stored {kind} pin is malformed") from None
+        return Pin(id=row[0], kind=row[1], value=value, accepted_by=row[3], accepted_at=row[4])
+
+    async def all_active(self) -> list[Pin]:
+        pins: list[Pin] = []
+        for kind in PIN_KINDS:
+            pin = await self.active(kind)
+            if pin is not None:
+                pins.append(pin)
+        return pins
+
+    async def replace(
+        self,
+        kind: str,
+        value: Mapping[str, Any],
+        *,
+        accepted_by: str | None,
+        commit: bool = True,
+    ) -> Pin:
+        """Supersede the active pin for ``kind`` and record ``value``."""
+        now = _now_iso()
+        await self._db.execute(
+            """UPDATE network_identity_pins
+               SET superseded_at = ?
+               WHERE kind = ? AND superseded_at IS NULL""",
+            (now, kind),
+        )
+        cursor = await self._db.execute(
+            """INSERT INTO network_identity_pins (kind, value, accepted_by, accepted_at)
+               VALUES (?, ?, ?, ?)""",
+            (kind, canonical_json(value), accepted_by, now),
+        )
+        if commit:
+            await self._db.commit()
+        pin_id = cursor.lastrowid
+        if pin_id is None:
+            raise RuntimeError("pin insert did not return an id")
+        return Pin(
+            id=pin_id,
+            kind=kind,
+            value=dict(value),
+            accepted_by=accepted_by,
+            accepted_at=now,
+        )
+
+
+# -- Monitor ----------------------------------------------------------
+
+
+class AcceptError(Exception):
+    """An acceptance that does not match what the sensor currently sees."""
+
+
+@dataclass
+class _PendingEvent:
+    event_type: str
+    payload: dict[str, Any]
+    issue_key: str
+    alert_id: int
+    source_ip: str | None
+    is_new: bool
+
+
+@dataclass
+class AcceptResult:
+    pin: Pin
+    resolved_alert_id: int | None
+    events: list[_PendingEvent] = field(default_factory=list)
+
+
+class NetworkIdentityMonitor:
+    """Owns the pins and the four netid alerts."""
+
+    def __init__(
+        self,
+        db: aiosqlite.Connection,
+        event_bus: Any,
+        host_observer: HostObserver | None = None,
+        *,
+        incident_grouper: Any | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        incident_window: timedelta = _INCIDENT_WINDOW,
+    ) -> None:
+        self._db = db
+        self._bus = event_bus
+        self._host_observer = host_observer
+        self._incident_grouper = incident_grouper
+        self._clock = clock
+        self._incident_window = incident_window
+        self._store = PinStore(db)
+        self._latest: dict[str, Observation] = {}
+        self._lock = asyncio.Lock()
+
+    @property
+    def store(self) -> PinStore:
+        return self._store
+
+    def set_incident_grouper(self, grouper: Any | None) -> None:
+        self._incident_grouper = grouper
+
+    def latest_observation(self, kind: str) -> Observation | None:
+        return self._latest.get(kind)
+
+    async def observe_cycle(
+        self,
+        *,
+        inventory: list[tuple[str, str]],
+        conflicts: list[dict[str, Any]],
+        arp_trusted: bool,
+    ) -> list[dict[str, Any]]:
+        """Evaluate one scan cycle and return the ARP conflicts left for the
+        grouped ARP alert (every conflict that does not involve the gateway).
+        """
+        neighbors = {ip: normalize_mac(mac) for ip, mac in inventory}
+        snapshot = await self._observe_host(neighbors)
+        gateway_conflicts, others = partition_gateway_conflicts(conflicts, snapshot.gateway_ip)
+        gateway = observe_gateway(
+            snapshot.gateway_ip,
+            inventory,
+            gateway_conflicts,
+            arp_trusted=arp_trusted,
+        )
+        for observation in (gateway, snapshot.dhcp, snapshot.dns, snapshot.ipv6):
+            try:
+                await self.evaluate(observation)
+            except Exception:
+                logger.exception("Network identity evaluation failed for %s", observation.kind)
+        return others
+
+    async def _observe_host(self, neighbors: Mapping[str, str]) -> HostSnapshot:
+        if self._host_observer is None:
+            return HostSnapshot.unknown("no host observer on this platform")
+        try:
+            return await self._host_observer.observe(neighbors)
+        except Exception:
+            logger.exception("Network identity host observation failed")
+            return HostSnapshot.unknown("host observation raised")
+
+    async def evaluate(self, observation: Observation) -> None:
+        """Compare one observation with its pin and raise or resolve."""
+        if not observation.known:
+            logger.debug("Network identity %s unknown: %s", observation.kind, observation.reason)
+            return
+        async with self._lock:
+            self._latest[observation.kind] = observation
+            events = await self._evaluate_locked(observation)
+        await self._emit(events)
+
+    async def _evaluate_locked(self, observation: Observation) -> list[_PendingEvent]:
+        kind = observation.kind
+        observed = observation.value
+        if observed is None:
+            raise ValueError("cannot evaluate an unknown observation")
+        pin = await self._store.active(kind)
+
+        contested = kind == GATEWAY and "macs" in observed
+        if pin is None:
+            if contested:
+                # Nothing to pin: two devices claim the gateway on first use.
+                return await self._raise(
+                    observation, None, _contested_gateway_without_pin(observed)
+                )
+            await self._store.replace(kind, observed, accepted_by=None)
+            logger.info(
+                "Pinned network identity %s on first use: %s", kind, canonical_json(observed)
+            )
+            return []
+
+        difference = compare(kind, pin.value, observed)
+        if difference.entries:
+            return await self._raise(observation, pin, difference)
+        if not observation.absence_reliable and _is_empty(kind, observed):
+            return []
+        return await self._resolve(
+            kind, note="Automatically resolved: the network matches the accepted identity again"
+        )
+
+    async def accept(
+        self,
+        kind: str,
+        value: Any,
+        *,
+        accepted_by: str,
+    ) -> AcceptResult:
+        """Record the operator's acceptance of ``value`` for ``kind``.
+
+        ``value`` must be what the sensor sees now, or the active pin itself
+        (confirming a first-use pin). Accepting anything else would let a
+        stale screen pin a value nobody is looking at.
+        """
+        if kind not in PIN_KINDS:
+            raise ValueError(f"unknown pin kind: {kind!r}")
+        canonical = validate_pin_value(kind, value)
+        async with self._lock:
+            pin = await self._store.active(kind)
+            latest = self._latest.get(kind)
+            matches_latest = latest is not None and latest.value == canonical
+            matches_pin = pin is not None and pin.value == canonical
+            if not (matches_latest or matches_pin):
+                raise AcceptError(
+                    "That value is not what the sensor currently observes. "
+                    "Refresh and review the latest alert before accepting."
+                )
+            new_pin = await self._store.replace(kind, canonical, accepted_by=accepted_by)
+            events: list[_PendingEvent] = []
+            # Resolve only if what the sensor sees now is covered by the new
+            # pin. Confirming the old router while an impersonation alert is
+            # open must leave that alert open.
+            if (
+                latest is not None
+                and latest.value is not None
+                and not compare(kind, canonical, latest.value).entries
+            ):
+                events = await self._resolve(kind, note="Accepted as an intended change")
+        await self._emit(events)
+        resolved_id = events[0].alert_id if events else None
+        return AcceptResult(pin=new_pin, resolved_alert_id=resolved_id, events=events)
+
+    # -- Alert rows ---------------------------------------------------
+
+    async def _open_alert(self, kind: str) -> aiosqlite.Row | None:
+        cursor = await self._db.execute(
+            """SELECT * FROM home_alerts
+               WHERE alert_type = ? AND issue_key = ? AND device_count > 0
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1""",
+            (ALERT_TYPE_FOR_KIND[kind].value, ISSUE_KEY_FOR_KIND[kind]),
+        )
+        return await cursor.fetchone()
+
+    async def _raise(
+        self,
+        observation: Observation,
+        pin: Pin | None,
+        difference: Difference,
+    ) -> list[_PendingEvent]:
+        kind = observation.kind
+        alert_type = ALERT_TYPE_FOR_KIND[kind]
+        issue_key = ISSUE_KEY_FOR_KIND[kind]
+        observed = observation.value
+        if observed is None:
+            raise ValueError("cannot raise on an unknown observation")
+        now = self._clock()
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        claimants = _relevant_claimants(kind, observation, difference)
+        claimant_macs = sorted({c.mac for c in claimants if c.mac})
+        source_ip = next((c.ip for c in claimants if c.ip), None)
+        source_mac = claimant_macs[0] if claimant_macs else None
+
+        severity = severity_for_alert_type(alert_type)
+        partner = await self._correlated_partner(kind, claimant_macs, now)
+        if partner is not None:
+            severity = Severity.CRITICAL
+            source_ip = partner["source_ip"] or source_ip
+
+        detail: dict[str, Any] = {
+            "kind": kind,
+            "issue_key": issue_key,
+            "pinned": pin.value if pin else None,
+            "pinned_at": pin.accepted_at if pin else None,
+            "pinned_by_operator": pin.confirmed if pin else False,
+            "observed": observed,
+            "new_entries": list(difference.entries),
+            "claimants": await self._with_known_devices(claimants),
+            "claimant_macs": claimant_macs,
+            "acceptable": not (kind == GATEWAY and "macs" in observed),
+            "changed_at": now_iso,
+        }
+        if kind == GATEWAY and pin is not None:
+            detail["pinned_device"] = await self._known_device(
+                pin.value.get("ip"), pin.value.get("mac")
+            )
+        if partner is not None:
+            detail["escalated_with_alert_id"] = partner["id"]
+        summary = _summary(kind, difference, claimants)
+        title = difference.title
+
+        async with self._bus.serialized():
+            existing = await self._open_alert(kind)
+            try:
+                if existing is None:
+                    cursor = await self._db.execute(
+                        """INSERT INTO home_alerts
+                           (alert_type, severity, title, detail, issue_key,
+                            device_count, risk_description, remediation,
+                            source_ip, source_mac, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            alert_type.value,
+                            severity.value,
+                            title,
+                            json.dumps(detail, sort_keys=True),
+                            issue_key,
+                            max(1, len(difference.entries)),
+                            _RISK_DESCRIPTION[kind],
+                            _REMEDIATION[kind],
+                            source_ip,
+                            source_mac,
+                            now_iso,
+                        ),
+                    )
+                    alert_id = cursor.lastrowid
+                    if alert_id is None:
+                        raise RuntimeError("network identity alert insert did not return an id")
+                    await self._db.commit()
+                    return [
+                        _PendingEvent(
+                            event_type="alert.new",
+                            payload=_payload(
+                                alert_id=alert_id,
+                                alert_type=alert_type,
+                                severity=severity.value,
+                                title=title,
+                                source_ip=source_ip,
+                                source_mac=source_mac,
+                                created_at=now_iso,
+                                incident_id=None,
+                                read_at=None,
+                                actioned_at=None,
+                                detail=detail,
+                                summary=summary,
+                                device_count=max(1, len(difference.entries)),
+                                issue_key=issue_key,
+                            ),
+                            issue_key=issue_key,
+                            alert_id=alert_id,
+                            source_ip=source_ip,
+                            is_new=True,
+                        )
+                    ]
+
+                previous = _load_json(existing["detail"])
+                if isinstance(previous, dict) and previous.get("observed") == observed:
+                    # Same claim as last cycle. Nobody is notified again.
+                    return []
+                # A material change: different claimants. Reactivate the
+                # alert even if it was dismissed, because what it describes
+                # is no longer what the operator dismissed.
+                existing_severity = Severity(existing["severity"])
+                new_severity = max(existing_severity, severity)
+                await self._db.execute(
+                    """UPDATE home_alerts
+                       SET title = ?, detail = ?, severity = ?, device_count = ?,
+                           source_ip = ?, source_mac = ?,
+                           read_at = NULL, actioned_at = NULL, action_note = NULL
+                       WHERE id = ?""",
+                    (
+                        title,
+                        json.dumps(detail, sort_keys=True),
+                        new_severity.value,
+                        max(1, len(difference.entries)),
+                        source_ip,
+                        source_mac,
+                        existing["id"],
+                    ),
+                )
+                await self._db.commit()
+                return [
+                    _PendingEvent(
+                        event_type="alert.updated",
+                        payload=_payload(
+                            alert_id=existing["id"],
+                            alert_type=alert_type,
+                            severity=new_severity.value,
+                            title=title,
+                            source_ip=source_ip,
+                            source_mac=source_mac,
+                            created_at=existing["created_at"],
+                            incident_id=existing["incident_id"],
+                            read_at=None,
+                            actioned_at=None,
+                            detail=detail,
+                            summary=summary,
+                            device_count=max(1, len(difference.entries)),
+                            issue_key=issue_key,
+                        ),
+                        issue_key=issue_key,
+                        alert_id=existing["id"],
+                        source_ip=source_ip,
+                        is_new=False,
+                    )
+                ]
+            except Exception:
+                await self._db.rollback()
+                raise
+
+    async def _resolve(self, kind: str, *, note: str) -> list[_PendingEvent]:
+        alert_type = ALERT_TYPE_FOR_KIND[kind]
+        issue_key = ISSUE_KEY_FOR_KIND[kind]
+        now_iso = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        async with self._bus.serialized():
+            existing = await self._open_alert(kind)
+            if existing is None:
+                return []
+            detail = _load_json(existing["detail"])
+            if not isinstance(detail, dict):
+                detail = {}
+            detail["resolved_at"] = now_iso
+            title = f"Resolved: {existing['title']}"
+            try:
+                await self._db.execute(
+                    """UPDATE home_alerts
+                       SET title = ?, detail = ?, device_count = 0,
+                           read_at = COALESCE(read_at, ?),
+                           actioned_at = COALESCE(actioned_at, ?),
+                           action_note = COALESCE(action_note, ?)
+                       WHERE id = ?""",
+                    (
+                        title,
+                        json.dumps(detail, sort_keys=True),
+                        now_iso,
+                        now_iso,
+                        note,
+                        existing["id"],
+                    ),
+                )
+                await self._db.commit()
+            except Exception:
+                await self._db.rollback()
+                raise
+        return [
+            _PendingEvent(
+                event_type="alert.updated",
+                payload=_payload(
+                    alert_id=existing["id"],
+                    alert_type=alert_type,
+                    severity=existing["severity"],
+                    title=title,
+                    source_ip=existing["source_ip"],
+                    source_mac=existing["source_mac"],
+                    created_at=existing["created_at"],
+                    incident_id=existing["incident_id"],
+                    read_at=existing["read_at"] or now_iso,
+                    actioned_at=existing["actioned_at"] or now_iso,
+                    detail=detail,
+                    summary=None,
+                    device_count=0,
+                    issue_key=issue_key,
+                ),
+                issue_key=issue_key,
+                alert_id=existing["id"],
+                source_ip=existing["source_ip"],
+                is_new=False,
+            )
+        ]
+
+    async def _correlated_partner(
+        self,
+        kind: str,
+        claimant_macs: list[str],
+        now: datetime,
+    ) -> aiosqlite.Row | None:
+        partners = _CORRELATED_KINDS.get(kind)
+        if not partners or not claimant_macs:
+            return None
+        cutoff = now - self._incident_window
+        for partner_kind in sorted(partners):
+            row = await self._open_alert(partner_kind)
+            if row is None:
+                continue
+            detail = _load_json(row["detail"])
+            if not isinstance(detail, dict):
+                continue
+            macs = detail.get("claimant_macs")
+            changed_at = detail.get("changed_at")
+            if not isinstance(macs, list) or not isinstance(changed_at, str):
+                continue
+            try:
+                changed = datetime.fromisoformat(changed_at.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if changed >= cutoff and set(macs) & set(claimant_macs):
+                return row
+        return None
+
+    async def _emit(self, events: list[_PendingEvent]) -> None:
+        for event in events:
+            seq = await self._bus.publish(
+                event.event_type,
+                event.payload,
+                source_id=f"issue:{event.issue_key}",
+            )
+            if (
+                event.is_new
+                and event.source_ip
+                and self._incident_grouper is not None
+                and isinstance(seq, int)
+                and not isinstance(seq, bool)
+                and seq > 0
+            ):
+                try:
+                    await self._incident_grouper.process_alert(event.alert_id, source_event_seq=seq)
+                except Exception:
+                    logger.exception("Incident grouping failed for network identity alert")
+
+    # -- Enrichment ---------------------------------------------------
+
+    async def _known_device(self, ip: str | None, mac: str | None) -> dict[str, Any] | None:
+        devices = await self._devices_for([ip] if ip else [], [mac] if mac else [])
+        if not devices:
+            return None
+        if mac:
+            for device in devices:
+                if (device["mac_address"] or "").upper() == mac.upper():
+                    return device
+        return devices[0]
+
+    async def _with_known_devices(self, claimants: Iterable[Claimant]) -> list[dict[str, Any]]:
+        enriched: list[dict[str, Any]] = []
+        for claimant in claimants:
+            known = await self._devices_for(
+                [claimant.ip] if claimant.ip else [],
+                [claimant.mac] if claimant.mac else [],
+            )
+            enriched.append({**claimant.as_dict(), "known_devices": known})
+        return enriched
+
+    async def _devices_for(self, ips: list[str], macs: list[str]) -> list[dict[str, Any]]:
+        if not ips and not macs:
+            return []
+        upper_macs = [mac.upper() for mac in macs]
+        ip_marks = ",".join("?" * len(ips)) or "NULL"
+        mac_marks = ",".join("?" * len(upper_macs)) or "NULL"
+        cursor = await self._db.execute(
+            f"""SELECT id, ip_address, mac_address, hostname, vendor, custom_name
+                FROM devices
+                WHERE ip_address IN ({ip_marks})
+                   OR UPPER(mac_address) IN ({mac_marks})
+                ORDER BY id""",
+            (*ips, *upper_macs),
+        )
+        devices: list[dict[str, Any]] = []
+        for row in await cursor.fetchall():
+            matched_on = []
+            if row[1] in ips:
+                matched_on.append("ip")
+            if (row[2] or "").upper() in upper_macs:
+                matched_on.append("mac")
+            devices.append(
+                {
+                    "device_id": row[0],
+                    "display_name": row[5] or row[3],
+                    "vendor": row[4],
+                    "ip_address": row[1],
+                    "mac_address": row[2],
+                    "matched_on": matched_on,
+                }
+            )
+        return devices
+
+    async def describe_pins(self) -> list[dict[str, Any]]:
+        """Active pins with what the inventory knows about them, for the app."""
+        described: list[dict[str, Any]] = []
+        for pin in await self._store.all_active():
+            entry: dict[str, Any] = {
+                "kind": pin.kind,
+                "value": pin.value,
+                "accepted_at": pin.accepted_at,
+                "confirmed": pin.confirmed,
+                "device": None,
+            }
+            if pin.kind == GATEWAY:
+                entry["device"] = await self._known_device(
+                    pin.value.get("ip"), pin.value.get("mac")
+                )
+            described.append(entry)
+        return described
+
+
+def _is_empty(kind: str, value: Mapping[str, Any]) -> bool:
+    key = {DHCP_SERVER: "servers", DNS_RESOLVER: "resolvers", IPV6_ROUTER: "routers"}.get(kind)
+    return key is not None and not value.get(key)
+
+
+def _relevant_claimants(
+    kind: str,
+    observation: Observation,
+    difference: Difference,
+) -> list[Claimant]:
+    """The claimants behind the difference, not every answering address."""
+    if kind == GATEWAY:
+        new_macs = set(difference.entries)
+        relevant = [c for c in observation.claimants if c.mac in new_macs]
+        return relevant or list(observation.claimants)
+    new = set(difference.entries)
+    return [c for c in observation.claimants if c.ip and _safe_canonical(c.ip) in new]
+
+
+def _safe_canonical(ip: str) -> str | None:
+    try:
+        return _canonical_ip(ip)
+    except ValueError:
+        return None
+
+
+def _summary(kind: str, difference: Difference, claimants: list[Claimant]) -> str:
+    """One line for Slack, push, and webhooks. Addresses only."""
+    if kind == GATEWAY:
+        # Gateway titles already name the claiming MAC addresses.
+        return f"{difference.title}. Do not auto-block: a replaced router has a new MAC."
+    macs = sorted({c.mac for c in claimants if c.mac})
+    suffix = f" (MAC {', '.join(macs)})" if macs else ""
+    return f"{difference.title}{suffix}"
+
+
+def _load_json(raw: object) -> object:
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def _payload(
+    *,
+    alert_id: int,
+    alert_type: AlertType,
+    severity: str,
+    title: str,
+    source_ip: str | None,
+    source_mac: str | None,
+    created_at: str,
+    incident_id: int | None,
+    read_at: str | None,
+    actioned_at: str | None,
+    detail: dict[str, Any],
+    summary: str | None,
+    device_count: int,
+    issue_key: str,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": alert_id,
+        "alert_type": alert_type.value,
+        "severity": severity,
+        "title": title,
+        "source_ip": source_ip,
+        "source_mac": source_mac,
+        "created_at": created_at,
+        "incident_id": incident_id,
+        "read_at": read_at,
+        "actioned_at": actioned_at,
+        "detail": detail,
+        "affected_devices": None,
+        "alert_count": None,
+        "device_count": device_count,
+        "issue_key": issue_key,
+    }
+    if summary is not None:
+        payload["summary"] = summary
+    return payload

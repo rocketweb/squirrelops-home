@@ -162,6 +162,49 @@ SSDP description requests are pinned to the UDP responder address, redirects
 and environment proxies are disabled, and response sizes and deadlines are
 bounded. Probe results are untrusted observations, never authentication input.
 
+### Router Guard
+
+Router Guard compares the network's gateway, DHCP servers, DNS resolvers, and
+IPv6 routers against operator-accepted pins in `network_identity_pins`. It is
+an observer: it never blocks, never changes router settings, and never reads
+traffic contents.
+
+On macOS it adds no helper RPC. The sensor process runs read-only queries of
+its own host state (`route -n get`, `ipconfig getpacket`, `scutil --dns`,
+`ndp -rn`, `ndp -an`) through the executable allowlist described under
+[Secrets and executable integrity](#secrets-and-executable-integrity), with
+bounded output and timeouts. `route`, `ipconfig`, and `ndp` were added to the
+allowlist for this.
+
+On Linux the constrained network helper answers one new method,
+`observe_network_identity`, which takes no parameters and uses the helper's
+own configured interface. It is reported as an optional capability, so a
+sensor paired with an older helper keeps running and treats every Router
+Guard observation from it as unknown. The helper sends active traffic only within fixed limits:
+
+- An occasional DHCP DISCOVER with the broadcast flag from the helper's own
+  MAC address, collecting offers for a short window. The schedule is
+  rate-limited, and the send path refuses any DHCP message type other than
+  DISCOVER, so no REQUEST is ever sent and no lease is taken.
+- An occasional IPv6 Router Solicitation from the unspecified address,
+  collecting advertisements for a short window. Only advertisements from a
+  link-local source with hop limit 255 are kept, as RFC 4861 requires.
+
+DHCP offers and gateways outside the configured LAN are dropped before they
+reach the sensor. Resolvers are not filtered that way, because a public
+resolver is a legitimate configuration. Every observation is untrusted input: an observation
+that fails or does not parse is treated as unknown, which neither raises nor
+resolves an alert.
+
+Accepting a change (`POST /network/pins/accept`) is a paired-client action
+behind mutual TLS. The sensor records the accepting client certificate's
+fingerprint with the new pin and keeps the superseded pin as an audit row. It
+accepts only the value it currently observes, or the active pin itself (to
+confirm a first-use pin), and refuses a gateway that several MAC addresses are
+claiming at once. Trust on first use cannot detect an impersonation already in
+place when the sensor starts, so the app shows first-use pins as unconfirmed
+and asks the operator to check them.
+
 ## Deep-decoy guest boundary
 
 ### macOS virtual-IP forwarding

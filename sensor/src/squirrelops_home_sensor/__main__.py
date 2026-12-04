@@ -329,6 +329,15 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
 
     security_analyzer = SecurityInsightAnalyzer(db=db, event_bus=event_bus)
 
+    # Router Guard: pins the gateway, DHCP servers, resolvers and IPv6 routers.
+    network_identity_monitor = _create_network_identity_monitor(
+        db=db,
+        event_bus=event_bus,
+        privileged_ops=priv_ops,
+        config=config,
+        subnet=subnet,
+    )
+
     # Orchestrator is attached later via set_orchestrator()
     wrapper = _ScanLoopWrapper(
         ScanLoop(
@@ -342,11 +351,59 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
             ha_config=ha_config,
             config=config,
             security_analyzer=security_analyzer,
+            network_identity_monitor=network_identity_monitor,
         ),
         llm=llm,
     )
     wrapper.privileged_ops = priv_ops
+    wrapper.network_identity_monitor = network_identity_monitor
     return wrapper
+
+
+def _create_network_identity_monitor(
+    *,
+    db: Any,
+    event_bus: Any,
+    privileged_ops: Any,
+    config: dict[str, Any],
+    subnet: str,
+) -> Any:
+    """Build Router Guard with the host observer for this platform.
+
+    macOS reads the sensor host's own lease, resolvers and router list in the
+    sensor process. Linux asks the network helper, which alone sees the host
+    network namespace. Without a usable source the monitor still pins and
+    watches the gateway from ARP, and reports the rest as unknown.
+    """
+    from squirrelops_home_sensor.scanner.loop import _resolve_subnet
+    from squirrelops_home_sensor.security.network_identity import (
+        MacOSHostObserver,
+        NetworkIdentityMonitor,
+        SidecarHostObserver,
+    )
+
+    observer: Any = None
+    if sys.platform == "darwin":
+        context = config.get("_lan_context") or {}
+        interface = context.get("interface")
+        if interface:
+            try:
+                observer = MacOSHostObserver(
+                    interface=interface,
+                    subnet=context.get("subnet") or _resolve_subnet(subnet),
+                    fallback_gateway_ip=context.get("gateway_ip"),
+                )
+            except ValueError:
+                logger.warning(
+                    "Router Guard host observation disabled: unusable interface name"
+                )
+        else:
+            logger.warning(
+                "Router Guard host observation disabled: no helper-verified LAN interface"
+            )
+    else:
+        observer = SidecarHostObserver(privileged_ops)
+    return NetworkIdentityMonitor(db, event_bus, observer)
 
 
 def _create_llm_classifier(config: dict[str, Any]) -> Any:
@@ -1352,6 +1409,15 @@ async def run_sensor(
         async def _prod_get_scan_loop():
             return scan_loop
 
+        from squirrelops_home_sensor.api.routes_network import (
+            get_network_identity_monitor as _get_netid_dep,
+        )
+
+        async def _prod_get_network_identity_monitor():
+            return getattr(scan_loop, "network_identity_monitor", None)
+
+        app.dependency_overrides[_get_netid_dep] = _prod_get_network_identity_monitor
+
         app.dependency_overrides[_get_db_dep] = _prod_get_db
         app.dependency_overrides[_get_config_dep] = _prod_get_config
         app.dependency_overrides[_get_event_bus_dep] = _prod_get_event_bus
@@ -1418,6 +1484,11 @@ async def run_sensor(
         from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
 
         incident_grouper = IncidentGrouper(db=db, event_bus=event_bus)
+        network_identity_monitor = getattr(scan_loop, "network_identity_monitor", None)
+        if network_identity_monitor is not None:
+            # A resolver change and a rogue router or DHCP server from one MAC
+            # land in one incident, which escalates to Critical.
+            network_identity_monitor.set_incident_grouper(incident_grouper)
 
         from squirrelops_home_sensor import __version__ as sensor_version
 

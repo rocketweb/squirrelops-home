@@ -2078,6 +2078,42 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v14(db: aiosqlite.Connection) -> None:
+    """V14: network_identity_pins.
+
+    What the operator has accepted as the network's own infrastructure: the
+    gateway's IP and MAC, the DHCP servers, the DNS resolvers, and the IPv6
+    routers. One active row per kind. Superseded rows are kept as the audit
+    trail of what the network looked like and who accepted each change.
+    ``accepted_by`` is the accepting client certificate fingerprint, or NULL
+    for a pin the sensor took on first use.
+    """
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS network_identity_pins (
+               id            INTEGER PRIMARY KEY,
+               kind          TEXT NOT NULL CHECK(kind IN (
+                   'gateway', 'dhcp_server', 'dns_resolver', 'ipv6_router'
+               )),
+               value         TEXT NOT NULL,
+               accepted_by   TEXT,
+               accepted_at   TEXT NOT NULL,
+               superseded_at TEXT
+           )"""
+    )
+    # Unique, not just indexed: two active pins for one kind would make the
+    # comparison ambiguous, and the store relies on there being at most one.
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_pins_kind_active
+           ON network_identity_pins(kind) WHERE superseded_at IS NULL"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (14, now),
+    )
+    await db.commit()
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2093,6 +2129,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _apply_v11),
     (12, _apply_v12),
     (13, _apply_v13),
+    (14, _apply_v14),
 ]
 
 

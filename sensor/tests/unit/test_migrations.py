@@ -943,9 +943,11 @@ class TestMigrationV13:
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
-        # Roll back the version record and the column to simulate a 2.1.x database.
-        await db.execute("DELETE FROM schema_version WHERE version = 13")
+        # Roll back the version records and the later schema to simulate a
+        # 2.1.x database.
+        await db.execute("DELETE FROM schema_version WHERE version >= 13")
         await db.execute("ALTER TABLE devices DROP COLUMN trusted_scanner")
+        await db.execute("DROP TABLE network_identity_pins")
         await db.commit()
 
         await apply_migrations(db)
@@ -955,5 +957,5 @@ class TestMigrationV13:
         columns = {row["name"] for row in await cursor.fetchall()}
         assert "trusted_scanner" in columns
         cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-        assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 13
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
         await db.close()

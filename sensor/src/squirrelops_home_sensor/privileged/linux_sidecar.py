@@ -42,6 +42,9 @@ from squirrelops_home_sensor.privileged.helper import (
     PrivilegedOperations,
     ServiceResult,
 )
+from squirrelops_home_sensor.privileged.network_identity_probe import (
+    NetworkIdentityProbe,
+)
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
 from squirrelops_home_sensor.subprocess_security import trusted_executable
 
@@ -65,6 +68,11 @@ CAPABILITIES = (
     "multicast_discovery",
     "mdns_advertisement",
 )
+
+# Reported by ping but not required by ``is_available``: an older helper
+# without them still runs the rest of the sensor, and the sensor treats the
+# missing observation as unknown.
+OPTIONAL_CAPABILITIES = ("network_identity",)
 
 _SERVICE_TYPE_RE = re.compile(r"^_[a-z0-9-]{1,32}\._(?:tcp|udp)(?:\.local\.)?$")
 _HOST_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
@@ -346,6 +354,17 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         )
         return isinstance(result, dict) and result.get("success") is True
 
+    async def observe_network_identity(self) -> dict[str, Any]:
+        """Gateway, DHCP offers, resolvers and IPv6 routers seen by the helper.
+
+        Shapes are validated again by the sensor; anything malformed there is
+        treated as unknown, never as a change.
+        """
+        result = await self._call("observe_network_identity", timeout=20.0)
+        if not isinstance(result, dict):
+            raise SidecarProtocolError("invalid network identity result")
+        return result
+
     async def mdns_browse(
         self,
         service_types: list[str],
@@ -424,6 +443,7 @@ class LinuxNetworkHelperServer:
         sensor_ip: str = "172.30.0.2",
         interface: str = "auto",
         operations: LinuxPrivilegedOps | None = None,
+        network_identity: NetworkIdentityProbe | None = None,
     ) -> None:
         if allowed_uid <= 0:
             raise ValueError("sensor UID must be non-root")
@@ -434,6 +454,7 @@ class LinuxNetworkHelperServer:
         self.sensor_ip = str(ipaddress.IPv4Address(sensor_ip))
         self.interface = interface
         self.operations = operations or LinuxPrivilegedOps()
+        self.network_identity = network_identity or NetworkIdentityProbe()
         self._server: asyncio.AbstractServer | None = None
         self._owned_aliases: set[str] = set()
         self._mimic_rules: list[dict[str, Any]] = []
@@ -528,7 +549,7 @@ class LinuxNetworkHelperServer:
             return {
                 "status": "ok",
                 "protocol_version": PROTOCOL_VERSION,
-                "capabilities": list(CAPABILITIES),
+                "capabilities": [*CAPABILITIES, *OPTIONAL_CAPABILITIES],
             }
         if method == "arp_scan":
             subnet = self._lan_subnet(params.get("subnet"))
@@ -613,6 +634,11 @@ class LinuxNetworkHelperServer:
             else:
                 self._persist_state()
             return {"success": success}
+        if method == "observe_network_identity":
+            if params:
+                raise ValueError("observe_network_identity does not accept parameters")
+            interface = self._effective_interface(None)
+            return await self.network_identity.observe(interface, self.allowed_subnet)
         if method == "mdns_browse":
             return await self._mdns_browse(params)
         if method == "ssdp_msearch":

@@ -99,6 +99,7 @@ struct SettingsView: View {
             appearanceSection
             profileSection
             alertMethodsSection
+            RouterGuardSettingsSection(appState: appState)
             fingerprintSection
             credentialSection
             if selectedProfile == "standard" || selectedProfile == "full" {

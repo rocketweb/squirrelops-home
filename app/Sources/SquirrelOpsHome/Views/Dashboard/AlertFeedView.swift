@@ -48,6 +48,10 @@ struct AlertFeedView: View {
                 "security.arp_conflict",
                 "security.port_risk",
                 "security.vendor_advisory",
+                "security.router_impersonation",
+                "security.rogue_dhcp",
+                "security.dns_changed",
+                "security.rogue_ipv6_router",
             ]
         ),
         ("System", ["system.sensor_offline", "system.learning_complete"]),

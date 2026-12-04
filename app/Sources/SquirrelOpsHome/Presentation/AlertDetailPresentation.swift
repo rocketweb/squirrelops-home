@@ -3,6 +3,7 @@ import Foundation
 /// The cards an alert detail sheet can show, in display order.
 enum AlertDetailSection: String, CaseIterable, Sendable {
     case status
+    case networkIdentity
     case arpConflicts
     case portRisk
     case device
@@ -45,6 +46,8 @@ struct AlertDetailPresentation {
             return !rows(.arpConflicts).isEmpty || !arpConflicts.isEmpty
         case .portRisk:
             return !rows(.portRisk).isEmpty || !(alert.affectedDevices ?? []).isEmpty
+        case .networkIdentity:
+            return !(RouterGuardAlertPresentation(alert)?.rows.isEmpty ?? true)
         case .connections:
             return !recentConnections.isEmpty
         case .details:
@@ -60,6 +63,9 @@ struct AlertDetailPresentation {
             return [.status, .arpConflicts, .guidance]
         case "security.port_risk":
             return [.status, .portRisk, .guidance]
+        case "security.router_impersonation", "security.rogue_dhcp",
+             "security.dns_changed", "security.rogue_ipv6_router":
+            return [.status, .networkIdentity, .guidance]
         case "device.new", "device.verification_needed", "device.review_reminder",
              "behavioral.anomaly":
             return [.status, .device, .details, .guidance]
@@ -106,6 +112,9 @@ struct AlertDetailPresentation {
             } else if let count = int("conflict_count") ?? (arpConflicts.isEmpty ? nil : arpConflicts.count) {
                 add("Conflicts", String(count), mono: true)
             }
+
+        case .networkIdentity:
+            rows = RouterGuardAlertPresentation(alert)?.rows ?? []
 
         case .portRisk:
             add("Service", string("service_name"))
@@ -270,6 +279,8 @@ struct AlertDetailPresentation {
         "security.arp_conflict", "security.port_risk", "device.new",
         "device.verification_needed", "device.review_reminder", "behavioral.anomaly",
         "device.mac_changed", "decoy.trip", "decoy.credential_trip",
+        "security.router_impersonation", "security.rogue_dhcp",
+        "security.dns_changed", "security.rogue_ipv6_router",
     ]
 
     private func value(_ key: String) -> AnyCodableValue? {

@@ -207,6 +207,10 @@ class ScanLoop:
     security_analyzer:
         Optional SecurityInsightAnalyzer for generating security alerts
         from port scan data after Phase 2.
+    network_identity_monitor:
+        Optional NetworkIdentityMonitor (Router Guard). It sees every ARP
+        conflict first, takes the ones that involve the gateway, and hands
+        the rest to the grouped ARP alert.
     """
 
     def __init__(
@@ -225,6 +229,7 @@ class ScanLoop:
         config: dict[str, Any] | None = None,
         orchestrator: Any | None = None,
         security_analyzer: Any | None = None,
+        network_identity_monitor: Any | None = None,
     ) -> None:
         if scan_interval <= 0:
             raise ValueError("Scan interval must be greater than zero")
@@ -242,6 +247,7 @@ class ScanLoop:
         self._config = config
         self._orchestrator = orchestrator
         self._security_analyzer = security_analyzer
+        self._network_identity_monitor = network_identity_monitor
         self._reschedule = asyncio.Event()
         self._ip_conflict_handler: (
             Callable[[list[tuple[str, str]]], Awaitable[Any]] | None
@@ -368,6 +374,9 @@ class ScanLoop:
             logger.exception("ARP scan failed")
 
         if not arp_results:
+            # Host-side identities (DHCP, DNS, IPv6 routers) do not depend on
+            # ARP. The gateway is unknown this cycle, never "changed".
+            await self._observe_network_identity([], [], arp_trusted=False)
             await self._bus.publish(
                 EventType.SYSTEM_SCAN_COMPLETE,
                 {
@@ -414,14 +423,15 @@ class ScanLoop:
                 if device.mac_address is not None
             }
             inventory_results = [pair for pair in inventory_results if pair in known_pairs]
+        conflict_dicts = [conflict.as_dict() for conflict in arp_identity_conflicts]
+        conflict_dicts = await self._observe_network_identity(
+            inventory_results,
+            conflict_dicts,
+            arp_trusted=not inventory_degraded,
+        )
         if self._security_analyzer is not None and not inventory_degraded:
             try:
-                await self._security_analyzer.record_arp_conflicts(
-                    [
-                        conflict.as_dict()
-                        for conflict in arp_identity_conflicts
-                    ]
-                )
+                await self._security_analyzer.record_arp_conflicts(conflict_dicts)
             except Exception:
                 logger.exception("Failed to record ARP identity conflicts")
 
@@ -611,6 +621,30 @@ class ScanLoop:
             device_count,
             _elapsed_ms(scan_start),
         )
+
+    async def _observe_network_identity(
+        self,
+        inventory: list[tuple[str, str]],
+        conflicts: list[dict[str, Any]],
+        *,
+        arp_trusted: bool,
+    ) -> list[dict[str, Any]]:
+        """Run Router Guard and return the conflicts left for the ARP alert.
+
+        If the monitor fails, every conflict stays with the grouped ARP
+        alert, so a gateway conflict is never silently dropped.
+        """
+        if self._network_identity_monitor is None:
+            return conflicts
+        try:
+            return await self._network_identity_monitor.observe_cycle(
+                inventory=inventory,
+                conflicts=conflicts,
+                arp_trusted=arp_trusted,
+            )
+        except Exception:
+            logger.exception("Network identity observation failed")
+            return conflicts
 
     async def _run_mdns_ssdp_enrichment(
         self,

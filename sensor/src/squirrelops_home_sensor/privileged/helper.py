@@ -128,6 +128,14 @@ class PrivilegedOperations(ABC):
         """Read the macOS helper-selected physical LAN before sensor startup."""
         raise NotImplementedError("Helper LAN discovery is only supported on macOS")
 
+    async def observe_network_identity(self) -> dict[str, Any]:
+        """Router Guard observations from the Linux network helper.
+
+        macOS reads the same facts in the sensor process instead, so the
+        single-threaded helper gets no new RPC.
+        """
+        raise NotImplementedError("Network identity observation needs the Linux helper")
+
     async def local_interface_macs(self) -> set[str]:
         """Observe local link identities; macOS delegates to its helper."""
         from squirrelops_home_sensor.network.identity import local_interface_macs
