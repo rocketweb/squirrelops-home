@@ -2118,6 +2118,33 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v15(db: aiosqlite.Connection) -> None:
+    """V15: the few earlier names the name-probe keeps asking for.
+
+    A real host keeps looking for a retired printer or an old share, so a
+    handful of probe names come back on their own schedule until they retire.
+    Only those names are stored, at most the profile's slot count at a time;
+    a retired name's row is deleted and its digest in ``name_probe_history``
+    keeps it from ever being drawn again.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_recurring (
+            name TEXT PRIMARY KEY,
+            added_at TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            retire_at TEXT NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (15, now),
+    )
+    await db.commit()
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2134,6 +2161,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (12, _apply_v12),
     (13, _apply_v13),
     (14, _apply_v14),
+    (15, _apply_v15),
 ]
 
 

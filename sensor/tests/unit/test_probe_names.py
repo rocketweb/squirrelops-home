@@ -114,6 +114,32 @@ def test_follow_up_rate_is_per_install_and_bounded() -> None:
     assert len(rates) > 1
 
 
+def test_recurring_names_are_per_install_and_bounded() -> None:
+    profiles = [compile_name_probe_profile(seed) for seed in SEEDS]
+    for profile in profiles:
+        assert 2 <= profile.recurring_slots <= 4
+        assert 12 * 3600 <= profile.recurring_mean_gap_seconds <= 48 * 3600
+        low, high = profile.recurring_life_seconds
+        assert 3 * 86400 <= low < high <= 30 * 86400
+    assert len({profile.recurring_mean_gap_seconds for profile in profiles}) > 1
+
+
+def test_a_draw_reports_the_shape_it_built() -> None:
+    generator = ProbeNameGenerator(compile_name_probe_profile(SEEDS[0]))
+    lan = LanVocabulary.from_names(["test-host-a", "test-host-b"])
+    shapes = {
+        generator.draw_with_shape(lan, reserved=set(), max_length=DEFAULT_MAX_LENGTH)[1]
+        for _ in range(300)
+    }
+    assert shapes == set(probe_names.NAME_PROBE_SHAPES)
+    # With nothing on the LAN to mistype, nothing is reported as a typo.
+    empty = LanVocabulary.from_names([])
+    assert probe_names.NAME_SHAPE_TYPO not in {
+        generator.draw_with_shape(empty, reserved=set(), max_length=DEFAULT_MAX_LENGTH)[1]
+        for _ in range(300)
+    }
+
+
 def test_names_follow_the_lan_separator_style() -> None:
     generator = ProbeNameGenerator(compile_name_probe_profile(SEEDS[3]))
     underscore_lan = LanVocabulary.from_names(["alpha_host", "beta_box", "gamma_nas", "delta_tv"])
