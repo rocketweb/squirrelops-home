@@ -684,10 +684,10 @@ class TestEscalation:
 # -- Migration --------------------------------------------------------
 
 
-async def test_migration_to_v15_keeps_existing_data(tmp_path) -> None:
+async def test_migration_to_v17_keeps_existing_data(tmp_path) -> None:
     from squirrelops_home_sensor.db import migrations
 
-    earlier = [m for m in migrations._MIGRATIONS if m[0] < 15]
+    earlier = [m for m in migrations._MIGRATIONS if m[0] < 17]
     previous_version = earlier[-1][0]
 
     path = tmp_path / "sensor.db"
@@ -710,7 +710,7 @@ async def test_migration_to_v15_keeps_existing_data(tmp_path) -> None:
     async with aiosqlite.connect(path) as conn:
         await apply_migrations(conn)
         version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
-        assert version[0] == 15
+        assert version[0] == 17
         assert (await (await conn.execute("SELECT COUNT(*) FROM devices")).fetchone())[0] == 1
         assert (await (await conn.execute("SELECT COUNT(*) FROM home_alerts")).fetchone())[0] == 1
 

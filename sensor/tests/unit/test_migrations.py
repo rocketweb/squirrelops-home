@@ -995,8 +995,8 @@ class TestMigrationRunnerGaps:
         return {row[0] for row in await cursor.fetchall()}
 
     @pytest.mark.asyncio
-    async def test_v14_runs_on_a_database_already_at_v15(self, tmp_path, monkeypatch) -> None:
-        # Router Guard (15) shipping before the name-probe tables (14).
+    async def test_v14_runs_on_a_database_already_at_v17(self, tmp_path, monkeypatch) -> None:
+        # Router Guard (17) shipping before the name-probe tables (14).
         from squirrelops_home_sensor.db import migrations
 
         real = list(migrations._MIGRATIONS)
@@ -1011,7 +1011,7 @@ class TestMigrationRunnerGaps:
         await apply_migrations(db)
         await apply_migrations(db)
 
-        assert {14, 15} <= set(await self._versions(db))
+        assert {14, 17} <= set(await self._versions(db))
         assert {"name_probe_observations", "name_probe_history"} <= await self._tables(db)
         await db.close()
 
