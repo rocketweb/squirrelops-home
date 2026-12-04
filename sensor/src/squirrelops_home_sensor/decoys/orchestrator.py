@@ -46,6 +46,9 @@ _HA_MDNS_SERVICE = "_home-assistant._tcp"
 _MAX_FAILURES_BEFORE_DEGRADED = 3
 _FAILURE_WINDOW = timedelta(minutes=5)
 _DEGRADED_RETRY_INTERVAL = timedelta(minutes=30)
+# check_degraded throttles itself to _DEGRADED_RETRY_INTERVAL per decoy; this
+# is only how often it looks.
+_DEGRADED_SCAN_SECONDS = 300.0
 
 
 class _BindAddressUnavailableError(RuntimeError):
@@ -334,7 +337,16 @@ class DecoyOrchestrator:
         virtual_ip_range_end: int = 250,
         network_publisher: PrivilegedOperations | None = None,
         deployment_secret: bytes | None = None,
+        restart_max_attempts: int = _MAX_FAILURES_BEFORE_DEGRADED,
+        restart_window_seconds: int = int(_FAILURE_WINDOW.total_seconds()),
     ) -> None:
+        if restart_max_attempts < 1:
+            raise ValueError("restart_max_attempts must be at least 1")
+        self._restart_max_attempts = restart_max_attempts
+        self._restart_window = timedelta(seconds=restart_window_seconds)
+        # Serializes each decoy's lifecycle: an operator enable, disable, or
+        # restart and an automatic health restart never interleave.
+        self._decoy_locks: dict[int, asyncio.Lock] = {}
         self._event_bus = event_bus
         self._db = db
         # Seed for every attacker-visible value a classic decoy presents. The
@@ -468,17 +480,20 @@ class DecoyOrchestrator:
 
             now = datetime.now(UTC).isoformat()
             for decoy_id in excess_ids:
-                record = self._records.get(decoy_id)
-                if record is not None:
-                    if (
-                        self._network_publisher is not None
-                        and not await self._network_publisher.unpublish_listener(decoy_id)
-                    ):
-                        raise RuntimeError(
-                            f"Could not withdraw classic decoy {decoy_id}"
-                        )
-                    await record.decoy.stop()
-                    record.health = DecoyHealth.STOPPED
+                async with self._decoy_lock(decoy_id):
+                    record = self._records.get(decoy_id)
+                    if record is not None:
+                        if (
+                            self._network_publisher is not None
+                            and not await self._network_publisher.unpublish_listener(
+                                decoy_id
+                            )
+                        ):
+                            raise RuntimeError(
+                                f"Could not withdraw classic decoy {decoy_id}"
+                            )
+                        await record.decoy.stop()
+                        record.health = DecoyHealth.STOPPED
                 await self._db.execute(
                     "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
                     (now, decoy_id),
@@ -913,130 +928,245 @@ class DecoyOrchestrator:
     # Health monitoring
     # -----------------------------------------------------------------
 
+    def _decoy_lock(self, decoy_id: int) -> asyncio.Lock:
+        lock = self._decoy_locks.get(decoy_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._decoy_locks[decoy_id] = lock
+        return lock
+
+    async def _restart_listener(self, record: DecoyRecord) -> None:
+        """Replace a dead listener: withdraw, stop, start, publish again.
+
+        A dead emulator can still hold its socket or its sidecar publication,
+        so it is stopped before the new start, the same order as an operator
+        restart. Any step that fails raises and counts as a failed restart.
+        """
+        decoy = record.decoy
+        if (
+            self._network_publisher is not None
+            and not await self._network_publisher.unpublish_listener(decoy.decoy_id)
+        ):
+            raise RuntimeError(f"Could not withdraw classic decoy {decoy.decoy_id}")
+        try:
+            await decoy.stop()
+        except Exception:
+            logger.debug(
+                "Stopping dead decoy %d before restart failed", decoy.decoy_id,
+                exc_info=True,
+            )
+        await decoy.start()
+        if (
+            self._network_publisher is not None
+            and not await self._network_publisher.publish_listener(
+                decoy.decoy_id, decoy.port,
+            )
+        ):
+            await decoy.stop()
+            raise RuntimeError(f"Could not publish classic decoy {decoy.decoy_id}")
+
+    async def _persist_health(
+        self,
+        decoy_id: int,
+        status: str,
+        *,
+        failure_count: int,
+        last_failure_at: datetime | None,
+    ) -> None:
+        """Record an automatic degrade or recovery and push the row to clients.
+
+        Only a row the operator left running is touched: a decoy they stopped
+        stays stopped. A decoy with no row (tests, ad hoc use) is skipped.
+        """
+        now = datetime.now(UTC).isoformat()
+        cursor = await self._db.execute(
+            """UPDATE decoys
+               SET status = ?, failure_count = ?, last_failure_at = ?, updated_at = ?
+               WHERE id = ? AND status IN ('active', 'degraded')""",
+            (
+                status,
+                failure_count,
+                None if last_failure_at is None else last_failure_at.isoformat(),
+                now,
+                decoy_id,
+            ),
+        )
+        await self._db.commit()
+        if cursor.rowcount != 1:
+            return
+        cursor = await self._db.execute(
+            """SELECT id, name, decoy_type, bind_address, port, status,
+                      connection_count, credential_trip_count, created_at, updated_at
+               FROM decoys WHERE id = ?""",
+            (decoy_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return
+        await self._event_bus.publish(
+            "decoy.status_changed",
+            {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "decoy_type": row["decoy_type"],
+                "bind_address": row["bind_address"],
+                "port": int(row["port"]),
+                "status": row["status"],
+                "connection_count": int(row["connection_count"]),
+                "credential_trip_count": int(row["credential_trip_count"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            },
+        )
+
     async def check_health(self) -> None:
-        """Check health of all ACTIVE decoys and attempt restart on failure.
+        """Check every ACTIVE decoy and restart a dead listener.
 
         State machine:
-            ACTIVE -> crash detected -> attempt restart
+            ACTIVE -> health check fails -> restart
             restart succeeds -> ACTIVE
-            restart fails -> increment failure_count
-            3 failures within 5 min -> DEGRADED
+            restart fails -> failure counted, retried at the next check
+            ``restart_max_attempts`` failures within ``restart_window_seconds``
+            -> DEGRADED, saved and pushed to clients
+
+        A decoy whose lifecycle an operator action currently holds is skipped:
+        a listener being stopped on purpose looks dead and must not be revived.
         """
+        for decoy_id, record in list(self._records.items()):
+            lock = self._decoy_lock(decoy_id)
+            if lock.locked():
+                continue
+            async with lock:
+                if (
+                    self._records.get(decoy_id) is not record
+                    or record.health != DecoyHealth.ACTIVE
+                ):
+                    continue
+                try:
+                    healthy = await record.decoy.health_check()
+                except Exception:
+                    logger.exception("Health check of decoy %d raised", decoy_id)
+                    healthy = False
+                if healthy:
+                    continue
+                await self._recover_unhealthy(record)
+
+    async def _recover_unhealthy(self, record: DecoyRecord) -> None:
         now = datetime.now(UTC)
+        decoy = record.decoy
+        logger.warning(
+            "Decoy '%s' (id=%d) health check failed, attempting restart",
+            decoy.name,
+            decoy.decoy_id,
+        )
+        record.health = DecoyHealth.RESTARTING
+        if (
+            record.failure_window_start is None
+            or (now - record.failure_window_start) > self._restart_window
+        ):
+            record.failure_count = 0
+            record.failure_window_start = now
 
-        for record in list(self._records.values()):
-            if record.health in (DecoyHealth.DEGRADED, DecoyHealth.STOPPED):
-                continue
-
-            healthy = await record.decoy.health_check()
-            if healthy:
-                continue
-
-            # Decoy is unhealthy — attempt restart
-            logger.warning(
-                "Decoy '%s' (id=%d) health check failed, attempting restart",
-                record.decoy.name,
-                record.decoy.decoy_id,
+        try:
+            await self._restart_listener(record)
+        except Exception:
+            record.failure_count += 1
+            record.last_failure_at = now
+            logger.exception(
+                "Decoy '%s' (id=%d) restart failed (%d/%d)",
+                decoy.name,
+                decoy.decoy_id,
+                record.failure_count,
+                self._restart_max_attempts,
             )
+            if record.failure_count < self._restart_max_attempts:
+                record.health = DecoyHealth.ACTIVE  # retried at the next check
+                return
+            record.health = DecoyHealth.DEGRADED
+            await self._event_bus.publish(
+                "decoy.health_changed",
+                {
+                    "decoy_id": decoy.decoy_id,
+                    "name": decoy.name,
+                    "health": DecoyHealth.DEGRADED.value,
+                    "failure_count": record.failure_count,
+                },
+            )
+            await self._persist_health(
+                decoy.decoy_id,
+                "degraded",
+                failure_count=record.failure_count,
+                last_failure_at=now,
+            )
+            logger.error(
+                "Decoy '%s' (id=%d) degraded after %d failures",
+                decoy.name,
+                decoy.decoy_id,
+                record.failure_count,
+            )
+            return
 
-            record.health = DecoyHealth.RESTARTING
-
-            # Reset failure window if too old
-            if (
-                record.failure_window_start is None
-                or (now - record.failure_window_start) > _FAILURE_WINDOW
-            ):
-                record.failure_count = 0
-                record.failure_window_start = now
-
-            try:
-                await record.decoy.start()
-                record.health = DecoyHealth.ACTIVE
-                logger.info(
-                    "Decoy '%s' (id=%d) restarted successfully",
-                    record.decoy.name,
-                    record.decoy.decoy_id,
-                )
-            except Exception:
-                record.failure_count += 1
-                record.last_failure_at = now
-                logger.exception(
-                    "Decoy '%s' (id=%d) restart failed (%d/%d)",
-                    record.decoy.name,
-                    record.decoy.decoy_id,
-                    record.failure_count,
-                    _MAX_FAILURES_BEFORE_DEGRADED,
-                )
-
-                if record.failure_count >= _MAX_FAILURES_BEFORE_DEGRADED:
-                    record.health = DecoyHealth.DEGRADED
-                    await self._event_bus.publish(
-                        "decoy.health_changed",
-                        {
-                            "decoy_id": record.decoy.decoy_id,
-                            "name": record.decoy.name,
-                            "health": DecoyHealth.DEGRADED.value,
-                            "failure_count": record.failure_count,
-                        },
-                    )
-                    logger.error(
-                        "Decoy '%s' (id=%d) degraded after %d failures",
-                        record.decoy.name,
-                        record.decoy.decoy_id,
-                        record.failure_count,
-                    )
-                else:
-                    record.health = DecoyHealth.ACTIVE  # Will retry next check
+        record.health = DecoyHealth.ACTIVE
+        logger.info(
+            "Decoy '%s' (id=%d) restarted successfully",
+            decoy.name,
+            decoy.decoy_id,
+        )
 
     async def check_degraded(self) -> None:
-        """Attempt recovery of DEGRADED decoys past the retry interval.
-
-        Called periodically (e.g. every 5 minutes). If a degraded decoy's
-        last failure is older than 30 minutes, attempts a restart.
-        """
-        now = datetime.now(UTC)
-
-        for record in list(self._records.values()):
+        """Retry DEGRADED decoys whose last failure is past the retry interval."""
+        for decoy_id, record in list(self._records.items()):
             if record.health != DecoyHealth.DEGRADED:
                 continue
-
-            if (
-                record.last_failure_at is not None
-                and (now - record.last_failure_at) < _DEGRADED_RETRY_INTERVAL
-            ):
+            lock = self._decoy_lock(decoy_id)
+            if lock.locked():
                 continue
-
-            logger.info(
-                "Attempting recovery of degraded decoy '%s' (id=%d)",
-                record.decoy.name,
-                record.decoy.decoy_id,
-            )
-
-            try:
-                await record.decoy.start()
+            async with lock:
+                if (
+                    self._records.get(decoy_id) is not record
+                    or record.health != DecoyHealth.DEGRADED
+                ):
+                    continue
+                now = datetime.now(UTC)
+                if (
+                    record.last_failure_at is not None
+                    and (now - record.last_failure_at) < _DEGRADED_RETRY_INTERVAL
+                ):
+                    continue
+                logger.info(
+                    "Attempting recovery of degraded decoy '%s' (id=%d)",
+                    record.decoy.name,
+                    decoy_id,
+                )
+                try:
+                    await self._restart_listener(record)
+                except Exception:
+                    record.last_failure_at = now
+                    logger.exception(
+                        "Recovery of degraded decoy '%s' (id=%d) failed",
+                        record.decoy.name,
+                        decoy_id,
+                    )
+                    continue
                 record.health = DecoyHealth.ACTIVE
                 record.failure_count = 0
                 record.failure_window_start = None
-
+                record.last_failure_at = None
                 await self._event_bus.publish(
                     "decoy.health_changed",
                     {
-                        "decoy_id": record.decoy.decoy_id,
+                        "decoy_id": decoy_id,
                         "name": record.decoy.name,
                         "health": DecoyHealth.ACTIVE.value,
                     },
                 )
+                await self._persist_health(
+                    decoy_id, "active", failure_count=0, last_failure_at=None
+                )
                 logger.info(
                     "Degraded decoy '%s' (id=%d) recovered",
                     record.decoy.name,
-                    record.decoy.decoy_id,
-                )
-            except Exception:
-                record.last_failure_at = now
-                logger.exception(
-                    "Recovery of degraded decoy '%s' (id=%d) failed",
-                    record.decoy.name,
-                    record.decoy.decoy_id,
+                    decoy_id,
                 )
 
     # -----------------------------------------------------------------
@@ -1045,6 +1175,10 @@ class DecoyOrchestrator:
 
     async def restart_decoy(self, decoy_id: int) -> bool:
         """Actually restart a classic decoy listener from persisted config."""
+        async with self._decoy_lock(decoy_id):
+            return await self._restart_decoy(decoy_id)
+
+    async def _restart_decoy(self, decoy_id: int) -> bool:
         record = self._records.get(decoy_id)
         if record is not None:
             try:
@@ -1058,10 +1192,14 @@ class DecoyOrchestrator:
             except Exception:
                 logger.exception("Failed to stop decoy %d before restart", decoy_id)
                 return False
-        return await self.enable_decoy(decoy_id)
+        return await self._enable_decoy(decoy_id)
 
     async def enable_decoy(self, decoy_id: int) -> bool:
         """Start a classic decoy from its persisted row."""
+        async with self._decoy_lock(decoy_id):
+            return await self._enable_decoy(decoy_id)
+
+    async def _enable_decoy(self, decoy_id: int) -> bool:
         cursor = await self._db.execute(
             f"SELECT * FROM decoys WHERE id = ? AND {_CLASSIC_TYPE_FILTER}",
             (decoy_id, *_CLASSIC_TYPES),
@@ -1139,6 +1277,10 @@ class DecoyOrchestrator:
 
     async def disable_decoy(self, decoy_id: int) -> bool:
         """Stop a classic decoy listener and preserve it for later enable."""
+        async with self._decoy_lock(decoy_id):
+            return await self._disable_decoy(decoy_id)
+
+    async def _disable_decoy(self, decoy_id: int) -> bool:
         cursor = await self._db.execute(
             f"SELECT id FROM decoys WHERE id = ? AND {_CLASSIC_TYPE_FILTER}",
             (decoy_id, *_CLASSIC_TYPES),
@@ -1239,3 +1381,70 @@ class DecoyOrchestrator:
                     "decoy_name": decoy_name,
                 },
             )
+
+
+class DecoyHealthMonitor:
+    """Run ``check_health`` and ``check_degraded`` on a schedule.
+
+    The first health check runs one interval after start, since startup has
+    just resumed every decoy. An exception in one check is logged and the
+    schedule continues.
+    """
+
+    def __init__(
+        self,
+        orchestrator: DecoyOrchestrator,
+        *,
+        interval: float,
+        degraded_interval: float = _DEGRADED_SCAN_SECONDS,
+    ) -> None:
+        if interval <= 0 or degraded_interval <= 0:
+            raise ValueError("Health check intervals must be positive")
+        self._orchestrator = orchestrator
+        self._interval = float(interval)
+        self._degraded_interval = float(degraded_interval)
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def interval(self) -> float:
+        return self._interval
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(self) -> None:
+        if not self.running:
+            self._task = asyncio.create_task(self._run(), name="decoy-health-monitor")
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def _guarded(self, label: str, check) -> None:
+        try:
+            await check()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Scheduled decoy %s failed", label)
+
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_health = loop.time() + self._interval
+        next_degraded = loop.time() + self._degraded_interval
+        while True:
+            await asyncio.sleep(max(0.0, min(next_health, next_degraded) - loop.time()))
+            now = loop.time()
+            if now >= next_health:
+                await self._guarded("health check", self._orchestrator.check_health)
+                next_health = loop.time() + self._interval
+            if now >= next_degraded:
+                await self._guarded("degraded recovery", self._orchestrator.check_degraded)
+                next_degraded = loop.time() + self._degraded_interval
