@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -47,6 +48,12 @@ from squirrelops_home_sensor.scouts.mdns import (
 from squirrelops_home_sensor.scouts.templates import MimicTemplate, MimicTemplateGenerator
 
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
+
+# The first line of a multi-line FTP or SMTP reply ("220-Welcome ..."). Scouts
+# keeps only a banner's first line, and replaying a continuation line alone
+# leaves the client waiting for a final "220 " line that never arrives. No
+# real server does that, so such a port gets no mimic listener.
+_CONTINUATION_REPLY = re.compile(r"^\d{3}-")
 
 
 class _ReentrantAsyncLock:
@@ -2369,6 +2376,12 @@ class MimicOrchestrator:
                     "body": profile.http_body_snippet or "",
                 }]
             elif profile.protocol_version:
+                if _CONTINUATION_REPLY.match(profile.protocol_version):
+                    logger.debug(
+                        "Skipping mimic listener for port %d: multi-line greeting",
+                        port,
+                    )
+                    continue
                 config["protocol_banner"] = profile.protocol_version
             else:
                 config["protocol_banner"] = ""

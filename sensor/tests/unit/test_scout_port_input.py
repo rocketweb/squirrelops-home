@@ -1,10 +1,11 @@
-"""Squirrel Scouts sees only the ports it saw before the scan list grew.
+"""Squirrel Scouts sees only the ports a deception review admitted.
 
 Scouts turns the open ports of real devices into mimic templates, so the ports
 it reads decide what a mimic decoy offers an attacker. The scan list grew to
-cover every risk rule and drift class (issue #120). That growth is for alerting
-only: a mimic offering Telnet or MySQL because the scan now probes them would
-change what an attacker sees, which needs a deception review first.
+cover every risk rule and drift class (issue #120). That growth is for alerting.
+Of the new ports, only FTP (21) was admitted to Scouts: a mimic replays its
+greeting byte for byte (see test_mimic_ftp_greeting.py). A mimic offering
+Telnet or MySQL would answer in a way no real server does.
 """
 
 from __future__ import annotations
@@ -18,10 +19,10 @@ from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.scanner.loop import DEFAULT_SCAN_PORTS
 from squirrelops_home_sensor.scouts.scheduler import SCOUT_SOURCE_PORTS, ScoutScheduler
 
-# The scan list as it stood before the drift work. Changing what scouts reads
-# is a decoy-surface change; this literal is the reviewed baseline.
+# The scan list as it stood before the drift work, plus FTP. Changing what
+# scouts reads is a decoy-surface change; this literal is the reviewed set.
 _REVIEWED_SCOUT_PORTS = frozenset({
-    22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
+    21, 22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
     3000, 3001, 3389, 5000, 5173, 5353, 5900,
     8000, 8080, 8123, 8443, 8888, 9090, 49152,
 })
@@ -40,7 +41,7 @@ def test_scout_ports_are_the_reviewed_set() -> None:
 
 
 def test_scan_list_now_probes_ports_scouts_must_not_mimic() -> None:
-    assert set(DEFAULT_SCAN_PORTS) - SCOUT_SOURCE_PORTS >= {21, 23, 3306, 5432}
+    assert set(DEFAULT_SCAN_PORTS) - SCOUT_SOURCE_PORTS == {23, 2323, 3306, 5432, 5555}
 
 
 @pytest.mark.asyncio
@@ -61,7 +62,7 @@ async def test_scheduler_ignores_ports_outside_the_reviewed_set(db) -> None:
 
     ports = await scheduler._get_device_ports()
 
-    assert ports == {(1, "192.0.2.10"): [22, 80]}
+    assert ports == {(1, "192.0.2.10"): [21, 22, 80]}
 
 
 @pytest.mark.asyncio

@@ -26,12 +26,14 @@ SCHEDULER_STOP_TIMEOUT_SECONDS = 10.0
 # The open ports scouts may turn into mimic templates. Scouts mirrors what a
 # real device offers onto a decoy, so this set decides which services a mimic
 # can present to an attacker. It is the scan list as it stood before the scan
-# grew to cover every risk rule and drift class (issue #120). The scan now also
-# probes ports such as Telnet and MySQL for alerting; letting a mimic copy them
-# changes what an attacker sees and needs a deception review first
-# (squirrelops/docs/deception-integrity.md).
+# grew to cover every risk rule and drift class (issue #120), plus FTP (21),
+# which a deception review admitted: a mimic replays a single-line FTP greeting
+# byte for byte, at the same parity as SSH. The scan also probes Telnet, MySQL,
+# PostgreSQL and Android Debug Bridge for alerting. A mimic cannot answer those
+# convincingly yet, so they stay out until each has a protocol responder and
+# its own review (squirrelops/docs/deception-integrity.md).
 SCOUT_SOURCE_PORTS: frozenset[int] = frozenset({
-    22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
+    21, 22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
     3000, 3001, 3389, 5000, 5173, 5353, 5900,
     8000, 8080, 8123, 8443, 8888, 9090, 49152,
 })

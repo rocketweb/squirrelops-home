@@ -907,19 +907,21 @@ repeated clones of already represented sources simply to fill every slot.
 
 Lists all collected service fingerprints in a scrollable table:
 
-- **IP:Port** — The device and port that was probed
-- **Service name** — Identified service (HTTP, SSH, etc.)
-- **Server header** — The HTTP `Server:` header value, if present
-- **Protocol version** — SSH/SMTP version strings, if present
-- **HTTP status** — Response code from the probe
-- **TLS** — Certificate CN if TLS was detected (shown with a lock icon)
+- **IP:Port**: The device and port that was probed
+- **Service name**: Identified service (HTTP, SSH, etc.)
+- **Server header**: The HTTP `Server:` header value, if present
+- **Protocol version**: SSH, FTP, and SMTP version strings, if present
+- **HTTP status**: Response code from the probe
+- **TLS**: Certificate CN if TLS was detected (shown with a lock icon)
 
 ### Fake-host credential routes
 
 The mimic system adds synthetic bait files to one observed HTTP service per
 host. Without a supported HTTP route, no credential bait is planted. A generic
-mimic's SSH banner does not implement SSH negotiation or authentication;
-the Studio Build Mac's separate guest provides real SSH/SFTP and SMB.
+mimic's SSH banner does not implement SSH negotiation or authentication, and
+its FTP banner does not implement FTP login. A source whose FTP greeting spans
+several lines gets no FTP service on its mimic. The Studio Build Mac's separate
+guest provides real SSH/SFTP and SMB.
 
 | Category | Credential Strategy |
 |----------|-------------------|
@@ -1030,8 +1032,10 @@ FTP, Telnet, its alternate port 2323, Android Debug Bridge, MySQL, and
 PostgreSQL), so FTP, Telnet, MySQL, and PostgreSQL security insights can now
 fire. After upgrading, expect a first round of those insights on devices that
 already offered them. New-service alerts stay quiet for ports the sensor had
-not scanned before: those are learned silently. Squirrel Scouts still copies
-only the ports it copied before, so mimic decoys are unchanged.
+not scanned before: those are learned silently. Of the newly
+scanned ports, Squirrel Scouts copies only FTP onto mimic decoys, so a mimic of
+a device that offers FTP now offers FTP too. Telnet, MySQL, PostgreSQL, and
+Android Debug Bridge are not copied.
 
 Once MySQL (port 3306) is found open on a device, the sensor checks that port
 again only once a day, not on every scan. MariaDB blocks a computer after 100
