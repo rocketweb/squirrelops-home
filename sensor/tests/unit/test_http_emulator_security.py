@@ -17,13 +17,7 @@ from squirrelops_home_sensor.decoys.types.file_share import FileShareDecoy
 from squirrelops_home_sensor.decoys.types.home_assistant import HomeAssistantDecoy
 
 
-@pytest.fixture(params=[False, True], ids=["one-request", "node"])
-def node_transport(request: pytest.FixtureRequest) -> bool:
-    """Every limit here holds in both transports; the dev server uses Node's."""
-    return request.param
-
-
-def test_oversized_body_is_rejected_but_still_records_connection(node_transport: bool) -> None:
+def test_oversized_body_is_rejected_but_still_records_connection() -> None:
     callbacks: list[tuple[Any, ...]] = []
     callback_received = threading.Event()
 
@@ -32,7 +26,6 @@ def test_oversized_body_is_rejected_but_still_records_connection(node_transport:
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/submit", "method": "POST", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -53,7 +46,7 @@ def test_oversized_body_is_rejected_but_still_records_connection(node_transport:
     assert callbacks[0][4] is None
 
 
-def test_rejected_body_retains_headers_needed_for_credential_alerts(node_transport: bool) -> None:
+def test_rejected_body_retains_headers_needed_for_credential_alerts() -> None:
     """Early body rejection must not downgrade a parsed credential trip."""
     callbacks: list[tuple[Any, ...]] = []
     callback_received = threading.Event()
@@ -63,7 +56,6 @@ def test_rejected_body_retains_headers_needed_for_credential_alerts(node_transpo
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/login", "method": "POST", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -95,7 +87,7 @@ def test_rejected_body_retains_headers_needed_for_credential_alerts(node_transpo
     assert callbacks[0][4] is None
 
 
-def test_header_section_cap_records_bounded_partial_metadata(monkeypatch, node_transport: bool) -> None:
+def test_header_section_cap_records_bounded_partial_metadata(monkeypatch) -> None:
     """Header parsing stops at the aggregate cap and still records the trip."""
     monkeypatch.setattr(
         "clownpeanuts.services.http.emulator.MAX_REQUEST_HEADER_SECTION_BYTES",
@@ -109,7 +101,6 @@ def test_header_section_cap_records_bounded_partial_metadata(monkeypatch, node_t
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/login", "method": "GET", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -139,7 +130,7 @@ def test_header_section_cap_records_bounded_partial_metadata(monkeypatch, node_t
     assert callbacks[0][3]["Authorization"] == "Bearer planted-secret"
 
 
-def test_oversized_request_line_still_records_connection(node_transport: bool) -> None:
+def test_oversized_request_line_still_records_connection() -> None:
     callbacks: list[tuple[Any, ...]] = []
     callback_received = threading.Event()
 
@@ -148,7 +139,6 @@ def test_oversized_request_line_still_records_connection(node_transport: bool) -
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -172,7 +162,7 @@ def test_oversized_request_line_still_records_connection(node_transport: bool) -
     assert callbacks[0][4] is None
 
 
-def test_malformed_absolute_target_cannot_suppress_connection_trip(node_transport: bool) -> None:
+def test_malformed_absolute_target_cannot_suppress_connection_trip() -> None:
     """Invalid IPv6 URL syntax is bounded, rejected, and still recorded."""
     callbacks: list[tuple[Any, ...]] = []
     callback_received = threading.Event()
@@ -182,7 +172,6 @@ def test_malformed_absolute_target_cannot_suppress_connection_trip(node_transpor
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -226,7 +215,7 @@ def test_malformed_absolute_target_cannot_suppress_connection_trip(node_transpor
     ],
     ids=["bare-eof", "malformed-header", "unsupported-method", "headers", "line"],
 )
-def test_stdlib_rejections_emit_exactly_one_classic_trip(raw_request: bytes, node_transport: bool) -> None:
+def test_stdlib_rejections_emit_exactly_one_classic_trip(raw_request: bytes) -> None:
     """Parser errors, unsupported methods, and bare connects remain visible."""
     callbacks: list[tuple[Any, ...]] = []
     callback_received = threading.Event()
@@ -236,7 +225,6 @@ def test_stdlib_rejections_emit_exactly_one_classic_trip(raw_request: bytes, nod
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -317,9 +305,8 @@ def test_file_share_basic_auth_scheme_is_case_insensitive(scheme: str) -> None:
     assert detected == "admin:planted-secret"
 
 
-def test_transfer_encoding_is_rejected(node_transport: bool) -> None:
+def test_transfer_encoding_is_rejected() -> None:
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/submit", "method": "POST", "status": 200, "body": "ok"}]
     )
     emulator.start()
@@ -335,9 +322,8 @@ def test_transfer_encoding_is_rejected(node_transport: bool) -> None:
         emulator.stop()
 
 
-def test_configured_banner_does_not_leak_python_http_server(node_transport: bool) -> None:
+def test_configured_banner_does_not_leak_python_http_server() -> None:
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{
             "path": "/",
             "method": "GET",
@@ -368,10 +354,10 @@ def test_configured_banner_does_not_leak_python_http_server(node_transport: bool
     assert server_headers == ["nginx/1.24.0"]
 
 
-def test_emulator_rebinds_immediately_after_restart(node_transport: bool) -> None:
+def test_emulator_rebinds_immediately_after_restart() -> None:
     """Fast package upgrades must not strand decoys behind a TIME_WAIT socket."""
     routes = [{"path": "/", "method": "GET", "status": 200, "body": "ok"}]
-    first = Emulator(routes=routes, node_transport=node_transport)
+    first = Emulator(routes=routes)
     first.start()
     port = first.port
     try:
@@ -384,7 +370,7 @@ def test_emulator_rebinds_immediately_after_restart(node_transport: bool) -> Non
     finally:
         first.stop()
 
-    replacement = Emulator(port=port, routes=routes, node_transport=node_transport)
+    replacement = Emulator(port=port, routes=routes)
     try:
         replacement.start()
         assert replacement.is_alive()
@@ -392,7 +378,7 @@ def test_emulator_rebinds_immediately_after_restart(node_transport: bool) -> Non
         replacement.stop()
 
 
-def test_admission_drop_still_records_connection(monkeypatch, node_transport: bool) -> None:
+def test_admission_drop_still_records_connection(monkeypatch) -> None:
     """A saturated decoy must alert before it drops a new connection."""
     monkeypatch.setattr(
         "clownpeanuts.services.http.emulator.MAX_CONCURRENT_REQUESTS",
@@ -406,7 +392,6 @@ def test_admission_drop_still_records_connection(monkeypatch, node_transport: bo
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -436,7 +421,7 @@ def test_admission_drop_still_records_connection(monkeypatch, node_transport: bo
         emulator.stop()
 
 
-def test_slow_drip_request_has_absolute_deadline(monkeypatch, node_transport: bool) -> None:
+def test_slow_drip_request_has_absolute_deadline(monkeypatch) -> None:
     """Renewing the socket read timeout cannot hold a handler indefinitely."""
     monkeypatch.setattr(
         "clownpeanuts.services.http.emulator.REQUEST_TIMEOUT_SECONDS",
@@ -450,7 +435,6 @@ def test_slow_drip_request_has_absolute_deadline(monkeypatch, node_transport: bo
         callback_received.set()
 
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
         on_request=record,
     )
@@ -476,7 +460,7 @@ def test_slow_drip_request_has_absolute_deadline(monkeypatch, node_transport: bo
     assert callbacks[0][1:3] == ("GET", "/")
 
 
-def test_partial_body_credential_survives_absolute_deadline(monkeypatch, node_transport: bool) -> None:
+def test_partial_body_credential_survives_absolute_deadline(monkeypatch) -> None:
     """A stalled request retains its bounded body prefix for credential alerts."""
     monkeypatch.setattr(
         "clownpeanuts.services.http.emulator.REQUEST_TIMEOUT_SECONDS",
@@ -494,7 +478,6 @@ def test_partial_body_credential_survives_absolute_deadline(monkeypatch, node_tr
 
     decoy._on_connection = record_event
     emulator = Emulator(
-        node_transport=node_transport,
         routes=[{
             "path": "/login",
             "method": "POST",
@@ -521,3 +504,164 @@ def test_partial_body_credential_survives_absolute_deadline(monkeypatch, node_tr
     assert len(events) == 1
     assert events[0].request_path == "/login"
     assert events[0].credential_used == "admin:planted-secret"
+
+
+# -- Node transport (the dev server) ------------------------------------------
+#
+# Node's own limits replace the stdlib ones here (431 past 16 KiB of head, no
+# 413 for a large body), so each guarantee is checked against them instead.
+
+
+def _node_emulator(on_request=None) -> Emulator:
+    from clownpeanuts.services.http.express import ExpressApp, Route
+
+    return Emulator(
+        app=ExpressApp(routes=[Route("/login", "POST", 200, [("Content-Length", "2")], b"ok")]),
+        on_request=on_request,
+    )
+
+
+def test_node_slow_drip_cannot_renew_its_deadline(monkeypatch) -> None:
+    """Dripping header bytes cannot hold a Node-transport handler open."""
+    from clownpeanuts.services.http import node_transport
+
+    monkeypatch.setattr("clownpeanuts.services.http.emulator.REQUEST_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(node_transport, "NODE_HEADERS_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(node_transport, "NODE_CHECK_INTERVAL_SECONDS", 0.2)
+    callbacks: list[tuple[Any, ...]] = []
+    emulator = _node_emulator(lambda *args: callbacks.append(args))
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(b"GET / HTTP/1.1\r\nX-Slow: ")
+            started = time.monotonic()
+            closed = False
+            while time.monotonic() - started < 3:
+                try:
+                    connection.sendall(b"a")
+                except OSError:
+                    closed = True
+                    break
+                time.sleep(0.02)
+            assert closed
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert callbacks[0][1:3] == ("GET", "/")
+
+
+def test_node_oversized_head_is_bounded_and_recorded() -> None:
+    callbacks: list[tuple[Any, ...]] = []
+    callback_received = threading.Event()
+
+    def record(*args: object) -> None:
+        callbacks.append(args)
+        callback_received.set()
+
+    emulator = _node_emulator(record)
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(
+                b"POST /login HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer planted-secret\r\n"
+                + b"X-Pad: " + b"a" * 40_000 + b"\r\n\r\n"
+            )
+            assert connection.recv(65536).startswith(b"HTTP/1.1 431 ")
+        assert callback_received.wait(timeout=2)
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert callbacks[0][3]["Authorization"] == "Bearer planted-secret"
+    assert "X-Pad" not in callbacks[0][3]
+
+
+def test_node_body_beyond_the_prefix_is_read_but_not_kept() -> None:
+    callbacks: list[tuple[Any, ...]] = []
+    emulator = _node_emulator(lambda *args: callbacks.append(args))
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            size = MAX_REQUEST_BODY_BYTES * 3
+            connection.sendall(
+                b"POST /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                b"Content-Length: %d\r\n\r\n" % size + b"a" * size
+            )
+            data = b""
+            while chunk := connection.recv(65536):
+                data += chunk
+            assert data.startswith(b"HTTP/1.1 200 OK\r\n")
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert len(callbacks[0][4]) == MAX_REQUEST_BODY_BYTES
+
+
+def test_node_malformed_absolute_target_cannot_suppress_a_trip() -> None:
+    callbacks: list[tuple[Any, ...]] = []
+    callback_received = threading.Event()
+
+    def record(*args: object) -> None:
+        callbacks.append(args)
+        callback_received.set()
+
+    emulator = _node_emulator(record)
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(b"GET http://[::1/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            data = b""
+            while chunk := connection.recv(65536):
+                data += chunk
+            assert data.startswith(b"HTTP/1.1 404 Not Found\r\n")
+            assert b"<pre>Cannot GET resource</pre>" in data
+        assert callback_received.wait(timeout=2)
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert callbacks[0][1:3] == ("GET", "http://[::1/x")
+
+
+def test_node_admission_drop_still_records_connection(monkeypatch) -> None:
+    monkeypatch.setattr("clownpeanuts.services.http.emulator.MAX_CONCURRENT_REQUESTS", 1)
+    callbacks: list[tuple[Any, ...]] = []
+    emulator = _node_emulator(lambda *args: callbacks.append(args))
+    emulator.start()
+    first = socket.create_connection(("127.0.0.1", emulator.port), timeout=5)
+    second: socket.socket | None = None
+    try:
+        first.sendall(b"GET / HTTP/1.1\r\nX-Hold: ")
+        deadline = time.monotonic() + 1
+        while (
+            getattr(emulator._server._request_slots, "_value", 1) != 0
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        second = socket.create_connection(("127.0.0.1", emulator.port), timeout=5)
+        second_port = second.getsockname()[1]
+        deadline = time.monotonic() + 1
+        while not any(call[0][1] == second_port for call in callbacks) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert any(call[0][1] == second_port and call[1] == "UNKNOWN" for call in callbacks)
+    finally:
+        first.close()
+        if second is not None:
+            second.close()
+        emulator.stop()
+
+
+def test_node_emulator_rebinds_immediately_after_restart() -> None:
+    first = _node_emulator()
+    first.start()
+    port = first.port
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+            connection.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert connection.recv(65536).startswith(b"HTTP/1.1 404 ")
+    finally:
+        first.stop()
+    replacement = Emulator(port=port, app=first._node_app)
+    try:
+        replacement.start()
+        assert replacement.is_alive()
+    finally:
+        replacement.stop()

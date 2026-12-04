@@ -1,7 +1,8 @@
-"""The emulator's Node transport: kept-alive connections, header order, and 304s.
+"""The emulator's Node transport: parsing, kept-alive connections, timeouts, and events.
 
 Expected bytes come from Express 4.22.1 and 5.2.1 on Node 24 and 26, captured
-locally against the same bodies on 2026-12-04; both versions answered alike.
+locally against the same routes on 2026-12-04; both versions answered alike
+except for ``OPTIONS``, which ``test_express_app`` covers.
 """
 
 from __future__ import annotations
@@ -14,24 +15,30 @@ from typing import Any
 
 import pytest
 
+from clownpeanuts.services.http import node_transport
 from clownpeanuts.services.http.emulator import Emulator
-from squirrelops_home_sensor.decoys.types.dev_server import express_etag
+from clownpeanuts.services.http.express import ExpressApp, Route, send_headers
 
-BODY = "# x\n\nAPI_KEY=sk-example-only\nJWT_SECRET=example-only"
-ETAG = 'W/"34-VovgjPJACyJiQdkPstEm75xdIns"'
-ROUTE = {
-    "path": "/.env",
-    "method": "GET",
-    "status": 200,
-    "headers": {
-        "X-Powered-By": "Express",
-        "Content-Type": "text/plain; charset=utf-8",
-        "Content-Length": "52",
-        "ETag": ETAG,
-    },
-    "body": BODY,
-}
+BODY = b"# x\n\nAPI_KEY=sk-example-only\nJWT_SECRET=example-only"
 DATE = re.compile(rb"(?m)^Date: [A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT\r$")
+ENV_RESPONSE = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"X-Powered-By: Express\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n"
+    b"Content-Length: 52\r\n"
+    b'ETag: W/"34-VovgjPJACyJiQdkPstEm75xdIns"\r\n'
+    b"Date: <date>\r\n"
+)
+BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+
+
+def _app() -> ExpressApp:
+    return ExpressApp(
+        routes=[
+            Route("/.env", "GET", 200, send_headers("text/plain", BODY), BODY),
+            Route("/login", "POST", 200, send_headers("text/html", b"ok"), b"ok"),
+        ]
+    )
 
 
 class Recorder:
@@ -56,11 +63,9 @@ class Recorder:
 def served() -> Any:
     emulators: list[Emulator] = []
 
-    def start(routes: list[dict] | None = None, **kwargs: Any) -> tuple[Emulator, Recorder]:
+    def start() -> tuple[Emulator, Recorder]:
         recorder = Recorder()
-        emulator = Emulator(
-            routes=routes or [ROUTE], on_request=recorder, node_transport=True, **kwargs
-        )
+        emulator = Emulator(on_request=recorder, app=_app())
         emulator.start()
         emulators.append(emulator)
         return emulator, recorder
@@ -68,6 +73,10 @@ def served() -> Any:
     yield start
     for emulator in emulators:
         emulator.stop()
+
+
+def _connect(emulator: Emulator) -> socket.socket:
+    return socket.create_connection(("127.0.0.1", emulator.port), timeout=5)
 
 
 def _read_response(connection: socket.socket, *, head: bool = False) -> bytes:
@@ -86,6 +95,16 @@ def _read_response(connection: socket.socket, *, head: bool = False) -> bytes:
     return header + b"\r\n\r\n" + rest
 
 
+def _read_all(connection: socket.socket) -> bytes:
+    data = b""
+    try:
+        while chunk := connection.recv(65536):
+            data += chunk
+    except ConnectionError:
+        pass
+    return data
+
+
 def _closed(connection: socket.socket, within: float) -> bool:
     connection.settimeout(within)
     try:
@@ -100,62 +119,53 @@ def _masked(response: bytes) -> bytes:
     return DATE.sub(b"Date: <date>\r", response)
 
 
-def test_express_etag_matches_express() -> None:
-    assert express_etag(BODY.encode()) == ETAG
-    assert express_etag(
-        b'{"status":"ok","uptime":5,"version":"1.2.3","environment":"development"}'
-    ) == 'W/"48-wdw6E3UeZFW9qnp4NfkkevL0cJQ"'
-    assert express_etag(b"") == 'W/"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"'
+# -- responses and connection reuse ------------------------------------------
 
 
 def test_http11_response_matches_express_and_stays_open(served: Any) -> None:
     emulator, _ = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+    with _connect(emulator) as connection:
         connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
         response = _read_response(connection)
         assert not _closed(connection, 0.2)
     assert _masked(response) == (
-        b"HTTP/1.1 200 OK\r\n"
-        b"X-Powered-By: Express\r\n"
-        b"Content-Type: text/plain; charset=utf-8\r\n"
-        b"Content-Length: 52\r\n"
-        b'ETag: W/"34-VovgjPJACyJiQdkPstEm75xdIns"\r\n'
-        b"Date: <date>\r\n"
-        b"Connection: keep-alive\r\n"
-        b"Keep-Alive: timeout=5\r\n\r\n" + BODY.encode()
+        ENV_RESPONSE + b"Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" + BODY
     )
 
 
 @pytest.mark.parametrize(
     "request_head",
-    [b"GET /.env HTTP/1.0\r\n", b"GET /.env HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"],
-    ids=["http10", "close"],
+    [
+        b"GET /.env HTTP/1.0\r\n",
+        b"GET /.env HTTP/1.1\r\nHost: x\r\nConnection: close\r\n",
+        b"GET /.env HTTP/1.1\r\nHost: x\r\nConnection: foo, CLOSE\r\n",
+        b"GET /.env HTTP/2.0\r\nHost: x\r\n",
+        b"GET /.env\r\n",
+    ],
+    ids=["http10", "close", "close-token", "http20", "http09"],
 )
 def test_close_requests_get_connection_close(served: Any, request_head: bytes) -> None:
     emulator, recorder = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+    with _connect(emulator) as connection:
         connection.sendall(request_head + b"\r\n")
-        response = _read_response(connection)
-        assert _closed(connection, 2)
-    assert response.startswith(b"HTTP/1.1 200 OK\r\n")
-    assert _masked(response).endswith(b"Date: <date>\r\nConnection: close\r\n\r\n" + BODY.encode())
+        data = _read_all(connection)
+    assert _masked(data) == ENV_RESPONSE + b"Connection: close\r\n\r\n" + BODY
     recorder.wait_for(1)
     assert recorder.paths() == ["/.env"]
 
 
 def test_http10_keep_alive_is_honoured(served: Any) -> None:
     emulator, _ = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+    with _connect(emulator) as connection:
         connection.sendall(b"GET /.env HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
         response = _read_response(connection)
         assert not _closed(connection, 0.2)
-    assert b"\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" in response
+    assert response.endswith(b"\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" + BODY)
 
 
 def test_every_request_on_a_kept_alive_connection_is_recorded(served: Any) -> None:
-    routes = [ROUTE, {"path": "/login", "method": "POST", "status": 200, "body": "ok"}]
-    emulator, recorder = served(routes)
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
         connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
         _read_response(connection)
         connection.sendall(
@@ -178,22 +188,21 @@ def test_every_request_on_a_kept_alive_connection_is_recorded(served: Any) -> No
 
 def test_pipelined_requests_are_each_answered_and_recorded(served: Any) -> None:
     emulator, recorder = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+    with _connect(emulator) as connection:
         connection.sendall(
             b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n"
-            b"GET /.env HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
         )
-        data = b""
-        while chunk := connection.recv(65536):
-            data += chunk
-    assert data.count(b"HTTP/1.1 200 OK\r\n") == 2
+        data = _read_all(connection)
+    assert data.count(b"HTTP/1.1 200 OK\r\n") == 1
+    assert data.count(b"HTTP/1.1 404 Not Found\r\n") == 1
     recorder.wait_for(2)
-    assert recorder.paths() == ["/.env", "/.env"]
+    assert recorder.paths() == ["/.env", "/nope"]
 
 
 def test_a_client_closing_after_a_response_adds_no_event(served: Any) -> None:
     emulator, recorder = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+    with _connect(emulator) as connection:
         connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
         _read_response(connection)
     recorder.wait_for(1)
@@ -201,129 +210,296 @@ def test_a_client_closing_after_a_response_adds_no_event(served: Any) -> None:
     assert len(recorder.calls) == 1
 
 
-def test_an_idle_kept_alive_connection_closes_without_an_event(
-    served: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        "clownpeanuts.services.http.emulator.NODE_KEEP_ALIVE_IDLE_SECONDS", 0.3
-    )
+def test_chunked_bodies_are_decoded_for_the_event(served: Any) -> None:
     emulator, recorder = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
-        _read_response(connection)
-        started = time.monotonic()
-        assert _closed(connection, 3)
-        assert time.monotonic() - started >= 0.2
-    time.sleep(0.2)
-    assert recorder.paths() == ["/.env"]
-
-
-def test_a_stalled_later_request_is_recorded_with_what_arrived(
-    served: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        "clownpeanuts.services.http.emulator.NODE_KEEP_ALIVE_IDLE_SECONDS", 0.3
-    )
-    routes = [ROUTE, {"path": "/login", "method": "POST", "status": 200, "body": "ok"}]
-    emulator, recorder = served(routes)
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
-        _read_response(connection)
+    with _connect(emulator) as connection:
         connection.sendall(
-            b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 1024\r\n\r\nadmin:planted-secret"
+            b"POST /login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n"
+            b"Connection: close\r\n\r\n5;ext=1\r\nadmin\r\n3\r\n:pw\r\n0\r\nX-T: 1\r\n\r\n"
         )
-        recorder.wait_for(2, timeout=3)
-    assert recorder.paths() == ["/.env", "/login"]
-    assert recorder.calls[1][4] == "admin:planted-secret"
+        assert _read_all(connection).startswith(b"HTTP/1.1 200 OK\r\n")
+    recorder.wait_for(1)
+    assert recorder.calls[0][4] == "admin:pw"
 
 
-def test_the_first_request_keeps_its_deadline(
-    served: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("clownpeanuts.services.http.emulator.REQUEST_TIMEOUT_SECONDS", 0.1)
+def test_a_large_body_is_reported_once_with_its_prefix(served: Any) -> None:
     emulator, recorder = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        recorder.wait_for(1)
-        assert _closed(connection, 2)
+    size = 100_000
+    with _connect(emulator) as connection:
+        connection.sendall(
+            b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+            % size
+            + b"a" * size
+        )
+        assert _read_all(connection).startswith(b"HTTP/1.1 404 Not Found\r\n")
+    recorder.wait_for(1)
+    time.sleep(0.2)
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0][4] == "a" * 64 * 1024
+
+
+# -- Node's own answers ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"GET /.env HTTP/3.0\r\nHost: x\r\n\r\n",
+        b"GET /.env HTTP/1.1 \r\nHost: x\r\n\r\n",
+        b"GET\t/.env HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"get /.env HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"BREW /.env HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /a\x01b HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /café HTTP/1.1\r\nHost: x\r\n\r\n".encode(),
+        b"GET /.env HTTP/1.1\r\nHost: x\r\nX-A: a\x7fb\r\n\r\n",
+        b"GET /.env HTTP/1.1\r\nHost: x\r\n: v\r\n\r\n",
+        b"GET /.env HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n",
+        b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\nabc",
+        b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 3, 3\r\n\r\nabc",
+        b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+        b"POST /nope HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n",
+        b"POST /nope HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
+
+        b"GET x/.env HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET http://x#y HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET a:b HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET http:/.env HTTP/1.1\r\nHost: x\r\n\r\n",
+    ],
+    ids=[
+        "version", "trailing-space", "tab", "lowercase-method", "unknown-method", "ctl-target",
+        "utf8-target", "del-value", "empty-name", "obs-fold", "cl-plus", "cl-list", "cl-twice",
+        "te-identity", "te-and-cl", "relative-target", "fragment-after-host", "opaque-target",
+        "one-slash-scheme",
+    ],
+)
+def test_requests_llhttp_rejects_get_a_bare_400(served: Any, raw: bytes) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(raw)
+        assert _read_all(connection) == BAD_REQUEST
+    recorder.wait_for(1)
+    assert len(recorder.calls) == 1
+
+
+def test_a_tls_hello_is_rejected_without_waiting_for_a_line(served: Any) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"\x16\x03\x01\x00\xa5\x01\x00\x00\xa1\x03\x03" + b"\x00" * 40)
+        connection.settimeout(1)
+        assert _read_all(connection) == BAD_REQUEST
+    recorder.wait_for(1)
     assert recorder.calls[0][1:3] == ("UNKNOWN", "")
 
 
 @pytest.mark.parametrize(
-    "if_none_match",
-    [ETAG, "*", ETAG.removeprefix("W/"), f'"zz", {ETAG}'],
-    ids=["exact", "star", "strong-form", "list"],
+    "raw",
+    [
+        b"GET /.env HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 17000 + b"\r\n\r\n",
+        b"GET /" + b"a" * 17000 + b" HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /.env HTTP/1.1\r\nHost: x\r\n"
+        + b"".join(b"X-H%d: v\r\n" % index for index in range(1001))
+        + b"\r\n",
+    ],
+    ids=["header", "uri", "count"],
 )
-def test_matching_if_none_match_gets_expresss_304(served: Any, if_none_match: str) -> None:
+def test_oversized_heads_get_431(served: Any, raw: bytes) -> None:
     emulator, recorder = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        connection.sendall(
-            b"GET /.env HTTP/1.1\r\nHost: x\r\nIf-None-Match: "
-            + if_none_match.encode()
-            + b"\r\nConnection: close\r\n\r\n"
+    with _connect(emulator) as connection:
+        connection.sendall(raw)
+        assert _read_all(connection) == (
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
         )
-        data = b""
-        while chunk := connection.recv(65536):
-            data += chunk
-    assert _masked(data) == (
-        b"HTTP/1.1 304 Not Modified\r\n"
-        b"X-Powered-By: Express\r\n"
-        b'ETag: W/"34-VovgjPJACyJiQdkPstEm75xdIns"\r\n'
-        b"Date: <date>\r\n"
-        b"Connection: close\r\n\r\n"
-    )
     recorder.wait_for(1)
+
+
+def test_the_header_limit_is_nodes_byte_sum(served: Any) -> None:
+    def request(size: int) -> bytes:
+        return (
+            b"GET /.env HTTP/1.1\r\nHost: x\r\nX-B: " + b"a" * size + b"\r\nConnection: close\r\n\r\n"
+        )
+
+    emulator, _ = served()
+    for size, status in ((16355, b"200"), (16356, b"431")):
+        with _connect(emulator) as connection:
+            connection.sendall(request(size))
+            assert _read_all(connection).startswith(b"HTTP/1.1 " + status)
+
+
+@pytest.mark.parametrize("extra", [b"", b"Connection: keep-alive\r\n"])
+def test_http11_without_host_gets_nodes_400(served: Any, extra: bytes) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"GET /.env HTTP/1.1\r\n" + extra + b"\r\n")
+        assert _masked(_read_all(connection)) == (
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nDate: <date>\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+    recorder.wait_for(1)
+
+
+def test_an_empty_host_is_enough(served: Any) -> None:
+    emulator, _ = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"GET /.env HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n")
+        assert _read_all(connection).startswith(b"HTTP/1.1 200 OK\r\n")
+
+
+def test_an_unknown_expectation_gets_417_and_the_connection_stays(served: Any) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(
+            b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nExpect: whatever\r\n\r\nabc"
+        )
+        connection.settimeout(1)
+        data = connection.recv(65536)
+        assert _masked(data) == (
+            b"HTTP/1.1 417 Expectation Failed\r\nDate: <date>\r\n"
+            b"Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        assert _read_all(connection).startswith(b"HTTP/1.1 200 OK\r\n")
+    recorder.wait_for(2)
+    assert recorder.paths() == ["/nope", "/.env"]
+
+
+def test_100_continue_is_sent_before_the_answer(served: Any) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(
+            b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+            b"Expect: 100-continue\r\nConnection: close\r\n\r\n"
+        )
+        assert connection.recv(65536) == b"HTTP/1.1 100 Continue\r\n\r\n"
+        connection.sendall(b"pw")
+        assert _read_all(connection).startswith(b"HTTP/1.1 200 OK\r\n")
+    recorder.wait_for(1)
+    assert recorder.calls[0][4] == "pw"
+
+
+def test_connect_is_dropped_without_an_answer(served: Any) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\n\r\n")
+        assert _read_all(connection) == b""
+    recorder.wait_for(1)
+    assert recorder.calls[0][1] == "CONNECT"
+
+
+# -- timeouts ---------------------------------------------------------------
+
+
+@pytest.fixture
+def fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("clownpeanuts.services.http.emulator.REQUEST_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(node_transport, "NODE_KEEP_ALIVE_IDLE_SECONDS", 0.4)
+    monkeypatch.setattr(node_transport, "NODE_HEADERS_TIMEOUT_SECONDS", 0.6)
+    monkeypatch.setattr(node_transport, "NODE_REQUEST_TIMEOUT_SECONDS", 0.9)
+    monkeypatch.setattr(node_transport, "NODE_CHECK_INTERVAL_SECONDS", 0.5)
+
+
+def test_a_silent_connection_is_reported_early_then_gets_408(
+    served: Any, fast_timeouts: None
+) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        recorder.wait_for(1, timeout=0.5)
+        assert recorder.calls[0][1:3] == ("UNKNOWN", "")
+        started = time.monotonic()
+        connection.settimeout(3)
+        assert _read_all(connection) == b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"
+        assert time.monotonic() - started >= 0.2
+    time.sleep(0.1)
+    assert len(recorder.calls) == 1
+
+
+def test_partial_headers_are_reported_with_what_arrived(served: Any, fast_timeouts: None) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\nX-A: ")
+        connection.settimeout(3)
+        assert _read_all(connection).startswith(b"HTTP/1.1 408 Request Timeout\r\n")
+    recorder.wait_for(1)
+    assert len(recorder.calls) == 1
+
+
+def test_a_stalled_body_is_reported_with_its_prefix_then_gets_408(
+    served: Any, fast_timeouts: None
+) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(
+            b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 1024\r\n\r\nadmin:planted-secret"
+        )
+        recorder.wait_for(1, timeout=0.5)
+        assert recorder.calls[0][4] == "admin:planted-secret"
+        connection.settimeout(3)
+        assert _read_all(connection).startswith(b"HTTP/1.1 408 Request Timeout\r\n")
+    assert len(recorder.calls) == 1
+
+
+def test_an_idle_kept_alive_connection_closes_without_an_event(
+    served: Any, fast_timeouts: None
+) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
+        _read_response(connection)
+        started = time.monotonic()
+        assert _closed(connection, 3)
+        assert time.monotonic() - started >= 0.3
+    time.sleep(0.2)
     assert recorder.paths() == ["/.env"]
 
 
-@pytest.mark.parametrize(
-    ("method", "extra"),
-    [
-        (b"GET", b'If-None-Match: W/"1-x"\r\n'),
-        (b"GET", b"If-None-Match: " + ETAG.encode() + b"\r\nCache-Control: no-cache\r\n"),
-        (b"POST", b"If-None-Match: " + ETAG.encode() + b"\r\nContent-Length: 0\r\n"),
-    ],
-    ids=["other-etag", "no-cache", "post"],
-)
-def test_other_conditional_requests_get_the_body(
-    served: Any, method: bytes, extra: bytes
+def test_a_partial_later_request_closes_silently_and_is_recorded(
+    served: Any, fast_timeouts: None
 ) -> None:
-    emulator, _ = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        connection.sendall(method + b" /.env HTTP/1.1\r\nHost: x\r\n" + extra + b"Connection: close\r\n\r\n")
-        response = _read_response(connection)
-    assert response.startswith(b"HTTP/1.1 200 OK\r\n")
-    assert response.endswith(BODY.encode())
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
+        _read_response(connection)
+        connection.sendall(b"GET /api/keys HTTP/1.1\r\nHost: x\r\nX-A: ")
+        connection.settimeout(3)
+        assert _read_all(connection) == b""
+    recorder.wait_for(2)
+    assert recorder.paths() == ["/.env", "/api/keys"]
 
 
-def test_a_route_without_an_etag_never_answers_304(served: Any) -> None:
-    route = {"path": "/", "method": "GET", "status": 200, "body": "ok"}
-    emulator, _ = served([route])
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        connection.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n")
-        response = _read_response(connection)
-    assert response.startswith(b"HTTP/1.1 200 OK\r\n")
+def test_408s_land_on_nodes_check_grid() -> None:
+    handler = object.__new__(node_transport.NodeHandler)
+    handler._listening_since = 100.0
+    assert handler._checked_after(100.0 + 1 + 60) == 190.0
+    assert handler._checked_after(100.0 + 30 + 60) == 190.0
+    assert handler._checked_after(100.0 + 31 + 60) == 220.0
+    assert handler._checked_after(100.0 + 2.4 + 300) == 430.0
 
 
-def test_head_sends_the_headers_without_the_body(served: Any) -> None:
-    emulator, _ = served()
-    with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
-        connection.sendall(b"HEAD /.env HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        data = b""
-        while chunk := connection.recv(65536):
-            data += chunk
-    assert data.endswith(b"Connection: close\r\n\r\n")
-    assert b"Content-Length: 52\r\n" in data
+def test_stopping_closes_open_connections_without_events(served: Any) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\n\r\n")
+        _read_response(connection)
+        emulator.stop()
+        assert _closed(connection, 2)
+    time.sleep(0.1)
+    assert recorder.paths() == ["/.env"]
 
 
 def test_the_default_transport_is_unchanged() -> None:
-    emulator = Emulator(routes=[ROUTE])
+    route = {
+        "path": "/.env",
+        "method": "GET",
+        "status": 200,
+        "headers": dict(send_headers("text/plain", BODY)),
+        "body": BODY.decode(),
+    }
+    emulator = Emulator(routes=[route])
     emulator.start()
     try:
-        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+        with _connect(emulator) as connection:
             connection.sendall(b"GET /.env HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\n\r\n")
-            data = b""
-            while chunk := connection.recv(65536):
-                data += chunk
+            data = _read_all(connection)
     finally:
         emulator.stop()
     head = _masked(data).partition(b"\r\n\r\n")[0]

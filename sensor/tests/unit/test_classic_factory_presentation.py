@@ -22,7 +22,7 @@ from squirrelops_home_sensor.decoys.types.home_assistant import HomeAssistantDec
 
 @pytest.mark.parametrize(("decoy_type", "expected"), [
     ("file_share", "f1b68f541f5cb767662f966d989a620e6f6eaabb2c9c9cc6ac1b9f725e29e2fc"),
-    ("dev_server", "00997024175ae430e1a4eceaf16691165fc80299195df78088287ee1d7629129"),
+    ("dev_server", "4d45c8c2cc04890299deaa2e63d5be12f050da9450dbece6b64e00e57331ba2c"),
     ("home_assistant", "85202b79c3bd849dce013ce85b9e71a24ba1799c9206a09237a2be7e595ce77d"),
 ])
 def test_supported_factory_preserves_response_route_snapshot(decoy_type, expected):

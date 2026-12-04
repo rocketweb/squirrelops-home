@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+X-Powered-By: Express
+Allow: GET,HEAD
+Content-Type: text/html; charset=utf-8
+Content-Length: 8
+ETag: W/"8-ZRAf8oNBS3Bjb/SU2GYZCmbtmXg"
+Date: <masked>
+Connection: close
+
+GET,HEAD

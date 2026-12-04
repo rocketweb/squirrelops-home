@@ -1,8 +1,7 @@
 """Dev server decoy — mimics an Express/Next.js development server.
 
-Wraps the ClownPeanuts Emulator (thread-based ThreadingHTTPServer) with
-Express/Next.js-like routes and headers. Detects when planted credentials
-appear in incoming requests.
+Serves a fixed Express app through the ClownPeanuts Emulator's Node transport.
+Detects when planted credentials appear in incoming requests.
 
 Routes:
     GET /           — React error page (HTML)
@@ -13,13 +12,12 @@ Routes:
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
 import logging
 from datetime import UTC, datetime
 
 from clownpeanuts.services.http.emulator import Emulator
+from clownpeanuts.services.http.express import ExpressApp, Route, send_headers
 from squirrelops_home_sensor.decoys.credentials import GeneratedCredential
 from squirrelops_home_sensor.decoys.profile import DecoyProfile
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
@@ -46,34 +44,6 @@ _REACT_ERROR_PAGE = """<!DOCTYPE html>
 </div>
 </body>
 </html>"""
-
-
-def express_etag(body: bytes) -> str:
-    """The weak ETag Express's ``res.send`` puts on a body (the ``etag`` package).
-
-    Byte length in hex, then the first 27 characters of the base64 SHA-1. SHA-1
-    here reproduces Express's format; it protects nothing.
-    """
-    if not body:
-        return 'W/"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"'
-    digest = hashlib.sha1(body, usedforsecurity=False).digest()
-    return f'W/"{len(body):x}-{base64.b64encode(digest).decode("ascii")[:27]}"'
-
-
-def _express_send(content_type: str, body: str) -> dict[str, str]:
-    """Headers in the order Express writes them for ``res.send`` of a string.
-
-    ``X-Powered-By`` comes from Express's init middleware, then ``res.send``
-    adds the charset to the type, the length, and the ETag. Node appends
-    ``Date`` and the connection headers itself.
-    """
-    encoded = body.encode("utf-8")
-    return {
-        "X-Powered-By": "Express",
-        "Content-Type": f"{content_type}; charset=utf-8",
-        "Content-Length": str(len(encoded)),
-        "ETag": express_etag(encoded),
-    }
 
 
 class DevServerDecoy(BaseDecoy):
@@ -130,8 +100,8 @@ class DevServerDecoy(BaseDecoy):
                 return cred.credential_value
         return "# No environment configuration\n"
 
-    def _build_routes(self) -> list[dict]:
-        """Build ClownPeanuts route configuration."""
+    def _build_app(self) -> ExpressApp:
+        """The Express app this decoy presents, at the profile's Express version."""
         # res.json: JSON.stringify with no spacing, sent as application/json.
         health = json.dumps(
             {
@@ -141,34 +111,55 @@ class DevServerDecoy(BaseDecoy):
                 "environment": "development",
             },
             separators=(",", ":"),
+        ).encode("utf-8")
+        env = self._env_content.encode("utf-8")
+        error_page = _REACT_ERROR_PAGE.format(
+            next_version=self._profile.framework_version or ""
+        ).encode("utf-8")
+        return ExpressApp(
+            routes=[
+                # Written straight to the response, so no ETag and no 304.
+                Route(
+                    path="/",
+                    method="GET",
+                    status=500,
+                    headers=[
+                        ("X-Powered-By", "Next.js"),
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Content-Length", str(len(error_page))),
+                    ],
+                    body=error_page,
+                    conditional=False,
+                ),
+                Route(
+                    path="/api/health",
+                    method="GET",
+                    status=200,
+                    headers=send_headers("application/json", health),
+                    body=health,
+                ),
+                Route(
+                    path="/.env",
+                    method="GET",
+                    status=200,
+                    headers=send_headers("text/plain", env),
+                    body=env,
+                ),
+            ],
+            version=self._profile.server_version,
         )
+
+    def _build_routes(self) -> list[dict]:
+        """The app's routes as plain data, for snapshots and entropy checks."""
         return [
             {
-                "path": "/",
-                "method": "GET",
-                "status": 500,
-                "headers": {
-                    "X-Powered-By": "Next.js",
-                    "Content-Type": "text/html; charset=utf-8",
-                },
-                "body": _REACT_ERROR_PAGE.format(
-                    next_version=self._profile.framework_version or ""
-                ),
-            },
-            {
-                "path": "/api/health",
-                "method": "GET",
-                "status": 200,
-                "headers": _express_send("application/json", health),
-                "body": health,
-            },
-            {
-                "path": "/.env",
-                "method": "GET",
-                "status": 200,
-                "headers": _express_send("text/plain", self._env_content),
-                "body": self._env_content,
-            },
+                "path": route.path,
+                "method": route.method,
+                "status": route.status,
+                "headers": dict(route.headers),
+                "body": route.body.decode("utf-8"),
+            }
+            for route in self._build_app().routes
         ]
 
     def _check_credential_in_request(
@@ -227,13 +218,11 @@ class DevServerDecoy(BaseDecoy):
 
     async def start(self) -> None:
         """Start the dev server decoy via ClownPeanuts Emulator."""
-        routes = self._build_routes()
         self._emulator = Emulator(
             bind_address=self.bind_address,
             port=self.port,
-            routes=routes,
             on_request=self._on_request,
-            node_transport=True,
+            app=self._build_app(),
         )
         await asyncio.to_thread(self._emulator.start)
 

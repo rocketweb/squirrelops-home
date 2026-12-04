@@ -284,11 +284,16 @@ async def test_get_health_response_is_pinned() -> None:
     ("name", "request_bytes"),
     [
         ("get_missing.http", _get("/wp-login.php")),
+        ("post_env.http", b"POST /.env HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n"
+         b"Connection: close\r\n\r\n"),
+        ("options_env.http", b"OPTIONS /.env HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
         ("malformed.http", b"GET / HTTP/1.1\r\nMalformed-Header\r\n\r\n"),
+        ("no_host.http", b"GET /.env HTTP/1.1\r\n\r\n"),
+        ("get_root.http", _get("/")),
     ],
 )
 async def test_other_probe_responses_are_pinned(name: str, request_bytes: bytes) -> None:
-    # Known to differ from Express (its 404 is an HTML "Cannot GET" page, and
-    # Node answers a malformed request with a bare 400); pinned so any change
-    # to them is reviewed.
+    # Express's 404 page and OPTIONS answer (at the profile's Express
+    # version) and Node's own 400s, as captured from Express 4 and 5 on Node
+    # 24 and 26. The "/" page is Next.js's and is under its own review.
     _check(name, (await _ask(BODY, request_bytes)).decode("utf-8"))
