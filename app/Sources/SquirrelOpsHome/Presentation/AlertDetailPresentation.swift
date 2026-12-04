@@ -13,6 +13,7 @@ enum AlertDetailSection: String, CaseIterable, Sendable {
     case credential
     case decoy
     case details
+    case delivery
     case guidance
 }
 
@@ -36,7 +37,11 @@ struct AlertDetailPresentation {
 
     /// Cards to draw, in order. Every one has content.
     var sections: [AlertDetailSection] {
-        candidateSections.filter(hasContent)
+        // Every type shows how its delivery went, just before the guidance.
+        var candidates = candidateSections
+        let guidanceIndex = candidates.firstIndex(of: .guidance) ?? candidates.endIndex
+        candidates.insert(.delivery, at: guidanceIndex)
+        return candidates.filter(hasContent)
     }
 
     func hasContent(_ section: AlertDetailSection) -> Bool {
@@ -184,6 +189,11 @@ struct AlertDetailPresentation {
             let shownBySource: Set<String> = ["hostname", "vendor"]
             for key in detail.keys.sorted() where !shownBySource.contains(key) {
                 add(Self.humanize(key), detail[key].flatMap(Self.primitive))
+            }
+
+        case .delivery:
+            for entry in alert.deliveries ?? [] {
+                add(entry.label, DeliveryHealthPresentation.alertLine(entry))
             }
 
         case .guidance:

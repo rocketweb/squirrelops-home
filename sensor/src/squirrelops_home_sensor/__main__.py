@@ -931,6 +931,8 @@ class _RuntimeResources:
         self.db: Any | None = None
         self.retention_scheduler: Any | None = None
         self.retention_start_attempted = False
+        self.alert_dispatcher: Any | None = None
+        self.alert_dispatcher_start_attempted = False
         self.orchestrator: Any | None = None
         self.orchestrator_start_attempted = False
         self.scan_loop: Any | None = None
@@ -982,6 +984,12 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
         await stop_step(
             "Stopping alert retention scheduler",
             runtime.retention_scheduler.stop,
+        )
+
+    if runtime.alert_dispatcher is not None and runtime.alert_dispatcher_start_attempted:
+        await stop_step(
+            "Stopping alert delivery",
+            runtime.alert_dispatcher.stop,
         )
 
     if runtime.local_pairing is not None and runtime.local_pairing_start_attempted:
@@ -1425,10 +1433,16 @@ async def run_sensor(
         # receiver with several sensors can tell them apart.
         alert_dispatcher = ConfigurableAlertDispatcher(
             config,
+            db=db,
             sensor_id=str(config.get("sensor", {}).get("id") or "") or None,
             sensor_version=sensor_version,
         )
         alert_dispatcher.subscribe_to(event_bus)
+        runtime.alert_dispatcher = alert_dispatcher
+        # Delivery is durable: re-queue alert events the last run published
+        # but never queued, then start the per-method delivery loop.
+        runtime.alert_dispatcher_start_attempted = True
+        await alert_dispatcher.start()
 
         decoy_alert_handler = DecoyAlertHandler(
             db=db,

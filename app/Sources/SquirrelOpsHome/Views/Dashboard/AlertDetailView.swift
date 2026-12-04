@@ -97,6 +97,7 @@ struct AlertDetailView: View {
         case .credential: return "CREDENTIAL ACCESS"
         case .decoy: return "DECOY"
         case .details: return "DETAILS"
+        case .delivery: return "DELIVERY"
         case .guidance: return "WHAT TO DO"
         }
     }
@@ -382,6 +383,7 @@ struct AlertDetailView: View {
         case "security.vendor_advisory": return "Vendor Advisory"
         case "system.sensor_offline": return "Sensor Offline"
         case "system.learning_complete": return "Learning Complete"
+        case "system.delivery_failed": return "Alert Delivery Failed"
         default: return alert.alertType
         }
     }

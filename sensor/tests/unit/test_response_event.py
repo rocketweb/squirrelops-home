@@ -17,7 +17,6 @@ import pytest
 from squirrelops_home_sensor.alerts.dispatcher import (
     RESPONSE_EVENT_SCHEMA,
     AlertDeliveryError,
-    AlertDispatcher,
     build_methods_from_config,
     create_webhook_handler,
     format_response_event,
@@ -241,16 +240,64 @@ class TestMethodsFromConfig:
 class TestDispatchEventType:
     @pytest.mark.asyncio
     async def test_handlers_learn_whether_the_alert_is_new_or_updated(self) -> None:
-        seen = []
+        import aiosqlite
 
-        async def handler(payload):
-            seen.append(payload["event_type"])
+        from squirrelops_home_sensor.db.schema import create_all_tables
+        from squirrelops_home_sensor.events.bus import EventBus
+        from squirrelops_home_sensor.events.log import EventLog
+        from tests.integration.outbox_harness import (
+            Clock,
+            Endpoint,
+            make_dispatcher,
+            raise_alert,
+            update_alert,
+        )
 
-        dispatcher = AlertDispatcher(methods=[{"name": "h", "handler": handler, "min_severity": "low"}])
-        new = _trip_payload(id=1, event_type=None)
-        del new["event_type"]
-        await dispatcher._on_alert_event({"payload": new})
-        changed = dict(new, title="Port scan detected from 192.168.1.77")
-        await dispatcher._on_alert_updated({"payload": changed})
+        async with aiosqlite.connect(":memory:") as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA foreign_keys = ON")
+            await create_all_tables(db)
+            bus = EventBus(EventLog(db))
+            handler = Endpoint()
+            dispatcher = make_dispatcher(db, bus, Clock(), [("h", handler)])
 
-        assert seen == ["alert.new", "alert.updated"]
+            alert_id = await raise_alert(db, bus)
+            await dispatcher.drain_once()
+            await update_alert(db, bus, alert_id, title="Port scan detected from 192.0.2.77")
+            await dispatcher.drain_once()
+
+        assert [p["event_type"] for p in handler.sent] == ["alert.new", "alert.updated"]
+
+
+class TestLateDelivery:
+    def test_delivery_object_is_added_only_when_supplied(self) -> None:
+        prompt = format_response_event(_trip_payload(), include_device_info=False)
+        assert "delivery" not in prompt
+
+        late = format_response_event(
+            {**_trip_payload(), "delivery": {"attempt": 3, "delayed_seconds": 1840}},
+            include_device_info=False,
+        )
+        assert late["delivery"] == {"attempt": 3, "delayed_seconds": 1840}
+        assert late["schema"] == "squirrelops.alert/1"
+
+    @pytest.mark.parametrize("raw", [
+        {"attempt": 0, "delayed_seconds": 5},
+        {"attempt": "3", "delayed_seconds": 5},
+        {"attempt": 2, "delayed_seconds": -1},
+        {"attempt": True, "delayed_seconds": 5},
+        "late",
+    ])
+    def test_malformed_delivery_info_is_left_out(self, raw) -> None:
+        event = format_response_event(
+            {**_trip_payload(), "delivery": raw}, include_device_info=False
+        )
+        assert "delivery" not in event
+
+    def test_sent_at_is_the_real_send_time(self) -> None:
+        late = format_response_event(
+            {**_trip_payload(), "delivery": {"attempt": 2, "delayed_seconds": 7200}},
+            include_device_info=False,
+        )
+        sent_at = late["sent_at"]
+        assert sent_at.endswith("Z") and sent_at[:4] >= "2026"

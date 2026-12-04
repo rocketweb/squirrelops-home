@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
 from squirrelops_home_sensor.alerts.history import clear_alert_history
+from squirrelops_home_sensor.alerts.outbox import alert_delivery_state
 from squirrelops_home_sensor.api.deps import (
     get_config,
     get_db,
@@ -48,6 +49,23 @@ class PaginatedAlerts(BaseModel):
     offset: int
 
 
+class AlertDeliveryEntry(BaseModel):
+    """One delivery method's latest state for an alert.
+
+    ``last_error`` is an exception class name, never message text, so no
+    endpoint URL or token can appear here.
+    """
+
+    method: str
+    label: str
+    state: str
+    attempts: int
+    last_error: str | None = None
+    enqueued_at: str
+    delivered_at: str | None = None
+    finished_at: str | None = None
+
+
 class AlertDetail(BaseModel):
     id: int
     incident_id: int | None = None
@@ -68,6 +86,8 @@ class AlertDetail(BaseModel):
     device_count: int | None = None
     risk_description: str | None = None
     remediation: str | None = None
+    # Each delivery method's latest state. Only on GET /alerts/{id}.
+    deliveries: list[AlertDeliveryEntry] | None = None
 
 
 class IncidentDetail(BaseModel):
@@ -457,7 +477,11 @@ async def get_alert(
     row = await cursor.fetchone()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
-    return _parse_alert_row(row)
+    alert = _parse_alert_row(row)
+    alert.deliveries = [
+        AlertDeliveryEntry(**entry) for entry in await alert_delivery_state(db, alert_id)
+    ]
+    return alert
 
 
 @router.put("/alerts/{alert_id}/read", response_model=AlertReadResponse)

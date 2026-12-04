@@ -55,6 +55,24 @@ enum TimestampPresentation {
         return local(value, timeZone: timeZone)
     }
 
+    /// The instant a sensor timestamp names, or nil if it is not one.
+    static func date(_ timestamp: String) -> Date? {
+        parse(timestamp)
+    }
+
+    /// "HH:mm" in the Mac's local time, for short status lines.
+    static func localTime(
+        _ timestamp: String,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        guard let date = parse(timestamp) else { return unavailable }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        guard let hour = parts.hour, let minute = parts.minute else { return unavailable }
+        return String(format: "%02d:%02d", locale: Locale(identifier: "en_US_POSIX"), hour, minute)
+    }
+
     private static func parse(_ timestamp: String) -> Date? {
         let value = timestamp.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }

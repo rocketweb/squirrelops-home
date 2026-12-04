@@ -314,178 +314,204 @@ class TestD14DeliveryFailureKeepsEvidence:
         )
 
 
+TITLE = "1 decoy connection from 192.0.2.101"
+
+
 class TestD15UpdatedAlertDelivery:
     """The DEF-002 fix: deliver material updates without notifying on every hit.
 
     These pin a behavior decision, not just a code path. If the rule changes,
-    these should change with it deliberately.
+    these should change with it deliberately. Delivery is durable, so each
+    test raises the alert through the event bus and drains the queue.
     """
 
     @staticmethod
-    def _dispatcher(cooldown=300.0):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+    def _dispatcher(db, event_bus, clock, cooldown=300.0, min_severity="low"):
+        from tests.integration.outbox_harness import Endpoint, make_dispatcher
 
-        delivered = []
-
-        async def handler(payload):
-            delivered.append(payload)
-
-        dispatcher = AlertDispatcher(
-            methods=[{"name": "test", "handler": handler, "min_severity": "low"}],
+        endpoint = Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock,
+            [("test", endpoint, {"min_severity": min_severity})],
             renotify_cooldown=cooldown,
         )
-        return dispatcher, delivered
+        return dispatcher, endpoint.sent
 
     @staticmethod
-    def _alert(**overrides):
-        payload = {
-            "id": 1,
-            "alert_type": "decoy.trip",
-            "severity": "high",
-            "title": "1 decoy connection from 192.168.1.101",
-            "source_ip": "192.168.1.101",
-            "created_at": "2026-08-07T00:00:00Z",
-        }
-        payload.update(overrides)
-        return payload
+    async def _raise(db, event_bus, *, severity="high", title=TITLE):
+        from tests.integration.outbox_harness import raise_alert
+
+        return await raise_alert(db, event_bus, severity=severity, title=title)
+
+    @staticmethod
+    async def _update(db, event_bus, alert_id, *, severity="high", title=TITLE, **extra):
+        from tests.integration.outbox_harness import update_alert
+
+        await update_alert(db, event_bus, alert_id, severity=severity, title=title, **extra)
+
+    @pytest.fixture
+    def clock(self):
+        from tests.integration.outbox_harness import Clock
+
+        return Clock()
 
     @pytest.mark.asyncio
-    async def test_a_repeat_hit_with_an_unchanged_summary_is_not_delivered(self):
-        dispatcher, delivered = self._dispatcher()
-        await dispatcher.dispatch(self._alert())
+    async def test_a_repeat_hit_with_an_unchanged_summary_is_not_delivered(
+        self, db, event_bus, clock
+    ):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
         for _ in range(50):
-            await dispatcher._on_alert_updated({"payload": self._alert()})
+            await self._update(db, event_bus, alert_id)
+        await dispatcher.drain_once()
 
         assert len(delivered) == 1, (
             "a scan burst must not produce one notification per connection"
         )
 
     @pytest.mark.asyncio
-    async def test_a_promoted_title_is_delivered(self):
-        dispatcher, delivered = self._dispatcher()
-        await dispatcher.dispatch(self._alert())
+    async def test_a_promoted_title_is_delivered(self, db, event_bus, clock):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
 
         # The moment a second endpoint is touched the title promotes, which is
         # the moment the character of the event changed.
-        await dispatcher._on_alert_updated(
-            {"payload": self._alert(title="Port scan detected from 192.168.1.101")}
-        )
+        await self._update(db, event_bus, alert_id, title="Port scan detected from 192.0.2.101")
+        await dispatcher.drain_once()
 
         assert len(delivered) == 2
         assert "Port scan detected" in delivered[-1]["title"]
 
     @pytest.mark.asyncio
-    async def test_an_escalated_severity_is_delivered(self):
-        dispatcher, delivered = self._dispatcher()
-        await dispatcher.dispatch(self._alert(severity="medium"))
-        await dispatcher._on_alert_updated({"payload": self._alert(severity="critical")})
+    async def test_an_escalated_severity_is_delivered(self, db, event_bus, clock):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        alert_id = await self._raise(db, event_bus, severity="medium")
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, alert_id, severity="critical")
+        await dispatcher.drain_once()
 
         assert len(delivered) == 2
         assert delivered[-1]["severity"] == "critical"
 
     @pytest.mark.asyncio
-    async def test_a_second_material_change_inside_the_cooldown_is_held(self):
-        dispatcher, delivered = self._dispatcher(cooldown=3600.0)
-        await dispatcher.dispatch(self._alert())
-        await dispatcher._on_alert_updated({"payload": self._alert(title="a")})
-        await dispatcher._on_alert_updated({"payload": self._alert(title="b")})
+    async def test_a_second_material_change_inside_the_cooldown_is_held(
+        self, db, event_bus, clock
+    ):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock, cooldown=3600.0)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, alert_id, title="a")
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, alert_id, title="b")
+        await dispatcher.drain_once()
 
         assert len(delivered) == 2, "the cooldown bounds re-notification"
 
+        # Held, not dropped: the latest change goes out when the cooldown ends.
+        clock.advance(3600)
+        await dispatcher.drain_once()
+        assert [p["title"] for p in delivered][-1] == "b"
+
     @pytest.mark.asyncio
-    async def test_a_material_change_after_the_cooldown_is_delivered(self):
-        dispatcher, delivered = self._dispatcher(cooldown=0.0)
-        await dispatcher.dispatch(self._alert())
-        await dispatcher._on_alert_updated({"payload": self._alert(title="a")})
-        await dispatcher._on_alert_updated({"payload": self._alert(title="b")})
+    async def test_a_material_change_after_the_cooldown_is_delivered(
+        self, db, event_bus, clock
+    ):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock, cooldown=0.0)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, alert_id, title="a")
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, alert_id, title="b")
+        await dispatcher.drain_once()
 
         assert len(delivered) == 3
 
     @pytest.mark.asyncio
-    async def test_distinct_alerts_do_not_share_a_cooldown(self):
-        dispatcher, delivered = self._dispatcher(cooldown=3600.0)
-        await dispatcher.dispatch(self._alert(id=1))
-        await dispatcher.dispatch(self._alert(id=2))
-        await dispatcher._on_alert_updated({"payload": self._alert(id=1, title="x")})
-        await dispatcher._on_alert_updated({"payload": self._alert(id=2, title="y")})
+    async def test_distinct_alerts_do_not_share_a_cooldown(self, db, event_bus, clock):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock, cooldown=3600.0)
+        first = await self._raise(db, event_bus)
+        second = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, first, title="x")
+        await self._update(db, event_bus, second, title="y")
+        await dispatcher.drain_once()
 
         assert len(delivered) == 4
 
     @pytest.mark.asyncio
-    async def test_min_severity_still_applies_to_an_update(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        delivered = []
-
-        async def handler(payload):
-            delivered.append(payload)
-
-        dispatcher = AlertDispatcher(
-            methods=[{"name": "test", "handler": handler, "min_severity": "critical"}]
+    async def test_min_severity_still_applies_to_an_update(self, db, event_bus, clock):
+        dispatcher, delivered = self._dispatcher(
+            db, event_bus, clock, min_severity="critical"
         )
-        await dispatcher._on_alert_updated({"payload": self._alert(severity="low")})
+        alert_id = await self._raise(db, event_bus, severity="low")
+        await self._update(db, event_bus, alert_id, severity="low", title="changed")
+        await dispatcher.drain_once()
 
         assert delivered == [], "an update must respect the severity threshold"
 
     @pytest.mark.asyncio
-    async def test_an_auto_resolved_alert_is_not_delivered(self):
-        dispatcher, delivered = self._dispatcher()
-        await dispatcher.dispatch(self._alert())
+    async def test_an_auto_resolved_alert_is_not_delivered(self, db, event_bus, clock):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
 
-        await dispatcher._on_alert_updated({
-            "payload": self._alert(
-                title="Resolved: ARP identity claims are no longer ambiguous",
-                read_at="2026-08-10T12:00:00Z",
-                actioned_at="2026-08-10T12:00:00Z",
-                detail={"resolved_at": "2026-08-10T12:00:00Z"},
-            )
-        })
+        await self._update(
+            db, event_bus, alert_id,
+            title="Resolved: ARP identity claims are no longer ambiguous",
+            read_at="2026-08-10T12:00:00Z",
+            actioned_at="2026-08-10T12:00:00Z",
+            detail={"resolved_at": "2026-08-10T12:00:00Z"},
+        )
+        await dispatcher.drain_once()
 
         assert len(delivered) == 1, "resolution must not page the user"
 
     @pytest.mark.asyncio
-    async def test_a_dismissed_group_update_is_not_delivered(self):
-        dispatcher, delivered = self._dispatcher()
-        await dispatcher.dispatch(self._alert())
+    async def test_a_dismissed_group_update_is_not_delivered(self, db, event_bus, clock):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
 
-        await dispatcher._on_alert_updated({
-            "payload": self._alert(
-                title="Risky service now affects 2 devices",
-                read_at="2026-08-10T12:00:00Z",
-            )
-        })
+        await self._update(
+            db, event_bus, alert_id,
+            title="Risky service now affects 2 devices",
+            read_at="2026-08-10T12:00:00Z",
+        )
+        await dispatcher.drain_once()
 
         assert len(delivered) == 1, "a dismissed alert must stay quiet"
 
     @pytest.mark.asyncio
-    async def test_reactivation_starts_a_fresh_notification_episode(self):
-        dispatcher, delivered = self._dispatcher()
-        await dispatcher.dispatch(self._alert())
-        await dispatcher._on_alert_updated({
-            "payload": self._alert(read_at="2026-08-10T12:00:00Z")
-        })
+    async def test_reactivation_starts_a_fresh_notification_episode(
+        self, db, event_bus, clock
+    ):
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        alert_id = await self._raise(db, event_bus)
+        await dispatcher.drain_once()
+        await self._update(db, event_bus, alert_id, read_at="2026-08-10T12:00:00Z")
 
         # Grouped alerts can reactivate the same row by clearing lifecycle
         # timestamps. Even an unchanged title and severity must notify again.
-        await dispatcher._on_alert_updated({"payload": self._alert(read_at=None)})
+        await self._update(db, event_bus, alert_id, read_at=None)
+        await dispatcher.drain_once()
 
         assert len(delivered) == 2
 
     @pytest.mark.asyncio
-    async def test_notification_baselines_are_bounded(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+    async def test_notification_baselines_are_bounded(self, db, event_bus, clock):
+        """Baselines live on delivery rows, which are pruned after seven days."""
+        from tests.integration.outbox_harness import rows
 
-        delivered = []
+        dispatcher, delivered = self._dispatcher(db, event_bus, clock)
+        for _ in range(3):
+            await self._raise(db, event_bus)
+        await dispatcher.drain_once()
+        assert len(await rows(db, "SELECT id FROM alert_deliveries")) == 3
 
-        async def handler(payload):
-            delivered.append(payload)
+        clock.advance(8 * 24 * 3600)
+        await dispatcher.drain_once()
+        assert await rows(db, "SELECT id FROM alert_deliveries") == []
 
-        dispatcher = AlertDispatcher(
-            methods=[{"name": "test", "handler": handler, "min_severity": "low"}],
-            max_tracked_alerts=2,
-        )
-        await dispatcher.dispatch(self._alert(id=1))
-        await dispatcher.dispatch(self._alert(id=2))
-        await dispatcher.dispatch(self._alert(id=3))
 
-        assert list(dispatcher._notified_summaries) == [2, 3]

@@ -975,11 +975,28 @@ Every individual connection is still retained in the decoy's forensic log.
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
+| Alert Delivery Failed | Medium | The sensor could not deliver alerts to Slack, the Automation Webhook, Home Assistant Events, or push: the method has been failing for 30 minutes, or alerts were given up after 24 hours or dropped from a full queue. One alert per method, sent through your other methods and never through the failing one; it resolves when the method delivers again |
 | Sensor Disconnected | Medium or High | The Mac app has not reached the sensor for five minutes. High when the sensor was connected earlier in this app session, Medium when it never was. Raised by the app, not the sensor, and delivered by the app to Notification Center and to your Slack webhook (see Alert Methods) |
 
 When a folded alert's title or severity changes, it is delivered again as a
 new message to every alert method, macOS notifications included, at most once
-per five minutes per alert. Connection-count changes alone are not redelivered.
+per five minutes per alert; a change inside that window is sent when it ends.
+Connection-count changes alone are not redelivered.
+
+**Delivery to Slack, the Automation Webhook, Home Assistant Events, and push is
+retried.** Each alert waits in a queue on the sensor until its method accepts it,
+including across a sensor restart. A method that fails backs off (30 seconds,
+doubling to 15 minutes) and then sends everything that waited, oldest first.
+When Slack comes back with more than five alerts waiting, they arrive as one
+summary message instead of a burst; the webhook and Home Assistant always get
+each event, because automations need each one. A message sent late says so.
+An alert that cannot be delivered within 24 hours is given up, and each method
+holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
+first, Critical last). When that happens, or a method has been failing for 30
+minutes, you get an **Alert Delivery Failed** alert in the app and through your
+other methods. The dashboard shows a banner once a method has been failing for
+ten minutes, and each alert's detail view has a **Delivery** card. Turning a
+method off discards what was waiting for it.
 
 Device alerts are gated on trust: approving a device in its detail view stops
 new-device and verification alerts for it. Approving does not dismiss an alert
@@ -1008,7 +1025,7 @@ Click any grouped alert to open its **Alert Detail View**, which shows the full 
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks and ARP identity conflicts), System (Sensor Disconnected)
+- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks and ARP identity conflicts), System (Sensor Disconnected, Alert Delivery Failed)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1036,6 +1053,9 @@ it records, and a card with nothing recorded is hidden:
 - **ARP identity conflicts:** **Conflicts**, listing each address pair and the
   known device behind each address
 - **Port risk alerts:** **Affected Devices**
+- **Delivery:** each alert method the alert was queued for (Slack, Automation
+  Webhook, Home Assistant Events, push) and whether it was delivered, is being
+  retried, or was given up
 - Every type ends with **What To Do** guidance
 
 Click **Done** to close the detail sheet.

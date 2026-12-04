@@ -26,10 +26,38 @@ severity to High until you change it; a hand-edited configuration with no
   means its severity or title changed (for example a decoy connection becoming a
   port scan, or a campaign reaching write activity). Connection-count bumps alone
   do not produce an event. Re-notifications are rate limited to one per five
-  minutes per alert.
+  minutes per alert; a change inside that window is held and sent when it ends.
 
-Delivery is best effort. A failing method is paused with exponential backoff and
-never blocks other methods or the sensor itself.
+### Delivery and retries
+
+Each alert is queued for each method whose minimum severity it meets, and the
+queue survives a sensor restart. Delivery is at least once, within limits:
+
+- A failed send is retried. The method, not the event, backs off: 30 seconds,
+  doubling to at most 15 minutes, so a dead endpoint is probed once per interval
+  rather than once per queued alert. Alerts raised while the method is backing
+  off wait in the queue and are sent when it recovers.
+- One queued event per alert. If an alert changes while its event is waiting,
+  the waiting event is sent once, carrying the alert's latest title, severity,
+  and summary. An alert you were never told about arrives as `alert.new`, never
+  as `alert.updated`.
+- An event that cannot be delivered within **24 hours** is given up. Each method
+  holds at most 500 waiting events; beyond that the oldest of the lowest
+  severity are dropped first, and Critical events last. Either case, and a method
+  failing for 30 minutes, raises a `system.delivery_failed` alert (Medium, one
+  per method) in the app and through your other methods, never through the
+  method it is about.
+- A late event says so (see `delivery` below). `sent_at` and the signature
+  timestamp are always the real send time, so a receiver that rejects old
+  signatures keeps working.
+- Turning a method off cancels its waiting events.
+- Exactly-once is not promised: a crash between a successful send and recording
+  it sends that event again on restart. Deduplicate on `alert.id` plus
+  `alert.title` if that matters to your automation.
+
+The method's state is shown in the app (a banner when a method has been failing
+for more than ten minutes, and a Delivery card on each alert) and in
+`GET /system/status` under `alert_delivery`.
 
 ## Event shape, `squirrelops.alert/1`
 
@@ -49,7 +77,8 @@ never blocks other methods or the sensor itself.
   },
   "source": {"ip": "192.0.2.77", "mac": "00:00:5E:00:53:77", "device_id": 12},
   "decoy": {"id": 7, "name": "Studio Build Mac", "port": 445, "protocol": "tcp"},
-  "campaign": {"intent": "ransomware", "stage": 4, "stage_label": "write activity"}
+  "campaign": {"intent": "ransomware", "stage": 4, "stage_label": "write activity"},
+  "delivery": {"attempt": 3, "delayed_seconds": 1840}
 }
 ```
 
@@ -73,6 +102,11 @@ Field notes:
 - `decoy` is `null` for alerts that did not come from a decoy. `campaign` is
   `null` unless the deep decoy supplied intent and stage. `stage_label` is
   `null` for a stage number this version does not name.
+- `delivery` is present only when the event is late: it took more than one
+  attempt or was sent a minute or more after it was queued (a retry, an outage,
+  or an update held by the five-minute limit). `attempt` counts from 1 and
+  `delayed_seconds` is the time since it was queued. Use it to refuse to block
+  on a stale event, for example when `delayed_seconds` is over 600.
 - `title` is bounded to 256 characters, `summary` to 512, `decoy.name` to 128.
 - Nothing else rides along: no event sequence numbers, no read or action
   markers, no raw detail blobs, no credentials.
@@ -89,10 +123,9 @@ X-SquirrelOps-Signature: t=1760000000,v1=<hex>
 ```
 
 The body is the event as compact JSON with sorted keys. Any 2xx response is
-success. Anything else is a delivery failure, and the event is not retried.
-Instead the method pauses, starting at 30 seconds and doubling to at most 15
-minutes, and alerts raised during the pause are not sent to that method. Treat
-the app or the sensor API as the record of truth, not the endpoint.
+success. Anything else is a delivery failure, and the event stays queued and is
+retried as described under Delivery and retries. Treat the app or the sensor API
+as the record of truth, not the endpoint.
 `http://` and `https://` endpoints are both accepted; a LAN endpoint over
 `http://` is fine when combined with a signing secret.
 
