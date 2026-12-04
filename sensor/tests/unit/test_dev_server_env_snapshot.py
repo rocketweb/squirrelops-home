@@ -203,6 +203,8 @@ def test_upgrading_a_legacy_file_gives_what_the_generator_writes_today(seeded: A
 
 
 _DATE = re.compile(rb"(?m)^(Date: ).*\r$")
+# Next writes a fresh random id into every page it serves.
+_REQUEST_ID = re.compile(rb'(self\.__next_r=")[^"]{21}(")')
 
 
 async def _ask(content: str, request: bytes) -> bytes:
@@ -235,7 +237,7 @@ async def _ask(content: str, request: bytes) -> bytes:
         writer.close()
     finally:
         await decoy.stop()
-    return _DATE.sub(rb"\1<masked>\r", raw)
+    return _REQUEST_ID.sub(rb"\1<masked>\2", _DATE.sub(rb"\1<masked>\r", raw))
 
 
 def _get(path: str, *extra: bytes) -> bytes:
@@ -274,6 +276,11 @@ async def test_conditional_get_env_response_is_pinned() -> None:
         "get_env_304.http",
         (await _ask(BODY, _get("/.env", b"If-None-Match: " + etag + b"\r\n"))).decode("utf-8"),
     )
+    # send's 412, with finalhandler's development page naming the project's send.
+    _check(
+        "get_env_412.http",
+        (await _ask(BODY, _get("/.env", b'If-Match: "other"\r\n'))).decode("utf-8"),
+    )
 
 
 async def test_get_health_response_is_pinned() -> None:
@@ -290,10 +297,16 @@ async def test_get_health_response_is_pinned() -> None:
         ("malformed.http", b"GET / HTTP/1.1\r\nMalformed-Header\r\n\r\n"),
         ("no_host.http", b"GET /.env HTTP/1.1\r\n\r\n"),
         ("get_root.http", _get("/")),
+        ("head_root.http", b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        ("get_root_http10.http", b"GET / HTTP/1.0\r\n\r\n"),
+        ("get_env_range.http", _get("/.env", b"Range: bytes=0-9\r\n")),
+        ("get_trailing_slash.http", _get("/admin/?next=1")),
+        ("options_root.http", b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
     ],
 )
 async def test_other_probe_responses_are_pinned(name: str, request_bytes: bytes) -> None:
-    # Express's 404 page and OPTIONS answer (at the profile's Express
-    # version) and Node's own 400s, as captured from Express 4 and 5 on Node
-    # 24 and 26. The "/" page is Next.js's and is under its own review.
+    # What the captured Express custom server running Next.js 16 answers
+    # (Express 4.22.1 and 5.2.1 on Node 26): Express's health route and
+    # static .env, Next's 500, 404, redirect and status pages, and Node's own
+    # 400s. The decoy's profile picks the versions and the project directory.
     _check(name, (await _ask(BODY, request_bytes)).decode("utf-8"))

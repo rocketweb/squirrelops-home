@@ -1,6 +1,9 @@
 HTTP/1.1 304 Not Modified
 X-Powered-By: Express
-ETag: W/"88-emJuLAxxMzfaBsbZ0EQGMtRo6oM"
+Accept-Ranges: bytes
+Cache-Control: public, max-age=0
+Last-Modified: Tue, 24 Dec 2024 14:50:35 GMT
+ETag: W/"88-193f925f818"
 Date: <masked>
 Connection: close
 

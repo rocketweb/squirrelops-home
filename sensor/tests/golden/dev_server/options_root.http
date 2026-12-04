@@ -1,0 +1,9 @@
+HTTP/1.1 400 Bad Request
+X-Powered-By: Express
+vary: rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch
+Date: <masked>
+Connection: close
+Transfer-Encoding: chunked
+
+0
+

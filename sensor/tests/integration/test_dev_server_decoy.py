@@ -174,11 +174,11 @@ class TestEnvRoute:
             assert "=" in body
 
     @pytest.mark.asyncio
-    async def test_content_type_is_text(self, decoy, base_url):
+    async def test_content_type_is_what_express_static_sends(self, decoy, base_url):
+        # send finds no MIME type for a dotfile and falls back to a binary type.
         async with httpx.AsyncClient() as client:
             resp = await client.get(f"{base_url}/.env")
-            content_type = resp.headers.get("content-type", "")
-            assert "text" in content_type
+            assert resp.headers.get("content-type") == "application/octet-stream"
 
 
 # ---------------------------------------------------------------------------

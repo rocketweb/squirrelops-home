@@ -14,6 +14,7 @@ from importlib import resources
 
 import pytest
 
+from clownpeanuts.services.http.nextjs import NEXT_VERSIONS
 from squirrelops_home_sensor.decoys import corpora
 from squirrelops_home_sensor.decoys.profile import (
     PROFILE_SCHEMA,
@@ -110,6 +111,30 @@ class TestCompile:
         assert profile.server_header is None, "Express sets X-Powered-By, not Server"
         assert 60 <= profile.uptime_seconds <= 90 * 86400
         assert profile.app_version.count(".") == 2
+        paths = _corpus("dev_paths")
+        assert profile.project_root is not None
+        _, users, user, *parent, app = profile.project_root.split("/")
+        assert users == "Users" and user in paths["users"] and app in paths["apps"]
+        assert "/".join(parent) in {entry["value"] for entry in paths["parents"]}
+        assert profile.env_modified is not None
+        assert profile.env_modified.tzinfo is not None
+        assert profile.env_modified.microsecond % 1000 == 0, "a file time to the millisecond"
+
+    def test_dev_server_draws_only_versions_the_emulator_can_present(self) -> None:
+        # The Next.js pages are captured per version, and the send error pages
+        # name line numbers of the send release each Express version ships.
+        for index in range(64):
+            seed = bytes([index]) * 32
+            profile = compile_profile(seed, decoy_type="dev_server", decoy_id=index)
+            assert profile.framework_version in NEXT_VERSIONS
+            assert profile.server_version in {"4.22.1", "5.2.1"}
+
+    def test_dev_server_project_roots_vary(self) -> None:
+        roots = {
+            compile_profile(bytes([index]) * 32, decoy_type="dev_server", decoy_id=1).project_root
+            for index in range(32)
+        }
+        assert len(roots) > 20
 
     def test_home_assistant_profile_shape(self) -> None:
         profile = compile_profile(SEED_A, decoy_type="home_assistant", decoy_id=3)
@@ -121,8 +146,9 @@ class TestCompile:
         with pytest.raises(ValueError):
             compile_profile(SEED_A, decoy_type="mimic", decoy_id=1)
 
-    def test_round_trips_through_json(self) -> None:
-        profile = compile_profile(SEED_A, decoy_type="file_share", decoy_id=3)
+    @pytest.mark.parametrize("decoy_type", ["file_share", "dev_server", "home_assistant"])
+    def test_round_trips_through_json(self, decoy_type: str) -> None:
+        profile = compile_profile(SEED_A, decoy_type=decoy_type, decoy_id=3)
         restored = DecoyProfile.from_json(profile.to_json())
         assert restored == profile
 
@@ -136,6 +162,17 @@ class TestCorpora:
                 assert set(entry) == {"version", "weight"}, (software, entry)
                 assert entry["weight"] > 0
                 assert entry["version"].count(".") >= 1
+
+    def test_dev_paths_corpus_is_well_formed(self) -> None:
+        paths = _corpus("dev_paths")
+        assert len(paths["users"]) >= 30 and len(paths["apps"]) >= 12
+        for name in paths["users"]:
+            assert name.isascii() and name.isalpha() and name.islower()
+        for name in paths["apps"]:
+            assert name.isascii() and " " not in name and "/" not in name
+        for entry in paths["parents"]:
+            assert set(entry) == {"value", "weight"} and entry["weight"] > 0
+            assert not entry["value"].startswith("/") and " " not in entry["value"]
 
     def test_listing_corpus_names_are_plausible(self) -> None:
         listing = _corpus("listing")

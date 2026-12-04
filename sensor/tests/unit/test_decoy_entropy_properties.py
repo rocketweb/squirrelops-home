@@ -32,6 +32,10 @@ CONSTANT_OBSERVABLES = {
     "header:Content-Type",
     "header:X-Powered-By",
     "status",
+    # Next.js sends these on every page, and send on every static file.
+    "header:Accept-Ranges",
+    "header:Cache-Control",
+    "header:Vary",
 }
 
 # Whole responses that are fixed strings in the imitated product itself (its

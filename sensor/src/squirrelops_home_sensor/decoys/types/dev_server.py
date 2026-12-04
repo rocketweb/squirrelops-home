@@ -1,12 +1,10 @@
-"""Dev server decoy — mimics an Express/Next.js development server.
+"""Dev server decoy: a Next.js 16 development server behind an Express custom server.
 
-Serves a fixed Express app through the ClownPeanuts Emulator's Node transport.
-Detects when planted credentials appear in incoming requests.
-
-Routes:
-    GET /           — React error page (HTML)
-    GET /api/health — JSON health endpoint
-    GET /.env       — Planted .env file with credentials
+Serves the app through the ClownPeanuts Emulator's Node transport, as captured
+from the real stack: Express answers ``/api/health`` and serves ``public/.env``
+with ``express.static``; everything else reaches Next, whose ``/`` page throws
+(the development 500 page) and whose other paths are its 404 page. Detects
+when planted credentials appear in incoming requests.
 """
 
 from __future__ import annotations
@@ -14,37 +12,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from clownpeanuts.services.http.emulator import Emulator
-from clownpeanuts.services.http.express import ExpressApp, Route, send_headers
+from clownpeanuts.services.http.express import ExpressApp, Route, StaticFile, send_headers
+from clownpeanuts.services.http.nextjs import NextApp, new_request_id
 from squirrelops_home_sensor.decoys.credentials import GeneratedCredential
 from squirrelops_home_sensor.decoys.profile import DecoyProfile
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# HTML templates
-# ---------------------------------------------------------------------------
-
-_REACT_ERROR_PAGE = """<!DOCTYPE html>
-<html>
-<head><title>Application Error</title></head>
-<body>
-<div id="__next">
-  <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 20px;">
-    <h2>Application error: a client-side exception has occurred</h2>
-    <p style="color: #666;">See the developer console for more information.</p>
-    <p style="font-size: 12px; color: #999;">
-      This error occurred during page generation.
-      React and Next.js development server v{next_version}
-    </p>
-  </div>
-</div>
-</body>
-</html>"""
-
+# The requests ``_build_routes`` samples: the throwing page, the health route,
+# the planted file, and a path no route serves.
+_SAMPLE_PATHS = ("/", "/api/health", "/.env", "/nope")
 
 class DevServerDecoy(BaseDecoy):
     """Express/Next.js development server decoy.
@@ -80,6 +62,8 @@ class DevServerDecoy(BaseDecoy):
         )
         if profile.decoy_type != "dev_server":
             raise ValueError("profile was compiled for a different decoy type")
+        if profile.project_root is None or profile.env_modified is None:
+            raise ValueError("dev server profile lacks a project directory or .env time")
         self._profile = profile
         self._planted_credentials = planted_credentials or []
         self._emulator: Emulator | None = None
@@ -100,37 +84,28 @@ class DevServerDecoy(BaseDecoy):
                 return cred.credential_value
         return "# No environment configuration\n"
 
-    def _build_app(self) -> ExpressApp:
-        """The Express app this decoy presents, at the profile's Express version."""
+    def _build_app(self, request_id: Callable[[], str] = new_request_id) -> ExpressApp:
+        """The Express app this decoy presents, at the profile's versions."""
+        profile = self._profile
         # res.json: JSON.stringify with no spacing, sent as application/json.
         health = json.dumps(
             {
                 "status": "ok",
-                "uptime": self._profile.uptime_seconds,
-                "version": self._profile.app_version,
+                "uptime": profile.uptime_seconds,
+                "version": profile.app_version,
                 "environment": "development",
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        env = self._env_content.encode("utf-8")
-        error_page = _REACT_ERROR_PAGE.format(
-            next_version=self._profile.framework_version or ""
-        ).encode("utf-8")
+        root = profile.project_root or ""
+        next_app = NextApp(
+            version=profile.framework_version or "",
+            root=root,
+            public_files=(".env",),
+            request_id=request_id,
+        )
         return ExpressApp(
             routes=[
-                # Written straight to the response, so no ETag and no 304.
-                Route(
-                    path="/",
-                    method="GET",
-                    status=500,
-                    headers=[
-                        ("X-Powered-By", "Next.js"),
-                        ("Content-Type", "text/html; charset=utf-8"),
-                        ("Content-Length", str(len(error_page))),
-                    ],
-                    body=error_page,
-                    conditional=False,
-                ),
                 Route(
                     path="/api/health",
                     method="GET",
@@ -138,29 +113,38 @@ class DevServerDecoy(BaseDecoy):
                     headers=send_headers("application/json", health),
                     body=health,
                 ),
-                Route(
-                    path="/.env",
-                    method="GET",
-                    status=200,
-                    headers=send_headers("text/plain", env),
-                    body=env,
-                ),
             ],
-            version=self._profile.server_version,
+            version=profile.server_version,
+            static=StaticFile(
+                name=".env",
+                body=self._env_content.encode("utf-8"),
+                modified=profile.env_modified or datetime.now(UTC),
+                root=root,
+            ),
+            fallback=next_app.respond,
         )
 
     def _build_routes(self) -> list[dict]:
-        """The app's routes as plain data, for snapshots and entropy checks."""
-        return [
-            {
-                "path": route.path,
-                "method": route.method,
-                "status": route.status,
-                "headers": dict(route.headers),
-                "body": route.body.decode("utf-8"),
-            }
-            for route in self._build_app().routes
-        ]
+        """What the decoy answers to a few plain requests, for snapshots and entropy checks.
+
+        The per-request id Next writes into each page is fixed here so the
+        output is stable; the server draws a fresh one for every request.
+        """
+        app = self._build_app(request_id=lambda: "_" * 21)
+        routes = []
+        for path in _SAMPLE_PATHS:
+            response = app.respond("GET", path, {})
+            body = response.body if response.stream is None else b"".join(response.stream)
+            routes.append(
+                {
+                    "path": path,
+                    "method": "GET",
+                    "status": response.status,
+                    "headers": dict(response.headers),
+                    "body": body.decode("utf-8"),
+                }
+            )
+        return routes
 
     def _check_credential_in_request(
         self,

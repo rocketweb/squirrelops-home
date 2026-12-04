@@ -17,7 +17,7 @@ import pytest
 
 from clownpeanuts.services.http import node_transport
 from clownpeanuts.services.http.emulator import Emulator
-from clownpeanuts.services.http.express import ExpressApp, Route, send_headers
+from clownpeanuts.services.http.express import ExpressApp, Response, Route, send_headers
 
 BODY = b"# x\n\nAPI_KEY=sk-example-only\nJWT_SECRET=example-only"
 DATE = re.compile(rb"(?m)^Date: [A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT\r$")
@@ -511,3 +511,75 @@ def test_the_default_transport_is_unchanged() -> None:
         b"Content-Length: 52\r\n"
         b'ETag: W/"34-VovgjPJACyJiQdkPstEm75xdIns"'
     )
+
+
+# -- framing a body written without a length -----------------------------------
+#
+# Node's ServerResponse, as captured behind Next.js on Node 26 (2026-12-04).
+
+STREAMED = Response(500, [("X-Powered-By", "Next.js")], stream=(b"<html>", b"", b"</html>"))
+
+
+def test_a_streamed_body_goes_out_chunked_one_chunk_per_write() -> None:
+    data, keep_alive = node_transport.frame_response(
+        STREAMED, version=(1, 1), te=None, keep_alive=True, date="D"
+    )
+    assert keep_alive
+    assert data == (
+        b"HTTP/1.1 500 Internal Server Error\r\nX-Powered-By: Next.js\r\nDate: D\r\n"
+        b"Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"6\r\n<html>\r\n7\r\n</html>\r\n0\r\n\r\n"
+    )
+
+
+def test_an_http10_client_gets_the_bytes_and_a_close() -> None:
+    data, keep_alive = node_transport.frame_response(
+        STREAMED, version=(1, 0), te=None, keep_alive=True, date="D"
+    )
+    assert not keep_alive
+    assert data == (
+        b"HTTP/1.1 500 Internal Server Error\r\nX-Powered-By: Next.js\r\nDate: D\r\n"
+        b"Connection: close\r\n\r\n<html></html>"
+    )
+
+
+def test_an_http10_client_asking_for_chunks_gets_them() -> None:
+    data, keep_alive = node_transport.frame_response(
+        STREAMED, version=(1, 0), te="trailers, chunked", keep_alive=True, date="D"
+    )
+    assert keep_alive and b"Transfer-Encoding: chunked\r\n" in data
+
+
+def test_an_empty_stream_is_a_lone_last_chunk() -> None:
+    data, _ = node_transport.frame_response(
+        Response(404, [], stream=()), version=(1, 1), te=None, keep_alive=False, date="D"
+    )
+    assert data.endswith(b"Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+
+
+def test_a_head_answer_without_a_length_has_no_framing() -> None:
+    data, keep_alive = node_transport.frame_response(
+        Response(500, [("X-Powered-By", "Next.js")]), version=(1, 1), te=None, keep_alive=True,
+        date="D",
+    )
+    assert keep_alive
+    assert data.endswith(b"Keep-Alive: timeout=5\r\n\r\n")
+    assert b"Transfer-Encoding" not in data
+
+
+@pytest.mark.parametrize(
+    ("status", "line"),
+    [
+        (413, b"HTTP/1.1 413 Payload Too Large"),
+        (414, b"HTTP/1.1 414 URI Too Long"),
+        (416, b"HTTP/1.1 416 Range Not Satisfiable"),
+        (418, b"HTTP/1.1 418 I'm a Teapot"),
+        (422, b"HTTP/1.1 422 Unprocessable Entity"),
+        (599, b"HTTP/1.1 599 unknown"),
+    ],
+)
+def test_reason_phrases_are_nodes(status: int, line: bytes) -> None:
+    data, _ = node_transport.frame_response(
+        Response(status, []), version=(1, 1), te=None, keep_alive=False, date="D"
+    )
+    assert data.startswith(line + b"\r\n")

@@ -70,7 +70,7 @@ The documented trust boundaries and intentional exceptions are in the
 | Type | What It Mimics | Credential Behavior |
 |------|---------------|---------------------|
 | File Share | Python-served HTTP directory listing with an nginx-style banner; no SMB or AFP server | `passwords.txt` and a generated RSA private key |
-| Dev Server | Static React-style page, `/api/health` JSON, and `/.env`, with Express-style headers | A synthetic `.env` file |
+| Dev Server | A Next.js 16 development server behind an Express custom server: Next's development error and 404 pages, `/api/health` JSON, and `/.env` served as a static file, reproduced from captured Next.js 16.2/16.3 and Express 4/5 responses | A synthetic `.env` file |
 | Home Assistant | Static login form, `/api/` authentication error, and `/auth/token` rejection; no running HA instance | A generated HA-style token recognized if submitted |
 | Mimic | Observed HTTP samples, banners, local TLS identity, and mDNS records grouped by source device; partial protocol emulation | Generated bait files on one supported HTTP service per host |
 | Studio Build Mac | Real SSH/SFTP and Samba shares in a disposable Linux guest with macOS-shaped content; synthetic model/MCP APIs run in the sensor | Install-specific guest login, API, and source tokens; an SSH or SMB login with the planted password is a credential trip |

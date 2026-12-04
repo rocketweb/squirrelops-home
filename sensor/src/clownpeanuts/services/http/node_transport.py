@@ -31,21 +31,51 @@ import threading
 import time
 from dataclasses import dataclass, field
 from email.utils import formatdate
-from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from clownpeanuts.services.http import emulator as _emulator
 
 if TYPE_CHECKING:
-    from clownpeanuts.services.http.express import ExpressApp
+    from clownpeanuts.services.http.express import ExpressApp, Response
 
 # Node's http.METHODS; any other method is a parse error.
 NODE_METHODS = frozenset(
     {
-        "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK", "LOCK",
-        "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL", "MOVE", "NOTIFY", "OPTIONS",
-        "PATCH", "POST", "PROPFIND", "PROPPATCH", "PURGE", "PUT", "QUERY", "REBIND", "REPORT",
-        "SEARCH", "SOURCE", "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE",
+        "ACL",
+        "BIND",
+        "CHECKOUT",
+        "CONNECT",
+        "COPY",
+        "DELETE",
+        "GET",
+        "HEAD",
+        "LINK",
+        "LOCK",
+        "M-SEARCH",
+        "MERGE",
+        "MKACTIVITY",
+        "MKCALENDAR",
+        "MKCOL",
+        "MOVE",
+        "NOTIFY",
+        "OPTIONS",
+        "PATCH",
+        "POST",
+        "PROPFIND",
+        "PROPPATCH",
+        "PURGE",
+        "PUT",
+        "QUERY",
+        "REBIND",
+        "REPORT",
+        "SEARCH",
+        "SOURCE",
+        "SUBSCRIBE",
+        "TRACE",
+        "UNBIND",
+        "UNLINK",
+        "UNLOCK",
+        "UNSUBSCRIBE",
     }
 )
 # The URL plus every header name and value must stay under this many bytes.
@@ -89,6 +119,7 @@ _METHOD_PREFIXES = frozenset(
 _BAD_TARGET_BYTE = re.compile(rb"[^\x21-\x7e ]")
 _DIGITS = re.compile(r"\d+")
 _CONTINUE = re.compile(r"(?:^|\W)100-continue(?:$|\W)", re.IGNORECASE)
+_CHUNKED = re.compile(r"(?:^|\W)chunked(?:$|\W)", re.IGNORECASE)
 _CHUNK_SIZE = re.compile(rb"^([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n$")
 
 
@@ -143,11 +174,120 @@ def _valid_target(method: str, target: bytes) -> bool:
     return target[:1] in (b"/", b"*") or _ABSOLUTE_TARGET.match(target) is not None
 
 
+# Node's http.STATUS_CODES (Node 26). Several phrases differ from Python's
+# HTTPStatus, 416's among them.
+_NODE_REASONS = {
+    100: "Continue",
+    101: "Switching Protocols",
+    102: "Processing",
+    103: "Early Hints",
+    200: "OK",
+    201: "Created",
+    202: "Accepted",
+    203: "Non-Authoritative Information",
+    204: "No Content",
+    205: "Reset Content",
+    206: "Partial Content",
+    207: "Multi-Status",
+    208: "Already Reported",
+    226: "IM Used",
+    300: "Multiple Choices",
+    301: "Moved Permanently",
+    302: "Found",
+    303: "See Other",
+    304: "Not Modified",
+    305: "Use Proxy",
+    307: "Temporary Redirect",
+    308: "Permanent Redirect",
+    400: "Bad Request",
+    401: "Unauthorized",
+    402: "Payment Required",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    406: "Not Acceptable",
+    407: "Proxy Authentication Required",
+    408: "Request Timeout",
+    409: "Conflict",
+    410: "Gone",
+    411: "Length Required",
+    412: "Precondition Failed",
+    413: "Payload Too Large",
+    414: "URI Too Long",
+    415: "Unsupported Media Type",
+    416: "Range Not Satisfiable",
+    417: "Expectation Failed",
+    418: "I'm a Teapot",
+    421: "Misdirected Request",
+    422: "Unprocessable Entity",
+    423: "Locked",
+    424: "Failed Dependency",
+    425: "Too Early",
+    426: "Upgrade Required",
+    428: "Precondition Required",
+    429: "Too Many Requests",
+    431: "Request Header Fields Too Large",
+    451: "Unavailable For Legal Reasons",
+    500: "Internal Server Error",
+    501: "Not Implemented",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+    504: "Gateway Timeout",
+    505: "HTTP Version Not Supported",
+    506: "Variant Also Negotiates",
+    507: "Insufficient Storage",
+    508: "Loop Detected",
+    509: "Bandwidth Limit Exceeded",
+    510: "Not Extended",
+    511: "Network Authentication Required",
+}
+
+
 def _reason(status: int) -> str:
-    try:
-        return HTTPStatus(status).phrase
-    except ValueError:
-        return "Unknown"
+    return _NODE_REASONS.get(status, "unknown")
+
+
+def _connection_headers(keep_alive: bool) -> str:
+    if keep_alive:
+        return f"Connection: keep-alive\r\nKeep-Alive: timeout={NODE_KEEP_ALIVE_ADVERTISED_SECONDS}"
+    return "Connection: close"
+
+
+def frame_response(
+    response: Response,
+    *,
+    version: tuple[int, int],
+    te: str | None,
+    keep_alive: bool,
+    date: str,
+) -> tuple[bytes, bool]:
+    """Frame an app's response as Node's ``ServerResponse`` does.
+
+    Returns the bytes to send and whether the connection stays open. A body
+    written without a length goes out chunked, one chunk per write, when the
+    client can take chunks: HTTP/1.1, or HTTP/1.0 asking for them in ``TE``.
+    Any other HTTP/1.0 client gets the bytes as they are, and the connection
+    closes after them.
+    """
+    lines = [f"HTTP/1.1 {response.status} {_reason(response.status)}"]
+    lines += [f"{name}: {value}" for name, value in response.headers]
+    lines.append(f"Date: {date}")
+    body = response.body
+    chunked = False
+    if response.stream is not None:
+        chunked = version == (1, 1) or bool(_CHUNKED.search(te or ""))
+        if not chunked:
+            keep_alive = False
+    lines.append(_connection_headers(keep_alive))
+    if chunked:
+        lines.append("Transfer-Encoding: chunked")
+        body = b"".join(
+            b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in response.stream or () if chunk
+        )
+        body += b"0\r\n\r\n"
+    elif response.stream is not None:
+        body = b"".join(response.stream)
+    return "\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + body, keep_alive
 
 
 class NodeHandler(socketserver.BaseRequestHandler):
@@ -201,7 +341,9 @@ class NodeHandler(socketserver.BaseRequestHandler):
                 continue
             if now >= self._deadline:
                 raise _DeadlineError
-            due = self._deadline if self._early_due is None else min(self._deadline, self._early_due)
+            due = (
+                self._deadline if self._early_due is None else min(self._deadline, self._early_due)
+            )
             self.request.settimeout(max(due - now, 0.001))
             try:
                 chunk = self.request.recv(65536)
@@ -287,9 +429,7 @@ class NodeHandler(socketserver.BaseRequestHandler):
         request.method = match.group(1).decode("ascii")
         request.target = match.group(2).decode("ascii")
         request.header_bytes = len(match.group(2))
-        if request.method not in NODE_METHODS or not _valid_target(
-            request.method, match.group(2)
-        ):
+        if request.method not in NODE_METHODS or not _valid_target(request.method, match.group(2)):
             raise _ParseError(_BAD_REQUEST)
         if request.header_bytes >= NODE_MAX_HEADER_SIZE:
             raise _ParseError(_TOO_LARGE)
@@ -397,25 +537,20 @@ class NodeHandler(socketserver.BaseRequestHandler):
             return False
         return True
 
-    @staticmethod
-    def _connection_headers(keep_alive: bool) -> str:
-        if keep_alive:
-            return f"Connection: keep-alive\r\nKeep-Alive: timeout={NODE_KEEP_ALIVE_ADVERTISED_SECONDS}"
-        return "Connection: close"
-
-    def _respond(
-        self, status: int, headers: list[tuple[str, str]], body: bytes, keep_alive: bool
-    ) -> bool:
-        lines = [f"HTTP/1.1 {status} {_reason(status)}"]
-        lines += [f"{name}: {value}" for name, value in headers]
-        lines.append(f"Date: {formatdate(usegmt=True)}")
-        lines.append(self._connection_headers(keep_alive))
-        return self._send("\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + body)
+    def _respond(self, request: _Request, response: Response, keep_alive: bool) -> bool:
+        data, keep_alive = frame_response(
+            response,
+            version=request.version,
+            te=request.header("te"),
+            keep_alive=keep_alive,
+            date=formatdate(usegmt=True),
+        )
+        return self._send(data) and keep_alive
 
     def _empty_chunked(self, status_line: str, keep_alive: bool, *, date_first: bool) -> bool:
         """Node's own error answers: an empty chunked body, headers in Node's order."""
         date = f"Date: {formatdate(usegmt=True)}"
-        connection = self._connection_headers(keep_alive)
+        connection = _connection_headers(keep_alive)
         first, second = (date, connection) if date_first else (connection, date)
         return self._send(
             f"HTTP/1.1 {status_line}\r\n{first}\r\n{second}\r\n"
@@ -481,9 +616,7 @@ class NodeHandler(socketserver.BaseRequestHandler):
             return False
 
         started = request.started if request.started is not None else time.monotonic()
-        self._set_deadline(
-            self._checked_after(started + NODE_REQUEST_TIMEOUT_SECONDS), _TIMED_OUT
-        )
+        self._set_deadline(self._checked_after(started + NODE_REQUEST_TIMEOUT_SECONDS), _TIMED_OUT)
         expect = request.header("expect")
         if expect is not None and request.version == (1, 1):
             if not _CONTINUE.search(expect):
@@ -499,9 +632,7 @@ class NodeHandler(socketserver.BaseRequestHandler):
             return False
         self._report(request)
         response = self._app.respond(request.method, request.target, request.lower_headers())
-        if not self._respond(response.status, response.headers, response.body, keep_alive):
-            return False
-        return keep_alive
+        return self._respond(request, response, keep_alive)
 
     def _read_body_or_report(
         self, request: _Request, framing: tuple[str, int], *, answer: bool

@@ -13,8 +13,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 
 _NO_CACHE = re.compile(r"(?:^|,)\s*?no-cache\s*?(?:,|$)")
@@ -95,6 +99,8 @@ class Response:
     status: int
     headers: list[tuple[str, str]]
     body: bytes = b""
+    stream: tuple[bytes, ...] | None = None
+    """Set when the app writes the body without a length: the chunks Node sends."""
 
 
 @dataclass(frozen=True)
@@ -119,12 +125,262 @@ class Route:
         return self.method == method or (self.method == "GET" and method == "HEAD")
 
 
+# finalhandler's development page for an error ``send`` raises, by Express major:
+# the stack names send's own lines (send 0.19.2 under Express 4.22.1, send 1.2.1
+# under 5.2.1) and Node 26's.
+_SEND_STACKS = {
+    (4, 412): ("PreconditionFailedError: Precondition Failed", (978, 12), (627, 12)),
+    (4, 416): ("RangeNotSatisfiableError: Range Not Satisfiable", (983, 7), (665, 19)),
+    (5, 412): ("PreconditionFailedError: Precondition Failed", (861, 12), (516, 12)),
+    (5, 416): ("RangeNotSatisfiableError: Range Not Satisfiable", (866, 7), (554, 19)),
+}
+_SEND_FRAMES = {4: ((270, 31), (724, 10)), 5: ((168, 31), (615, 10))}
+_ERROR_PAGE = (
+    '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+    "<title>Error</title>\n</head>\n<body>\n<pre>{message}</pre>\n</body>\n</html>\n"
+)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_UP_PATH = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+_BYTES_RANGE = re.compile(r"^ *bytes=")
+_JS_INT = re.compile(r"^\s*([+-]?\d+)")
+
+
+def _http_date(value: str | None) -> float | None:
+    """Date.parse for the HTTP dates clients send; None where JavaScript gives NaN."""
+    if not value:
+        return None
+    try:
+        return parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _js_parse_int(text: str) -> int | None:
+    match = _JS_INT.match(text)
+    return int(match.group(1)) if match else None
+
+
+def parse_range(size: int, header: str) -> list[tuple[int, int]] | int:
+    """range-parser with ``combine``: ranges, -1 when unsatisfiable, -2 when malformed."""
+    index = header.find("=")
+    if index == -1:
+        return -2
+    ranges: list[tuple[int, int, int]] = []
+    for order, part in enumerate(header[index + 1 :].split(",")):
+        bounds = part.split("-")
+        start = _js_parse_int(bounds[0])
+        end = _js_parse_int(bounds[1]) if len(bounds) > 1 else None
+        if start is None:
+            if end is None:
+                continue
+            start, end = size - end, size - 1
+        elif end is None:
+            end = size - 1
+        end = min(end, size - 1)
+        if start > end or start < 0:
+            continue
+        ranges.append((start, end, order))
+    if not ranges:
+        return -1
+    merged: list[list[int]] = []
+    for start, end, order in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+            merged[-1][2] = min(merged[-1][2], order)
+        else:
+            merged.append([start, end, order])
+    return [(start, end) for start, end, _ in sorted(merged, key=lambda item: item[2])]
+
+
+@dataclass(frozen=True)
+class StaticFile:
+    """One file ``express.static`` serves from a directory with dotfiles allowed.
+
+    The answers are ``send``'s: Last-Modified and a weak ETag from the file's
+    size and modification time, byte ranges, conditional requests, and
+    finalhandler's development error page for a 412 or 416. Anything send
+    cannot serve falls through to the next middleware. ``root`` is the project
+    directory the error page's stack names.
+    """
+
+    name: str
+    body: bytes
+    modified: datetime
+    root: str
+
+    @property
+    def _millis(self) -> int:
+        # Node's fs.Stats rounds the modification time to the nearest millisecond.
+        micros = (self.modified - _EPOCH) // timedelta(microseconds=1)
+        return (micros + 500) // 1000
+
+    @property
+    def _seconds(self) -> int:
+        """The modification time as Last-Modified states it, in whole seconds."""
+        return self._millis // 1000
+
+    @property
+    def etag(self) -> str:
+        return f'W/"{len(self.body):x}-{self._millis:x}"'
+
+    @property
+    def last_modified(self) -> str:
+        return format_datetime(_EPOCH + timedelta(seconds=self._seconds), usegmt=True)
+
+    def matches(self, target: str) -> bool:
+        """Whether send would open this file for the request target."""
+        try:
+            decoded = _decode_uri_component(pathname(target))
+        except ValueError:
+            return False
+        if "\x00" in decoded:
+            return False
+        relative = posixpath.normpath("./" + decoded)
+        if _UP_PATH.search(relative) or decoded.endswith("/"):
+            return False
+        # The volume is case-insensitive, as macOS's is by default.
+        return relative.casefold() == self.name.casefold()
+
+    def serve(self, method: str, headers: dict[str, str], major: int) -> Response:
+        size = len(self.body)
+        base = [
+            ("X-Powered-By", "Express"),
+            ("Accept-Ranges", "bytes"),
+            ("Cache-Control", "public, max-age=0"),
+            ("Last-Modified", self.last_modified),
+            ("ETag", self.etag),
+        ]
+        conditional = any(
+            name in headers
+            for name in ("if-match", "if-unmodified-since", "if-none-match", "if-modified-since")
+        )
+        if conditional:
+            if self._precondition_failed(headers):
+                return self._error(412, base, major, [], method)
+            if self._fresh(headers):
+                return Response(304, base)
+        typed = [*base, ("Content-Type", "application/octet-stream")]
+        body = self.body
+        range_header = headers.get("range", "")
+        if _BYTES_RANGE.match(range_header):
+            ranges = parse_range(size, range_header)
+            if not self._range_fresh(headers):
+                ranges = -2
+            if ranges == -1:
+                return self._error(416, base, major, [("Content-Range", f"bytes */{size}")], method)
+            if isinstance(ranges, list) and len(ranges) == 1:
+                start, end = ranges[0]
+                body = self.body[start : end + 1]
+                typed.append(("Content-Range", f"bytes {start}-{end}/{size}"))
+                typed.append(("Content-Length", str(len(body))))
+                return Response(206, typed, b"" if method == "HEAD" else body)
+        typed.append(("Content-Length", str(size)))
+        return Response(200, typed, b"" if method == "HEAD" else body)
+
+    def _precondition_failed(self, headers: dict[str, str]) -> bool:
+        match = headers.get("if-match")
+        if match:
+            etag = self.etag
+            tokens = [token.strip() for token in match.split(",") if token.strip()]
+            if match.strip() != "*" and all(
+                token not in (etag, f"W/{etag}") and f"W/{token}" != etag for token in tokens
+            ):
+                return True
+        since = _http_date(headers.get("if-unmodified-since"))
+        return since is not None and self._seconds > since
+
+    def _fresh(self, headers: dict[str, str]) -> bool:
+        none_match = headers.get("if-none-match")
+        modified_since = headers.get("if-modified-since")
+        if not none_match and not modified_since:
+            return False
+        if _NO_CACHE.search(headers.get("cache-control", "")):
+            return False
+        if (
+            none_match
+            and none_match.strip() != "*"
+            and not is_fresh({"if-none-match": none_match}, self.etag)
+        ):
+            return False
+        if modified_since:
+            since = _http_date(modified_since)
+            if since is None or not self._seconds <= since:
+                return False
+        return True
+
+    def _range_fresh(self, headers: dict[str, str]) -> bool:
+        if_range = headers.get("if-range")
+        if not if_range:
+            return True
+        if '"' in if_range:
+            return self.etag in if_range
+        since = _http_date(if_range)
+        return since is not None and self._seconds <= since
+
+    def _error(
+        self,
+        status: int,
+        base: list[tuple[str, str]],
+        major: int,
+        extra: list[tuple[str, str]],
+        method: str,
+    ) -> Response:
+        family = 5 if major >= 5 else 4
+        message, create, send = _SEND_STACKS[(family, status)]
+        error_frame, onstat = _SEND_FRAMES[family]
+        index = html.escape(f"{self.root}/node_modules/send/index.js", quote=True)
+        frames = [
+            f"createHttpError ({index}:{create[0]}:{create[1]})",
+            f"SendStream.error ({index}:{error_frame[0]}:{error_frame[1]})",
+            f"SendStream.send ({index}:{send[0]}:{send[1]})",
+            f"onstat ({index}:{onstat[0]}:{onstat[1]})",
+            "FSReqCallback.oncomplete (node:fs:197:5)",
+            "FSReqCallback.callbackTrampoline (node:internal/async_hooks:132:14)",
+        ]
+        stack = message + "".join(f"<br> &nbsp; &nbsp;at {frame}" for frame in frames)
+        body = _ERROR_PAGE.format(message=stack).encode("utf-8")
+        headers = [
+            *base,
+            ("Content-Type", "text/html; charset=utf-8"),
+            *extra,
+            ("Content-Security-Policy", "default-src 'none'"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Content-Length", str(len(body))),
+        ]
+        return Response(status, headers, b"" if method == "HEAD" else body)
+
+
+def _decode_uri_component(text: str) -> str:
+    """decodeURIComponent: ValueError where JavaScript throws a URIError."""
+    data = bytearray()
+    index = 0
+    while index < len(text):
+        if text[index] == "%":
+            pair = text[index + 1 : index + 3]
+            if len(pair) != 2 or any(char not in "0123456789abcdefABCDEF" for char in pair):
+                raise ValueError("malformed percent-escape")
+            data.append(int(pair, 16))
+            index += 3
+        else:
+            data += text[index].encode("utf-8")
+            index += 1
+    return data.decode("utf-8")
+
+
 @dataclass
 class ExpressApp:
-    """A fixed Express application: its routes, version, and default handlers."""
+    """A fixed Express application: its routes, version, and default handlers.
+
+    ``static`` is an ``express.static`` middleware mounted after the routes,
+    and ``fallback`` a final ``app.use`` handler (a Next.js request handler,
+    say) that answers everything else. Without a fallback, Express's own
+    automatic OPTIONS answer and finalhandler's 404 apply.
+    """
 
     routes: list[Route] = field(default_factory=list)
     version: str = "4.21.2"
+    static: StaticFile | None = None
+    fallback: Callable[[str, str, dict[str, str]], Response] | None = None
 
     @classmethod
     def from_route_dicts(cls, routes: list[dict], *, version: str = "4.21.2") -> ExpressApp:
@@ -162,8 +418,18 @@ class ExpressApp:
             return self._not_found(method, None)
         for route in self.routes:
             if route.matches(path) and route.answers(method):
-                return self._send(route.status, route.headers, route.body, method, headers,
-                                  conditional=route.conditional)
+                return self._send(
+                    route.status,
+                    route.headers,
+                    route.body,
+                    method,
+                    headers,
+                    conditional=route.conditional,
+                )
+        if self.static is not None and method in ("GET", "HEAD") and self.static.matches(target):
+            return self.static.serve(method, headers, self.major)
+        if self.fallback is not None:
+            return self.fallback(method, target, headers)
         allowed = [route for route in self.routes if route.matches(path)]
         if method == "OPTIONS" and allowed:
             return self._options(allowed, method, headers)
@@ -216,9 +482,7 @@ class ExpressApp:
     @staticmethod
     def _not_found(method: str, path: str | None) -> Response:
         resource = "resource" if path is None else encode_url(path)
-        message = html.escape(f"Cannot {method} {resource}", quote=True).replace(
-            "&#x27;", "&#39;"
-        )
+        message = html.escape(f"Cannot {method} {resource}", quote=True).replace("&#x27;", "&#39;")
         body = _NOT_FOUND_PAGE.format(message=message).encode("utf-8")
         return Response(
             404,

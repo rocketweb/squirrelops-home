@@ -433,7 +433,7 @@ listener they control.
 
 | Type | Icon | Description |
 |------|------|-------------|
-| Dev Server | `</>` | Python HTTP server with a static React-style page, `/api/health`, and `/.env`; Express-style headers, no Express, Next.js, or Flask runtime |
+| Dev Server | `</>` | Python HTTP server that answers like a Next.js 16 development server behind Express: Next's development error and 404 pages, `/api/health`, and `/.env` as a static file; no Express, Next.js, or Node runtime |
 | Home Assistant | House | Static HTTP login form and fixed authentication-error routes; no running Home Assistant instance |
 | File Share | Folder | HTTP directory listing with an nginx-style banner, `passwords.txt`, and `/.ssh/id_rsa`; no SMB or AFP service |
 | Mimic | Device-specific | A fake host grouped from one source's observed ports, HTTP samples, banners, local TLS identity, and mDNS records; partial protocol emulation |

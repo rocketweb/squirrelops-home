@@ -1,8 +1,11 @@
 HTTP/1.1 200 OK
 X-Powered-By: Express
-Content-Type: text/plain; charset=utf-8
+Accept-Ranges: bytes
+Cache-Control: public, max-age=0
+Last-Modified: Tue, 24 Dec 2024 14:50:35 GMT
+ETag: W/"88-193f925f818"
+Content-Type: application/octet-stream
 Content-Length: 136
-ETag: W/"88-emJuLAxxMzfaBsbZ0EQGMtRo6oM"
 Date: <masked>
 Connection: close
 
