@@ -111,10 +111,12 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     # listening address avoids leaving a decoy offline while prior connections
     # finish their TCP TIME_WAIT lifecycle.
     allow_reuse_address = True
-    request_queue_size = MAX_CONCURRENT_REQUESTS
 
-    def __init__(self, *args, **kwargs):
-        self._request_slots = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+    def __init__(self, *args, max_connections: int | None = None, backlog: int | None = None,
+                 **kwargs):
+        limit = MAX_CONCURRENT_REQUESTS if max_connections is None else max_connections
+        self.request_queue_size = limit if backlog is None else backlog
+        self._request_slots = threading.BoundedSemaphore(limit)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
@@ -509,9 +511,12 @@ class Emulator:
         from clownpeanuts.services.http import node_transport
 
         handler = node_transport.NodeHandler if self._node_app is not None else _EmulatorHandler
+        node = self._node_app is not None
         self._server = _BoundedThreadingHTTPServer(
             (self._bind_address, self._port),
             handler,
+            max_connections=node_transport.NODE_MAX_CONNECTIONS if node else None,
+            backlog=node_transport.NODE_LISTEN_BACKLOG if node else None,
         )
         self._server._emulator = self  # type: ignore[attr-defined]
         node_transport.mark_listening(self._server)

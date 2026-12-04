@@ -58,6 +58,13 @@ NODE_KEEP_ALIVE_IDLE_SECONDS = 6
 NODE_HEADERS_TIMEOUT_SECONDS = 60
 NODE_REQUEST_TIMEOUT_SECONDS = 300
 NODE_CHECK_INTERVAL_SECONDS = 30
+# Node accepts every connection. A decoy still needs a ceiling, so it is set
+# well above what an idle-connection hold can cheaply reach; with Node's
+# timeouts a connection can keep its slot for about five and a half minutes.
+# The sensor raises its open-file limit at startup to make room for it.
+NODE_MAX_CONNECTIONS = 256
+# Node's default listen backlog.
+NODE_LISTEN_BACKLOG = 511
 _ACCEPTED_VERSIONS = {(0, 9), (1, 0), (1, 1), (2, 0)}
 
 _BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"

@@ -622,7 +622,9 @@ def test_node_malformed_absolute_target_cannot_suppress_a_trip() -> None:
 
 
 def test_node_admission_drop_still_records_connection(monkeypatch) -> None:
-    monkeypatch.setattr("clownpeanuts.services.http.emulator.MAX_CONCURRENT_REQUESTS", 1)
+    from clownpeanuts.services.http import node_transport
+
+    monkeypatch.setattr(node_transport, "NODE_MAX_CONNECTIONS", 1)
     callbacks: list[tuple[Any, ...]] = []
     emulator = _node_emulator(lambda *args: callbacks.append(args))
     emulator.start()
@@ -665,3 +667,45 @@ def test_node_emulator_rebinds_immediately_after_restart() -> None:
         assert replacement.is_alive()
     finally:
         replacement.stop()
+
+
+def test_node_transport_outlasts_the_stdlib_ceiling() -> None:
+    """Idle connections that would fill the stdlib transport leave the dev server serving."""
+    from clownpeanuts.services.http import emulator as emulator_module
+    from clownpeanuts.services.http import node_transport
+
+    held_count = emulator_module.MAX_CONCURRENT_REQUESTS * 3
+    assert held_count < node_transport.NODE_MAX_CONNECTIONS
+    emulator = _node_emulator()
+    emulator.start()
+    held = [
+        socket.create_connection(("127.0.0.1", emulator.port), timeout=5) for _ in range(held_count)
+    ]
+    try:
+        for connection in held:
+            connection.sendall(b"GET / HTTP/1.1\r\nX-Hold: ")
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(
+                b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            assert connection.recv(65536).startswith(b"HTTP/1.1 200 OK\r\n")
+        assert emulator._server._request_slots._value == (
+            node_transport.NODE_MAX_CONNECTIONS - held_count
+        )
+    finally:
+        for connection in held:
+            connection.close()
+        emulator.stop()
+
+
+def test_stdlib_transport_keeps_its_ceiling() -> None:
+    from clownpeanuts.services.http import emulator as emulator_module
+
+    emulator = Emulator(routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}])
+    emulator.start()
+    try:
+        assert emulator._server._request_slots._value == emulator_module.MAX_CONCURRENT_REQUESTS
+        assert emulator._server.request_queue_size == emulator_module.MAX_CONCURRENT_REQUESTS
+    finally:
+        emulator.stop()

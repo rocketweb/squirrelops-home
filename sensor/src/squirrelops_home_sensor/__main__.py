@@ -23,6 +23,7 @@ import asyncio
 import inspect
 import logging
 import os
+import resource
 import socket
 import ssl
 import sys
@@ -37,6 +38,10 @@ from squirrelops_home_sensor.app import create_app  # noqa: F401 -- patched in t
 
 logger = logging.getLogger("squirrelops_home_sensor")
 SCAN_STOP_TIMEOUT_SECONDS = 10.0
+# Open files the sensor wants. launchd starts daemons with a soft limit of 256,
+# which every decoy, mimic, and database shares; the dev server decoy alone may
+# hold 256 connections (NODE_MAX_CONNECTIONS) under Node's timeouts.
+OPEN_FILE_LIMIT = 4096
 
 
 class _PrivateRotatingFileHandler(RotatingFileHandler):
@@ -1806,9 +1811,28 @@ async def run_sensor(
 # ---------------------------------------------------------------------------
 
 
+def raise_open_file_limit(target: int = OPEN_FILE_LIMIT) -> int:
+    """Raise the soft open-file limit to ``target``, within the hard limit.
+
+    Returns the soft limit in effect afterwards. Never lowers it.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        except (OSError, ValueError) as error:
+            logger.warning("Could not raise the open-file limit from %d: %s", soft, error)
+            return soft
+        logger.info("Raised the open-file limit from %d to %d", soft, wanted)
+        return wanted
+    return soft
+
+
 def main() -> None:
     """Parse CLI args and run the sensor."""
     configure_logging()
+    raise_open_file_limit()
 
     args = parse_args()
 
