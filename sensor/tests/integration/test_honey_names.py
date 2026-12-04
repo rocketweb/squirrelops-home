@@ -26,6 +26,7 @@ from squirrelops_home_sensor.decoys.honey_names import (
 )
 from squirrelops_home_sensor.decoys.name_listener import HoneyNameMonitor, QueryCollector
 from squirrelops_home_sensor.decoys.orchestrator import DecoyOrchestrator
+from squirrelops_home_sensor.decoys.profile import compile_env_template
 from squirrelops_home_sensor.security.name_wire import encode_dns_name
 
 SEED = hashlib.sha256(b"honey-integration-seed").digest()
@@ -37,8 +38,22 @@ LEGACY_ENV = (
     "# Application environment configuration\n\n"
     "API_KEY=sk-example-only\n"
     "DATABASE_URL=postgresql://app:example-secret@db.local:5432/prod\n"
+    "REDIS_URL=redis://localhost:6379/0\n"
+    "SENTRY_DSN=https://0123456789abcdef0123456789abcdef@sentry.io/123456\n"  # secretscan:allow
     "JWT_SECRET=example-only"
 )
+
+
+def upgraded(host: str | None, decoy_id: int, lines: str) -> str:
+    """What a legacy file becomes: this decoy's host and template, written out by hand."""
+    template = compile_env_template(SEED, decoy_type="dev_server", decoy_id=decoy_id)
+    body = (
+        lines.replace("app:example-secret@db.local:5432/prod",
+                      f"{template.db_user}:example-secret@{host}:5432/{template.db_name}")
+        .replace("redis://localhost:6379/0", template.redis_url)
+        .replace("@sentry.io/123456", f"@{template.sentry_path}")
+    )
+    return f"{template.header}\n\n{body}" if template.header else body
 
 
 def orchestrator(db: Any) -> DecoyOrchestrator:
@@ -115,7 +130,7 @@ class TestBait:
 
 
 class TestUpgradeSwap:
-    async def test_legacy_env_takes_the_honey_name_once(self, db: Any) -> None:
+    async def test_legacy_env_takes_its_honey_name_and_template_once(self, db: Any) -> None:
         await insert_decoy(db, 5)
         legacy_id = await insert_credential(db, 5, LEGACY_ENV)
         instance = orchestrator(db)
@@ -124,7 +139,8 @@ class TestUpgradeSwap:
         assert len(first) == 1
         honey = first[0].canary_hostname
         assert honey and honey.endswith(".local")
-        assert first[0].credential_value == LEGACY_ENV.replace("@db.local:", f"@{honey}:")
+        lines = LEGACY_ENV.removeprefix("# Application environment configuration\n\n")
+        assert first[0].credential_value == upgraded(honey, 5, lines)
 
         rows = await credential_rows(db, 5)
         assert [row["id"] for row in rows][0] == legacy_id
@@ -136,13 +152,42 @@ class TestUpgradeSwap:
         assert second == first
         assert len(await credential_rows(db, 5)) == 2
 
-    async def test_env_without_a_database_line_is_left_alone(self, db: Any) -> None:
+    async def test_env_without_a_database_line_loses_only_the_shared_values(
+        self, db: Any
+    ) -> None:
         await insert_decoy(db, 6)
         content = "# Application environment configuration\n\nAPI_KEY=sk-example-only"
         await insert_credential(db, 6, content)
-        served = await orchestrator(db)._load_credentials(6)
-        assert [cred.credential_value for cred in served] == [content]
-        assert len(await credential_rows(db, 6)) == 1
+        instance = orchestrator(db)
+        served = await instance._load_credentials(6)
+        assert [cred.credential_value for cred in served] == [
+            upgraded(None, 6, "API_KEY=sk-example-only")
+        ]
+        assert served[0].canary_hostname is None
+        assert await instance._load_credentials(6) == served
+        assert len(await credential_rows(db, 6)) == 2
+
+    async def test_a_drawn_env_without_a_database_line_is_left_alone(self, db: Any) -> None:
+        await insert_decoy(db, 8)
+        await insert_credential(db, 8, "API_KEY=sk-example-only")
+        served = await orchestrator(db)._load_credentials(8)
+        assert [cred.credential_value for cred in served] == ["API_KEY=sk-example-only"]
+        assert len(await credential_rows(db, 8)) == 1
+
+    async def test_an_early_honey_file_keeps_its_name_and_gains_its_template(
+        self, db: Any
+    ) -> None:
+        # Bait written by a build with honey names but before drawn templates.
+        await insert_decoy(db, 9)
+        early = LEGACY_ENV.replace("@db.local:", "@pg-early.local:")
+        await insert_credential(db, 9, early, canary_hostname="pg-early.local")
+        instance = orchestrator(db)
+        served = await instance._load_credentials(9)
+        lines = LEGACY_ENV.removeprefix("# Application environment configuration\n\n")
+        assert served[0].canary_hostname == "pg-early.local"
+        assert served[0].credential_value == upgraded("pg-early.local", 9, lines)
+        assert await instance._load_credentials(9) == served
+        assert len(await credential_rows(db, 9)) == 2
 
     async def test_retired_canary_rows_are_untouched_and_never_watched(self, db: Any) -> None:
         await insert_decoy(db, 7, "file_share")

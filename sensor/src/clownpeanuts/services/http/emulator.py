@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import logging
+import re
 import socket
 import threading
 from collections.abc import Callable
@@ -24,6 +25,13 @@ MAX_REQUEST_HEADER_LINE_BYTES = 8 * 1024
 MAX_REQUEST_HEADER_SECTION_BYTES = 32 * 1024
 MAX_REQUEST_HEADER_FIELDS = 100
 MAX_ALERT_REQUEST_TARGET_CHARS = 2048
+
+# Node's http server advertises ``Keep-Alive: timeout=5`` and, on Node 24 and
+# 26, closes an idle kept-alive connection about a second after that.
+NODE_KEEP_ALIVE_ADVERTISED_SECONDS = 5
+NODE_KEEP_ALIVE_IDLE_SECONDS = 6
+_NO_CACHE = re.compile(r"(?:^|,)\s*?no-cache\s*?(?:,|$)")
+_CONTENT_HEADERS = frozenset({"content-type", "content-length", "transfer-encoding"})
 
 
 def _append_alert_header(
@@ -44,6 +52,21 @@ def _headers_for_alert(items) -> dict[str, str]:
     for key, value in items:
         _append_alert_header(headers, str(key), str(value))
     return headers
+
+
+def _if_none_match_is_fresh(request_headers, etag: str) -> bool:
+    """Express's freshness test (the ``fresh`` package) for an ETag-only response."""
+    none_match = request_headers.get("If-None-Match")
+    if not none_match:
+        return False
+    if _NO_CACHE.search(request_headers.get("Cache-Control", "")):
+        return False
+    if none_match.strip() == "*":
+        return True
+    for token in (part.strip() for part in none_match.split(",")):
+        if token in (etag, f"W/{etag}") or f"W/{token}" == etag:
+            return True
+    return False
 
 
 def _bounded_request_target(raw_target: object) -> str:
@@ -148,39 +171,98 @@ class _EmulatorHandler(BaseHTTPRequestHandler):
         self._body_lock = threading.Lock()
         self._body_prefix = bytearray()
         self._fallback_headers: dict[str, str] = {}
+        self._request_index = 0
+        self._header_state: dict[str, bool] = {}
+        emulator: Emulator = self.server._emulator  # type: ignore[attr-defined]
+        self._node = emulator._node_transport
+        if self._node:
+            # Answer every request as HTTP/1.1 and keep the connection open
+            # unless the client asked to close it, as Node does.
+            self.protocol_version = "HTTP/1.1"
         super().setup()
-        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
-        self._deadline_timer = threading.Timer(
-            REQUEST_TIMEOUT_SECONDS,
-            self._expire_request,
+        self.connection.settimeout(
+            NODE_KEEP_ALIVE_IDLE_SECONDS if self._node else REQUEST_TIMEOUT_SECONDS
         )
+        self._deadline_timer: threading.Timer | None = None
+        if not self._node:
+            self._start_deadline(REQUEST_TIMEOUT_SECONDS, 0)
+
+    def _start_deadline(self, seconds: float, index: int) -> None:
+        if self._deadline_timer is not None:
+            self._deadline_timer.cancel()
+        self._deadline_timer = threading.Timer(seconds, self._expire_request, args=(index,))
         self._deadline_timer.daemon = True
         self._deadline_timer.start()
 
     def finish(self) -> None:
-        self._deadline_timer.cancel()
+        if self._deadline_timer is not None:
+            self._deadline_timer.cancel()
         super().finish()
 
-    def _expire_request(self) -> None:
-        """End a slow-drip request on one absolute wall-clock deadline."""
-        method, path, headers = self._request_metadata()
-        self._notify_request(
-            method=method,
-            path=path,
-            headers=headers,
-            body=self._body_for_alert(),
-        )
+    def _expire_request(self, index: int = 0) -> None:
+        """End a slow-drip request on one absolute wall-clock deadline.
+
+        With the Node transport each request on a kept-alive connection has its
+        own deadline, and an idle connection with nothing sent since the last
+        response closes without a new event.
+        """
+        with self._notification_lock:
+            if index != self._request_index:
+                return
+        if self._request_was_attempted():
+            method, path, headers = self._request_metadata()
+            self._notify_request(
+                method=method,
+                path=path,
+                headers=headers,
+                body=self._body_for_alert(),
+            )
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def _begin_request(self) -> None:
+        """Start one request on a kept-alive connection with fresh alert state."""
+        with self._notification_lock:
+            self._request_index += 1
+            index = self._request_index
+            if index > 1:
+                self._recorded_valid_request = False
+        if index > 1:
+            with self._body_lock:
+                self._body_prefix = bytearray()
+            self._fallback_headers = {}
+            self.raw_requestline = b""
+            self.command = None
+            self.path = ""
+            self.headers = None  # type: ignore[assignment]
+        self._start_deadline(
+            REQUEST_TIMEOUT_SECONDS if index == 1 else NODE_KEEP_ALIVE_IDLE_SECONDS,
+            index,
+        )
+
+    def _request_was_attempted(self) -> bool:
+        """Whether this request is worth an event.
+
+        Every accepted connection is recorded, so the first request always is.
+        A later request on a kept-alive connection counts once any of it has
+        arrived; the client closing or going idle after a response does not.
+        """
+        if not self._node or self._request_index <= 1:
+            return True
+        with self._body_lock:
+            has_body = bool(self._body_prefix)
+        return bool(
+            getattr(self, "raw_requestline", b"") or self._fallback_headers or has_body
+        )
 
     def handle(self) -> None:
         """Record malformed or incomplete connections that bypass dispatch."""
         try:
             super().handle()
         finally:
-            if not self._recorded_valid_request:
+            if not self._recorded_valid_request and self._request_was_attempted():
                 method, path, headers = self._request_metadata()
                 self._notify_request(
                     method=method,
@@ -191,10 +273,12 @@ class _EmulatorHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         """Make every accepted request attempt observable, including EOF."""
+        if self._node:
+            self._begin_request()
         try:
             super().handle_one_request()
         finally:
-            if not self._recorded_valid_request:
+            if not self._recorded_valid_request and self._request_was_attempted():
                 method, path, headers = self._request_metadata()
                 self._notify_request(
                     method=method,
@@ -237,10 +321,36 @@ class _EmulatorHandler(BaseHTTPRequestHandler):
         pass
 
     def send_response(self, code, message=None):
-        """Send status and Date without BaseHTTPRequestHandler's Python banner."""
+        """Send status and Date without BaseHTTPRequestHandler's Python banner.
+
+        With the Node transport, Date and the connection headers follow the
+        application's own headers, in the order Node writes them.
+        """
         self.log_request(code)
         self.send_response_only(code, message)
-        self.send_header("Date", self.date_time_string())
+        if self._node:
+            self._header_state = {"connection": False}
+        else:
+            self.send_header("Date", self.date_time_string())
+
+    def send_header(self, keyword, value):
+        if self._node and keyword.lower() == "connection":
+            self._header_state["connection"] = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        if self._node and "connection" in self._header_state:
+            self.send_header("Date", self.date_time_string())
+            if not self._header_state["connection"]:
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+                else:
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header(
+                        "Keep-Alive", f"timeout={NODE_KEEP_ALIVE_ADVERTISED_SECONDS}"
+                    )
+            self._header_state = {}
+        super().end_headers()
 
     def _request_metadata(self) -> tuple[str, str, dict[str, str]]:
         """Return the best bounded metadata available for an alert."""
@@ -399,9 +509,29 @@ class _EmulatorHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b"Not Found")
             return
 
+        route_headers = route.get("headers", {})
+        etag = next(
+            (value for name, value in route_headers.items() if name.lower() == "etag"), None
+        )
+        if (
+            self._node
+            and etag is not None
+            and method in ("GET", "HEAD")
+            and 200 <= route["status"] < 300
+            and _if_none_match_is_fresh(self.headers, etag)
+        ):
+            # Express answers a matching conditional GET with 304 and drops
+            # the content headers.
+            self.send_response(304)
+            for header_name, header_value in route_headers.items():
+                if header_name.lower() not in _CONTENT_HEADERS:
+                    self.send_header(header_name, header_value)
+            self.end_headers()
+            return
+
         # Serve the matched route
         self.send_response(route["status"])
-        for header_name, header_value in route.get("headers", {}).items():
+        for header_name, header_value in route_headers.items():
             self.send_header(header_name, header_value)
         body_content = route.get("body", "")
         encoded_body = (
@@ -443,6 +573,11 @@ class Emulator:
         routes: List of route dicts with keys: path, method, status, headers, body.
         on_request: Optional callback invoked for each request with
             (client_address, method, path, headers, body).
+        node_transport: Answer as Node's http server does: HTTP/1.1, kept-alive
+            connections with Node's idle close, ``Date`` and connection headers
+            after the route's own, and Express's 304 for a matching
+            ``If-None-Match`` on a route that sends an ETag. Off by default,
+            which keeps the HTTP/1.0 one-request-per-connection behaviour.
     """
 
     def __init__(
@@ -451,11 +586,14 @@ class Emulator:
         port: int = 0,
         routes: list[dict] | None = None,
         on_request: Callable | None = None,
+        *,
+        node_transport: bool = False,
     ) -> None:
         self._bind_address = bind_address
         self._port = port
         self._routes = routes or []
         self._on_request = on_request
+        self._node_transport = node_transport
         self._server: _BoundedThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._alive = False

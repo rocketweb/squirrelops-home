@@ -1,20 +1,18 @@
 === before ===
 # Application environment configuration
 
-SENTRY_DSN=https://<32 hex>@sentry.io/123456
-GITHUB_TOKEN=ghp_<36 alnum>
-AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
-SECRET_KEY=<43 urlsafe>
-SMTP_PASSWORD=<22 urlsafe>
+GITHUB_TOKEN=ghp_<36 alnum>
+SENTRY_DSN=https://<32 hex>@sentry.io/123456
+REDIS_URL=redis://localhost:6379/0
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
 DATABASE_URL=postgresql://app:<16 urlsafe>@db.local:5432/prod
+JWT_SECRET=<43 urlsafe>
 === after ===
-# Application environment configuration
-
-SENTRY_DSN=https://<32 hex>@sentry.io/123456
-GITHUB_TOKEN=ghp_<36 alnum>
-AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
-SECRET_KEY=<43 urlsafe>
-SMTP_PASSWORD=<22 urlsafe>
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+GITHUB_TOKEN=ghp_<36 alnum>
+SENTRY_DSN=https://<32 hex>@o1127569.ingest.sentry.io/6243643
+REDIS_URL=redis://localhost:6379/0
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
+DATABASE_URL=postgresql://backend:<16 urlsafe>@pg-01.local:5432/prod
+JWT_SECRET=<43 urlsafe>

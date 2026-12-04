@@ -24,6 +24,7 @@ from squirrelops_home_sensor.decoys.orchestrator import _generate_credentials
 from squirrelops_home_sensor.decoys.profile import (
     HONEY_LABEL_MAX,
     HONEY_LABEL_MIN,
+    compile_env_template,
     compile_honey_name,
 )
 
@@ -162,13 +163,20 @@ class TestEnvBait:
         host = database_host(cred.credential_value)
         assert host in (None, "db.local")
 
-    def test_dev_server_bait_needs_its_honey_name(self) -> None:
+    def test_dev_server_bait_needs_its_honey_name_and_template(self) -> None:
+        template = compile_env_template(SEEDS[0], decoy_type="dev_server", decoy_id=1)
         with pytest.raises(ValueError):
-            _generate_credentials("dev_server")
+            _generate_credentials("dev_server", env_template=template)
+        with pytest.raises(ValueError):
+            _generate_credentials("dev_server", honey_name="pg-01.local")
 
     @pytest.mark.parametrize("decoy_type", ["file_share", "dev_server", "home_assistant"])
     def test_product_bait_never_carries_the_retired_form(self, decoy_type: str) -> None:
-        creds = _generate_credentials(decoy_type, honey_name="pg-01.local")
+        creds = _generate_credentials(
+            decoy_type,
+            honey_name="pg-01.local",
+            env_template=compile_env_template(SEEDS[0], decoy_type=decoy_type, decoy_id=1),
+        )
         for cred in creds:
             assert not _RETIRED.search(cred.credential_value)
             if cred.canary_hostname is not None:

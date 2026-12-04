@@ -34,7 +34,12 @@ from squirrelops_home_sensor.decoys.honey_names import (
     swap_database_host,
     vouched_labels,
 )
-from squirrelops_home_sensor.decoys.profile import DecoyProfile, compile_profile
+from squirrelops_home_sensor.decoys.profile import (
+    DecoyProfile,
+    EnvTemplate,
+    compile_env_template,
+    compile_profile,
+)
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.subprocess_security import (
@@ -253,10 +258,12 @@ def _generate_credentials(
     canary_enabled: bool = False,
     canary_domain: str = "canary.local",
     honey_name: str | None = None,
+    env_template: EnvTemplate | None = None,
 ) -> list:
     """Generate appropriate planted credentials for a decoy type.
 
-    ``honey_name`` is the dev server's planted database host.
+    ``honey_name`` is the dev server's planted database host and
+    ``env_template`` its ``.env``'s own non-secret values.
     """
     from squirrelops_home_sensor.decoys.credentials import CredentialGenerator
 
@@ -272,7 +279,9 @@ def _generate_credentials(
     elif decoy_type == "dev_server":
         if honey_name is None:
             raise ValueError("a dev server's bait needs its honey name")
-        return [gen.generate_env_file(db_host=honey_name)]
+        if env_template is None:
+            raise ValueError("a dev server's bait needs its .env template")
+        return [gen.generate_env_file(db_host=honey_name, template=env_template)]
     elif decoy_type == "home_assistant":
         return [gen.generate_ha_token()]
     else:
@@ -772,6 +781,7 @@ class DecoyOrchestrator:
         # The honey name is keyed on the decoy's ID, so bait is generated
         # once the row exists.
         honey_name = None
+        env_template = None
         if decoy_type == "dev_server":
             honey_name = draw_honey_name(
                 self._deployment_secret,
@@ -779,12 +789,16 @@ class DecoyOrchestrator:
                 decoy_id=decoy_id,
                 reserved=await reserved_labels(self._db),
             )
+            env_template = compile_env_template(
+                self._deployment_secret, decoy_type=decoy_type, decoy_id=decoy_id
+            )
         creds = _generate_credentials(
             decoy_type,
             password_filename=self._credential_filename,
             canary_enabled=self._canary_enabled,
             canary_domain=self._canary_domain,
             honey_name=honey_name,
+            env_template=env_template,
         )
 
         # Persist planted credentials
@@ -870,14 +884,21 @@ class DecoyOrchestrator:
         return served
 
     async def _serve_honey_env(self, decoy_id: int, rows: list) -> list:
-        """Serve one ``.env`` per decoy, giving bait from before honey names its host.
+        """Serve one ``.env`` per decoy, upgrading bait from earlier releases.
 
-        Earlier releases planted a database host every install shared. On the
+        Earlier releases planted a database host, header, database user and
+        name, Redis URL, and Sentry project that every install shared. On the
         first load after upgrade the served ``.env`` takes this decoy's honey
-        name in place of that host and nothing else changes: same variables,
-        same secrets, same order. The original row stays for history and is no
-        longer served. A file with no ``DATABASE_URL`` line is left as it was.
+        name and its own drawn values in their place, and nothing else changes:
+        same variables, same secrets, same order. The original row stays for
+        history and is no longer served. A file with no ``DATABASE_URL`` line
+        gets no honey name but still loses the shared values.
         """
+        from squirrelops_home_sensor.decoys.credentials import (
+            apply_env_template,
+            has_legacy_env_template,
+        )
+
         env_rows = [row for row in rows if row["credential_type"] == "env_file"]
         if not env_rows:
             return rows
@@ -887,30 +908,49 @@ class DecoyOrchestrator:
         )
         retired = {row["id"] for row in env_rows if row["id"] != current["id"]}
         kept = [row for row in rows if row["id"] not in retired]
-        if is_honey_name(current["canary_hostname"]):
-            if first_label(current["canary_hostname"]) not in await vouched_labels(self._db):
-                return kept
-            # An approved device now uses the name, so it moves. The draw skips
-            # every planted name, this one included.
-            reason = "its honey name is now an approved device's name"
-        elif database_host(current["credential_value"]) is None:
+
+        value = current["credential_value"]
+        host = current["canary_hostname"]
+        reasons = []
+        move_host = False
+        if is_honey_name(host):
+            if first_label(host) in await vouched_labels(self._db):
+                # An approved device now uses the name, so it moves. The draw
+                # skips every planted name, this one included.
+                move_host = True
+                reasons.append("its honey name is now an approved device's name")
+        elif database_host(value) is not None:
+            move_host = True
+            reasons.append("it had no honey name")
+        legacy_template = has_legacy_env_template(value)
+        if legacy_template:
+            reasons.append("it carried the shared template values")
+        if not reasons:
             return kept
-        else:
-            reason = "it had no honey name"
 
         type_cursor = await self._db.execute(
             "SELECT decoy_type FROM decoys WHERE id = ?", (decoy_id,)
         )
         decoy_row = await type_cursor.fetchone()
         decoy_type = decoy_row["decoy_type"] if decoy_row is not None else "dev_server"
-        honey_name = draw_honey_name(
-            self._deployment_secret,
-            decoy_type=decoy_type,
-            decoy_id=decoy_id,
-            reserved=await reserved_labels(self._db),
-        )
-        swapped = swap_database_host(current["credential_value"], honey_name)
-        if swapped is None:
+        if move_host:
+            honey_name = draw_honey_name(
+                self._deployment_secret,
+                decoy_type=decoy_type,
+                decoy_id=decoy_id,
+                reserved=await reserved_labels(self._db),
+            )
+            swapped = swap_database_host(value, honey_name)
+            if swapped is not None:
+                value, host = swapped, honey_name
+        if legacy_template:
+            value = apply_env_template(
+                value,
+                compile_env_template(
+                    self._deployment_secret, decoy_type=decoy_type, decoy_id=decoy_id
+                ),
+            )
+        if value == current["credential_value"]:
             return kept
         now = datetime.now(UTC).isoformat()
         insert = await self._db.execute(
@@ -918,21 +958,20 @@ class DecoyOrchestrator:
                (credential_type, credential_value, planted_location,
                 decoy_id, canary_hostname, created_at)
                VALUES ('env_file', ?, ?, ?, ?, ?)""",
-            (swapped, current["planted_location"], decoy_id, honey_name, now),
+            (value, current["planted_location"], decoy_id, host, now),
         )
         await self._db.commit()
         logger.info(
-            "Moved decoy %d's .env database host to a new honey name because %s; "
-            "original row retained",
+            "Rewrote decoy %d's .env because %s; original row retained",
             decoy_id,
-            reason,
+            " and ".join(reasons),
         )
         replacement = {
             "id": insert.lastrowid,
             "credential_type": "env_file",
-            "credential_value": swapped,
+            "credential_value": value,
             "planted_location": current["planted_location"],
-            "canary_hostname": honey_name,
+            "canary_hostname": host,
         }
         return [replacement if row["id"] == current["id"] else row for row in kept]
 

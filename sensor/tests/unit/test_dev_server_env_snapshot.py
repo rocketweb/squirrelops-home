@@ -26,15 +26,29 @@ from typing import Any
 import pytest
 
 from squirrelops_home_sensor.decoys import credentials as credentials_module
-from squirrelops_home_sensor.decoys.credentials import CredentialGenerator, GeneratedCredential
+from squirrelops_home_sensor.decoys.credentials import (
+    CredentialGenerator,
+    GeneratedCredential,
+    apply_env_template,
+)
 from squirrelops_home_sensor.decoys.honey_names import swap_database_host
-from squirrelops_home_sensor.decoys.profile import compile_profile
+from squirrelops_home_sensor.decoys.profile import (
+    EnvTemplate,
+    compile_env_template,
+    compile_profile,
+)
 from squirrelops_home_sensor.decoys.types.dev_server import DevServerDecoy
 
 GOLDEN = Path(__file__).resolve().parents[1] / "golden" / "dev_server"
 UPDATE = os.environ.get("SQUIRRELOPS_UPDATE_GOLDEN") == "1"
 SEEDS = range(6)
 HONEY = "pg-01.local"
+
+
+def _template(seed: int) -> EnvTemplate:
+    return compile_env_template(
+        hashlib.sha256(f"golden-env-{seed}".encode()).digest(), decoy_type="dev_server", decoy_id=7
+    )
 
 
 def _check(name: str, actual: str) -> None:
@@ -81,12 +95,14 @@ _SECRET_SHAPES = [
     (re.compile(r"AKIA[0-9A-Z]{16}"), "AKIA<16 upper-digit>"),
     (re.compile(r"sk-[0-9a-f]{48}"), "sk-<48 hex>"),
     (re.compile(r"(?<=https://)[0-9a-f]{32}(?=@)"), "<32 hex>"),
-    (re.compile(rf"(?<=postgresql://app:)[{_URLSAFE}]+(?=@)"), None),
+    (re.compile(rf"(?<=:)[{_URLSAFE}]+(?=@)"), None),
     (re.compile(rf"(?<==)[{_URLSAFE}]{{20,}}$", re.MULTILINE), None),
 ]
 # Anything this long and token-like left after masking is a value no shape
-# above knows, so a new secret field cannot slip into a golden unmasked.
+# above knows, so a new secret field cannot slip into a golden unmasked. The
+# Sentry ingest host and project are template values, not secrets, and stay.
 _UNMASKED = re.compile(rf"[{_URLSAFE}]{{16,}}")
+_SENTRY_PATH = re.compile(r"@[a-z0-9.]*sentry\.io/\d+$")
 
 
 def _mask(text: str) -> str:
@@ -94,52 +110,102 @@ def _mask(text: str) -> str:
         text = pattern.sub(
             lambda match, label=placeholder: label or f"<{len(match.group(0))} urlsafe>", text
         )
-    values = [line.partition("=")[2] for line in text.splitlines()]
+    values = [_SENTRY_PATH.sub("", line.partition("=")[2]) for line in text.splitlines()]
     leftover = [run for value in values for run in _UNMASKED.findall(value)]
     assert not leftover, f"unmasked token-like values: {leftover}"
     return text
 
 
-def _generated(seeded: Any, *, db_host: str | None) -> str:
+def _generated(seeded: Any, *, honey: bool) -> str:
     blocks = []
     for seed in SEEDS:
         seeded(seed)
-        value = CredentialGenerator().generate_env_file(db_host=db_host).credential_value
-        blocks.append(f"=== seed {seed} ===\n{_mask(value)}\n")
+        generator = CredentialGenerator()
+        if honey:
+            value = generator.generate_env_file(db_host=HONEY, template=_template(seed))
+        else:
+            value = generator.generate_env_file()
+        blocks.append(f"=== seed {seed} ===\n{_mask(value.credential_value)}\n")
     return "".join(blocks)
 
 
 def test_legacy_env_output_is_pinned(seeded: Any) -> None:
     # Produced by the pre-honey-name generator under the same seeding, so this
-    # also shows the path without a honey name is byte-for-byte unchanged.
-    _check("env_legacy.txt", _generated(seeded, db_host=None))
+    # also shows the path mimic decoys use is byte-for-byte unchanged.
+    _check("env_legacy.txt", _generated(seeded, honey=False))
 
 
 def test_honey_env_output_is_pinned(seeded: Any) -> None:
-    _check("env_honey.txt", _generated(seeded, db_host=HONEY))
+    # Each seed has its own template, so the golden shows the drawn values vary.
+    _check("env_honey.txt", _generated(seeded, honey=True))
 
 
-def test_upgrade_swap_changes_only_the_host(seeded: Any) -> None:
-    seeded(0)
-    legacy = CredentialGenerator().generate_env_file().credential_value
-    while "DATABASE_URL=" not in legacy:
+_SHARED_LINES = ("DATABASE_URL=", "REDIS_URL=", "SENTRY_DSN=")
+
+
+def _legacy_with_every_shared_line(seeded: Any) -> str:
+    """The first seeded legacy file that carries every shared line."""
+    for seed in range(1000):
+        seeded(seed)
         legacy = CredentialGenerator().generate_env_file().credential_value
+        if all(f"\n{prefix}" in legacy for prefix in _SHARED_LINES):
+            return legacy
+    raise AssertionError("no seed gave a legacy file with every shared line")
+
+
+def test_upgrade_changes_only_the_host_and_shared_values(seeded: Any) -> None:
+    legacy = _legacy_with_every_shared_line(seeded)
+    template = _template(0)
     swapped = swap_database_host(legacy, HONEY)
     assert swapped is not None
+    upgraded = apply_env_template(swapped, template)
     _check(
         "env_upgrade.txt",
-        f"=== before ===\n{_mask(legacy)}\n=== after ===\n{_mask(swapped)}\n",
+        f"=== before ===\n{_mask(legacy)}\n=== after ===\n{_mask(upgraded)}\n",
     )
-    before, after = legacy.splitlines(), swapped.splitlines()
-    changed = [(b, a) for b, a in zip(before, after, strict=True) if b != a]
-    assert len(changed) == 1
-    assert changed[0][1] == changed[0][0].replace("@db.local:", f"@{HONEY}:")
+    before = legacy.splitlines()[2:]
+    after = upgraded.splitlines()[2:] if template.header else upgraded.splitlines()
+    assert legacy.startswith("# Application environment configuration\n\n")
+    if template.header:
+        assert upgraded.startswith(f"{template.header}\n\n")
+    for old, new in zip(before, after, strict=True):
+        name, _, old_value = old.partition("=")
+        new_value = new.partition("=")[2]
+        if name == "DATABASE_URL":
+            password = old_value.split(":")[2].split("@")[0]
+            assert new_value == (
+                f"postgresql://{template.db_user}:{password}@{HONEY}:5432/{template.db_name}"
+            )
+        elif name == "REDIS_URL":
+            assert new_value == template.redis_url
+        elif name == "SENTRY_DSN":
+            key = old_value.removeprefix("https://").partition("@")[0]
+            assert new_value == f"https://{key}@{template.sentry_path}"
+        else:
+            assert new == old
+
+
+def test_upgrading_a_legacy_file_gives_what_the_generator_writes_today(seeded: Any) -> None:
+    checked = 0
+    for seed in range(64):
+        seeded(seed)
+        legacy = CredentialGenerator().generate_env_file().credential_value
+        if "DATABASE_URL=" not in legacy:
+            # The honey generator adds the line this file lacks, so the two differ by design.
+            continue
+        seeded(seed)
+        today = CredentialGenerator().generate_env_file(db_host=HONEY, template=_template(seed))
+        swapped = swap_database_host(legacy, HONEY)
+        assert swapped is not None
+        assert apply_env_template(swapped, _template(seed)) == today.credential_value
+        checked += 1
+    assert checked >= 24
 
 
 _DATE = re.compile(rb"(?m)^(Date: ).*\r$")
 
 
-async def _get_env(content: str) -> bytes:
+async def _ask(content: str, request: bytes) -> bytes:
     profile = compile_profile(
         hashlib.sha256(b"golden-dev-server").digest(), decoy_type="dev_server", decoy_id=7
     )
@@ -153,30 +219,76 @@ async def _get_env(content: str) -> bytes:
     await decoy.start()
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", decoy.port)
-        writer.write(b"GET /.env HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        writer.write(request)
         await writer.drain()
-        raw = await asyncio.wait_for(reader.read(), timeout=5)
+        raw = b""
+        # Read until the decoy closes, or until it has gone quiet on a
+        # connection it keeps open.
+        while True:
+            try:
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=1)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            raw += chunk
         writer.close()
     finally:
         await decoy.stop()
     return _DATE.sub(rb"\1<masked>\r", raw)
 
 
-async def test_get_env_response_is_pinned() -> None:
-    body = (
-        "# Application environment configuration\n\n"
-        "API_KEY=sk-example-only\n"
-        f"DATABASE_URL=postgresql://app:example-only@{HONEY}:5432/prod\n"
-        "REDIS_URL=redis://localhost:6379/0"
+def _get(path: str, *extra: bytes) -> bytes:
+    return (
+        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode()
+        + b"".join(extra)
+        + b"Connection: close\r\n\r\n"
     )
-    response = await _get_env(body)
+
+
+BODY = (
+    "API_KEY=sk-example-only\n"
+    f"DATABASE_URL=postgresql://postgres:example-only@{HONEY}:5432/app_production\n"
+    "REDIS_URL=redis://localhost:6379"
+)
+
+
+async def test_get_env_response_is_pinned() -> None:
+    # The transport and header order match Express 4 and 5 on Node 24 and 26
+    # (see test_http_emulator_node_transport.py).
+    response = await _ask(BODY, _get("/.env"))
     _check("get_env.http", response.decode("utf-8"))
-    legacy = await _get_env(body.replace(HONEY, "db.local"))
     head, _, served = response.partition(b"\r\n\r\n")
-    legacy_head, _, legacy_served = legacy.partition(b"\r\n\r\n")
-    assert served == body.encode()
-    assert legacy_served == body.replace(HONEY, "db.local").encode()
-    length = re.compile(rb"Content-Length: \d+")
-    assert length.sub(b"", head) == length.sub(b"", legacy_head)
+    assert served == BODY.encode()
+    other = BODY.replace(HONEY, "db.local")
+    other_head, _, other_served = (await _ask(other, _get("/.env"))).partition(b"\r\n\r\n")
+    assert other_served == other.encode()
+    varying = re.compile(rb"(Content-Length|ETag): [^\r]+")
+    assert varying.sub(b"", head) == varying.sub(b"", other_head)
 
 
+async def test_conditional_get_env_response_is_pinned() -> None:
+    first = await _ask(BODY, _get("/.env"))
+    etag = re.search(rb"ETag: ([^\r]+)", first).group(1)
+    _check(
+        "get_env_304.http",
+        (await _ask(BODY, _get("/.env", b"If-None-Match: " + etag + b"\r\n"))).decode("utf-8"),
+    )
+
+
+async def test_get_health_response_is_pinned() -> None:
+    _check("get_health.http", (await _ask(BODY, _get("/api/health"))).decode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("name", "request_bytes"),
+    [
+        ("get_missing.http", _get("/wp-login.php")),
+        ("malformed.http", b"GET / HTTP/1.1\r\nMalformed-Header\r\n\r\n"),
+    ],
+)
+async def test_other_probe_responses_are_pinned(name: str, request_bytes: bytes) -> None:
+    # Known to differ from Express (its 404 is an HTML "Cannot GET" page, and
+    # Node answers a malformed request with a bare 400); pinned so any change
+    # to them is reviewed.
+    _check(name, (await _ask(BODY, request_bytes)).decode("utf-8"))

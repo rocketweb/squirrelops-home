@@ -1,49 +1,45 @@
 === seed 0 ===
-# Application environment configuration
-
-SENTRY_DSN=https://<32 hex>@sentry.io/123456
+SENTRY_DSN=https://<32 hex>@o1127569.ingest.sentry.io/6243643
 GITHUB_TOKEN=ghp_<36 alnum>
 AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
 SECRET_KEY=<43 urlsafe>
 SMTP_PASSWORD=<22 urlsafe>
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+DATABASE_URL=postgresql://backend:<16 urlsafe>@pg-01.local:5432/prod
 === seed 1 ===
-# Application environment configuration
+# Local config - do not commit
 
 JWT_SECRET=<43 urlsafe>
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+DATABASE_URL=postgresql://postgres:<16 urlsafe>@pg-01.local:5432/api_production
 GITHUB_TOKEN=ghp_<36 alnum>
 AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
-REDIS_URL=redis://localhost:6379/0
+REDIS_URL=redis://localhost:6379/1
 API_KEY=sk-<48 hex>
 SECRET_KEY=<43 urlsafe>
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
 === seed 2 ===
-# Application environment configuration
+# Environment variables
 
-REDIS_URL=redis://localhost:6379/0
-SENTRY_DSN=https://<32 hex>@sentry.io/123456
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+REDIS_URL=redis://localhost:6379
+SENTRY_DSN=https://<32 hex>@o4505053022706962.ingest.us.sentry.io/4505056924781198
+DATABASE_URL=postgresql://postgres:<16 urlsafe>@pg-01.local:5432/main
 API_KEY=sk-<48 hex>
 JWT_SECRET=<43 urlsafe>
 AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
 SMTP_PASSWORD=<22 urlsafe>
 === seed 3 ===
-# Application environment configuration
-
 JWT_SECRET=<43 urlsafe>
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
-REDIS_URL=redis://localhost:6379/0
+REDIS_URL=redis://localhost:6379/1
 SECRET_KEY=<43 urlsafe>
 SMTP_PASSWORD=<22 urlsafe>
 GITHUB_TOKEN=ghp_<36 alnum>
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+DATABASE_URL=postgresql://postgres:<16 urlsafe>@pg-01.local:5432/backend
 === seed 4 ===
-# Application environment configuration
+# Local config - do not commit
 
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+DATABASE_URL=postgresql://backend:<16 urlsafe>@pg-01.local:5432/production
 JWT_SECRET=<43 urlsafe>
 GITHUB_TOKEN=ghp_<36 alnum>
 REDIS_URL=redis://localhost:6379/0
@@ -51,12 +47,12 @@ AWS_SECRET_ACCESS_KEY=<40 urlsafe>
 AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
 SECRET_KEY=<43 urlsafe>
 === seed 5 ===
-# Application environment configuration
+# Environment variables
 
 AWS_SECRET_ACCESS_KEY=<40 urlsafe>
 GITHUB_TOKEN=ghp_<36 alnum>
-SENTRY_DSN=https://<32 hex>@sentry.io/123456
+SENTRY_DSN=https://<32 hex>@o4504941324217229.ingest.us.sentry.io/4504942279585577
 REDIS_URL=redis://localhost:6379/0
 AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
-DATABASE_URL=postgresql://app:<16 urlsafe>@pg-01.local:5432/prod
+DATABASE_URL=postgresql://api:<16 urlsafe>@pg-01.local:5432/core
 JWT_SECRET=<43 urlsafe>

@@ -64,14 +64,18 @@ def _uniform(key: bytes, n: int) -> int:
     return int.from_bytes(key[:8], "big") % n
 
 
-def _weighted(key: bytes, entries: list[dict[str, Any]]) -> str:
+def _weighted_entry(key: bytes, entries: list[dict[str, Any]]) -> dict[str, Any]:
     total = sum(int(entry["weight"]) for entry in entries)
     point = _uniform(key, total)
     for entry in entries:
         point -= int(entry["weight"])
         if point < 0:
-            return str(entry["version"])
-    return str(entries[-1]["version"])
+            return entry
+    return entries[-1]
+
+
+def _weighted(key: bytes, entries: list[dict[str, Any]]) -> str:
+    return str(_weighted_entry(key, entries)["version"])
 
 
 @cache
@@ -375,3 +379,55 @@ def compile_honey_name(
     if not HONEY_LABEL_MIN <= len(label) <= HONEY_LABEL_MAX:
         label = f"{first}-{second}"[:HONEY_LABEL_MAX].rstrip("-")
     return f"{label}.{HONEY_NAME_DOMAIN}"
+
+
+# -- .env template ------------------------------------------------------------------
+
+# Earlier releases wrote the same header, database user and name, Redis URL and
+# Sentry project into every dev server's .env, so any copy of the file named
+# the product. These are the non-secret values a real project picks once and
+# keeps; each decoy draws its own.
+
+
+@dataclass(frozen=True)
+class EnvTemplate:
+    """The non-secret values of one dev server's ``.env``."""
+
+    header: str | None
+    db_user: str
+    db_name: str
+    redis_url: str
+    sentry_path: str
+    """What follows ``@`` in ``SENTRY_DSN``: ingest host and project ID."""
+
+
+def compile_env_template(seed: bytes, *, decoy_type: str, decoy_id: int) -> EnvTemplate:
+    """Draw one decoy's ``.env`` template values. Same seed and decoy, same values."""
+
+    def key(*parts: str) -> bytes:
+        return derive_key(seed, "env_template", decoy_type, str(int(decoy_id)), *parts)
+
+    def number(field_name: str, bounds: list[int]) -> int:
+        low, high = int(bounds[0]), int(bounds[1])
+        return low + _uniform(key("sentry", field_name), high - low + 1)
+
+    corpus = _corpus("env_template")
+
+    def pick(field_name: str) -> str:
+        return str(_weighted_entry(key(field_name), corpus[field_name])["value"])
+
+    sentry = _weighted_entry(key("sentry"), corpus["sentry"])
+    org = number("org", sentry["org"]) if "org" in sentry else None
+    if "project_after_org" in sentry:
+        # Projects in the newer ID space are created after their organisation.
+        project = (org or 0) + number("project", sentry["project_after_org"])
+    else:
+        project = number("project", sentry["project"])
+    header = pick("header")
+    return EnvTemplate(
+        header=header or None,
+        db_user=pick("db_user"),
+        db_name=pick("db_name"),
+        redis_url=pick("redis_url"),
+        sentry_path=str(sentry["value"]).format(org=org, project=project),
+    )

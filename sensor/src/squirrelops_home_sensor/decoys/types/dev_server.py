@@ -13,6 +13,8 @@ Routes:
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -44,6 +46,34 @@ _REACT_ERROR_PAGE = """<!DOCTYPE html>
 </div>
 </body>
 </html>"""
+
+
+def express_etag(body: bytes) -> str:
+    """The weak ETag Express's ``res.send`` puts on a body (the ``etag`` package).
+
+    Byte length in hex, then the first 27 characters of the base64 SHA-1. SHA-1
+    here reproduces Express's format; it protects nothing.
+    """
+    if not body:
+        return 'W/"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"'
+    digest = hashlib.sha1(body, usedforsecurity=False).digest()
+    return f'W/"{len(body):x}-{base64.b64encode(digest).decode("ascii")[:27]}"'
+
+
+def _express_send(content_type: str, body: str) -> dict[str, str]:
+    """Headers in the order Express writes them for ``res.send`` of a string.
+
+    ``X-Powered-By`` comes from Express's init middleware, then ``res.send``
+    adds the charset to the type, the length, and the ETag. Node appends
+    ``Date`` and the connection headers itself.
+    """
+    encoded = body.encode("utf-8")
+    return {
+        "X-Powered-By": "Express",
+        "Content-Type": f"{content_type}; charset=utf-8",
+        "Content-Length": str(len(encoded)),
+        "ETag": express_etag(encoded),
+    }
 
 
 class DevServerDecoy(BaseDecoy):
@@ -102,14 +132,24 @@ class DevServerDecoy(BaseDecoy):
 
     def _build_routes(self) -> list[dict]:
         """Build ClownPeanuts route configuration."""
+        # res.json: JSON.stringify with no spacing, sent as application/json.
+        health = json.dumps(
+            {
+                "status": "ok",
+                "uptime": self._profile.uptime_seconds,
+                "version": self._profile.app_version,
+                "environment": "development",
+            },
+            separators=(",", ":"),
+        )
         return [
             {
                 "path": "/",
                 "method": "GET",
                 "status": 500,
                 "headers": {
-                    "Content-Type": "text/html; charset=utf-8",
                     "X-Powered-By": "Next.js",
+                    "Content-Type": "text/html; charset=utf-8",
                 },
                 "body": _REACT_ERROR_PAGE.format(
                     next_version=self._profile.framework_version or ""
@@ -119,25 +159,14 @@ class DevServerDecoy(BaseDecoy):
                 "path": "/api/health",
                 "method": "GET",
                 "status": 200,
-                "headers": {
-                    "Content-Type": "application/json",
-                    "X-Powered-By": "Express",
-                },
-                "body": json.dumps({
-                    "status": "ok",
-                    "uptime": self._profile.uptime_seconds,
-                    "version": self._profile.app_version,
-                    "environment": "development",
-                }),
+                "headers": _express_send("application/json", health),
+                "body": health,
             },
             {
                 "path": "/.env",
                 "method": "GET",
                 "status": 200,
-                "headers": {
-                    "Content-Type": "text/plain; charset=utf-8",
-                    "X-Powered-By": "Express",
-                },
+                "headers": _express_send("text/plain", self._env_content),
                 "body": self._env_content,
             },
         ]
@@ -204,6 +233,7 @@ class DevServerDecoy(BaseDecoy):
             port=self.port,
             routes=routes,
             on_request=self._on_request,
+            node_transport=True,
         )
         await asyncio.to_thread(self._emulator.start)
 
