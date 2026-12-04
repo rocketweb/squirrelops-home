@@ -214,6 +214,36 @@ claiming at once. Trust on first use cannot detect an impersonation already in
 place when the sensor starts, so the app shows first-use pins as unconfirmed
 and asks the operator to check them.
 
+### Name-poisoning tripwire
+
+When the operator turns on **Detect name poisoning**, the sensor looks up names
+that no device on the network owns, over the name protocols its host resolves
+with (mDNS, LLMNR, NetBIOS). A device that answers is the evidence. The setting
+is off by default, and changing it is a paired-client action behind mutual TLS.
+
+On macOS, and on a Linux sensor that runs on the host network, the sensor
+process sends the lookups itself. In the constrained Linux deployment the
+network helper sends them, through two new methods, reported together as the
+optional `name_probe` capability:
+
+- `name_probe_protocols` takes no parameters and returns the protocols the
+  host's resolver uses.
+- `name_probe` takes one name and a list of protocols. The helper accepts only
+  a single DNS label of at most 24 characters, and only protocols from its own
+  `name_probe_protocols` answer. It sends from its own interface, which the
+  sensor cannot choose.
+
+LLMNR lookups on Linux are built on a raw UDP socket, with the `CAP_NET_RAW`
+the helper already holds for ARP. The helper adds no capability for this.
+
+Every answer is untrusted input. The helper drops answers from its own
+addresses and from outside the configured LAN, and returns at most 64. The
+alert names the answering device and the addresses it gave, never the name the
+sensor asked for, and neither does any webhook, Home Assistant or Slack
+delivery. Probe names come from a per-install vocabulary keyed by the
+deployment secret, so the public source does not reveal which names an install
+asks for.
+
 ## Deep-decoy guest boundary
 
 ### macOS virtual-IP forwarding
