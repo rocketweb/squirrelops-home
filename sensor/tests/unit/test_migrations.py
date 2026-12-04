@@ -944,7 +944,7 @@ class TestMigrationV13:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         # Roll back the version record and the column to simulate a 2.1.x database.
-        await db.execute("DELETE FROM schema_version WHERE version = 13")
+        await db.execute("DELETE FROM schema_version WHERE version >= 13")
         await db.execute("ALTER TABLE devices DROP COLUMN trusted_scanner")
         await db.commit()
 
@@ -955,5 +955,73 @@ class TestMigrationV13:
         columns = {row["name"] for row in await cursor.fetchall()}
         assert "trusted_scanner" in columns
         cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-        assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 13
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        await db.close()
+
+
+class TestMigrationV14:
+    """V14: device_port_events and device_port_baselines for known-device drift."""
+
+    @pytest.mark.asyncio
+    async def test_v14_creates_drift_tables(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+
+        for table in ("device_port_events", "device_port_baselines"):
+            cursor = await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            )
+            assert await cursor.fetchone() is not None, table
+        cursor = await db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_port_events_device'"
+        )
+        assert await cursor.fetchone() is not None
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v14_applies_to_a_populated_v13_database_and_is_idempotent(
+        self, tmp_path
+    ) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        await db.execute(
+            "INSERT INTO devices (id, ip_address, first_seen, last_seen) "
+            "VALUES (1, '192.0.2.1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        await db.execute(
+            "INSERT INTO device_open_ports (device_id, port, protocol, first_seen, last_seen) "
+            "VALUES (1, 22, 'tcp', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        # Roll back to a 2.2.x (V13) database.
+        await db.execute("DELETE FROM schema_version WHERE version >= 14")
+        await db.execute("DROP TABLE device_port_events")
+        await db.execute("DROP TABLE device_port_baselines")
+        await db.commit()
+
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        cursor = await db.execute("SELECT COUNT(*) FROM device_open_ports")
+        assert (await cursor.fetchone())[0] == 1
+        cursor = await db.execute("SELECT COUNT(*) FROM device_port_baselines")
+        assert (await cursor.fetchone())[0] == 0
+        cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v14_rejects_an_unknown_change_kind(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+        await db.execute(
+            "INSERT INTO devices (id, ip_address, first_seen, last_seen) "
+            "VALUES (1, '192.0.2.1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        with pytest.raises(aiosqlite.IntegrityError):
+            await db.execute(
+                "INSERT INTO device_port_events (device_id, port, change, observed_at) "
+                "VALUES (1, 22, 'flapped', '2026-01-01T00:00:00Z')"
+            )
         await db.close()

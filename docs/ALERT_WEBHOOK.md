@@ -60,8 +60,15 @@ Field notes:
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
   `device.new`, `device.verification_needed`, `device.mac_changed`,
-  `security.arp_conflict`, `security.port_risk`, and
+  `device.service_opened`, `security.arp_conflict`, `security.port_risk`, and
   `security.vendor_advisory`. Automate blocks only on the types you mean to.
+- `device.service_opened` means an approved device started offering a service
+  it did not offer while the sensor learned it. `source` is that device. Its
+  `summary` names the services and ports and never carries a MAC or IP address.
+  Medium (a web admin page or another scanned port) is not a reason to block:
+  firmware updates do this. High (remote shell, remote desktop, file, or
+  database service) is worth isolating while you check. It is sent as
+  `alert.updated` when another service appears on the same device.
 - `source.mac` and `source.device_id` are present only when device identifiers
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;
@@ -162,7 +169,8 @@ The sensor is the witness, not the enforcer. A typical response chain:
 2. Verify the signature and the age.
 3. Decide on `alert.type`, `alert.severity`, and `campaign.stage`. A single
    `decoy.trip` at stage 0 from an unknown device is worth a look; `critical`
-   with `stage 4` is worth an immediate isolation.
+   with `stage 4` is worth an immediate isolation. For
+   `device.service_opened`, key an isolation on `high` only.
 4. Call your controller with `source.mac` (UniFi, Omada, OPNsense and similar
    all block or isolate by MAC or by the client it maps to). Keep the block
    list in the controller, where you can see and undo it.

@@ -27,15 +27,30 @@ from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
 from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+from squirrelops_home_sensor.security.drift import DevicePortObservation
+from squirrelops_home_sensor.security.port_risks import drift_ports, risk_rule_ports
 
 logger = logging.getLogger(__name__)
 
-# Default ports to scan for service detection
-DEFAULT_SCAN_PORTS = [
+# Ports probed for device discovery and classification.
+DISCOVERY_PORTS: tuple[int, ...] = (
     22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
     3000, 3001, 3389, 5000, 5173, 5353, 5900,
     8000, 8080, 8123, 8443, 8888, 9090, 49152,
-]
+)
+
+
+def _derive_scan_ports() -> list[int]:
+    """Discovery ports plus every port a risk rule or drift class names.
+
+    The scan loop is the only writer of ``device_open_ports``. A rule for a
+    port the scan never probes can never fire, which is how Telnet, FTP,
+    MySQL, and PostgreSQL stayed silent (issue #120).
+    """
+    return sorted(set(DISCOVERY_PORTS) | risk_rule_ports() | drift_ports())
+
+
+DEFAULT_SCAN_PORTS: list[int] = _derive_scan_ports()
 
 
 @dataclass(frozen=True)
@@ -207,6 +222,9 @@ class ScanLoop:
     security_analyzer:
         Optional SecurityInsightAnalyzer for generating security alerts
         from port scan data after Phase 2.
+    drift_monitor:
+        Optional PortDriftMonitor that compares each approved device's
+        conclusive port results with its learned baseline after Phase 2.
     """
 
     def __init__(
@@ -225,6 +243,7 @@ class ScanLoop:
         config: dict[str, Any] | None = None,
         orchestrator: Any | None = None,
         security_analyzer: Any | None = None,
+        drift_monitor: Any | None = None,
     ) -> None:
         if scan_interval <= 0:
             raise ValueError("Scan interval must be greater than zero")
@@ -242,6 +261,7 @@ class ScanLoop:
         self._config = config
         self._orchestrator = orchestrator
         self._security_analyzer = security_analyzer
+        self._drift_monitor = drift_monitor
         self._reschedule = asyncio.Event()
         self._ip_conflict_handler: (
             Callable[[list[tuple[str, str]]], Awaitable[Any]] | None
@@ -481,6 +501,7 @@ class ScanLoop:
             if ip in observed_device_by_ip
         ]
         port_results: dict[str, list] = {}
+        port_observations: list[DevicePortObservation] = []
         port_scan_succeeded = False
         if target_ips:
             try:
@@ -495,16 +516,23 @@ class ScanLoop:
                     "inconclusive_ports",
                     {},
                 )
+                scanned_ports = frozenset(self._scan_ports)
                 for ip in target_ips:
                     results = port_results.get(ip, [])
+                    inconclusive = frozenset(inconclusive_by_ip.get(ip, frozenset()))
                     await self._manager.enrich_device_ports(
                         ip,
                         results,
                         device_id=observed_device_by_ip[ip],
-                        inconclusive_ports=inconclusive_by_ip.get(
-                            ip,
-                            frozenset(),
-                        ),
+                        inconclusive_ports=inconclusive,
+                    )
+                    port_observations.append(
+                        DevicePortObservation(
+                            device_id=observed_device_by_ip[ip],
+                            open_ports=frozenset(r.port for r in results),
+                            inconclusive_ports=inconclusive,
+                            scanned_ports=scanned_ports,
+                        )
                     )
                     if results:
                         enriched_count += 1
@@ -516,6 +544,18 @@ class ScanLoop:
                 logger.exception("Port scan failed, devices exist without port data")
                 port_results = {}
                 port_scan_succeeded = False
+
+        # ---- Phase 2.2: Known-device drift ----
+        # Only a completed port scan says anything about what a device offers.
+        # A degraded inventory scans unchanged identities only, which is still
+        # a trustworthy observation of those devices.
+        if self._drift_monitor is not None and port_scan_succeeded and port_observations:
+            try:
+                drift_alerts = await self._drift_monitor.observe(port_observations)
+                if drift_alerts:
+                    logger.info("Phase 2.2 complete: %d device drift alerts", drift_alerts)
+            except Exception:
+                logger.exception("Known-device drift analysis failed")
 
         # ---- Decoy auto-deploy (after Phase 2, if no decoys exist) ----
         if self._orchestrator is not None and not inventory_degraded:

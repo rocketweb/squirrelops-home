@@ -550,6 +550,74 @@ public struct DeviceOpenPortsResponse: Codable, Sendable {
     }
 }
 
+/// One recorded change to a device's open ports (known-device drift evidence).
+public struct DevicePortEvent: Codable, Sendable, Equatable, Hashable {
+    public let port: Int
+    public let protocol_: String
+    public let change: String
+    public let serviceName: String?
+    public let banner: String?
+    public let observedAt: String
+
+    public init(
+        port: Int,
+        protocol_: String = "tcp",
+        change: String,
+        serviceName: String? = nil,
+        banner: String? = nil,
+        observedAt: String
+    ) {
+        self.port = port
+        self.protocol_ = protocol_
+        self.change = change
+        self.serviceName = serviceName
+        self.banner = banner
+        self.observedAt = observedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case protocol_ = "protocol"
+        case change
+        case serviceName = "service_name"
+        case banner
+        case observedAt = "observed_at"
+    }
+
+    /// "Opened", "Closed", or "Banner changed".
+    public var changeLabel: String {
+        switch change {
+        case "opened": return "Opened"
+        case "closed": return "Closed"
+        case "banner_changed": return "Banner changed"
+        default: return change.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+}
+
+public struct DevicePortEventsResponse: Codable, Sendable {
+    public let items: [DevicePortEvent]
+
+    public init(items: [DevicePortEvent]) {
+        self.items = items
+    }
+}
+
+/// The sensor's answer to "Expected": the device's accepted ports.
+public struct AcceptDevicePortsResponse: Codable, Sendable, Equatable {
+    public let deviceId: Int
+    public let baselinePorts: [Int]
+    public let acceptedAt: String
+    public let resolvedAlertId: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case baselinePorts = "baseline_ports"
+        case acceptedAt = "accepted_at"
+        case resolvedAlertId = "resolved_alert_id"
+    }
+}
+
 public struct NetworkPortDevice: Codable, Sendable, Identifiable, Equatable, Hashable {
     public var id: Int { deviceId }
     public let deviceId: Int

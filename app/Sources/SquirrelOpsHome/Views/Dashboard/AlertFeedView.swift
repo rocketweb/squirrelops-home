@@ -42,6 +42,7 @@ struct AlertFeedView: View {
         ("Decoy Trip", ["decoy.trip", "decoy.credential_trip"]),
         ("New Device", ["device.new", "device.verification_needed"]),
         ("MAC Changed", ["device.mac_changed"]),
+        ("New Service", ["device.service_opened"]),
         (
             "Security",
             [

@@ -521,4 +521,27 @@ struct EndpointTests {
         )
         #expect(Endpoint.status.urlRequest(baseURL: baseURL).timeoutInterval == 60)
     }
+
+    // MARK: - Known-device drift
+
+    @Test("DevicePortEvents produces GET /devices/{id}/port-events with a limit")
+    func devicePortEvents() {
+        let endpoint = Endpoint.devicePortEvents(id: 7, limit: 20)
+        let request = endpoint.urlRequest(baseURL: baseURL)
+
+        #expect(endpoint.path == "/devices/7/port-events")
+        #expect(endpoint.method == "GET")
+        #expect(request.url?.query == "limit=20")
+        #expect(request.httpBody == nil)
+    }
+
+    @Test("AcceptDevicePorts produces POST /devices/{id}/ports/accept with no body")
+    func acceptDevicePorts() {
+        let endpoint = Endpoint.acceptDevicePorts(id: 7)
+        let request = endpoint.urlRequest(baseURL: baseURL)
+
+        #expect(endpoint.path == "/devices/7/ports/accept")
+        #expect(request.httpMethod == "POST")
+        #expect(request.httpBody == nil)
+    }
 }

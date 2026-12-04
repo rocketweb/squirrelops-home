@@ -2078,6 +2078,60 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v14(db: aiosqlite.Connection) -> None:
+    """V14: device_port_events and device_port_baselines (known-device drift).
+
+    ``device_port_events`` records every conclusive change to a device's open
+    ports, whether or not it alerts. ``device_port_baselines`` holds what each
+    approved device offered while the sensor learned it, the ports waiting for
+    a second confirming scan, the ports already reported, and who accepted the
+    current baseline. Port sets are JSON arrays of integers.
+
+    Both tables are created with IF NOT EXISTS so the migration can be
+    renumbered when another feature lands a schema version first.
+    """
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS device_port_events (
+               id           INTEGER PRIMARY KEY,
+               device_id    INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+               port         INTEGER NOT NULL,
+               protocol     TEXT NOT NULL DEFAULT 'tcp',
+               change       TEXT NOT NULL CHECK(change IN ('opened', 'closed', 'banner_changed')),
+               service_name TEXT,
+               banner       TEXT,
+               observed_at  TEXT NOT NULL
+           )"""
+    )
+    await db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_port_events_device
+           ON device_port_events(device_id, observed_at)"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS device_port_baselines (
+               device_id           INTEGER PRIMARY KEY
+                                   REFERENCES devices(id) ON DELETE CASCADE,
+               baseline_ports      TEXT NOT NULL DEFAULT '[]',
+               observed_ports      TEXT NOT NULL DEFAULT '[]',
+               candidate_ports     TEXT NOT NULL DEFAULT '{}',
+               reported_ports      TEXT NOT NULL DEFAULT '[]',
+               conclusive_scans    INTEGER NOT NULL DEFAULT 0
+                                   CHECK(conclusive_scans >= 0),
+               learning_started_at TEXT NOT NULL,
+               established_at      TEXT,
+               alert_id            INTEGER REFERENCES home_alerts(id) ON DELETE SET NULL,
+               accepted_by         TEXT,
+               accepted_at         TEXT,
+               updated_at          TEXT NOT NULL
+           )"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (14, now),
+    )
+    await db.commit()
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2093,6 +2147,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _apply_v11),
     (12, _apply_v12),
     (13, _apply_v13),
+    (14, _apply_v14),
 ]
 
 

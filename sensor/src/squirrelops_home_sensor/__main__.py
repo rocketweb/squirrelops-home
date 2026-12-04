@@ -329,6 +329,10 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
 
     security_analyzer = SecurityInsightAnalyzer(db=db, event_bus=event_bus)
 
+    from squirrelops_home_sensor.security.drift import PortDriftMonitor
+
+    drift_monitor = PortDriftMonitor(db=db, event_bus=event_bus)
+
     # Orchestrator is attached later via set_orchestrator()
     wrapper = _ScanLoopWrapper(
         ScanLoop(
@@ -342,6 +346,7 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
             ha_config=ha_config,
             config=config,
             security_analyzer=security_analyzer,
+            drift_monitor=drift_monitor,
         ),
         llm=llm,
     )

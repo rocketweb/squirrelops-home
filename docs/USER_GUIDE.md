@@ -377,6 +377,7 @@ Click any device to open its detail sheet, which shows:
 
 - **Network Info** — IP address, MAC address, hostname, vendor, device type, model, area, first seen, last seen
 - **Open Ports** — List of discovered open ports with service names and risk levels
+- **Port History**: The most recent recorded changes to the device's ports, such as a port that opened, a port that closed, or a service banner that changed. Changes are recorded whether or not they raised an alert, follow the alert retention period, and the card is hidden until the sensor has recorded one
 - **Fingerprint History** — Composite fingerprint records showing MAC addresses, mDNS hostnames, confidence scores, and signal counts. This is how the sensor tracks devices across MAC address changes (e.g., iPhone Private Wi-Fi Address)
 - **Actions:**
   - **Approve Device** — Add to known devices list
@@ -975,6 +976,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
+| New Service on Known Device | Medium or High | An approved device started offering a service it did not offer while the sensor learned it (see below). High for remote shell or desktop services (SSH, Telnet, RDP, VNC, Android Debug Bridge) and for file or database services (FTP, SMB, AFP, MySQL, PostgreSQL); Medium for web admin pages and any other scanned port. One alert per device |
 | Sensor Disconnected | Medium or High | The Mac app has not reached the sensor for five minutes. High when the sensor was connected earlier in this app session, Medium when it never was. Raised by the app, not the sensor, and delivered by the app to Notification Center and to your Slack webhook (see Alert Methods) |
 
 When a folded alert's title or severity changes, it is delivered again as a
@@ -990,6 +992,43 @@ learning-complete, vendor-advisory, and review-reminder types are present
 without active runtime producers, and rejected-device reappearance is not an
 implemented alert type. Those definitions are not promises of automatic
 notifications.
+
+### New Services on Known Devices
+
+Once you approve a device, the sensor learns what it normally offers and tells
+you when that changes. A camera that starts accepting SSH, or a smart plug that
+suddenly serves a web page, is the clearest sign a home network gives that a
+device was taken over or reflashed.
+
+- **Learning.** After a device is approved, the sensor watches it for at least
+  three scans spread over at least 24 hours. Every port seen open in that time
+  is part of its normal set. Nothing alerts while it learns. A device that
+  stops being approved starts learning again when you approve it again.
+- **Confirming.** A new port must be open in two scans in a row before it
+  alerts, so a flaky probe or a brief restart does not page you. A scan that
+  cannot reach the port neither confirms nor cancels it. At the Lite profile's
+  15-minute interval this means an alert arrives about 30 minutes after the
+  service appears.
+- **One alert per device.** Further new services on the same device update its
+  alert and bring it back if you had dismissed it. The title names the device
+  and the service, for example "Living Room Camera started offering SSH".
+- **Expected.** If a firmware update or a setting you changed explains the new
+  service, open the alert and click **Expected**. The device's current ports
+  become its normal set and the alert is resolved. The app records which paired
+  Mac accepted it. A service that appears later raises a new alert.
+- **Not alerted:** ports that close and banners that change. Both are recorded
+  in the device's Port History. Devices that are not approved already have an
+  open New Device alert and are not watched for new services. The sensor's own
+  decoys are never watched.
+
+The sensor scans a fixed list of TCP ports. Since this release that list
+includes every port a security insight or new-service rule refers to (adding
+FTP, Telnet, its alternate port 2323, Android Debug Bridge, MySQL, and
+PostgreSQL), so FTP, Telnet, MySQL, and PostgreSQL security insights can now
+fire. After upgrading, expect a first round of those insights on devices that
+already offered them. New-service alerts stay quiet for ports the sensor had
+not scanned before: those are learned silently. Squirrel Scouts still copies
+only the ports it copied before, so mimic decoys are unchanged.
 
 ### Grouped Security Alerts
 
@@ -1008,7 +1047,7 @@ Click any grouped alert to open its **Alert Detail View**, which shows the full 
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks and ARP identity conflicts), System (Sensor Disconnected)
+- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, New Service, Security (port risks and ARP identity conflicts), System (Sensor Disconnected)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1033,6 +1072,9 @@ it records, and a card with nothing recorded is hidden:
   and ID)
 - **New device and verification alerts:** **Device** and **Details**
 - **MAC address changes:** **Device** and **MAC Address Change**
+- **New services on known devices:** **New Services** (each service with its
+  port and severity, the learned baseline, recent port changes, and the
+  **Expected** button while the alert is open) and **Device**
 - **ARP identity conflicts:** **Conflicts**, listing each address pair and the
   known device behind each address
 - **Port risk alerts:** **Affected Devices**

@@ -58,6 +58,7 @@ class AlertType(enum.Enum):
     DEVICE_NEW = "device.new"
     DEVICE_VERIFICATION_NEEDED = "device.verification_needed"
     DEVICE_MAC_CHANGED = "device.mac_changed"
+    DEVICE_SERVICE_OPENED = "device.service_opened"
     SYSTEM_SENSOR_OFFLINE = "system.sensor_offline"
     SYSTEM_LEARNING_COMPLETE = "system.learning_complete"
     DEVICE_REVIEW_REMINDER = "device.review_reminder"
@@ -75,6 +76,9 @@ ALERT_SEVERITY_MAP: dict[AlertType, Severity] = {
     AlertType.DEVICE_NEW: Severity.MEDIUM,
     AlertType.DEVICE_VERIFICATION_NEEDED: Severity.MEDIUM,
     AlertType.DEVICE_MAC_CHANGED: Severity.HIGH,
+    # The base severity. Each alert is graded by the drift class of the
+    # services it reports (port_risks.DRIFT_CLASS_SEVERITY), up to High.
+    AlertType.DEVICE_SERVICE_OPENED: Severity.MEDIUM,
     AlertType.SYSTEM_SENSOR_OFFLINE: Severity.LOW,
     AlertType.SYSTEM_LEARNING_COMPLETE: Severity.LOW,
     AlertType.DEVICE_REVIEW_REMINDER: Severity.LOW,

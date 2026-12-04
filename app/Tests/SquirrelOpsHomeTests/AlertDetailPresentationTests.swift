@@ -243,7 +243,7 @@ struct AlertDetailPresentationTests {
 
     @Test("No alert type produces an empty card", arguments: [
         "decoy.trip", "decoy.credential_trip", "device.new", "device.verification_needed",
-        "device.mac_changed", "device.review_reminder", "behavioral.anomaly",
+        "device.mac_changed", "device.service_opened", "device.review_reminder", "behavioral.anomaly",
         "security.arp_conflict", "security.port_risk", "security.vendor_advisory",
         "system.sensor_offline", "system.learning_complete", "unrecognized.type",
     ])
@@ -256,5 +256,86 @@ struct AlertDetailPresentationTests {
             #expect(!presentation.sections.contains(.source))
             #expect(!presentation.sections.contains(.intrusion))
         }
+    }
+
+    // MARK: - Known-device drift
+
+    private static let driftDetail: AnyCodableValue = .object([
+        "device_name": .string("Living Room Camera"),
+        "ip_address": .string("192.0.2.20"),
+        "mac_address": .string("00:00:5E:00:53:20"),
+        "vendor": .string("Example Vendor"),
+        "device_type": .string("camera"),
+        "services": .array([
+            .object([
+                "port": .int(22), "protocol": .string("tcp"), "service_name": .string("SSH"),
+                "drift_class": .string("remote_access"), "severity": .string("high"),
+                "reported_at": .string("2026-12-02T10:00:00.000000Z"),
+            ]),
+            .object([
+                "port": .int(8080), "protocol": .string("tcp"),
+                "service_name": .string("HTTP (alternate)"),
+                "drift_class": .string("web_admin"), "severity": .string("medium"),
+            ]),
+        ]),
+        "baseline_ports": .array([.int(80), .int(443)]),
+        "baseline_established_at": .string("2026-11-30T08:00:00.000000Z"),
+        "recent_port_events": .array([
+            .object([
+                "port": .int(22), "protocol": .string("tcp"), "change": .string("opened"),
+                "service_name": .string("ssh"), "observed_at": .string("2026-12-02T09:00:00.000000Z"),
+            ]),
+            .object(["port": .string("bad")]),
+        ]),
+    ])
+
+    @Test("Drift alerts list the new services before the device and offer Expected")
+    func driftRouting() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "device.service_opened",
+            detail: Self.driftDetail,
+            deviceId: 5,
+            riskDescription: "An approved device started offering a service.",
+            remediation: "Check for a firmware update."
+        ))
+
+        #expect(presentation.sections == [.serviceDrift, .device, .guidance])
+        #expect(presentation.driftServices.map(\.port) == [22, 8080])
+        #expect(presentation.driftServices.first?.serviceName == "SSH")
+        #expect(presentation.driftServices.last?.reportedAt == nil)
+        #expect(presentation.driftPortEvents.count == 1)
+        #expect(presentation.driftPortEvents.first?.changeLabel == "Opened")
+        #expect(presentation.rows(.serviceDrift).first == AlertDetailRow(
+            label: "Baseline", value: "80, 443", mono: true
+        ))
+        #expect(presentation.canMarkServicesExpected)
+    }
+
+    @Test("A drift alert marked Expected shows as resolved and offers no action")
+    func driftResolved() {
+        guard case .object(var fields) = Self.driftDetail else {
+            Issue.record("fixture is not an object")
+            return
+        }
+        fields["resolution"] = .string("expected")
+        fields["resolved_at"] = .string("2026-12-02T11:00:00.000000Z")
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "device.service_opened",
+            detail: .object(fields),
+            deviceId: 5,
+            actionedAt: "2026-12-02T11:00:00.000000Z",
+            actionNote: "Marked as expected"
+        ))
+
+        #expect(!presentation.canMarkServicesExpected)
+        #expect(presentation.rows(.status).first == AlertDetailRow(label: "Status", value: "Resolved"))
+    }
+
+    @Test("A drift alert with no device offers no Expected action")
+    func driftWithoutDevice() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "device.service_opened", detail: Self.driftDetail
+        ))
+        #expect(!presentation.canMarkServicesExpected)
     }
 }

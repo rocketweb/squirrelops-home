@@ -46,6 +46,17 @@ logger = logging.getLogger(__name__)
 AUTO_APPROVE_THRESHOLD = 0.75
 VERIFY_THRESHOLD = 0.20
 
+# Banners and service names are text the scanned device chose. Keep the
+# port-change history bounded no matter what a device sends.
+_EVENT_BANNER_LIMIT = 512
+_EVENT_SERVICE_LIMIT = 64
+
+
+def _bounded(value: str | None, limit: int) -> str | None:
+    if value is None:
+        return None
+    return value[:limit]
+
 
 # ---------------------------------------------------------------------------
 # Scan result input
@@ -797,6 +808,12 @@ class DeviceManager:
         or a frozenset/list of plain ints (backward compatible). Ports whose
         latest probe was inconclusive are retained without refreshing their
         metadata or last-seen timestamp.
+
+        Every conclusive change is also recorded in ``device_port_events``
+        in the same transaction: a port that opened, a port that closed, and
+        a banner that differs from the stored one. A retained (inconclusive)
+        port records nothing, and a banner seen for the first time on a known
+        port is not a change.
         """
         from squirrelops_home_sensor.scanner.port_scanner import PortResult
 
@@ -809,8 +826,44 @@ class DeviceManager:
                 port, svc, banner = int(item), None, None
             normalized.append((port, svc, banner))
 
+        cursor = await self._db.execute(
+            "SELECT port, service_name, banner FROM device_open_ports "
+            "WHERE device_id = ? AND protocol = 'tcp'",
+            (device_id,),
+        )
+        stored: dict[int, tuple[str | None, str | None]] = {
+            row[0]: (row[1], row[2]) for row in await cursor.fetchall()
+        }
+
         current_ports = {port for port, _, _ in normalized}
         retained_ports = sorted(current_ports.union(preserve_ports))
+
+        changes: list[tuple[int, str, str | None, str | None]] = []
+        for port, svc, banner in normalized:
+            if port not in stored:
+                changes.append((port, "opened", svc, banner))
+                continue
+            stored_svc, stored_banner = stored[port]
+            if banner is not None and stored_banner is not None and banner != stored_banner:
+                changes.append((port, "banner_changed", svc or stored_svc, banner))
+        for port in sorted(set(stored) - set(retained_ports)):
+            stored_svc, stored_banner = stored[port]
+            changes.append((port, "closed", stored_svc, stored_banner))
+        for port, change, svc, banner in changes:
+            await self._db.execute(
+                """INSERT INTO device_port_events
+                   (device_id, port, protocol, change, service_name, banner, observed_at)
+                   VALUES (?, ?, 'tcp', ?, ?, ?, ?)""",
+                (
+                    device_id,
+                    port,
+                    change,
+                    _bounded(svc, _EVENT_SERVICE_LIMIT),
+                    _bounded(banner, _EVENT_BANNER_LIMIT),
+                    now,
+                ),
+            )
+
         if retained_ports:
             placeholders = ",".join("?" for _ in retained_ports)
             await self._db.execute(

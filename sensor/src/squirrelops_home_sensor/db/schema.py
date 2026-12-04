@@ -8,7 +8,7 @@ observations, and event logging.
 from __future__ import annotations
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
@@ -27,6 +27,8 @@ _TABLE_NAMES: list[str] = [
     "canary_observations",
     "connection_baselines",
     "device_open_ports",
+    "device_port_events",
+    "device_port_baselines",
     "security_insight_state",
     "service_profiles",
     "virtual_ips",

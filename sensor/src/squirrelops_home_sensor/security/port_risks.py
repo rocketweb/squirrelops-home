@@ -3,13 +3,36 @@
 Each rule maps a port number to a risk assessment that varies by device type.
 Device types where the port is expected (e.g. SSH on a computer) are excluded
 from alerts.
+
+The same knowledge base says what class of service a port is when an approved
+device starts offering it (known-device drift). A port's drift class comes
+from its rule when it has one, otherwise from ``DRIFT_ONLY_PORTS``, so the
+risk alerts and the drift alerts agree on what a port is.
 """
 
 from __future__ import annotations
 
+import enum
 from dataclasses import dataclass, field
 
 from squirrelops_home_sensor.alerts.types import Severity
+
+
+class DriftClass(enum.Enum):
+    """What kind of service a newly opened port offers."""
+
+    REMOTE_ACCESS = "remote_access"
+    FILE_OR_DATABASE = "file_or_database"
+    WEB_ADMIN = "web_admin"
+    OTHER = "other"
+
+
+DRIFT_CLASS_SEVERITY: dict[DriftClass, Severity] = {
+    DriftClass.REMOTE_ACCESS: Severity.HIGH,
+    DriftClass.FILE_OR_DATABASE: Severity.HIGH,
+    DriftClass.WEB_ADMIN: Severity.MEDIUM,
+    DriftClass.OTHER: Severity.MEDIUM,
+}
 
 
 @dataclass(frozen=True)
@@ -23,6 +46,21 @@ class PortRisk:
     severity: Severity
     # Device types where this port is expected (no alert generated)
     expected_on: frozenset[str] = field(default_factory=frozenset)
+    # What the port is when it newly appears on an approved device
+    drift_class: DriftClass = DriftClass.OTHER
+
+
+@dataclass(frozen=True)
+class DriftPort:
+    """A port as known-device drift names and grades it."""
+
+    port: int
+    service_name: str
+    drift_class: DriftClass
+
+    @property
+    def severity(self) -> Severity:
+        return DRIFT_CLASS_SEVERITY[self.drift_class]
 
 
 # -- Always-risky ports (alert on ANY device) --------------------------------
@@ -40,6 +78,7 @@ ALWAYS_RISKY: list[PortRisk] = [
             "for a 'Remote Access' or 'Management' setting."
         ),
         severity=Severity.HIGH,
+        drift_class=DriftClass.REMOTE_ACCESS,
     ),
     PortRisk(
         port=21,
@@ -53,6 +92,7 @@ ALWAYS_RISKY: list[PortRisk] = [
             "FTP for firmware updates, disable it after updating."
         ),
         severity=Severity.MEDIUM,
+        drift_class=DriftClass.FILE_OR_DATABASE,
     ),
 ]
 
@@ -75,6 +115,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         expected_on=frozenset({
             "computer", "network_equipment", "nas", "sbc",
         }),
+        drift_class=DriftClass.REMOTE_ACCESS,
     ),
     PortRisk(
         port=445,
@@ -89,6 +130,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         ),
         severity=Severity.HIGH,
         expected_on=frozenset({"computer", "nas"}),
+        drift_class=DriftClass.FILE_OR_DATABASE,
     ),
     PortRisk(
         port=3389,
@@ -103,6 +145,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         ),
         severity=Severity.HIGH,
         expected_on=frozenset({"computer"}),
+        drift_class=DriftClass.REMOTE_ACCESS,
     ),
     PortRisk(
         port=5900,
@@ -117,6 +160,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         ),
         severity=Severity.MEDIUM,
         expected_on=frozenset({"computer"}),
+        drift_class=DriftClass.REMOTE_ACCESS,
     ),
     PortRisk(
         port=3306,
@@ -131,6 +175,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         ),
         severity=Severity.HIGH,
         expected_on=frozenset({"computer", "nas"}),
+        drift_class=DriftClass.FILE_OR_DATABASE,
     ),
     PortRisk(
         port=5432,
@@ -145,6 +190,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         ),
         severity=Severity.HIGH,
         expected_on=frozenset({"computer", "nas"}),
+        drift_class=DriftClass.FILE_OR_DATABASE,
     ),
     PortRisk(
         port=554,
@@ -159,6 +205,7 @@ CONTEXT_RISKY: list[PortRisk] = [
         ),
         severity=Severity.MEDIUM,
         expected_on=frozenset({"camera"}),
+        drift_class=DriftClass.OTHER,
     ),
 ]
 
@@ -170,6 +217,61 @@ ENCRYPTED_ADMIN_PORTS: frozenset[int] = frozenset({443, 8443})
 ADMIN_EXPECTED_DEVICES: frozenset[str] = frozenset({
     "computer", "network_equipment", "nas", "sbc", "streaming",
 })
+
+
+# -- Ports that only matter when they newly appear ---------------------------
+
+DRIFT_ONLY_PORTS: tuple[DriftPort, ...] = (
+    DriftPort(2323, "Telnet (alternate port)", DriftClass.REMOTE_ACCESS),
+    DriftPort(5555, "Android Debug Bridge", DriftClass.REMOTE_ACCESS),
+    DriftPort(548, "AFP file sharing", DriftClass.FILE_OR_DATABASE),
+    DriftPort(80, "HTTP", DriftClass.WEB_ADMIN),
+    DriftPort(443, "HTTPS", DriftClass.WEB_ADMIN),
+    DriftPort(8080, "HTTP (alternate)", DriftClass.WEB_ADMIN),
+    DriftPort(8443, "HTTPS (alternate)", DriftClass.WEB_ADMIN),
+    DriftPort(8123, "Home Assistant", DriftClass.WEB_ADMIN),
+)
+
+_RULES_BY_PORT: dict[int, PortRisk] = {
+    rule.port: rule for rule in (*ALWAYS_RISKY, *CONTEXT_RISKY)
+}
+_DRIFT_ONLY_BY_PORT: dict[int, DriftPort] = {entry.port: entry for entry in DRIFT_ONLY_PORTS}
+
+
+def drift_port(port: int) -> DriftPort:
+    """Name and grade ``port`` for a drift alert.
+
+    A port with a risk rule keeps the rule's service name, so one port reads
+    the same in a Port Risk alert and a drift alert.
+    """
+    rule = _RULES_BY_PORT.get(port)
+    if rule is not None:
+        return DriftPort(port, rule.service_name, rule.drift_class)
+    entry = _DRIFT_ONLY_BY_PORT.get(port)
+    if entry is not None:
+        return entry
+    return DriftPort(port, f"port {port}", DriftClass.OTHER)
+
+
+def risk_rule_ports() -> frozenset[int]:
+    """Every port a risk rule can fire on, admin interface checks included."""
+    return frozenset(
+        {rule.port for rule in (*ALWAYS_RISKY, *CONTEXT_RISKY)}
+        | UNENCRYPTED_ADMIN_PORTS
+        | ENCRYPTED_ADMIN_PORTS
+    )
+
+
+def drift_ports() -> frozenset[int]:
+    """Every port that has a named drift class rather than OTHER."""
+    return frozenset(
+        {
+            rule.port
+            for rule in (*ALWAYS_RISKY, *CONTEXT_RISKY)
+            if rule.drift_class is not DriftClass.OTHER
+        }
+        | set(_DRIFT_ONLY_BY_PORT)
+    )
 
 
 def issue_key_for_port_risk(finding: PortRisk) -> str:

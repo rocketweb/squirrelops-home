@@ -23,6 +23,19 @@ from squirrelops_home_sensor.scouts.engine import ScoutEngine
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
 SCHEDULER_STOP_TIMEOUT_SECONDS = 10.0
 
+# The open ports scouts may turn into mimic templates. Scouts mirrors what a
+# real device offers onto a decoy, so this set decides which services a mimic
+# can present to an attacker. It is the scan list as it stood before the scan
+# grew to cover every risk rule and drift class (issue #120). The scan now also
+# probes ports such as Telnet and MySQL for alerting; letting a mimic copy them
+# changes what an attacker sees and needs a deception review first
+# (squirrelops/docs/deception-integrity.md).
+SCOUT_SOURCE_PORTS: frozenset[int] = frozenset({
+    22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
+    3000, 3001, 3389, 5000, 5173, 5353, 5900,
+    8000, 8080, 8123, 8443, 8888, 9090, 49152,
+})
+
 
 class ScoutScheduler:
     """Manages periodic scouting of all discovered devices.
@@ -314,13 +327,18 @@ class ScoutScheduler:
         """Query database for all devices with open ports.
 
         Returns a mapping of (device_id, ip_address) -> [port_numbers].
+        Only ports in ``SCOUT_SOURCE_PORTS`` are returned.
         """
+        allowed = sorted(SCOUT_SOURCE_PORTS)
+        placeholders = ",".join("?" for _ in allowed)
         cursor = await self._db.execute(
-            """SELECT d.id, d.ip_address, p.port
+            f"""SELECT d.id, d.ip_address, p.port
                FROM devices d
                JOIN device_open_ports p ON p.device_id = d.id
                WHERE d.is_online = 1
-               ORDER BY d.id, p.port"""
+                 AND p.port IN ({placeholders})
+               ORDER BY d.id, p.port""",
+            allowed,
         )
         rows = await cursor.fetchall()
 

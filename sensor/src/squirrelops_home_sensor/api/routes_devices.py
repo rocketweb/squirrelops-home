@@ -7,8 +7,9 @@ import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
-from squirrelops_home_sensor.api.deps import get_db, verify_client_cert
+from squirrelops_home_sensor.api.deps import get_db, get_event_bus, verify_client_cert
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER
+from squirrelops_home_sensor.security.drift import PortDriftMonitor
 
 router = APIRouter(prefix="/devices", tags=["devices"])
 
@@ -432,6 +433,26 @@ class DeviceOpenPortsResponse(BaseModel):
     items: list[OpenPortEntry]
 
 
+class PortEventEntry(BaseModel):
+    port: int
+    protocol: str
+    change: str
+    service_name: str | None = None
+    banner: str | None = None
+    observed_at: str
+
+
+class DevicePortEventsResponse(BaseModel):
+    items: list[PortEventEntry]
+
+
+class AcceptPortsResponse(BaseModel):
+    device_id: int
+    baseline_ports: list[int]
+    accepted_at: str
+    resolved_alert_id: int | None = None
+
+
 @router.get("/{device_id}/ports", response_model=DeviceOpenPortsResponse)
 async def get_device_ports(
     device_id: int,
@@ -461,3 +482,61 @@ async def get_device_ports(
         for row in rows
     ]
     return DeviceOpenPortsResponse(items=items)
+
+
+@router.get("/{device_id}/port-events", response_model=DevicePortEventsResponse)
+async def get_device_port_events(
+    device_id: int,
+    limit: int = Query(50, ge=1, le=500),
+    db: aiosqlite.Connection = Depends(get_db),
+    _auth: dict = Depends(verify_client_cert),
+):
+    """Recorded changes to a device's open ports, newest first."""
+    await _get_device_or_404(db, device_id)
+    cursor = await db.execute(
+        """SELECT port, protocol, change, service_name, banner, observed_at
+           FROM device_port_events
+           WHERE device_id = ?
+           ORDER BY observed_at DESC, id DESC
+           LIMIT ?""",
+        (device_id, limit),
+    )
+    return DevicePortEventsResponse(
+        items=[
+            PortEventEntry(
+                port=row["port"],
+                protocol=row["protocol"],
+                change=row["change"],
+                service_name=row["service_name"],
+                banner=row["banner"],
+                observed_at=row["observed_at"],
+            )
+            for row in await cursor.fetchall()
+        ]
+    )
+
+
+@router.post("/{device_id}/ports/accept", response_model=AcceptPortsResponse)
+async def accept_device_ports(
+    device_id: int,
+    db: aiosqlite.Connection = Depends(get_db),
+    event_bus=Depends(get_event_bus),
+    auth: dict = Depends(verify_client_cert),
+):
+    """Accept the device's current open ports as expected.
+
+    The current ports become the device's drift baseline and its open
+    "started offering" alert is resolved. The accepting client certificate
+    fingerprint is recorded with the baseline.
+    """
+    monitor = PortDriftMonitor(db=db, event_bus=event_bus)
+    accepted_by = auth.get("fingerprint") if isinstance(auth, dict) else None
+    result = await monitor.accept_current_ports(device_id, accepted_by=accepted_by)
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+    return AcceptPortsResponse(
+        device_id=result.device_id,
+        baseline_ports=result.baseline_ports,
+        accepted_at=result.accepted_at,
+        resolved_alert_id=result.resolved_alert_id,
+    )
