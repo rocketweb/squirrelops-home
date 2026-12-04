@@ -1053,10 +1053,11 @@ replace your router, the new router is the device the alert names.
 **Where the observations come from.** On macOS the sensor reads its own host's
 state: the live default route, the DHCP lease (`ipconfig getpacket`), the
 resolver configuration (`scutil --dns`), and the IPv6 router and neighbor
-tables (`ndp`), alongside the ARP scan. On Linux the network helper also sends
-an occasional DHCP DISCOVER and collects the offers. It never sends a DHCP
-REQUEST, so it never takes a lease. It also sends an occasional IPv6 Router
-Solicitation and reads the host's resolver list.
+tables (`ndp`), alongside the ARP scan. On Linux the network helper listens
+for DHCP servers answering and for IPv6 routers announcing themselves, and
+reads the host's resolver list. It sends no DHCP traffic. When it starts it
+sends one IPv6 Router Solicitation, as any host does when its network
+connection comes up.
 
 **Limits:**
 
@@ -1068,11 +1069,16 @@ Solicitation and reads the host's resolver list.
   against the router's label or its admin page, and confirm them.
 - **macOS DHCP.** On macOS the DHCP check reads the server that granted the
   host's current lease. A second, rogue DHCP server that has not answered the
-  sensor host is not visible until the lease renews from it. The Linux probe
-  asks every server on the network.
-- **IPv6 on Linux.** One solicitation can miss a router that answers late, so
-  on Linux an IPv6 router that stops answering does not by itself resolve an
-  alert.
+  sensor host is not visible until the lease renews from it.
+- **Linux DHCP.** On Linux the DHCP check sees the servers whose answers reach
+  the sensor host: answers to the host itself, and answers that other devices
+  ask to have broadcast. A rogue server that answers other devices only
+  directly is not visible. A server counts as present for a day after it was
+  last seen, so a Rogue DHCP Server alert resolves a day after the rogue was
+  last seen, once your own server has been seen again.
+- **IPv6 on Linux.** Routers announce themselves at least every half hour.
+  Until the sensor has listened that long, a router that stops announcing does
+  not by itself resolve an alert.
 - **Mesh and failover.** Replacing router hardware, a mesh system electing a
   new primary node, or a failover router taking over produces one alert. Click
   **This was me** once and it stops.

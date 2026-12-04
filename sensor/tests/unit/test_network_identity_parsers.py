@@ -282,10 +282,8 @@ class TestSidecarSnapshot:
                 "gateway_ip": "192.0.2.1",
                 "resolvers": ["192.0.2.1"],
                 "ipv6_routers": [{"address": "fe80::1", "mac": "00:00:5e:00:53:01"}],
-                "dhcp": {
-                    "probed_at": "2026-12-01T00:00:00Z",
-                    "offers": [{"server_id": "192.0.2.1", "mac": "00:00:5e:00:53:01"}],
-                },
+                "ipv6_listening_seconds": 60.0,
+                "dhcp": {"servers": [{"server_id": "192.0.2.1", "mac": "00:00:5e:00:53:01"}]},
             },
             {},
         )
@@ -297,9 +295,9 @@ class TestSidecarSnapshot:
         }
         assert snapshot.ipv6.absence_reliable is False
 
-    def test_no_offers_and_no_resolvers_are_unknown(self) -> None:
+    def test_no_dhcp_servers_and_no_resolvers_are_unknown(self) -> None:
         snapshot = snapshot_from_sidecar(
-            {"gateway_ip": None, "resolvers": None, "ipv6_routers": None, "dhcp": {"offers": []}},
+            {"gateway_ip": None, "resolvers": None, "ipv6_routers": None, "dhcp": {"servers": []}},
             {},
         )
         assert snapshot.gateway_ip is None
@@ -315,7 +313,7 @@ class TestSidecarSnapshot:
             {"gateway_ip": "2001:db8::1"},
             {"resolvers": ["bogus"]},
             {"ipv6_routers": [{"address": "192.0.2.1", "mac": None}]},
-            {"dhcp": {"offers": [{"server_id": "bogus"}]}},
+            {"dhcp": {"servers": [{"server_id": "bogus"}]}},
         ],
     )
     def test_malformed_fields_are_unknown(self, raw: object) -> None:
@@ -324,6 +322,28 @@ class TestSidecarSnapshot:
         assert not snapshot.dns.known
         assert not snapshot.ipv6.known
         assert not snapshot.dhcp.known
+
+    @pytest.mark.parametrize(
+        ("listening", "reliable"),
+        [
+            (None, False),
+            (True, False),
+            ("1800", False),
+            (0.0, False),
+            (1799.9, False),
+            (1800.0, True),
+            (86400, True),
+        ],
+    )
+    def test_router_absence_is_reliable_after_a_full_advertisement_interval(
+        self, listening: object, reliable: bool
+    ) -> None:
+        raw: dict = {"ipv6_routers": []}
+        if listening is not None:
+            raw["ipv6_listening_seconds"] = listening
+        snapshot = snapshot_from_sidecar(raw, {})
+        assert snapshot.ipv6.value == {"routers": []}
+        assert snapshot.ipv6.absence_reliable is reliable
 
 
 class TestCompareAndGateway:

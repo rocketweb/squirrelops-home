@@ -180,17 +180,26 @@ On Linux the constrained network helper answers one new method,
 `observe_network_identity`, which takes no parameters and uses the helper's
 own configured interface. It is reported as an optional capability, so a
 sensor paired with an older helper keeps running and treats every Router
-Guard observation from it as unknown. The helper sends active traffic only within fixed limits:
+Guard observation from it as unknown.
 
-- An occasional DHCP DISCOVER with the broadcast flag from the helper's own
-  MAC address, collecting offers for a short window. The schedule is
-  rate-limited, and the send path refuses any DHCP message type other than
-  DISCOVER, so no REQUEST is ever sent and no lease is taken.
-- An occasional IPv6 Router Solicitation from the unspecified address,
-  collecting advertisements for a short window. Only advertisements from a
-  link-local source with hop limit 255 are kept, as RFC 4861 requires.
+The helper observes DHCP servers and IPv6 routers passively, so a probe on a
+timer cannot give the sensor away:
 
-DHCP offers and gateways outside the configured LAN are dropped before they
+- A packet listener on the helper's own interface, not promiscuous, whose
+  filter passes only DHCP server answers and Router Advertisements. It stores
+  no packets. It keeps a bounded table of server and router addresses with
+  their MAC addresses, and each entry expires: a DHCP server a day after it was
+  last seen, a router after its advertised lifetime within the RFC 4861
+  bounds. Only DHCP OFFER, ACK, and NAK messages with a server identifier
+  count, and only advertisements from a link-local source with hop limit 255,
+  as RFC 4861 requires. A packet the listener cannot parse is dropped.
+- No DHCP traffic is sent at all, so no lease is taken.
+- One Router Solicitation when the listener first starts, from the host's
+  link-local address with a source link-layer address option, shaped like the
+  kernel's own at link up. A listener that restarts does not solicit again,
+  and a host without a usable link-local address sends none.
+
+DHCP servers and gateways outside the configured LAN are dropped before they
 reach the sensor. Resolvers are not filtered that way, because a public
 resolver is a legitimate configuration. Every observation is untrusted input: an observation
 that fails or does not parse is treated as unknown, which neither raises nor

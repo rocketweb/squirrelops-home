@@ -40,6 +40,7 @@ from squirrelops_home_sensor.security.network_identity import (
     dhcp_value,
     dns_value,
     ipv6_value,
+    snapshot_from_sidecar,
 )
 
 from .test_scan_loop import SIGNATURES_PATH
@@ -525,6 +526,51 @@ class TestHostObservations:
 
 
 # -- Acceptance -------------------------------------------------------
+
+
+class TestLinuxPassiveAnswers:
+    """The Linux helper's passive answers, through the sensor's own parser."""
+
+    @staticmethod
+    def _routers(listening: float, *routers: tuple[str, str]) -> Observation:
+        raw = {
+            "ipv6_routers": [{"address": address, "mac": mac} for address, mac in routers],
+            "ipv6_listening_seconds": listening,
+        }
+        return snapshot_from_sidecar(raw, {}).ipv6
+
+    async def test_rogue_router_alert_waits_for_a_full_interval_before_clearing(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(self._routers(2.0))
+        await monitor.evaluate(self._routers(300.0, ("fe80::66", ATTACKER_MAC)))
+
+        # The rogue's sighting expired, but a quiet router may not have
+        # announced yet: nothing clears.
+        await monitor.evaluate(self._routers(1500.0))
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert alerts[0]["device_count"] == 1
+
+        await monitor.evaluate(self._routers(1800.0))
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert alerts[0]["device_count"] == 0
+
+    async def test_passively_seen_rogue_dhcp_server_raises_then_resolves(self, monitor, db) -> None:
+        def dhcp(*servers: tuple[str, str]) -> Observation:
+            raw = {"dhcp": {"servers": [{"server_id": s, "mac": m} for s, m in servers]}}
+            return snapshot_from_sidecar(raw, {}).dhcp
+
+        await monitor.evaluate(dhcp((GATEWAY_IP, ROUTER_MAC)))
+        await monitor.evaluate(dhcp((GATEWAY_IP, ROUTER_MAC), (ATTACKER_IP, ATTACKER_MAC)))
+        alerts = await _alerts(db, "security.rogue_dhcp")
+        assert alerts[0]["source_mac"] == ATTACKER_MAC
+
+        # Nothing seen at all is unknown, not a resolution.
+        await monitor.evaluate(dhcp())
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 1
+
+        await monitor.evaluate(dhcp((GATEWAY_IP, ROUTER_MAC)))
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 0
 
 
 class TestAccept:

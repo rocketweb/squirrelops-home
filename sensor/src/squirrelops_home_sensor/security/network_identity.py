@@ -131,6 +131,10 @@ _REMEDIATION: dict[str, str] = {
 
 _INCIDENT_WINDOW = timedelta(minutes=15)
 
+# RFC 4861: MaxRtrAdvInterval is at most 1800 seconds, so a live router
+# announces itself at least that often.
+IPV6_ROUTER_MAX_SILENCE_SECONDS = 1800.0
+
 # -- Observations -----------------------------------------------------
 
 
@@ -815,29 +819,31 @@ def snapshot_from_sidecar(raw: Any, neighbors: Mapping[str, str]) -> HostSnapsho
         except ValueError:
             gateway_ip = None
 
-    dhcp = Observation.unknown(DHCP_SERVER, "no DHCP offers observed")
+    # Seen passively, so a quiet network reports nothing: no server seen is
+    # unknown, never "no DHCP server".
+    dhcp = Observation.unknown(DHCP_SERVER, "no DHCP server seen answering")
     raw_dhcp = raw.get("dhcp")
-    if isinstance(raw_dhcp, dict) and isinstance(raw_dhcp.get("offers"), list):
+    if isinstance(raw_dhcp, dict) and isinstance(raw_dhcp.get("servers"), list):
         try:
-            offers = [
-                (offer["server_id"], offer.get("mac"))
-                for offer in raw_dhcp["offers"]
-                if isinstance(offer, dict) and isinstance(offer.get("server_id"), str)
+            servers = [
+                (entry["server_id"], entry.get("mac"))
+                for entry in raw_dhcp["servers"]
+                if isinstance(entry, dict) and isinstance(entry.get("server_id"), str)
             ]
-            if offers:
+            if servers:
                 dhcp = Observation(
                     kind=DHCP_SERVER,
-                    value=dhcp_value(server for server, _ in offers),
+                    value=dhcp_value(server for server, _ in servers),
                     claimants=tuple(
                         Claimant(
                             ip=_canonical_ip(server),
                             mac=_canonical_mac(mac) if isinstance(mac, str) else None,
                         )
-                        for server, mac in offers
+                        for server, mac in servers
                     ),
                 )
         except (ValueError, KeyError):
-            dhcp = Observation.unknown(DHCP_SERVER, "malformed DHCP offers")
+            dhcp = Observation.unknown(DHCP_SERVER, "malformed DHCP servers")
 
     dns = Observation.unknown(DNS_RESOLVER, "no resolvers reported")
     if _is_str_list(raw.get("resolvers")) and raw["resolvers"]:
@@ -851,7 +857,7 @@ def snapshot_from_sidecar(raw: Any, neighbors: Mapping[str, str]) -> HostSnapsho
         except ValueError:
             dns = Observation.unknown(DNS_RESOLVER, "malformed resolvers")
 
-    ipv6 = Observation.unknown(IPV6_ROUTER, "no router solicitation result")
+    ipv6 = Observation.unknown(IPV6_ROUTER, "the network helper is not listening for routers")
     raw_routers = raw.get("ipv6_routers")
     if isinstance(raw_routers, list):
         try:
@@ -867,14 +873,22 @@ def snapshot_from_sidecar(raw: Any, neighbors: Mapping[str, str]) -> HostSnapsho
                 claimants=tuple(
                     Claimant(ip=router["address"], mac=router["mac"]) for router in value["routers"]
                 ),
-                # One solicitation window can miss a router; an empty answer
-                # may pin "no router" on first use but never clears an alert.
-                absence_reliable=False,
+                # Until the helper has listened for longer than any router may
+                # stay silent, an empty list may only mean none has announced
+                # yet: it may pin "no router" on first use but never clears
+                # an alert.
+                absence_reliable=_listened_long_enough(raw.get("ipv6_listening_seconds")),
             )
         except (ValueError, KeyError):
             ipv6 = Observation.unknown(IPV6_ROUTER, "malformed router list")
 
     return HostSnapshot(gateway_ip=gateway_ip, dhcp=dhcp, dns=dns, ipv6=ipv6)
+
+
+def _listened_long_enough(seconds: Any) -> bool:
+    if isinstance(seconds, bool) or not isinstance(seconds, int | float):
+        return False
+    return seconds >= IPV6_ROUTER_MAX_SILENCE_SECONDS
 
 
 # -- Pin store --------------------------------------------------------

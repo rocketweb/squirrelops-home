@@ -360,7 +360,7 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         return isinstance(result, dict) and result.get("success") is True
 
     async def observe_network_identity(self) -> dict[str, Any]:
-        """Gateway, DHCP offers, resolvers and IPv6 routers seen by the helper.
+        """Gateway, DHCP servers, resolvers and IPv6 routers seen by the helper.
 
         Shapes are validated again by the sensor; anything malformed there is
         treated as unknown, never as a change.
@@ -1220,6 +1220,8 @@ class LinuxNetworkHelperServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        with contextlib.suppress(Exception):
+            await self.network_identity.stop()
         # Do not remove aliases or packet-filter state merely because the
         # helper is restarting. The sensor withdraws its own state before a
         # normal stack shutdown; retaining state here keeps a helper-only
