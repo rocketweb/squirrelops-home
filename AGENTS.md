@@ -29,9 +29,10 @@ and leaves a fingerprint behind.
 - `sensor/src/squirrelops_home_sensor/scouts/` where decoy hosts and services are generated
 - Decoy naming, banners, and any attacker-visible response content
 
-**Never** add rate limiting, security headers, authentication, lockouts, or modern TLS to a decoy
-service, and never remove verbose errors or version banners. Real vulnerable boxes do not have
-those, and their presence is a tell.
+A decoy sends exactly what the software it imitates sends, and nothing more. **Never** add rate
+limiting, security headers, authentication, lockouts, or modern TLS that the original does not
+have, and never remove verbose errors, version banners, or headers the original sends, security
+headers included. When unsure, capture the original and match it.
 
 **Always fine** on the decoy surface: typed exceptions plus internal debug logging, replacing
 `assert` with an explicit raise, and swapping a non-cryptographic PRNG for a CSPRNG where the
