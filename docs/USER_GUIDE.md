@@ -1017,7 +1017,10 @@ device was taken over or reflashed.
   become its normal set and the alert is resolved. The app records which paired
   Mac accepted it. A service that appears later raises a new alert.
 - **Not alerted:** ports that close and banners that change. Both are recorded
-  in the device's Port History. Devices that are not approved already have an
+  in the device's Port History. A banner counts as changed only when the
+  service or version it names changes: the web server name, the MySQL version,
+  or a greeting's first line. Values that differ on every connection, such as
+  the date in a web reply, are ignored. Devices that are not approved already have an
   open New Device alert and are not watched for new services. The sensor's own
   decoys are never watched.
 
@@ -1029,6 +1032,15 @@ fire. After upgrading, expect a first round of those insights on devices that
 already offered them. New-service alerts stay quiet for ports the sensor had
 not scanned before: those are learned silently. Squirrel Scouts still copies
 only the ports it copied before, so mimic decoys are unchanged.
+
+Once MySQL (port 3306) is found open on a device, the sensor checks that port
+again only once a day, not on every scan. MariaDB blocks a computer after 100
+connections in a row that never log in, and a port check counts as one, so
+checking every scan would lock the sensor's computer out of your database
+within a couple of hours. A device where 3306 is not open is still checked on
+every scan. As a result, a MySQL service that appears on an approved device is
+confirmed by the next day's check, so its New Service alert can take up to a
+day.
 
 ### Grouped Security Alerts
 

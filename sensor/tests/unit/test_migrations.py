@@ -960,7 +960,7 @@ class TestMigrationV13:
 
 
 class TestMigrationV14:
-    """V14: device_port_events and device_port_baselines for known-device drift."""
+    """V14: drift tables and device_open_ports.banner_identity for known-device drift."""
 
     @pytest.mark.asyncio
     async def test_v14_creates_drift_tables(self, tmp_path) -> None:
@@ -977,6 +977,8 @@ class TestMigrationV14:
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_port_events_device'"
         )
         assert await cursor.fetchone() is not None
+        cursor = await db.execute("PRAGMA table_info(device_open_ports)")
+        assert "banner_identity" in {row[1] for row in await cursor.fetchall()}
         await db.close()
 
     @pytest.mark.asyncio
@@ -998,10 +1000,14 @@ class TestMigrationV14:
         await db.execute("DELETE FROM schema_version WHERE version >= 14")
         await db.execute("DROP TABLE device_port_events")
         await db.execute("DROP TABLE device_port_baselines")
+        await db.execute("ALTER TABLE device_open_ports DROP COLUMN banner_identity")
         await db.commit()
 
         await apply_migrations(db)
         await apply_migrations(db)
+
+        cursor = await db.execute("SELECT banner_identity FROM device_open_ports")
+        assert (await cursor.fetchone())[0] is None
 
         cursor = await db.execute("SELECT COUNT(*) FROM device_open_ports")
         assert (await cursor.fetchone())[0] == 1

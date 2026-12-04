@@ -25,7 +25,7 @@ from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
-from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+from squirrelops_home_sensor.scanner.port_scanner import PROBE_COOLDOWNS, PortScanner
 from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
 from squirrelops_home_sensor.security.drift import DevicePortObservation
 from squirrelops_home_sensor.security.port_risks import drift_ports, risk_rule_ports
@@ -505,9 +505,11 @@ class ScanLoop:
         port_scan_succeeded = False
         if target_ips:
             try:
+                deferred = await self._deferred_probes(target_ips, observed_device_by_ip)
                 port_results = await self._port_scanner.scan_with_banners(
                     targets=target_ips,
                     ports=self._scan_ports,
+                    deferred=deferred,
                 )
                 port_scan_succeeded = True
                 enriched_count = 0
@@ -651,6 +653,47 @@ class ScanLoop:
             device_count,
             _elapsed_ms(scan_start),
         )
+
+    async def _deferred_probes(
+        self,
+        target_ips: list[str],
+        device_by_ip: dict[str, int],
+    ) -> dict[str, frozenset[int]]:
+        """Ports to leave unprobed this scan, per target IP.
+
+        A port in ``PROBE_COOLDOWNS`` that a scan proved open on a device
+        within its cooldown is not probed again until the cooldown ends (see
+        ``PROBE_COOLDOWNS`` for why). The scanner reports a deferred port as
+        inconclusive, so the device keeps it as open and drift treats the
+        scan as saying nothing about it.
+
+        If the lookup fails, every cooldown port is deferred on every target:
+        missing one probe is recoverable, and locking the sensor host out of
+        someone's database is not.
+        """
+        cooldown_ports = {
+            port: cooldown
+            for port, cooldown in PROBE_COOLDOWNS.items()
+            if port in self._scan_ports
+        }
+        if not cooldown_ports:
+            return {}
+        now = datetime.now(UTC)
+        deferred: dict[str, set[int]] = {}
+        try:
+            for port, cooldown in cooldown_ports.items():
+                recent = await self._manager.ports_verified_open_since(
+                    device_by_ip.values(),
+                    [port],
+                    now - cooldown,
+                )
+                for ip in target_ips:
+                    if port in recent.get(device_by_ip[ip], frozenset()):
+                        deferred.setdefault(ip, set()).add(port)
+        except Exception:
+            logger.exception("Probe cooldown lookup failed; deferring cooldown ports")
+            return {ip: frozenset(cooldown_ports) for ip in target_ips}
+        return {ip: frozenset(found) for ip, found in deferred.items()}
 
     async def _run_mdns_ssdp_enrichment(
         self,

@@ -2087,9 +2087,21 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     a second confirming scan, the ports already reported, and who accepted the
     current baseline. Port sets are JSON arrays of integers.
 
-    Both tables are created with IF NOT EXISTS so the migration can be
-    renumbered when another feature lands a schema version first.
+    ``device_open_ports.banner_identity`` holds the stable part of each
+    port's banner (see ``scanner.port_scanner.banner_identity``). Drift
+    compares it, not the raw banner, so a per-connection value such as an
+    HTTP ``Date`` header does not read as a changed service. Rows from before
+    this version start with no identity, and the next scan fills it in
+    without recording a change.
+
+    Both tables are created with IF NOT EXISTS, and the column is added only
+    when missing, so the migration can be renumbered when another feature
+    lands a schema version first.
     """
+    if not await _column_exists(db, "device_open_ports", "banner_identity"):
+        await db.execute(
+            "ALTER TABLE device_open_ports ADD COLUMN banner_identity TEXT"
+        )
     await db.execute(
         """CREATE TABLE IF NOT EXISTS device_port_events (
                id           INTEGER PRIMARY KEY,
