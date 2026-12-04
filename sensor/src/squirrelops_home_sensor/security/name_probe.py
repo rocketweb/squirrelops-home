@@ -11,10 +11,16 @@ reported. Some lookups are followed by a second after a randomised delay; which
 ones is drawn before the first goes out, so an answer never changes what the
 sensor does next.
 
+Most names are asked once. A few stale or legacy names keep coming back on
+their own random schedule until they retire, the way a host keeps looking for a
+printer that is long gone. Which names recur, and when, never depends on an
+answer either.
+
 The feature is off unless the operator turns it on, because it adds traffic
 from the sensor host. The schedule, names, and per-platform protocol choice
 come from the install's profile and the CSPRNG; nothing here is aligned to
-the ARP sweep.
+the ARP sweep. Rounds follow the hours this LAN is busy (see
+``probe_schedule``).
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ from squirrelops_home_sensor.decoys.profile import (
     derive_key,
 )
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
+from squirrelops_home_sensor.security import probe_schedule
 from squirrelops_home_sensor.security.name_wire import (
     LINUX_WIRE,
     MACOS_WIRE,
@@ -58,6 +65,8 @@ from squirrelops_home_sensor.security.name_wire import (
 )
 from squirrelops_home_sensor.security.probe_names import (
     DEFAULT_MAX_LENGTH,
+    NAME_SHAPE_LEGACY,
+    NAME_SHAPE_STALE,
     NETBIOS_MAX_LENGTH,
     LanVocabulary,
     NoNameAvailableError,
@@ -77,6 +86,9 @@ _MAX_GAP_SECONDS = 24 * 3600
 _HOLD_SECONDS = 72 * 3600
 _STAGE_PROBE = "probe"
 _STAGE_CONFIRM = "confirm"
+# Names a host plausibly keeps looking for. A typo is a one-off.
+_RECURRING_SHAPES = frozenset({NAME_SHAPE_STALE, NAME_SHAPE_LEGACY})
+_TIMESTAMP = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 
 def name_probe_enabled(config: dict[str, Any]) -> bool:
@@ -236,8 +248,24 @@ ProbeObserver = Callable[[ProbeEvent], None]
 # -- Probe --------------------------------------------------------------------
 
 
+def _format(when: datetime) -> str:
+    return when.astimezone(UTC).strftime(_TIMESTAMP)
+
+
+def _local_now() -> datetime:
+    return datetime.now(UTC).astimezone()
+
+
 def _now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return _format(datetime.now(UTC))
+
+
+@dataclass
+class _Recurring:
+    """An earlier name this install still looks up now and then."""
+
+    name: str
+    due_at: str
 
 
 class NameProbe:
@@ -257,6 +285,7 @@ class NameProbe:
         rng: secrets.SystemRandom | None = None,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         observer: ProbeObserver | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._db = db
         self._config = config
@@ -271,26 +300,40 @@ class NameProbe:
         self._names = ProbeNameGenerator(self._profile, rng=self._rng)
         self._sleep = sleep
         self._observer = observer
+        # The clock gives aware local time: the daily rhythm reads its hour.
+        self._clock = clock or _local_now
+        self._profile_weights = probe_schedule.profile_weights(self._profile)
+        self._weights = self._profile_weights
         self._task: asyncio.Task[None] | None = None
+        self._sampler: asyncio.Task[None] | None = None
 
     # -- Lifecycle -------------------------------------------------------------
 
     async def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="name-probe")
+        if self._sampler is None or self._sampler.done():
+            self._sampler = asyncio.create_task(self._sample_loop(), name="name-probe-activity")
 
     async def stop(self) -> None:
-        task, self._task = self._task, None
-        if task is None:
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        tasks = [task for task in (self._task, self._sampler) if task is not None]
+        self._task = self._sampler = None
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def _run(self) -> None:
         while True:
+            try:
+                await self.refresh_rhythm()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Name-probe could not read the LAN's daily rhythm")
             await self._sleep(self.next_delay())
             if not name_probe_enabled(self._config):
                 continue
@@ -305,15 +348,72 @@ class NameProbe:
         """Gap to the next probe: a Poisson process with a floor and a ceiling.
 
         Memoryless gaps carry no interval to learn and no phase relative to
-        anything else the sensor does.
+        anything else the sensor does. The rate follows the daily rhythm, so
+        rounds thin out in the hours this LAN is quiet.
         """
-        draw = self._rng.random()
-        gap = -math.log(1.0 - draw) * self._profile.mean_interval_seconds
-        return float(min(max(gap, self._profile.min_interval_seconds), _MAX_GAP_SECONDS))
+        return probe_schedule.next_gap(
+            self._rng,
+            self._clock(),
+            self._weights,
+            mean_seconds=self._profile.mean_interval_seconds,
+            floor_seconds=self._profile.min_interval_seconds,
+            cap_seconds=_MAX_GAP_SECONDS,
+        )
+
+    # -- Daily rhythm ------------------------------------------------------------
+
+    async def _sample_loop(self) -> None:
+        while True:
+            try:
+                await self.sample_activity()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Name-probe activity sample failed")
+            await self._sleep(probe_schedule.SAMPLE_SECONDS)
+
+    async def sample_activity(self) -> None:
+        """Fold how many devices are online now into this local hour's mean.
+
+        Reads the database only; nothing goes on the wire.
+        """
+        async with self._db.execute("SELECT count(*) FROM devices WHERE is_online = 1") as cursor:
+            row = await cursor.fetchone()
+        online = float(row[0]) if row else 0.0
+        await self._db.execute(
+            "INSERT INTO name_probe_activity (hour, mean, samples) VALUES (?, ?, 1) "
+            "ON CONFLICT(hour) DO UPDATE SET "
+            "mean = mean + ? * (excluded.mean - mean), samples = samples + 1",
+            (self._clock().hour, online, probe_schedule.SAMPLE_ALPHA),
+        )
+        await self._db.commit()
+
+    async def refresh_rhythm(self) -> None:
+        """Follow the LAN's learned rhythm once there is one, else the profile's."""
+        async with self._db.execute(
+            "SELECT hour, mean, samples FROM name_probe_activity"
+        ) as cursor:
+            rows = [(int(r[0]), float(r[1]), int(r[2])) for r in await cursor.fetchall()]
+        learned = probe_schedule.learned_weights(rows, quiet_percent=self._profile.quiet_percent)
+        self._weights = learned or self._profile_weights
+
+    @property
+    def rhythm(self) -> tuple[float, ...]:
+        """The hourly weights the schedule follows now, for tests and the lab tool."""
+        return self._weights
 
     def confirm_delay(self) -> float:
         low, high = self._profile.confirm_delay_seconds
         return self._rng.uniform(low, high)
+
+    def recurring_gap(self) -> float:
+        """Gap until a recurring name is asked again: memoryless, with a floor."""
+        draw = self._rng.random()
+        gap = -math.log(1.0 - draw) * self._profile.recurring_mean_gap_seconds
+        return float(max(gap, self._profile.min_interval_seconds))
+
+    def _timestamp(self) -> str:
+        return _format(self._clock())
 
     # -- One round ---------------------------------------------------------------
 
@@ -341,9 +441,10 @@ class NameProbe:
         max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
         vocabulary, reserved = await self._name_context()
         used = await self._used_digests()
+        recurring = await self._recurring_names(reserved)
 
         try:
-            first_name = await self._draw(vocabulary, reserved, used, max_length)
+            first_name = await self._pick(recurring, vocabulary, reserved, used, max_length)
         except NoNameAvailableError:
             logger.warning("Name-probe skipped: no acceptable name this round")
             return []
@@ -355,8 +456,8 @@ class NameProbe:
         await self._sleep(self.confirm_delay())
         # The second name must share no word with the first.
         try:
-            second_name = await self._draw(
-                vocabulary, reserved, used, max_length, avoid_parts=_parts(first_name)
+            second_name = await self._pick(
+                recurring, vocabulary, reserved, used, max_length, avoid_parts=_parts(first_name)
             )
         except NoNameAvailableError:
             logger.warning("Name-probe follow-up skipped: no acceptable name")
@@ -367,7 +468,7 @@ class NameProbe:
     async def _lookup_and_confirm(
         self, round_id: str, stage: str, name: str, protocols: frozenset[str]
     ) -> list[PoisoningFinding]:
-        probed_at = _now()
+        probed_at = self._timestamp()
         positives = await self._positives(await self._lookup(stage, name, protocols, probed_at))
         held = await self._held_evidence(name, probed_at) if positives else []
         await self._record(round_id, stage, probed_at, name, protocols, positives)
@@ -390,7 +491,7 @@ class NameProbe:
                     name=name,
                     protocols=tuple(sorted(protocols)),
                     started_at=started_at,
-                    ended_at=_now(),
+                    ended_at=self._timestamp(),
                     answers=tuple(answers),
                 )
             )
@@ -410,7 +511,91 @@ class NameProbe:
         max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
         vocabulary, reserved = await self._name_context()
         used = await self._used_digests()
-        return [await self._draw(vocabulary, reserved, used, max_length) for _ in range(count)]
+        names = []
+        for _ in range(count):
+            name, _shape = await self._draw(vocabulary, reserved, used, max_length)
+            names.append(name)
+        return names
+
+    async def _pick(
+        self,
+        recurring: list[_Recurring],
+        vocabulary: LanVocabulary,
+        reserved: set[str],
+        used: set[str],
+        max_length: int,
+        *,
+        avoid_parts: set[str] | None = None,
+    ) -> str:
+        """A recurring name that is due, else a new one.
+
+        A new stale or legacy name takes a free recurring slot when it shares
+        no word with the names already there, so two recurring names are
+        always unrelated and can confirm each other.
+        """
+        now = self._clock()
+        stamp = _format(now)
+        avoid = _canonical_parts(avoid_parts or set())
+        due = [
+            entry
+            for entry in recurring
+            if entry.due_at <= stamp
+            and len(entry.name) <= max_length
+            and not avoid & _canonical_parts(_parts(entry.name))
+        ]
+        if due:
+            entry = min(due, key=lambda candidate: candidate.due_at)
+            entry.due_at = _format(now + timedelta(seconds=self.recurring_gap()))
+            await self._db.execute(
+                "UPDATE name_probe_recurring SET due_at = ? WHERE name = ?",
+                (entry.due_at, entry.name),
+            )
+            await self._db.commit()
+            return entry.name
+
+        name, shape = await self._draw(
+            vocabulary, reserved, used, max_length, avoid_parts=avoid_parts
+        )
+        taken = set().union(*(_canonical_parts(_parts(entry.name)) for entry in recurring))
+        if (
+            shape in _RECURRING_SHAPES
+            and len(recurring) < self._profile.recurring_slots
+            and not taken & _canonical_parts(_parts(name))
+        ):
+            low, high = self._profile.recurring_life_seconds
+            entry = _Recurring(name, _format(now + timedelta(seconds=self.recurring_gap())))
+            retire_at = _format(now + timedelta(seconds=self._rng.uniform(low, high)))
+            await self._db.execute(
+                "INSERT OR IGNORE INTO name_probe_recurring (name, added_at, due_at, retire_at) "
+                "VALUES (?, ?, ?, ?)",
+                (name, stamp, entry.due_at, retire_at),
+            )
+            await self._db.commit()
+            recurring.append(entry)
+        return name
+
+    async def _recurring_names(self, reserved: set[str]) -> list[_Recurring]:
+        """This install's recurring names, after retiring any that are done.
+
+        A name retires when its life is over, or when something on the LAN
+        now uses it. Its digest stays in the history, so it never comes back.
+        """
+        stamp = self._timestamp()
+        async with self._db.execute(
+            "SELECT name, due_at, retire_at FROM name_probe_recurring ORDER BY added_at"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        kept: list[_Recurring] = []
+        retired: list[tuple[str]] = []
+        for name, due_at, retire_at in rows:
+            if retire_at <= stamp or canonical(name) in reserved:
+                retired.append((name,))
+            else:
+                kept.append(_Recurring(name, due_at))
+        if retired:
+            await self._db.executemany("DELETE FROM name_probe_recurring WHERE name = ?", retired)
+            await self._db.commit()
+        return kept
 
     async def _draw(
         self,
@@ -420,25 +605,25 @@ class NameProbe:
         max_length: int,
         *,
         avoid_parts: set[str] | None = None,
-    ) -> str:
-        avoid = {canonical(part) for part in (avoid_parts or set())}
+    ) -> tuple[str, str]:
+        avoid = _canonical_parts(avoid_parts or set())
 
         def is_used(name: str) -> bool:
             if self._digest(name) in used:
                 return True
-            return bool(avoid & {canonical(part) for part in _parts(name)})
+            return bool(avoid & _canonical_parts(_parts(name)))
 
-        name = self._names.draw(
+        name, shape = self._names.draw_with_shape(
             vocabulary, reserved=reserved, max_length=max_length, is_used=is_used
         )
         digest = self._digest(name)
         used.add(digest)
         await self._db.execute(
             "INSERT OR IGNORE INTO name_probe_history (digest, probed_at) VALUES (?, ?)",
-            (digest, _now()),
+            (digest, self._timestamp()),
         )
         await self._db.commit()
-        return name
+        return name, shape
 
     def _digest(self, name: str) -> str:
         return hmac.new(
@@ -527,11 +712,11 @@ class NameProbe:
         Only names that share no word with ``name`` count, so one source
         answering two related names is not confirmed by that alone.
         """
-        cutoff = (
-            datetime.strptime(now, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+        cutoff = _format(
+            datetime.strptime(now, _TIMESTAMP).replace(tzinfo=UTC)
             - timedelta(seconds=_HOLD_SECONDS)
-        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        avoid = {canonical(part) for part in _parts(name)}
+        )
+        avoid = _canonical_parts(_parts(name))
         async with self._db.execute(
             "SELECT id, probed_at, protocol, answered_by_ip, answered_by_mac, answer, probed_name "
             "FROM name_probe_observations WHERE confirmed = 0 AND answered_by_ip IS NOT NULL "
@@ -541,7 +726,7 @@ class NameProbe:
             rows = await cursor.fetchall()
         held: list[_Held] = []
         for row in rows:
-            if avoid & {canonical(part) for part in _parts(row[6])}:
+            if avoid & _canonical_parts(_parts(row[6])):
                 continue
             held.append(
                 _Held(
@@ -640,6 +825,10 @@ class NameProbe:
 
 def _parts(name: str) -> set[str]:
     return {part for part in name.replace("_", "-").split("-") if len(part) >= 3}
+
+
+def _canonical_parts(parts: Iterable[str]) -> set[str]:
+    return {canonical(part) for part in parts}
 
 
 def _reserved_forms(raw: str) -> set[str]:

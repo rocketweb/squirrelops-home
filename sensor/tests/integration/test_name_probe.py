@@ -12,6 +12,7 @@ import hashlib
 import json
 import random
 import statistics
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import aiosqlite
@@ -81,6 +82,38 @@ class NoSleep:
         self.delays.append(delay)
 
 
+class FakeClock:
+    """A clock that moves only when the probe sleeps or a test advances it."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 1, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+    async def sleep(self, delay: float) -> None:
+        self.advance(delay)
+
+
+class RepeatAnswerer(StubNetwork):
+    """A poisoner that answers only names it has heard asked before."""
+
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self._source = source
+
+    async def probe(self, name: str, protocols) -> list[NameAnswer]:
+        heard = name in self.names
+        self.names.append(name)
+        self.sent.append(frozenset(protocols))
+        if not heard:
+            return []
+        return [NameAnswer(protocol, self._source, self._source) for protocol in sorted(protocols)]
+
+
 def _config(enabled: bool = True) -> dict[str, Any]:
     return {"tripwires": {"name_poisoning": enabled}}
 
@@ -96,7 +129,9 @@ async def _device(db, ip: str, mac: str, *, hostname: str = "test-host-a", trust
     return cursor.lastrowid
 
 
-def _probe(db, event_bus, network, *, config=None, sleep=None, arp=None, rng=None) -> NameProbe:
+def _probe(
+    db, event_bus, network, *, config=None, sleep=None, arp=None, rng=None, clock=None
+) -> NameProbe:
     return NameProbe(
         db=db,
         config=config or _config(),
@@ -105,8 +140,9 @@ def _probe(db, event_bus, network, *, config=None, sleep=None, arp=None, rng=Non
         recorder=NamePoisoningAlertRecorder(db=db, event_bus=event_bus),
         self_addresses=lambda: {SENSOR_IP},
         arp_mac=arp,
-        sleep=sleep or NoSleep(),
+        sleep=sleep or (clock.sleep if clock else NoSleep()),
         rng=rng,
+        clock=clock,
     )
 
 
@@ -388,11 +424,16 @@ async def test_follow_ups_come_at_the_install_rate(db, event_bus) -> None:
 async def test_an_answer_held_from_an_earlier_round_is_confirmed_later(db, event_bus) -> None:
     await _device(db, POISONER_IP, POISONER_MAC)
     network = StubNetwork(poison_all=POISONER_IP)
-    probe = _probe(db, event_bus, network)
+    probe = _probe(db, event_bus, network, rng=random.Random(4))
 
     assert await probe.run_round(follow_up=False) == []
     assert await _alerts(db) == []
     [finding] = await probe.run_round(follow_up=False)
+    # Only unrelated names confirm each other; the seed gives two.
+    first, second = network.names
+    assert not name_probe_module._canonical_parts(
+        name_probe_module._parts(first)
+    ) & name_probe_module._canonical_parts(name_probe_module._parts(second))
 
     first_row = (await _observations(db))[0]
     assert finding.first_answered_at == first_row["probed_at"]
@@ -463,14 +504,145 @@ async def test_history_holds_digests_not_names_and_survives_a_restart(db, event_
     assert second._digest(first_network.names[0]) in await second._used_digests()
 
 
+# -- Recurring names --------------------------------------------------------------
+
+
+async def _recurring_rows(db) -> dict[str, Any]:
+    cursor = await db.execute("SELECT * FROM name_probe_recurring")
+    return {row["name"]: row for row in await cursor.fetchall()}
+
+
+async def _run_weeks(
+    network: StubNetwork, rounds: int
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """A fresh install's lookups over weeks of rounds, with their times, and
+    when each recurring name was due to retire."""
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    await create_all_tables(conn)
+    clock = FakeClock()
+    asked: list[tuple[str, str]] = []
+
+    original = network.probe
+
+    async def timed(name: str, protocols) -> list[NameAnswer]:
+        asked.append((name, name_probe_module._format(clock())))
+        return await original(name, protocols)
+
+    network.probe = timed  # type: ignore[method-assign]
+    try:
+        probe = _probe(
+            conn,
+            EventBus(EventLog(conn)),
+            network,
+            rng=random.Random(20261205),  # type: ignore[arg-type]
+            clock=clock,
+        )
+        retire: dict[str, str] = {}
+        for _ in range(rounds):
+            clock.advance(probe.next_delay())
+            await probe.run_round()
+            rows = await _recurring_rows(conn)
+            assert len(rows) <= compile_name_probe_profile(SEED).recurring_slots
+            parts = [{part.casefold() for part in name_probe_module._parts(name)} for name in rows]
+            assert all(not a & b for i, a in enumerate(parts) for b in parts[i + 1 :])
+            for name, row in rows.items():
+                retire.setdefault(name, row["retire_at"])
+        return asked, retire
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_recurring_names_never_depend_on_an_answer() -> None:
+    answered, _ = await _run_weeks(StubNetwork(poison_all=POISONER_IP), 150)
+    silent, _ = await _run_weeks(StubNetwork(), 150)
+    # The same draws ask the same names at the same times, answered or not.
+    assert answered == silent
+
+
+@pytest.mark.asyncio
+async def test_only_recurring_names_come_back_and_each_stops_for_good() -> None:
+    asked, retire = await _run_weeks(StubNetwork(), 150)
+    times: dict[str, list[str]] = {}
+    for name, at in asked:
+        times.setdefault(name, []).append(at)
+    repeated = {name for name, seen in times.items() if len(seen) > 1}
+
+    assert len(repeated) >= 2
+    assert repeated <= set(retire)
+    # A retired name is never asked again.
+    assert all(max(times[name]) < retire[name] for name in repeated)
+    # Most names are still asked once.
+    assert len(repeated) < len(times) / 4
+
+
+@pytest.mark.asyncio
+async def test_a_recurring_name_comes_back_after_a_random_gap(db, event_bus) -> None:
+    clock = FakeClock()
+    network = StubNetwork()
+    probe = _probe(db, event_bus, network, clock=clock, rng=random.Random(11))
+    while not await _recurring_rows(db):
+        clock.advance(probe.next_delay())
+        await probe.run_round(follow_up=False)
+    [(name, row)] = (await _recurring_rows(db)).items()
+
+    # Not before it is due.
+    clock.now = datetime.strptime(row["due_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+    clock.advance(-1)
+    await probe.run_round(follow_up=False)
+    assert network.names[-1] != name
+    clock.advance(1)
+    await probe.run_round(follow_up=False)
+    assert network.names[-1] == name
+    assert (await _recurring_rows(db))[name]["due_at"] > row["due_at"]
+
+
+@pytest.mark.asyncio
+async def test_a_recurring_name_retires_once_something_on_the_lan_uses_it(db, event_bus) -> None:
+    clock = FakeClock()
+    network = StubNetwork()
+    probe = _probe(db, event_bus, network, clock=clock, rng=random.Random(11))
+    while not await _recurring_rows(db):
+        clock.advance(probe.next_delay())
+        await probe.run_round(follow_up=False)
+    [name] = await _recurring_rows(db)
+
+    await _device(db, OTHER_IP, "00:00:5E:00:53:77", hostname=name)
+    clock.advance(30 * 86400)
+    for _ in range(20):
+        await probe.run_round(follow_up=False)
+    assert name not in await _recurring_rows(db)
+    assert network.names.count(name) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_poisoner_answering_only_repeated_names_is_confirmed(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    clock = FakeClock()
+    network = RepeatAnswerer(POISONER_IP)
+    probe = _probe(db, event_bus, network, clock=clock, rng=random.Random(3))
+    for _ in range(120):
+        clock.advance(probe.next_delay())
+        await probe.run_round()
+        if await _alerts(db):
+            break
+    [alert] = await _alerts(db)
+    assert json.loads(alert["detail"])["confirmation_count"] >= 1
+
+
 # -- Schedule -----------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_schedule_has_no_fixed_interval(db, event_bus) -> None:
-    probe = _probe(db, event_bus, StubNetwork())
+    clock = FakeClock()
+    probe = _probe(db, event_bus, StubNetwork(), clock=clock)
     profile = compile_name_probe_profile(SEED)
-    gaps = [probe.next_delay() for _ in range(2000)]
+    gaps = []
+    for _ in range(2000):
+        gaps.append(probe.next_delay())
+        clock.advance(gaps[-1])
 
     assert min(gaps) >= profile.min_interval_seconds
     assert max(gaps) <= 24 * 3600
@@ -478,6 +650,97 @@ async def test_schedule_has_no_fixed_interval(db, event_bus) -> None:
     # Memoryless gaps: spread comparable to the mean, nothing to phase-lock to.
     assert statistics.pstdev(gaps) > 0.5 * statistics.mean(gaps)
     assert 0.5 * profile.mean_interval_seconds < statistics.mean(gaps) < 1.6 * profile.mean_interval_seconds
+
+
+async def _online(db, count: int) -> None:
+    await db.execute("UPDATE devices SET is_online = 0")
+    await db.execute(
+        "UPDATE devices SET is_online = 1 WHERE id IN (SELECT id FROM devices ORDER BY id LIMIT ?)",
+        (count,),
+    )
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_rounds_follow_the_hours_the_lan_is_busy(db, event_bus) -> None:
+    for index in range(20):
+        await _device(
+            db, f"192.0.2.{100 + index}", f"00:00:5E:00:53:{index:02X}", hostname=f"host-{index}"
+        )
+    clock = FakeClock()
+    network = StubNetwork()
+    probe = _probe(db, event_bus, network, clock=clock)
+    profile_rhythm = probe.rhythm
+
+    # A week of samples every ten minutes: busy 17:00 to 23:00, quiet 01:00 to 07:00.
+    for _ in range(7 * 24 * 6):
+        hour = clock().hour
+        await _online(db, 18 if 17 <= hour < 23 else 4 if 1 <= hour < 7 else 10)
+        await probe.sample_activity()
+        await probe.refresh_rhythm()
+        clock.advance(600)
+        if clock().day == 4:
+            # Three days in, not every hour has enough samples yet.
+            assert probe.rhythm == profile_rhythm
+    assert network.names == []
+
+    rhythm = probe.rhythm
+    assert rhythm != profile_rhythm
+    assert all(rhythm[hour] == max(rhythm) for hour in range(17, 23))
+    assert all(rhythm[hour] == min(rhythm) for hour in range(1, 7))
+
+    times = []
+    for _ in range(3000):
+        clock.advance(probe.next_delay())
+        times.append(clock())
+    busy = sum(1 for when in times if 17 <= when.hour < 23) / len(times)
+    quiet = sum(1 for when in times if 1 <= when.hour < 7) / len(times)
+    assert busy > 2.5 * quiet
+
+
+@pytest.mark.asyncio
+async def test_start_samples_the_lan_and_stop_ends_both_tasks(db, event_bus) -> None:
+    await _device(db, OTHER_IP, "00:00:5E:00:53:77", hostname="test-host-b")
+    network = StubNetwork()
+    probe = _probe(db, event_bus, network, sleep=asyncio.sleep)
+    await probe.start()
+    for _ in range(50):
+        cursor = await db.execute("SELECT count(*) FROM name_probe_activity")
+        if (await cursor.fetchone())[0]:
+            break
+        await asyncio.sleep(0.01)
+    await probe.stop()
+
+    cursor = await db.execute("SELECT samples FROM name_probe_activity")
+    assert [row[0] for row in await cursor.fetchall()] == [1]
+    assert network.names == []
+    assert probe._task is None and probe._sampler is None
+
+
+@pytest.mark.asyncio
+async def test_rhythm_reads_local_hours_and_storage_stays_utc(db, event_bus) -> None:
+    await _device(db, OTHER_IP, "00:00:5E:00:53:77", hostname="test-host-b")
+    clock = FakeClock()
+    clock.now = datetime(2026, 12, 1, 23, 30, tzinfo=timezone(timedelta(hours=-5)))
+    probe = _probe(db, event_bus, StubNetwork(), clock=clock)
+    await probe.sample_activity()
+    await probe.run_round(follow_up=False)
+
+    cursor = await db.execute("SELECT hour FROM name_probe_activity")
+    assert [row[0] for row in await cursor.fetchall()] == [23]
+    row = (await _observations(db))[0]
+    assert row["probed_at"] == "2026-12-02T04:30:00.000000Z"
+
+
+@pytest.mark.asyncio
+async def test_activity_samples_survive_a_restart(db, event_bus) -> None:
+    await _device(db, OTHER_IP, "00:00:5E:00:53:77", hostname="test-host-b")
+    clock = FakeClock()
+    first = _probe(db, event_bus, StubNetwork(), clock=clock)
+    await first.sample_activity()
+    await first.sample_activity()
+    cursor = await db.execute("SELECT hour, mean, samples FROM name_probe_activity")
+    assert [tuple(row) for row in await cursor.fetchall()] == [(clock().hour, 1.0, 2)]
 
 
 @pytest.mark.asyncio

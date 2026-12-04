@@ -10,7 +10,9 @@ Constraints that hold for every draw:
 
 - a single label of ordinary length, letters first, no long digit runs;
 - not a name anything on this LAN, a decoy, or a planted bait file uses;
-- never a name an earlier probe used (the caller supplies that check).
+- never a name an earlier probe used (the caller supplies that check). The
+  caller asks a few earlier names again on its own schedule; a draw is always
+  a new name.
 """
 
 from __future__ import annotations
@@ -136,6 +138,19 @@ class ProbeNameGenerator:
         is_used: Callable[[str], bool] = lambda _name: False,
     ) -> str:
         """Return a name not in ``reserved`` (compared canonically) and not used."""
+        return self.draw_with_shape(
+            vocabulary, reserved=reserved, max_length=max_length, is_used=is_used
+        )[0]
+
+    def draw_with_shape(
+        self,
+        vocabulary: LanVocabulary,
+        *,
+        reserved: set[str],
+        max_length: int,
+        is_used: Callable[[str], bool] = lambda _name: False,
+    ) -> tuple[str, str]:
+        """As :meth:`draw`, with the shape the name was built from."""
         shapes = [shape for shape, _weight in self._profile.shape_weights]
         weights = [weight for _shape, weight in self._profile.shape_weights]
         for _ in range(_MAX_ATTEMPTS):
@@ -146,7 +161,10 @@ class ProbeNameGenerator:
             key = canonical(candidate)
             if key in reserved or is_used(candidate):
                 continue
-            return candidate
+            if shape == NAME_SHAPE_TYPO and not vocabulary.labels:
+                # With no LAN labels to mistype, the typo shape builds a stale name.
+                shape = NAME_SHAPE_STALE
+            return candidate, shape
         raise NoNameAvailableError("no acceptable probe name in this round")
 
     # -- Shapes --------------------------------------------------------------

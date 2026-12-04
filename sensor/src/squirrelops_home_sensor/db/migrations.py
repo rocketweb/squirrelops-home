@@ -2105,6 +2105,57 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v15(db: aiosqlite.Connection) -> None:
+    """V15: the few earlier names the name-probe keeps asking for.
+
+    A real host keeps looking for a retired printer or an old share, so a
+    handful of probe names come back on their own schedule until they retire.
+    Only those names are stored, at most the profile's slot count at a time;
+    a retired name's row is deleted and its digest in ``name_probe_history``
+    keeps it from ever being drawn again.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_recurring (
+            name TEXT PRIMARY KEY,
+            added_at TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            retire_at TEXT NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (15, now),
+    )
+    await db.commit()
+
+
+async def _apply_v16(db: aiosqlite.Connection) -> None:
+    """V16: how busy this LAN is at each local hour, for the name-probe.
+
+    One row per local hour: a slowly decaying mean of how many devices were
+    online, and how many samples went into it. The name-probe's rounds follow
+    this rhythm once every hour has enough samples.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_activity (
+            hour INTEGER PRIMARY KEY CHECK(hour BETWEEN 0 AND 23),
+            mean REAL NOT NULL,
+            samples INTEGER NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (16, now),
+    )
+    await db.commit()
+
+
 async def _apply_v17(db: aiosqlite.Connection) -> None:
     """V17: network_identity_pins.
 
@@ -2157,6 +2208,8 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (12, _apply_v12),
     (13, _apply_v13),
     (14, _apply_v14),
+    (15, _apply_v15),
+    (16, _apply_v16),
     (17, _apply_v17),
 ]
 

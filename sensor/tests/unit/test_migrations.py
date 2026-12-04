@@ -1031,12 +1031,14 @@ class TestMigrationRunnerGaps:
             (version, self._recording(version, calls) if version == 14 else migrate)
             for version, migrate in real
         ]
+        # A migration newer than every real one, merged together with 14.
+        newer = max(version for version, _ in real) + 1
         monkeypatch.setattr(
-            migrations, "_MIGRATIONS", [*spied, (16, self._recording(16, calls))]
+            migrations, "_MIGRATIONS", [*spied, (newer, self._recording(newer, calls))]
         )
         await apply_migrations(db)
 
-        assert calls == [14, 16]
+        assert calls == [14, newer]
         await db.close()
 
     @pytest.mark.asyncio

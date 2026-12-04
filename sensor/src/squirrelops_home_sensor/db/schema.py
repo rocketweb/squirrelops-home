@@ -33,6 +33,9 @@ _TABLE_NAMES: list[str] = [
     "mimic_templates",
     "name_probe_observations",
     "name_probe_history",
+    "name_probe_recurring",
+    "name_probe_activity",
+    "network_identity_pins",
     "schema_version",
 ]
 

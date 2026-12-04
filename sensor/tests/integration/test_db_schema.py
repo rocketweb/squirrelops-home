@@ -115,7 +115,10 @@ class TestFreshDatabase:
         assert "schema_version" in names
         assert "name_probe_observations" in names
         assert "name_probe_history" in names
-        assert len(names) == 22
+        assert "name_probe_recurring" in names
+        assert "name_probe_activity" in names
+        assert "network_identity_pins" in names
+        assert len(names) == 25
 
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:
