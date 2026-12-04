@@ -1,0 +1,43 @@
+{
+  "mdns_qtypes": [
+    1,
+    28
+  ],
+  "mdns_qtypes_v6": [],
+  "mdns_from_responder_port": true,
+  "mdns_retransmit": {
+    "choices": [
+      [
+        1,
+        [
+          0.0,
+          1.0,
+          3.0
+        ]
+      ]
+    ]
+  },
+  "llmnr_qtypes": [],
+  "llmnr_qtypes_v6": [],
+  "llmnr_multicast_ttl": 1,
+  "llmnr_retransmit": {
+    "choices": []
+  },
+  "llmnr_loop": null,
+  "nbns_suffix": 32,
+  "nbns_flags": 272,
+  "nbns_retransmit": {
+    "choices": [
+      [
+        1,
+        [
+          0.0,
+          0.75,
+          1.5
+        ]
+      ]
+    ]
+  },
+  "window_seconds": 4.0,
+  "one_protocol_per_lookup": false
+}
