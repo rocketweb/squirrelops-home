@@ -46,7 +46,7 @@ from squirrelops_home_sensor.scanner.port_scanner import PortScanner
 from squirrelops_home_sensor.security.name_wire import (
     NameAnswer,
     linux_local_transport,
-    linux_resolver_protocols,
+    linux_probe_protocols,
 )
 from squirrelops_home_sensor.subprocess_security import trusted_executable
 
@@ -965,7 +965,7 @@ class LinuxNetworkHelperServer:
         disabling Avahi or LLMNR on the host takes effect without a restart.
         This helper's own mDNS advertisement sockets are excluded.
         """
-        return linux_resolver_protocols()
+        return linux_probe_protocols()
 
     async def _name_probe(self, params: dict[str, Any]) -> list[dict[str, str]]:
         name = params.get("name")

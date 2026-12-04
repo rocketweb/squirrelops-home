@@ -51,7 +51,7 @@ from squirrelops_home_sensor.security.name_wire import (
     LocalNameProbeTransport,
     NameAnswer,
     linux_local_transport,
-    linux_resolver_protocols,
+    linux_probe_protocols,
     subnet_broadcast,
 )
 from squirrelops_home_sensor.security.probe_names import (
@@ -124,7 +124,7 @@ class LinuxLocalNameProbeTransport:
         self._interface_ip = interface_ip
 
     async def protocols(self) -> frozenset[str]:
-        return linux_resolver_protocols()
+        return linux_probe_protocols()
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
         protocols = frozenset(protocols)

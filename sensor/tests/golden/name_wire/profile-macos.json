@@ -20,6 +20,8 @@
   "llmnr_qtypes": [],
   "llmnr_qtypes_v6": [],
   "llmnr_multicast_ttl": 1,
+  "llmnr_from_responder_port": false,
+  "llmnr_ipv4_pmtu_discovery": true,
   "llmnr_retransmit": {
     "choices": []
   },

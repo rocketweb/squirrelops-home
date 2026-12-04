@@ -319,7 +319,7 @@ def test_factory_uses_sidecar_client_on_linux() -> None:
 async def test_name_probe_rejects_invalid_names_and_protocols_the_host_does_not_use() -> None:
     server = _server()
     with patch(
-        "squirrelops_home_sensor.privileged.linux_sidecar.linux_resolver_protocols",
+        "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
         return_value=frozenset({"llmnr"}),
     ):
         for bad in ("", "a.b", "-x", "x" * 25, 7):
@@ -344,7 +344,7 @@ async def test_name_probe_returns_only_lan_answers_from_other_hosts() -> None:
     ]
     with (
         patch(
-            "squirrelops_home_sensor.privileged.linux_sidecar.linux_resolver_protocols",
+            "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
             return_value=frozenset({"llmnr"}),
         ),
         patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
@@ -370,7 +370,7 @@ async def test_name_probe_does_not_read_the_containers_etc_as_the_hosts() -> Non
     build = AsyncMock(return_value=transport)
     with (
         patch(
-            "squirrelops_home_sensor.privileged.linux_sidecar.linux_resolver_protocols",
+            "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
             return_value=frozenset({"llmnr"}),
         ),
         patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),

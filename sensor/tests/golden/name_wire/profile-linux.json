@@ -25,6 +25,8 @@
     28
   ],
   "llmnr_multicast_ttl": 255,
+  "llmnr_from_responder_port": true,
+  "llmnr_ipv4_pmtu_discovery": false,
   "llmnr_retransmit": {
     "choices": []
   },

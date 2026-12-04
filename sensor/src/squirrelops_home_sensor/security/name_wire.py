@@ -70,6 +70,19 @@ _MAX_NAME_JUMPS = 64
 _MAX_RECORDS = 64
 _NBNS_NAME_BYTES = 16
 _NBNS_SPACE = 0x20
+# Room for any IP datagram: a raw IPv4 socket reads the IP header too.
+_RECV_BYTES = 65535
+# Datagrams read per wake of the event loop, so a flood cannot hold it.
+_MAX_READS_PER_WAKE = 64
+
+# Linux values for options Python's socket module does not name. Only the
+# Linux profile sends LLMNR from the responder port, so only Linux sets them.
+_SO_ATTACH_FILTER = 26
+_IP_MTU_DISCOVER = 10
+_IP_PMTUDISC_DONT = 0
+_UDP_HEADER = struct.Struct("!HHHH")
+_UDP_PROTOCOL_NUMBER = 17
+_BPF_INSTRUCTION = struct.Struct("=HBBI")
 
 
 class WireFormatError(ValueError):
@@ -144,6 +157,12 @@ class WireProfile:
     LLMNR is timed one of two ways. ``llmnr_retransmit`` is a schedule drawn
     per lookup. ``llmnr_loop`` instead replays systemd-resolved's event loop
     on the host's own timer grid (``resolved_timing``); a profile sets one.
+
+    ``llmnr_from_responder_port`` sends LLMNR from port 5355, as resolved
+    does, through raw UDP sockets that only read copies of what arrives:
+    resolved keeps the port and every datagram sent to it. Without it, LLMNR
+    leaves from an ephemeral port. ``llmnr_ipv4_pmtu_discovery`` False clears
+    the IPv4 don't-fragment bit, as resolved's LLMNR sockets do.
     """
 
     mdns_qtypes: tuple[int, ...]
@@ -153,6 +172,8 @@ class WireProfile:
     llmnr_qtypes: tuple[int, ...]
     llmnr_qtypes_v6: tuple[int, ...]
     llmnr_multicast_ttl: int
+    llmnr_from_responder_port: bool
+    llmnr_ipv4_pmtu_discovery: bool
     llmnr_retransmit: RetransmitSchedule
     llmnr_loop: LlmnrLoopTiming | None
     nbns_suffix: int
@@ -188,6 +209,8 @@ MACOS_WIRE = WireProfile(
     llmnr_qtypes=(),
     llmnr_qtypes_v6=(),
     llmnr_multicast_ttl=1,
+    llmnr_from_responder_port=False,
+    llmnr_ipv4_pmtu_discovery=True,
     llmnr_retransmit=fixed_schedule(),
     llmnr_loop=None,
     nbns_suffix=0x20,
@@ -200,8 +223,9 @@ MACOS_WIRE = WireProfile(
 # mdns4_minimal, which asks one question per packet, A only. On a link with
 # IPv6, Avahi sends the same query to ff02::fb just before the IPv4 one.
 # systemd-resolved asks LLMNR over IPv4 for A only and over IPv6 for AAAA
-# only, with a multicast TTL of 255, at moments set by its event loop on the
-# host's timer grid; resolved_timing replays that loop.
+# only, with a multicast TTL of 255, from its own port 5355 with the IPv4
+# don't-fragment bit clear, at moments set by its event loop on the host's
+# timer grid; resolved_timing replays that loop.
 LINUX_WIRE = WireProfile(
     mdns_qtypes=(QTYPE_A,),
     mdns_qtypes_v6=(QTYPE_A,),
@@ -210,6 +234,8 @@ LINUX_WIRE = WireProfile(
     llmnr_qtypes=(QTYPE_A,),
     llmnr_qtypes_v6=(QTYPE_AAAA,),
     llmnr_multicast_ttl=255,
+    llmnr_from_responder_port=True,
+    llmnr_ipv4_pmtu_discovery=False,
     llmnr_retransmit=fixed_schedule(),
     llmnr_loop=SYSTEMD_V255_LLMNR,
     nbns_suffix=0x20,
@@ -475,6 +501,119 @@ def parse_nbns_answers(
         return []
 
 
+# -- Raw UDP ------------------------------------------------------------------
+#
+# A raw UDP socket lets a lookup leave from a port another process holds. The
+# kernel still builds the IP header, so TTL, IP ID, and don't-fragment come
+# from the same code as any UDP socket's; this process writes only the UDP
+# header. Reading, the socket gets a copy of each datagram the host receives,
+# and the owner of the port still gets the original.
+
+
+def internet_checksum(data: bytes) -> int:
+    """The RFC 1071 one's-complement sum, as a UDP header carries it."""
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    # 0 means "no checksum" in UDP over IPv4, so a sum of 0 is sent as 0xFFFF.
+    return (~total & 0xFFFF) or 0xFFFF
+
+
+def udp_ipv4(payload: bytes, *, ports: tuple[int, int], source: str, destination: str) -> bytes:
+    """A UDP header and payload between ``ports`` (source, destination),
+    checksummed for IPv4 between the two addresses."""
+    length = _UDP_HEADER.size + len(payload)
+    pseudo = (
+        socket.inet_aton(source)
+        + socket.inet_aton(destination)
+        + struct.pack("!BBH", 0, _UDP_PROTOCOL_NUMBER, length)
+    )
+    checksum = internet_checksum(pseudo + _UDP_HEADER.pack(*ports, length, 0) + payload)
+    return _UDP_HEADER.pack(*ports, length, checksum) + payload
+
+
+def udp_ipv6(payload: bytes, *, ports: tuple[int, int]) -> bytes:
+    """A UDP header and payload between ``ports`` (source, destination). The
+    kernel fills in the checksum (``IPV6_CHECKSUM``): it picks the source
+    address."""
+    return _UDP_HEADER.pack(*ports, _UDP_HEADER.size + len(payload), 0) + payload
+
+
+def raw_udp_payload(data: bytes, *, port: int, ip_header: bool) -> bytes | None:
+    """The payload of a datagram a raw UDP socket read, if it was sent to ``port``.
+
+    A raw IPv4 socket reads the IP header too; a raw IPv6 socket starts at the
+    UDP header.
+    """
+    if ip_header:
+        if len(data) < 20 or data[0] >> 4 != 4:
+            return None
+        data = data[(data[0] & 0x0F) * 4 :]
+    if len(data) < _UDP_HEADER.size:
+        return None
+    _source_port, destination_port, length, _checksum = _UDP_HEADER.unpack_from(data)
+    if destination_port != port or not _UDP_HEADER.size <= length <= len(data):
+        return None
+    return data[_UDP_HEADER.size : length]
+
+
+def udp_port_filter(port: int, *, ip_header: bool) -> bytes:
+    """A classic BPF program that keeps only datagrams sent to ``port``.
+
+    Without it a raw UDP socket queues every datagram the host receives for
+    as long as it is open. A raw IPv4 socket's program sees the IP header, so
+    it skips the header's length first.
+    """
+    keep, drop = (0x06, 0, 0, 0x40000), (0x06, 0, 0, 0)
+    if ip_header:
+        program = [
+            (0xB1, 0, 0, 0),  # ldxb 4*([0]&0xf): X = IP header length
+            (0x48, 0, 0, 2),  # ldh [x+2]: the UDP destination port
+            (0x15, 0, 1, port),  # jeq #port
+            keep,
+            drop,
+        ]
+    else:
+        program = [
+            (0x28, 0, 0, 2),  # ldh [2]: the UDP destination port
+            (0x15, 0, 1, port),  # jeq #port
+            keep,
+            drop,
+        ]
+    return b"".join(_BPF_INSTRUCTION.pack(*instruction) for instruction in program)
+
+
+def attach_filter(sock: socket.socket, program: bytes) -> None:
+    """Attach a classic BPF program to a Linux socket (``SO_ATTACH_FILTER``)."""
+    import ctypes
+
+    instructions = ctypes.create_string_buffer(program, len(program))
+    # struct sock_fprog: the instruction count, then a pointer to them. The
+    # kernel copies the program during the call.
+    fprog = struct.pack(
+        "@HP", len(program) // _BPF_INSTRUCTION.size, ctypes.addressof(instructions)
+    )
+    sock.setsockopt(socket.SOL_SOCKET, _SO_ATTACH_FILTER, fprog)
+
+
+def raw_udp_available() -> bool:
+    """Whether this process may open a raw UDP socket (``CAP_NET_RAW``)."""
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP).close()
+    except OSError:
+        return False
+    return True
+
+
+def ipv4_source_for(destination: str) -> str:
+    """The address the kernel would send from to reach ``destination``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((destination, 9))
+        return sock.getsockname()[0]
+
+
 # -- Transport ----------------------------------------------------------------
 
 
@@ -491,36 +630,6 @@ class Destinations:
     join_groups: bool = True
 
 
-class _Collector(asyncio.DatagramProtocol):
-    """Parses what one socket receives.
-
-    A collector that does not report still marks its transaction answered, so
-    resends stop as a resolver's would, but keeps no answers.
-    """
-
-    def __init__(self, parse, answered: asyncio.Event, *, report: bool) -> None:
-        self._parse = parse
-        self._answered = answered
-        self._report = report
-        self.answers: list[NameAnswer] = []
-        self.transport: asyncio.DatagramTransport | None = None
-
-    def connection_made(self, transport) -> None:  # type: ignore[override]
-        self.transport = transport
-
-    def datagram_received(self, data: bytes, addr) -> None:  # type: ignore[override]
-        if len(data) > _MAX_DATAGRAM or len(self.answers) >= _MAX_RECORDS:
-            return
-        found = self._parse(data, addr[0])
-        if found:
-            if self._report:
-                self.answers.extend(found)
-            self._answered.set()
-
-    def error_received(self, exc: Exception) -> None:
-        logger.debug("Name lookup socket error: %s", type(exc).__name__)
-
-
 @dataclass
 class _Channel:
     """One socket of a lookup and how to read what it receives."""
@@ -531,6 +640,87 @@ class _Channel:
     # IPv6 answers are not attributed to a device yet (no neighbour lookup),
     # so they stop resends but are not reported.
     report: bool = True
+    # For a raw socket: the payload of a datagram it read, or None for one
+    # that is not for this lookup's port.
+    unwrap: Callable[[bytes], bytes | None] | None = None
+
+
+class _Collector:
+    """Parses what one channel's socket receives.
+
+    A collector that does not report still marks its transaction answered, so
+    resends stop as a resolver's would, but keeps no answers.
+    """
+
+    def __init__(self, channel: _Channel) -> None:
+        self._channel = channel
+        self.answers: list[NameAnswer] = []
+
+    def readable(self) -> None:
+        sock = self._channel.sock
+        for _ in range(_MAX_READS_PER_WAKE):
+            try:
+                data, address = sock.recvfrom(_RECV_BYTES)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as exc:
+                logger.debug("Name lookup socket error: %s", type(exc).__name__)
+                return
+            self.datagram_received(data, address[0])
+
+    def datagram_received(self, data: bytes, source: str) -> None:
+        channel = self._channel
+        if channel.unwrap is not None:
+            payload = channel.unwrap(data)
+            if payload is None:
+                return
+            data = payload
+        if len(data) > _MAX_DATAGRAM or len(self.answers) >= _MAX_RECORDS:
+            return
+        found = channel.parse(data, source)
+        if found:
+            if channel.report:
+                self.answers.extend(found)
+            channel.answered.set()
+
+
+_UDP_CHECKSUM_OFFSET = 6
+_V6 = TypeVar("_V6")
+
+
+def _unframed(query: bytes) -> bytes:
+    return query
+
+
+@dataclass(frozen=True)
+class _LlmnrSocket:
+    """One family's LLMNR socket: where queries go, how each is framed for the
+    socket, and how a datagram it reads is unwrapped (None: read as is)."""
+
+    sock: socket.socket
+    destination: tuple[Any, ...]
+    frame: Callable[[bytes], bytes]
+    unwrap: Callable[[bytes], bytes | None] | None
+
+
+def _optional_v6(build: Callable[[], _V6]) -> _V6 | None:
+    """A lookup's IPv6 socket, or None if the host can't open one now.
+
+    A lookup still goes out over IPv4 if the IPv6 socket fails: losing a
+    whole lookup would cost detection, and the failure is logged.
+    """
+    try:
+        return build()
+    except OSError as exc:
+        logger.warning("Name lookup over IPv6 not sent: %s", type(exc).__name__)
+        return None
+
+
+def _send(sock: socket.socket, packet: bytes, destination: tuple[Any, ...]) -> None:
+    try:
+        sock.sendto(packet, destination)
+    except OSError as exc:
+        logger.debug("Name lookup send failed: %s", type(exc).__name__)
 
 
 @dataclass
@@ -634,10 +824,7 @@ class _PreciseSender:
                 if leg.answered.is_set():
                     continue
                 for packet in packets:
-                    try:
-                        self._socks[index].sendto(packet, destination)
-                    except OSError as exc:
-                        logger.debug("Name lookup send failed: %s", type(exc).__name__)
+                    _send(self._socks[index], packet, destination)
 
 
 @dataclass
@@ -702,50 +889,35 @@ class LocalNameProbeTransport:
         timer grid; their offsets then count from that same moment.
         """
         loop = asyncio.get_running_loop()
-        opened: list[tuple[asyncio.DatagramTransport, _Collector]] = []
+        socks = [channel.sock for channel in channels]
+        collectors = [_Collector(channel) for channel in channels]
+        watched: list[socket.socket] = []
         try:
-            for channel in channels:
-                channel.sock.setblocking(False)
-                transport, collector = await loop.create_datagram_endpoint(
-                    lambda channel=channel: _Collector(
-                        channel.parse, channel.answered, report=channel.report
-                    ),
-                    sock=channel.sock,
-                )
-                opened.append((transport, collector))
-        except BaseException:
-            for transport, _ in opened:
-                transport.close()
-            for channel in channels[len(opened) :]:
-                channel.sock.close()
-            raise
-        try:
+            for sock, collector in zip(socks, collectors, strict=True):
+                sock.setblocking(False)
+                loop.add_reader(sock.fileno(), collector.readable)
+                watched.append(sock)
             started = loop.time()
             start_usec = boottime_usec()
             if callable(legs):
                 legs = legs(start_usec)
-            runs = [self._run_leg(leg, opened, started) for leg in legs if not leg.precise]
+            runs = [self._run_leg(leg, socks, started) for leg in legs if not leg.precise]
             precise = [leg for leg in legs if leg.precise]
             if precise:
-                sender = _PreciseSender(
-                    precise, [channel.sock for channel in channels], start_usec * 1_000
-                )
-                runs.append(sender.run())
+                runs.append(_PreciseSender(precise, socks, start_usec * 1_000).run())
             await asyncio.gather(*runs)
             remaining = started + self.wire.window_seconds - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
-            return [answer for _, collector in opened for answer in collector.answers]
+            return [answer for collector in collectors for answer in collector.answers]
         finally:
-            for transport, _ in opened:
-                transport.close()
+            for sock in watched:
+                loop.remove_reader(sock.fileno())
+            for sock in socks:
+                sock.close()
 
     @staticmethod
-    async def _run_leg(
-        leg: _Leg,
-        opened: list[tuple[asyncio.DatagramTransport, _Collector]],
-        started: float,
-    ) -> None:
+    async def _run_leg(leg: _Leg, socks: list[socket.socket], started: float) -> None:
         loop = asyncio.get_running_loop()
         for offset in leg.offsets:
             delay = started + offset - loop.time()
@@ -758,7 +930,7 @@ class LocalNameProbeTransport:
                 return
             for index, packets, destination in leg.sends:
                 for packet in packets:
-                    opened[index][0].sendto(packet, destination)
+                    _send(socks[index], packet, destination)
 
     def _multicast_socket(self, *, port: int, reuse_port: bool, ttl: int) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -801,16 +973,7 @@ class LocalNameProbeTransport:
         return sock
 
     def _optional_v6_socket(self, **options: Any) -> socket.socket | None:
-        """The IPv6 socket for a lookup, or None if the host can't open one now.
-
-        A lookup still goes out over IPv4 if the IPv6 socket fails: losing a
-        whole lookup would cost detection, and the failure is logged.
-        """
-        try:
-            return self._multicast_socket_v6(**options)
-        except OSError as exc:
-            logger.warning("Name lookup over IPv6 not sent: %s", type(exc).__name__)
-            return None
+        return _optional_v6(lambda: self._multicast_socket_v6(**options))
 
     async def _probe_mdns(self, name: str) -> list[NameAnswer]:
         port = self.destinations.mdns_listen_port if self.wire.mdns_from_responder_port else 0
@@ -859,26 +1022,91 @@ class LocalNameProbeTransport:
         leg = _Leg(self.wire.mdns_retransmit.draw(), sends, answered)
         return await self._exchange(channels, [leg])
 
+    def _llmnr_ipv4(self) -> _LlmnrSocket:
+        """The IPv4 LLMNR socket, and how its queries go out and answers come in."""
+        group, port = self.destinations.llmnr
+        ttl = self.wire.llmnr_multicast_ttl
+        if not self.wire.llmnr_from_responder_port:
+            sock = self._multicast_socket(port=0, reuse_port=False, ttl=ttl)
+            try:
+                self._llmnr_ipv4_fragmenting(sock)
+            except OSError:
+                sock.close()
+                raise
+            return _LlmnrSocket(sock, (group, port), _unframed, None)
+        source = self.interface_ip or ipv4_source_for(group)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)
+        try:
+            # Filter first: until then the socket queues every UDP datagram.
+            attach_filter(sock, udp_port_filter(LLMNR_PORT, ip_header=True))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, ttl)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(source))
+            self._llmnr_ipv4_fragmenting(sock)
+            # Sends from this address, and reads only what is sent to it.
+            sock.bind((source, 0))
+        except OSError:
+            sock.close()
+            raise
+
+        def frame(query: bytes) -> bytes:
+            return udp_ipv4(query, ports=(LLMNR_PORT, port), source=source, destination=group)
+
+        def unwrap(data: bytes) -> bytes | None:
+            return raw_udp_payload(data, port=LLMNR_PORT, ip_header=True)
+
+        # A raw socket's address carries no port: the UDP header holds it.
+        return _LlmnrSocket(sock, (group, 0), frame, unwrap)
+
+    def _llmnr_ipv4_fragmenting(self, sock: socket.socket) -> None:
+        if not self.wire.llmnr_ipv4_pmtu_discovery:
+            sock.setsockopt(socket.IPPROTO_IP, _IP_MTU_DISCOVER, _IP_PMTUDISC_DONT)
+
+    def _llmnr_ipv6(self) -> _LlmnrSocket:
+        """The IPv6 LLMNR socket, and how its queries go out and answers come in."""
+        group, port = self.destinations.llmnr_v6
+        hops = self.wire.llmnr_multicast_ttl
+        if not self.wire.llmnr_from_responder_port:
+            sock = self._multicast_socket_v6(port=0, reuse_port=False, hops=hops, join=None)
+            return _LlmnrSocket(sock, self._v6_destination((group, port)), _unframed, None)
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_UDP)
+        try:
+            attach_filter(sock, udp_port_filter(LLMNR_PORT, ip_header=False))
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_CHECKSUM, _UDP_CHECKSUM_OFFSET)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, hops)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, self.ipv6_scope_id or 0)
+        except OSError:
+            sock.close()
+            raise
+
+        def frame(query: bytes) -> bytes:
+            return udp_ipv6(query, ports=(LLMNR_PORT, port))
+
+        def unwrap(data: bytes) -> bytes | None:
+            return raw_udp_payload(data, port=LLMNR_PORT, ip_header=False)
+
+        return _LlmnrSocket(sock, self._v6_destination((group, 0)), frame, unwrap)
+
     def _llmnr_family(
         self,
-        sock: socket.socket,
+        family: _LlmnrSocket,
         index: int,
         name: str,
         qtypes: tuple[int, ...],
-        destination: tuple[Any, ...],
         answered: asyncio.Event,
     ) -> tuple[_Channel, tuple[int, list[bytes], tuple[Any, ...]]]:
         """One family's socket and query: one packet per question type, each
         with its own ID, sent together; a resend repeats them with the same IDs."""
         txids = [secrets.randbelow(0x10000) for _ in qtypes]
         packets = [
-            build_llmnr_query(name, qtype, txid) for qtype, txid in zip(qtypes, txids, strict=True)
+            family.frame(build_llmnr_query(name, qtype, txid))
+            for qtype, txid in zip(qtypes, txids, strict=True)
         ]
 
         def parse(data: bytes, source: str) -> list[NameAnswer]:
             return parse_llmnr_answers(data, source, name, txids)
 
-        return _Channel(sock, parse, answered), (index, packets, destination)
+        channel = _Channel(family.sock, parse, answered, unwrap=family.unwrap)
+        return channel, (index, packets, family.destination)
 
     def _llmnr_families(self) -> tuple[bool, bool]:
         """Whether to send over IPv4 and over IPv6, as the host's resolver would.
@@ -904,37 +1132,15 @@ class LocalNameProbeTransport:
             return shared if shared is not None else asyncio.Event()
 
         if send_v4:
-            sock = self._multicast_socket(
-                port=0, reuse_port=False, ttl=self.wire.llmnr_multicast_ttl
-            )
             channel, send = self._llmnr_family(
-                sock,
-                len(channels),
-                name,
-                self.wire.llmnr_qtypes,
-                self.destinations.llmnr,
-                stop(),
+                self._llmnr_ipv4(), len(channels), name, self.wire.llmnr_qtypes, stop()
             )
             channels.append(channel)
             sends.append(send)
-        v6 = (
-            self._optional_v6_socket(
-                port=0,
-                reuse_port=False,
-                hops=self.wire.llmnr_multicast_ttl,
-                join=None,
-            )
-            if send_v6
-            else None
-        )
+        v6 = _optional_v6(self._llmnr_ipv6) if send_v6 else None
         if v6 is not None:
             channel, send = self._llmnr_family(
-                v6,
-                len(channels),
-                name,
-                self.wire.llmnr_qtypes_v6,
-                self._v6_destination(self.destinations.llmnr_v6),
-                stop(),
+                v6, len(channels), name, self.wire.llmnr_qtypes_v6, stop()
             )
             channel.report = False
             channels.append(channel)
@@ -1065,6 +1271,22 @@ def linux_resolver_protocols(
     if MDNS_PORT in ports:
         protocols.add(PROTOCOL_MDNS)
     return frozenset(protocols)
+
+
+def linux_probe_protocols(
+    proc_root: Path = Path("/proc"), *, raw_available: Callable[[], bool] = raw_udp_available
+) -> frozenset[str]:
+    """Protocols a Linux lookup may use: those the host's resolver speaks.
+
+    LLMNR is left out where this process cannot open a raw socket, so cannot
+    send from resolved's port: a lookup from another port is visible in a
+    capture, so the sensor does not send one.
+    """
+    protocols = linux_resolver_protocols(proc_root)
+    if PROTOCOL_LLMNR in protocols and LINUX_WIRE.llmnr_from_responder_port and not raw_available():
+        logger.warning("LLMNR lookups not sent: no CAP_NET_RAW to send from port 5355")
+        return protocols - {PROTOCOL_LLMNR}
+    return protocols
 
 
 _SIOCGIFADDR = 0x8915

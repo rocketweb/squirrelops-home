@@ -168,6 +168,14 @@ def record(monkeypatch: pytest.MonkeyPatch) -> _Recording:
     recording = _Recording()
     seeded = _SeededSecrets(SEED)
     monkeypatch.setattr(name_wire, "socket", _SocketModule(recording.opened))
+    # The real call passes a pointer to the program; record the program.
+    monkeypatch.setattr(
+        name_wire,
+        "attach_filter",
+        lambda sock, program: sock.description["options"].append(
+            ["SOL_SOCKET", "SO_ATTACH_FILTER", "bpf:" + program.hex()]
+        ),
+    )
     monkeypatch.setattr(name_wire, "secrets", seeded)
     monkeypatch.setattr(resolved_timing, "secrets", seeded)
 
