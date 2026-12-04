@@ -27,7 +27,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from squirrelops_home_sensor.decoys.honey_names import honey_name_rows, is_honey_name, normalise
+from squirrelops_home_sensor.decoys.honey_names import (
+    first_label,
+    honey_name_rows,
+    is_honey_name,
+    normalise,
+    vouched_labels,
+)
 from squirrelops_home_sensor.security.name_wire import (
     MDNS_GROUP,
     MDNS_PORT,
@@ -103,7 +109,10 @@ def open_mdns_listen_socket(interface_ip: str) -> socket.socket:
     """A non-blocking UDP socket on the mDNS port that has joined the group.
 
     Address reuse lets it share the port with the system responder and with
-    the sensor's own zeroconf advertisement.
+    the sensor's own zeroconf advertisement. It binds the group address, not
+    the wildcard, so only datagrams sent to the group reach it: a unicast
+    datagram on a shared port goes to one socket only, and a wildcard bind
+    could take the system responder's unicast replies from it.
     """
     # macOS delivers nothing to a membership joined on the wildcard address,
     # and the default or multicast route can belong to a VPN tunnel, so the
@@ -114,7 +123,7 @@ def open_mdns_listen_socket(interface_ip: str) -> socket.socket:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if hasattr(socket, "SO_REUSEPORT"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        sock.bind(("", MDNS_PORT))
+        sock.bind((MDNS_GROUP, MDNS_PORT))
         membership = socket.inet_aton(MDNS_GROUP) + socket.inet_aton(interface)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
         sock.setblocking(False)
@@ -381,6 +390,7 @@ class HoneyNameMonitor:
         self._clock = clock
         self._entries: dict[str, dict[str, Any]] = {}
         self._recent: dict[tuple[str, str], float] = {}
+        self._yielded: set[int] = set()
         self._pending: set[asyncio.Task[None]] = set()
         self._refresh_task: asyncio.Task[None] | None = None
         self._started = False
@@ -425,7 +435,21 @@ class HoneyNameMonitor:
             await self._listener.set_names(list(self._entries))
 
     async def _load(self) -> None:
-        self._entries = {row["name"]: row for row in await honey_name_rows(self._db)}
+        # A name an approved device now uses is the LAN's, not bait: its
+        # lookups are ordinary. The decoy moves to a new name on next start.
+        vouched = await vouched_labels(self._db)
+        entries: dict[str, dict[str, Any]] = {}
+        for row in await honey_name_rows(self._db):
+            if first_label(row["name"]) not in vouched:
+                entries[row["name"]] = row
+            elif row["credential_id"] not in self._yielded:
+                self._yielded.add(row["credential_id"])
+                logger.warning(
+                    "Stopped watching the honey name on planted credential %d: an approved "
+                    "device now uses it, so its decoy draws a new one on next start",
+                    row["credential_id"],
+                )
+        self._entries = entries
 
     async def _refresh_loop(self) -> None:
         while True:

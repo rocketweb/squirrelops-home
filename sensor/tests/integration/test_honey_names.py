@@ -19,7 +19,11 @@ from squirrelops_home_sensor.alerts.bait_followed import TITLE, issue_key_for
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
 from squirrelops_home_sensor.alerts.types import AlertType
-from squirrelops_home_sensor.decoys.honey_names import database_host, honey_name_rows
+from squirrelops_home_sensor.decoys.honey_names import (
+    database_host,
+    honey_name_rows,
+    vouched_labels,
+)
 from squirrelops_home_sensor.decoys.name_listener import HoneyNameMonitor, QueryCollector
 from squirrelops_home_sensor.decoys.orchestrator import DecoyOrchestrator
 from squirrelops_home_sensor.security.name_wire import encode_dns_name
@@ -156,6 +160,63 @@ class TestUpgradeSwap:
         ).fetchone()
         assert row["canary_hostname"] == "0123456789abcdef0123456789abcdef.canary.local"
         assert await honey_name_rows(db) == []
+
+
+async def name_device(db: Any, label: str, *, status: str | None) -> None:
+    cursor = await db.execute(
+        """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen)
+           VALUES ('192.0.2.60', '00:00:5e:00:53:60', ?, ?, ?)""",
+        (label, NOW, NOW),
+    )
+    if status is not None:
+        await db.execute(
+            "INSERT INTO device_trust (device_id, status, updated_at) VALUES (?, ?, ?)",
+            (cursor.lastrowid, status, NOW),
+        )
+    await db.commit()
+
+
+class TestNameTakenLater:
+    async def test_an_approved_device_taking_the_name_moves_the_bait(self, db: Any) -> None:
+        await insert_decoy(db, 11)
+        await insert_credential(db, 11, LEGACY_ENV)
+        instance = orchestrator(db)
+        first = (await instance._load_credentials(11))[0]
+        old_name = first.canary_hostname
+        await name_device(db, old_name.split(".")[0].upper(), status="approved")
+
+        moved = (await instance._load_credentials(11))[0]
+        assert moved.canary_hostname != old_name
+        assert database_host(moved.credential_value) == moved.canary_hostname
+        assert moved.credential_value == first.credential_value.replace(
+            f"@{old_name}:", f"@{moved.canary_hostname}:"
+        )
+        assert len(await credential_rows(db, 11)) == 3
+        assert await instance._load_credentials(11) == [moved]
+        assert len(await credential_rows(db, 11)) == 3
+
+    @pytest.mark.parametrize("status", [None, "unknown", "rejected"])
+    async def test_an_unapproved_device_cannot_move_or_unwatch_the_bait(
+        self, db: Any, event_bus: Any, status: str | None
+    ) -> None:
+        await insert_decoy(db, 12)
+        await insert_credential(db, 12, LEGACY_ENV)
+        instance = orchestrator(db)
+        first = (await instance._load_credentials(12))[0]
+        await name_device(db, first.canary_hostname.split(".")[0], status=status)
+
+        assert await instance._load_credentials(12) == [first]
+        assert first.canary_hostname not in await vouched_labels(db)
+        assert first.canary_hostname.split(".")[0] not in await vouched_labels(db)
+
+    async def test_the_sensors_own_hostname_is_vouched_for(
+        self, db: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.decoys.honey_names.socket.gethostname",
+            lambda: "Test-Sensor.local",
+        )
+        assert "test-sensor" in await vouched_labels(db)
 
 
 async def honey_setup(db: Any) -> tuple[int, str]:

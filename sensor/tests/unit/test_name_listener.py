@@ -21,6 +21,7 @@ from squirrelops_home_sensor.decoys.name_listener import (
     NameQuery,
     QueryCollector,
     SidecarNameQueryListener,
+    open_mdns_listen_socket,
     parse_mdns_query_names,
 )
 from squirrelops_home_sensor.security.name_wire import encode_dns_name
@@ -163,6 +164,50 @@ class _RecordingSocket(socket.socket):
         return super().send(*args)
 
 
+class _OptionSocket:
+    """Records what the listener socket is asked to do, without a real socket."""
+
+    def __init__(self, *_args: Any) -> None:
+        self.options: list[tuple[int, int, Any]] = []
+        self.bound: tuple[str, int] | None = None
+        self.closed = False
+
+    def setsockopt(self, level: int, option: int, value: Any) -> None:
+        self.options.append((level, option, value))
+
+    def bind(self, address: tuple[str, int]) -> None:
+        self.bound = address
+
+    def setblocking(self, _flag: bool) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestListenSocket:
+    def test_binds_the_group_so_unicast_stays_with_the_system_responder(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        made: list[_OptionSocket] = []
+
+        def factory(*args: Any) -> _OptionSocket:
+            made.append(_OptionSocket(*args))
+            return made[-1]
+
+        monkeypatch.setattr("squirrelops_home_sensor.decoys.name_listener.socket.socket", factory)
+        open_mdns_listen_socket("192.0.2.10")
+        sock = made[0]
+        assert sock.bound == ("224.0.0.251", 5353)
+        membership = socket.inet_aton("224.0.0.251") + socket.inet_aton("192.0.2.10")
+        assert (socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership) in sock.options
+        assert (socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) in sock.options
+
+    def test_refuses_an_interface_that_is_not_an_address(self) -> None:
+        with pytest.raises(ValueError):
+            open_mdns_listen_socket("en0")
+
+
 class TestReceiver:
     async def test_receives_and_never_sends(self) -> None:
         listening = _RecordingSocket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -250,6 +295,19 @@ def honey_rows(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return rows
 
 
+@pytest.fixture(autouse=True)
+def vouched(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    labels: set[str] = set()
+
+    async def fake_vouched(_db: Any) -> set[str]:
+        return set(labels)
+
+    monkeypatch.setattr(
+        "squirrelops_home_sensor.decoys.name_listener.vouched_labels", fake_vouched
+    )
+    return labels
+
+
 class TestMonitor:
     async def started(self, clock: _Clock) -> tuple[HoneyNameMonitor, _Bus, _Listener]:
         bus = _Bus()
@@ -319,6 +377,26 @@ class TestMonitor:
         await monitor.refresh()
         await monitor.stop()
         assert listener.names == ["coredb-old.local", HONEY]
+
+    async def test_a_name_an_approved_device_takes_is_no_longer_watched(
+        self,
+        honey_rows: list[dict[str, Any]],
+        vouched: set[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monitor, bus, listener = await self.started(_Clock())
+        vouched.add(HONEY.split(".")[0])
+        with caplog.at_level("WARNING"):
+            await monitor.refresh()
+            await monitor.refresh()
+        assert listener.names == []
+        listener.on_query(NameQuery(HONEY, PEER, "mdns", "2026-12-03T10:00:00Z"))
+        await asyncio.sleep(0)
+        await monitor.stop()
+        assert bus.events == []
+        warnings = [r for r in caplog.records if "approved device" in r.getMessage()]
+        assert len(warnings) == 1
+        assert HONEY not in warnings[0].getMessage()
 
     async def test_a_failed_first_read_does_not_stop_startup(
         self, monkeypatch: pytest.MonkeyPatch

@@ -28,9 +28,11 @@ from typing import Any, Protocol, runtime_checkable
 from squirrelops_home_sensor.decoys.honey_names import (
     database_host,
     draw_honey_name,
+    first_label,
     is_honey_name,
     reserved_labels,
     swap_database_host,
+    vouched_labels,
 )
 from squirrelops_home_sensor.decoys.profile import DecoyProfile, compile_profile
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
@@ -886,9 +888,15 @@ class DecoyOrchestrator:
         retired = {row["id"] for row in env_rows if row["id"] != current["id"]}
         kept = [row for row in rows if row["id"] not in retired]
         if is_honey_name(current["canary_hostname"]):
+            if first_label(current["canary_hostname"]) not in await vouched_labels(self._db):
+                return kept
+            # An approved device now uses the name, so it moves. The draw skips
+            # every planted name, this one included.
+            reason = "its honey name is now an approved device's name"
+        elif database_host(current["credential_value"]) is None:
             return kept
-        if database_host(current["credential_value"]) is None:
-            return kept
+        else:
+            reason = "it had no honey name"
 
         type_cursor = await self._db.execute(
             "SELECT decoy_type FROM decoys WHERE id = ?", (decoy_id,)
@@ -914,8 +922,10 @@ class DecoyOrchestrator:
         )
         await self._db.commit()
         logger.info(
-            "Moved decoy %d's .env database host to its honey name; original row retained",
+            "Moved decoy %d's .env database host to a new honey name because %s; "
+            "original row retained",
             decoy_id,
+            reason,
         )
         replacement = {
             "id": insert.lastrowid,

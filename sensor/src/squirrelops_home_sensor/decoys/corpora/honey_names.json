@@ -1,6 +1,6 @@
 {
   "stems": [
-    "db", "pg", "pgsql", "postgres", "psql", "mysql", "maria", "mariadb", "sql", "data",
+    "db", "pg", "pgsql", "postgres", "psql", "sql", "data",
     "appdb", "coredb", "maindb", "dbhost", "dbserver", "datastore", "warehouse", "reports",
     "analytics", "ledger", "inventory", "orders", "billing", "metrics", "accounts"
   ],

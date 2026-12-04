@@ -121,6 +121,30 @@ async def reserved_labels(db: Any) -> set[str]:
     return {label for label in (_label_forms(name) for name in raw) if label}
 
 
+async def vouched_labels(db: Any) -> set[str]:
+    """First labels of names the operator or the sensor vouches for.
+
+    A honey name drawn before one of these names existed has to move: the
+    real host would answer it, so bait would lead to a real machine, and
+    every ordinary lookup of that host would read as bait followed. Only
+    devices the operator approved count. A device that is merely seen with a
+    honey name may be the one that read the bait, and must not be able to
+    switch the watch off by announcing it.
+    """
+    raw: list[str] = []
+    async with db.execute(
+        """SELECT device.hostname, device.custom_name, fingerprint.mdns_hostname
+           FROM devices device
+           JOIN device_trust trust ON trust.device_id = device.id
+           LEFT JOIN device_fingerprints fingerprint ON fingerprint.device_id = device.id
+           WHERE trust.status = 'approved'"""
+    ) as cursor:
+        for row in await cursor.fetchall():
+            raw += [value for value in row if isinstance(value, str)]
+    raw.append(socket.gethostname())
+    return {label for label in (_label_forms(name) for name in raw) if label}
+
+
 async def honey_name_rows(db: Any) -> list[dict[str, Any]]:
     """Every planted honey name with its credential and decoy.
 
