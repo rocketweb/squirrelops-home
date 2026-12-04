@@ -638,13 +638,15 @@ class TestEscalation:
 # -- Migration --------------------------------------------------------
 
 
-async def test_migration_from_schema_13_keeps_existing_data(tmp_path) -> None:
+async def test_migration_to_v15_keeps_existing_data(tmp_path) -> None:
     from squirrelops_home_sensor.db import migrations
+
+    earlier = [m for m in migrations._MIGRATIONS if m[0] < 15]
+    previous_version = earlier[-1][0]
 
     path = tmp_path / "sensor.db"
     async with aiosqlite.connect(path) as conn:
-        thirteen = [m for m in migrations._MIGRATIONS if m[0] <= 13]
-        for _, migrate in thirteen:
+        for _, migrate in earlier:
             await migrate(conn)
         await conn.execute(
             """INSERT INTO devices (ip_address, mac_address, first_seen, last_seen)
@@ -657,12 +659,12 @@ async def test_migration_from_schema_13_keeps_existing_data(tmp_path) -> None:
         )
         await conn.commit()
         version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
-        assert version[0] == 13
+        assert version[0] == previous_version
 
     async with aiosqlite.connect(path) as conn:
         await apply_migrations(conn)
         version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
-        assert version[0] == 14
+        assert version[0] == 15
         assert (await (await conn.execute("SELECT COUNT(*) FROM devices")).fetchone())[0] == 1
         assert (await (await conn.execute("SELECT COUNT(*) FROM home_alerts")).fetchone())[0] == 1
 
