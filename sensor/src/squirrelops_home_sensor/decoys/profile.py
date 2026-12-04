@@ -268,6 +268,9 @@ class NameProbeProfile:
     mean_interval_seconds: int
     min_interval_seconds: int
     confirm_delay_seconds: tuple[int, int]
+    # How often a second lookup follows the first within the confirm delay.
+    # Drawn before the first is sent, so an answer never changes it.
+    follow_up_percent: int
 
 
 def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
@@ -312,4 +315,5 @@ def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
         mean_interval_seconds=3 * 3600 + _uniform(key("interval", "mean"), 5 * 3600 + 1),
         min_interval_seconds=15 * 60 + _uniform(key("interval", "min"), 30 * 60 + 1),
         confirm_delay_seconds=(low, high),
+        follow_up_percent=30 + _uniform(key("follow_up"), 41),
     )

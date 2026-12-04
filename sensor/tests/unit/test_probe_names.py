@@ -108,6 +108,12 @@ def test_installs_draw_from_different_distributions() -> None:
     assert compile_name_probe_profile(SEEDS[0]) == compile_name_probe_profile(SEEDS[0])
 
 
+def test_follow_up_rate_is_per_install_and_bounded() -> None:
+    rates = {compile_name_probe_profile(seed).follow_up_percent for seed in SEEDS}
+    assert all(30 <= rate <= 70 for rate in rates)
+    assert len(rates) > 1
+
+
 def test_names_follow_the_lan_separator_style() -> None:
     generator = ProbeNameGenerator(compile_name_probe_profile(SEEDS[3]))
     underscore_lan = LanVocabulary.from_names(["alpha_host", "beta_box", "gamma_nas", "delta_tv"])

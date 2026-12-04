@@ -5,9 +5,11 @@ uses, the way a host does when someone mistypes a name or an old shortcut
 points at a retired device. On an honest network nobody answers. A device that
 returns an address for it is answering lookups for names it does not own.
 
-One answer is kept as evidence and raises nothing. The probe then looks up a
-second, unrelated name after a randomised delay, and only a source that
-answers both with an address is reported.
+One answer is kept as evidence and raises nothing. Only a source that also
+answers a second, unrelated name with an address, within the hold window, is
+reported. Some lookups are followed by a second after a randomised delay; which
+ones is drawn before the first goes out, so an answer never changes what the
+sensor does next.
 
 The feature is off unless the operator turns it on, because it adds traffic
 from the sensor host. The schedule, names, and per-platform protocol choice
@@ -30,7 +32,7 @@ import socket
 import sys
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import aiosqlite
@@ -51,7 +53,7 @@ from squirrelops_home_sensor.security.name_wire import (
     LocalNameProbeTransport,
     NameAnswer,
     linux_local_transport,
-    linux_resolver_protocols,
+    linux_probe_protocols,
     subnet_broadcast,
 )
 from squirrelops_home_sensor.security.probe_names import (
@@ -70,6 +72,9 @@ CONFIG_SECTION = "tripwires"
 CONFIG_KEY = "name_poisoning"
 
 _MAX_GAP_SECONDS = 24 * 3600
+# How long an answered lookup waits for a second unrelated answer from the
+# same source before it no longer counts toward a confirmation.
+_HOLD_SECONDS = 72 * 3600
 _STAGE_PROBE = "probe"
 _STAGE_CONFIRM = "confirm"
 
@@ -124,7 +129,7 @@ class LinuxLocalNameProbeTransport:
         self._interface_ip = interface_ip
 
     async def protocols(self) -> frozenset[str]:
-        return linux_resolver_protocols()
+        return linux_probe_protocols()
 
     async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
         protocols = frozenset(protocols)
@@ -184,6 +189,16 @@ class _Source:
         if self.mac and other.mac:
             return self.mac == other.mac
         return self.ip == other.ip
+
+
+@dataclass(frozen=True)
+class _Held:
+    """An earlier answered lookup's evidence, waiting for a confirmation."""
+
+    row_id: int
+    probed_at: str
+    source: _Source
+    answer: NameAnswer
 
 
 @dataclass
@@ -302,16 +317,27 @@ class NameProbe:
 
     # -- One round ---------------------------------------------------------------
 
-    async def run_round(self) -> list[PoisoningFinding]:
+    async def run_round(self, *, follow_up: bool | None = None) -> list[PoisoningFinding]:
+        """One lookup, and sometimes a second after the confirm delay.
+
+        Whether the second follows is drawn before the first goes out, at
+        this install's rate, so it never depends on an answer: an attacker
+        who answers sees the same follow-ups as one who does not. A source is
+        confirmed when it answers a second unrelated name within the hold
+        window, in this round or a later one. ``follow_up`` fixes the draw,
+        for tests and the lab tool.
+        """
         available = await self._transport.protocols()
         if not available:
             logger.debug("Name-probe skipped: this host sends no multicast name lookups")
             return []
         # Both lookups of a round use the same protocols, so a responder that
-        # answers only one protocol is confirmed over that protocol.
+        # answers only one protocol can confirm within the round.
         protocols = lookup_protocols(
             available, one_per_lookup=self._transport.one_protocol_per_lookup, rng=self._rng
         )
+        if follow_up is None:
+            follow_up = self._rng.random() * 100 < self._profile.follow_up_percent
         max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
         vocabulary, reserved = await self._name_context()
         used = await self._used_digests()
@@ -322,15 +348,10 @@ class NameProbe:
             logger.warning("Name-probe skipped: no acceptable name this round")
             return []
         round_id = secrets.token_hex(8)
-        first_at = _now()
-        first = await self._positives(
-            await self._lookup(_STAGE_PROBE, first_name, protocols, first_at)
-        )
-        await self._record(round_id, _STAGE_PROBE, first_at, first_name, protocols, first)
-        if not first:
-            return []
+        findings = await self._lookup_and_confirm(round_id, _STAGE_PROBE, first_name, protocols)
+        if not follow_up:
+            return findings
 
-        logger.info("Name-probe: an unexpected answer is held as evidence pending confirmation")
         await self._sleep(self.confirm_delay())
         # The second name must share no word with the first.
         try:
@@ -338,19 +359,25 @@ class NameProbe:
                 vocabulary, reserved, used, max_length, avoid_parts=_parts(first_name)
             )
         except NoNameAvailableError:
-            logger.warning("Name-probe confirmation skipped: no acceptable name")
-            return []
-        second_at = _now()
-        second = await self._positives(
-            await self._lookup(_STAGE_CONFIRM, second_name, protocols, second_at)
-        )
-        await self._record(round_id, _STAGE_CONFIRM, second_at, second_name, protocols, second)
-
-        findings = self._match(first, second, first_at, second_at, round_id)
-        for finding in findings:
-            await self._mark_confirmed(round_id, finding.source_ip)
-            await self._recorder.record(finding)
+            logger.warning("Name-probe follow-up skipped: no acceptable name")
+            return findings
+        findings += await self._lookup_and_confirm(round_id, _STAGE_CONFIRM, second_name, protocols)
         return findings
+
+    async def _lookup_and_confirm(
+        self, round_id: str, stage: str, name: str, protocols: frozenset[str]
+    ) -> list[PoisoningFinding]:
+        probed_at = _now()
+        positives = await self._positives(await self._lookup(stage, name, protocols, probed_at))
+        held = await self._held_evidence(name, probed_at) if positives else []
+        await self._record(round_id, stage, probed_at, name, protocols, positives)
+        findings = self._match(held, positives, probed_at, round_id)
+        for finding, held_ids in findings:
+            await self._mark_confirmed(round_id, finding.source_ip, held_ids)
+            await self._recorder.record(finding)
+        if positives and not findings:
+            logger.info("Name-probe: an unexpected answer is held as evidence pending confirmation")
+        return [finding for finding, _ in findings]
 
     async def _lookup(
         self, stage: str, name: str, protocols: frozenset[str], started_at: str
@@ -494,34 +521,66 @@ class NameProbe:
                 continue
         return None
 
+    async def _held_evidence(self, name: str, now: str) -> list[_Held]:
+        """Earlier answered lookups still waiting for a confirmation.
+
+        Only names that share no word with ``name`` count, so one source
+        answering two related names is not confirmed by that alone.
+        """
+        cutoff = (
+            datetime.strptime(now, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+            - timedelta(seconds=_HOLD_SECONDS)
+        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        avoid = {canonical(part) for part in _parts(name)}
+        async with self._db.execute(
+            "SELECT id, probed_at, protocol, answered_by_ip, answered_by_mac, answer, probed_name "
+            "FROM name_probe_observations WHERE confirmed = 0 AND answered_by_ip IS NOT NULL "
+            "AND probed_name IS NOT NULL AND probed_at >= ? ORDER BY id",
+            (cutoff,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        held: list[_Held] = []
+        for row in rows:
+            if avoid & {canonical(part) for part in _parts(row[6])}:
+                continue
+            held.append(
+                _Held(
+                    row_id=row[0],
+                    probed_at=row[1],
+                    source=_Source(row[3], row[4]),
+                    answer=NameAnswer(row[2], row[3], row[5] or ""),
+                )
+            )
+        return held
+
     @staticmethod
     def _match(
-        first: list[tuple[_Source, NameAnswer]],
-        second: list[tuple[_Source, NameAnswer]],
-        first_at: str,
-        second_at: str,
+        held: list[_Held],
+        positives: list[tuple[_Source, NameAnswer]],
+        confirmed_at: str,
         round_id: str,
-    ) -> list[PoisoningFinding]:
-        findings: list[PoisoningFinding] = []
-        for source, _answer in first:
-            if any(source.same_as(_Source(f.source_ip, f.source_mac)) for f in findings):
+    ) -> list[tuple[PoisoningFinding, list[int]]]:
+        findings: list[tuple[PoisoningFinding, list[int]]] = []
+        for source, _answer in positives:
+            if any(source.same_as(_Source(f.source_ip, f.source_mac)) for f, _ in findings):
                 continue
-            confirming = [(s, a) for s, a in second if s.same_as(source)]
-            if not confirming:
+            earlier = [h for h in held if h.source.same_as(source)]
+            if not earlier:
                 continue
-            mac = source.mac or next((s.mac for s, _ in confirming if s.mac), None)
+            mac = source.mac or next((h.source.mac for h in earlier if h.source.mac), None)
             finding = PoisoningFinding(
                 source_ip=source.ip,
                 source_mac=mac,
-                first_answered_at=first_at,
-                confirmed_at=second_at,
+                first_answered_at=min(h.probed_at for h in earlier),
+                confirmed_at=confirmed_at,
                 round_id=round_id,
             )
-            for s, a in first + confirming:
-                if s.same_as(source):
-                    finding.protocols.add(a.protocol)
-                    finding.addresses.add(a.address)
-            findings.append(finding)
+            answers = [h.answer for h in earlier] + [a for s, a in positives if s.same_as(source)]
+            for answer in answers:
+                finding.protocols.add(answer.protocol)
+                if answer.address:
+                    finding.addresses.add(answer.address)
+            findings.append((finding, [h.row_id for h in earlier]))
         return findings
 
     # -- Persistence --------------------------------------------------------------
@@ -564,11 +623,17 @@ class NameProbe:
         )
         await self._db.commit()
 
-    async def _mark_confirmed(self, round_id: str, source_ip: str) -> None:
+    async def _mark_confirmed(self, round_id: str, source_ip: str, held_ids: list[int]) -> None:
+        """Mark this lookup's answers from the source, and the held evidence it
+        confirmed, so neither confirms anything again."""
         await self._db.execute(
             "UPDATE name_probe_observations SET confirmed = 1 "
             "WHERE probe_round = ? AND answered_by_ip = ?",
             (round_id, source_ip),
+        )
+        await self._db.executemany(
+            "UPDATE name_probe_observations SET confirmed = 1 WHERE id = ?",
+            [(row_id,) for row_id in held_ids],
         )
         await self._db.commit()
 

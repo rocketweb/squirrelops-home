@@ -349,9 +349,13 @@ def _qname(query: bytes) -> str:
     return query[13 : 13 + length].decode()
 
 
+# Over loopback stubs, unprivileged: LLMNR from an ordinary socket, with the
+# host's default don't-fragment handling.
 FAST_WIRE = replace(
     LINUX_WIRE,
     mdns_from_responder_port=False,
+    llmnr_from_responder_port=False,
+    llmnr_ipv4_pmtu_discovery=True,
     mdns_retransmit=fixed_schedule(0.0, 0.1),
     llmnr_retransmit=fixed_schedule(0.0, 0.1),
     nbns_retransmit=fixed_schedule(0.0, 0.1, 0.2),
@@ -828,3 +832,188 @@ async def test_precise_sender_sends_nothing_after_it_is_cancelled() -> None:
         await task
     await asyncio.sleep(0.25)
     assert [packet for _, _, packet in socks[0].sent] == [b"a"]
+
+
+# -- LLMNR from the responder port ------------------------------------------------
+
+
+def _ones_complement_sum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return total
+
+
+def _ipv4_header(source: str, destination: str, length: int, *, options: bytes = b"") -> bytes:
+    words = 5 + len(options) // 4
+    return (
+        struct.pack("!BBHHHBBH", 0x40 | words, 0, length, 1, 0, 255, 17, 0)
+        + socket.inet_aton(source)
+        + socket.inet_aton(destination)
+        + options
+    )
+
+
+def test_linux_sends_llmnr_from_its_port_with_fragmenting_allowed() -> None:
+    # resolved's LLMNR sockets send from 5355 and clear don't-fragment.
+    assert LINUX_WIRE.llmnr_from_responder_port is True
+    assert LINUX_WIRE.llmnr_ipv4_pmtu_discovery is False
+
+
+def test_ipv4_udp_header_carries_a_checksum_a_receiver_accepts() -> None:
+    query = build_llmnr_query("files", QTYPE_A, 0x4242)
+    datagram = name_wire.udp_ipv4(
+        query, ports=(5355, 5355), source="192.0.2.10", destination="224.0.0.252"
+    )
+    source_port, destination_port, length, checksum = struct.unpack("!HHHH", datagram[:8])
+    assert (source_port, destination_port, length) == (5355, 5355, 8 + len(query))
+    assert datagram[8:] == query
+    assert checksum != 0
+    pseudo = (
+        socket.inet_aton("192.0.2.10")
+        + socket.inet_aton("224.0.0.252")
+        + struct.pack("!BBH", 0, 17, length)
+    )
+    # A receiver sums the pseudo-header and the datagram, checksum included.
+    assert _ones_complement_sum(pseudo + datagram) == 0xFFFF
+
+
+def test_ipv6_udp_header_leaves_the_checksum_to_the_kernel() -> None:
+    query = build_llmnr_query("files", QTYPE_AAAA, 7)
+    datagram = name_wire.udp_ipv6(query, ports=(5355, 5355))
+    assert struct.unpack("!HHHH", datagram[:8]) == (5355, 5355, 8 + len(query), 0)
+    assert datagram[8:] == query
+
+
+def test_a_zero_sum_is_sent_as_all_ones() -> None:
+    # 0 would mean "no checksum" over IPv4.
+    assert name_wire.internet_checksum(b"\xff\xff") == 0xFFFF
+
+
+@pytest.mark.parametrize("options", [b"", b"\x01\x01\x01\x00"])
+def test_raw_ipv4_read_yields_the_payload_sent_to_the_port(options: bytes) -> None:
+    payload = b"answer"
+    udp = struct.pack("!HHHH", 40000, 5355, 8 + len(payload), 0) + payload
+    data = _ipv4_header(RESPONDER, "192.0.2.10", 20 + len(options) + len(udp), options=options)
+    assert name_wire.raw_udp_payload(data + udp, port=5355, ip_header=True) == payload
+
+
+@pytest.mark.parametrize(
+    "udp",
+    [
+        struct.pack("!HHHH", 40000, 5353, 14, 0) + b"answer",  # another port
+        struct.pack("!HHHH", 40000, 5355, 99, 0) + b"answer",  # length past the data
+        struct.pack("!HHHH", 40000, 5355, 7, 0) + b"answer",  # length under a header
+        b"\x14\xeb",  # truncated header
+    ],
+)
+def test_raw_reads_not_for_the_port_are_dropped(udp: bytes) -> None:
+    assert name_wire.raw_udp_payload(udp, port=5355, ip_header=False) is None
+    data = _ipv4_header(RESPONDER, "192.0.2.10", 20 + len(udp)) + udp
+    assert name_wire.raw_udp_payload(data, port=5355, ip_header=True) is None
+
+
+def test_raw_ipv4_read_must_be_ipv4() -> None:
+    assert name_wire.raw_udp_payload(b"\x60" + b"\0" * 47, port=5355, ip_header=True) is None
+
+
+def _run_classic_bpf(program: bytes, packet: bytes) -> int:
+    """The few classic BPF instructions udp_port_filter uses."""
+    instructions = [struct.unpack("=HBBI", program[i : i + 8]) for i in range(0, len(program), 8)]
+    a = x = pc = 0
+    while True:
+        code, jt, jf, k = instructions[pc]
+        if code == 0xB1:  # ldxb 4*([k]&0xf)
+            x = (packet[k] & 0x0F) * 4
+        elif code == 0x48:  # ldh [x+k]
+            a = struct.unpack_from("!H", packet, x + k)[0]
+        elif code == 0x28:  # ldh [k]
+            a = struct.unpack_from("!H", packet, k)[0]
+        elif code == 0x15:  # jeq #k
+            pc += jt if a == k else jf
+        elif code == 0x06:  # ret #k
+            return k
+        else:
+            raise AssertionError(f"unexpected opcode {code:#x}")
+        pc += 1
+
+
+@pytest.mark.parametrize("options", [b"", b"\x01\x01\x01\x00"])
+def test_ipv4_filter_keeps_only_datagrams_for_the_port(options: bytes) -> None:
+    program = name_wire.udp_port_filter(5355, ip_header=True)
+    for port, kept in ((5355, True), (5353, False), (53, False)):
+        udp = struct.pack("!HHHH", 5355 if port != 5355 else 40000, port, 8, 0)
+        packet = _ipv4_header(RESPONDER, "192.0.2.10", 28 + len(options), options=options) + udp
+        assert bool(_run_classic_bpf(program, packet)) is kept
+
+
+def test_ipv6_filter_reads_from_the_udp_header() -> None:
+    program = name_wire.udp_port_filter(5355, ip_header=False)
+    assert _run_classic_bpf(program, struct.pack("!HHHH", 40000, 5355, 8, 0))
+    assert not _run_classic_bpf(program, struct.pack("!HHHH", 5355, 5353, 8, 0))
+
+
+def test_collector_reads_only_what_the_channel_unwraps() -> None:
+    query = build_llmnr_query("files", QTYPE_A, 0x4242)
+    answered = asyncio.Event()
+    channel = name_wire._Channel(
+        sock=None,  # type: ignore[arg-type]
+        parse=lambda data, source: parse_llmnr_answers(data, source, "files", [0x4242]),
+        answered=answered,
+        unwrap=lambda data: name_wire.raw_udp_payload(data, port=5355, ip_header=True),
+    )
+    collector = name_wire._Collector(channel)
+    answer = llmnr_answer(query, POISON)
+    elsewhere = struct.pack("!HHHH", 40000, 5353, 8 + len(answer), 0) + answer
+    collector.datagram_received(
+        _ipv4_header(RESPONDER, "192.0.2.10", 28 + len(answer)) + elsewhere, RESPONDER
+    )
+    assert not answered.is_set()
+    ours = struct.pack("!HHHH", 40000, 5355, 8 + len(answer), 0) + answer
+    collector.datagram_received(
+        _ipv4_header(RESPONDER, "192.0.2.10", 28 + len(answer)) + ours, RESPONDER
+    )
+    assert answered.is_set()
+    assert [a.address for a in collector.answers] == [POISON]
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(True, {"llmnr", "mdns"}), (False, {"mdns"})])
+def test_llmnr_is_offered_only_where_it_can_leave_from_its_port(
+    tmp_path: Path, raw: bool, expected: set[str]
+) -> None:
+    proc = _proc(tmp_path, [(5355, "100"), (5353, "200")], [])
+    assert name_wire.linux_probe_protocols(proc, raw_available=lambda: raw) == expected
+
+
+def test_raw_permission_is_only_asked_about_for_llmnr(tmp_path: Path) -> None:
+    proc = _proc(tmp_path, [(5353, "200")], [])
+
+    def never() -> bool:
+        raise AssertionError("asked without LLMNR")
+
+    assert name_wire.linux_probe_protocols(proc, raw_available=never) == {"mdns"}
+
+
+@pytest.mark.asyncio
+async def test_llmnr_without_raw_sockets_sends_nothing_from_another_port(monkeypatch) -> None:
+    opened: list[tuple[int, int]] = []
+
+    class _Refusing:
+        def __getattr__(self, name):
+            return getattr(socket, name)
+
+        def socket(self, family, kind, proto=0):
+            opened.append((family, kind))
+            if kind == socket.SOCK_RAW:
+                raise PermissionError("no CAP_NET_RAW")
+            raise AssertionError("an ordinary socket was opened for LLMNR")
+
+    monkeypatch.setattr(name_wire, "socket", _Refusing())
+    transport = LocalNameProbeTransport(
+        wire=replace(FAST_WIRE, llmnr_from_responder_port=True),
+        interface_ip="192.0.2.10",
+    )
+    assert await transport.probe("files", {PROTOCOL_LLMNR}) == []
+    assert opened == [(socket.AF_INET, socket.SOCK_RAW)]
