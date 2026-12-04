@@ -2145,6 +2145,30 @@ async def _apply_v15(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v16(db: aiosqlite.Connection) -> None:
+    """V16: how busy this LAN is at each local hour, for the name-probe.
+
+    One row per local hour: a slowly decaying mean of how many devices were
+    online, and how many samples went into it. The name-probe's rounds follow
+    this rhythm once every hour has enough samples.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_activity (
+            hour INTEGER PRIMARY KEY CHECK(hour BETWEEN 0 AND 23),
+            mean REAL NOT NULL,
+            samples INTEGER NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (16, now),
+    )
+    await db.commit()
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2162,6 +2186,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (13, _apply_v13),
     (14, _apply_v14),
     (15, _apply_v15),
+    (16, _apply_v16),
 ]
 
 

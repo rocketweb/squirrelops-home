@@ -19,7 +19,8 @@ answer either.
 The feature is off unless the operator turns it on, because it adds traffic
 from the sensor host. The schedule, names, and per-platform protocol choice
 come from the install's profile and the CSPRNG; nothing here is aligned to
-the ARP sweep.
+the ARP sweep. Rounds follow the hours this LAN is busy (see
+``probe_schedule``).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from squirrelops_home_sensor.decoys.profile import (
     derive_key,
 )
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
+from squirrelops_home_sensor.security import probe_schedule
 from squirrelops_home_sensor.security.name_wire import (
     LINUX_WIRE,
     MACOS_WIRE,
@@ -247,7 +249,11 @@ ProbeObserver = Callable[[ProbeEvent], None]
 
 
 def _format(when: datetime) -> str:
-    return when.strftime(_TIMESTAMP)
+    return when.astimezone(UTC).strftime(_TIMESTAMP)
+
+
+def _local_now() -> datetime:
+    return datetime.now(UTC).astimezone()
 
 
 def _now() -> str:
@@ -294,27 +300,40 @@ class NameProbe:
         self._names = ProbeNameGenerator(self._profile, rng=self._rng)
         self._sleep = sleep
         self._observer = observer
-        self._clock = clock or (lambda: datetime.now(UTC))
+        # The clock gives aware local time: the daily rhythm reads its hour.
+        self._clock = clock or _local_now
+        self._profile_weights = probe_schedule.profile_weights(self._profile)
+        self._weights = self._profile_weights
         self._task: asyncio.Task[None] | None = None
+        self._sampler: asyncio.Task[None] | None = None
 
     # -- Lifecycle -------------------------------------------------------------
 
     async def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="name-probe")
+        if self._sampler is None or self._sampler.done():
+            self._sampler = asyncio.create_task(self._sample_loop(), name="name-probe-activity")
 
     async def stop(self) -> None:
-        task, self._task = self._task, None
-        if task is None:
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        tasks = [task for task in (self._task, self._sampler) if task is not None]
+        self._task = self._sampler = None
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def _run(self) -> None:
         while True:
+            try:
+                await self.refresh_rhythm()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Name-probe could not read the LAN's daily rhythm")
             await self._sleep(self.next_delay())
             if not name_probe_enabled(self._config):
                 continue
@@ -329,11 +348,59 @@ class NameProbe:
         """Gap to the next probe: a Poisson process with a floor and a ceiling.
 
         Memoryless gaps carry no interval to learn and no phase relative to
-        anything else the sensor does.
+        anything else the sensor does. The rate follows the daily rhythm, so
+        rounds thin out in the hours this LAN is quiet.
         """
-        draw = self._rng.random()
-        gap = -math.log(1.0 - draw) * self._profile.mean_interval_seconds
-        return float(min(max(gap, self._profile.min_interval_seconds), _MAX_GAP_SECONDS))
+        return probe_schedule.next_gap(
+            self._rng,
+            self._clock(),
+            self._weights,
+            mean_seconds=self._profile.mean_interval_seconds,
+            floor_seconds=self._profile.min_interval_seconds,
+            cap_seconds=_MAX_GAP_SECONDS,
+        )
+
+    # -- Daily rhythm ------------------------------------------------------------
+
+    async def _sample_loop(self) -> None:
+        while True:
+            try:
+                await self.sample_activity()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Name-probe activity sample failed")
+            await self._sleep(probe_schedule.SAMPLE_SECONDS)
+
+    async def sample_activity(self) -> None:
+        """Fold how many devices are online now into this local hour's mean.
+
+        Reads the database only; nothing goes on the wire.
+        """
+        async with self._db.execute("SELECT count(*) FROM devices WHERE is_online = 1") as cursor:
+            row = await cursor.fetchone()
+        online = float(row[0]) if row else 0.0
+        await self._db.execute(
+            "INSERT INTO name_probe_activity (hour, mean, samples) VALUES (?, ?, 1) "
+            "ON CONFLICT(hour) DO UPDATE SET "
+            "mean = mean + ? * (excluded.mean - mean), samples = samples + 1",
+            (self._clock().hour, online, probe_schedule.SAMPLE_ALPHA),
+        )
+        await self._db.commit()
+
+    async def refresh_rhythm(self) -> None:
+        """Follow the LAN's learned rhythm once there is one, else the profile's."""
+        async with self._db.execute(
+            "SELECT hour, mean, samples FROM name_probe_activity"
+        ) as cursor:
+            rows = [(int(r[0]), float(r[1]), int(r[2])) for r in await cursor.fetchall()]
+        learned = probe_schedule.learned_weights(rows, quiet_percent=self._profile.quiet_percent)
+        self._weights = learned or self._profile_weights
+
+    @property
+    def rhythm(self) -> tuple[float, ...]:
+        """The hourly weights the schedule follows now, for tests and the lab tool."""
+        return self._weights
 
     def confirm_delay(self) -> float:
         low, high = self._profile.confirm_delay_seconds
