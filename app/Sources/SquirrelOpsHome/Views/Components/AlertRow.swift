@@ -21,6 +21,7 @@ struct AlertRow: View {
         switch alert.alertType {
         case "decoy.trip": return alert.decoyActivityTypeLabel
         case "decoy.credential_trip": return "Credential accessed"
+        case "decoy.bait_followed": return "Bait followed"
         case "device.new": return "New device"
         case "device.verification_needed": return "Device verification"
         case "device.mac_changed": return "MAC changed"

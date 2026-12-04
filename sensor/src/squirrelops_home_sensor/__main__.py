@@ -572,6 +572,45 @@ def create_name_probe(
     )
 
 
+def create_honey_name_monitor(
+    *,
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    scan_loop: Any,
+    ip_manager: Any | None,
+) -> Any | None:
+    """Build the passive listener for lookups of planted honey names.
+
+    Needs the sensor's LAN address: the mDNS group is joined on it, because
+    a membership on the wildcard address receives nothing on macOS and the
+    default route can belong to a VPN.
+    """
+    from squirrelops_home_sensor.decoys.name_listener import (
+        HoneyNameMonitor,
+        create_name_query_listener,
+    )
+
+    sensor_ip = _sensor_ip_for_config(config, "")
+    if not sensor_ip:
+        logger.warning("No LAN address for the sensor; honey-name lookups will not be seen")
+        return None
+
+    def self_addresses() -> set[str]:
+        addresses = {sensor_ip}
+        if ip_manager is not None:
+            addresses |= set(getattr(ip_manager, "active_ips", ()) or ())
+        return addresses
+
+    return HoneyNameMonitor(
+        db=db,
+        event_bus=event_bus,
+        listener=create_name_query_listener(sensor_ip=sensor_ip),
+        self_addresses=self_addresses,
+        arp_mac=scan_loop.latest_mac_for,
+    )
+
+
 def existing_secret_passphrase(config: dict[str, Any]) -> str | None:
     """The secret store passphrase this install already has, if any.
 
@@ -1003,6 +1042,8 @@ class _RuntimeResources:
         self.scan_start_attempted = False
         self.name_probe: Any | None = None
         self.name_probe_start_attempted = False
+        self.honey_names: Any | None = None
+        self.honey_names_start_attempted = False
         self.scout_scheduler: Any | None = None
         self.scout_scheduler_start_attempted = False
         self.mimic_orchestrator: Any | None = None
@@ -1069,6 +1110,9 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
 
     if runtime.name_probe is not None and runtime.name_probe_start_attempted:
         await stop_step("Stopping name-poisoning tripwire", runtime.name_probe.stop)
+
+    if runtime.honey_names is not None and runtime.honey_names_start_attempted:
+        await stop_step("Stopping honey-name listener", runtime.honey_names.stop)
 
     if runtime.scan_loop is not None and runtime.scan_start_attempted:
         await stop_step("Stopping scan loop", runtime.scan_loop.stop)
@@ -1529,6 +1573,17 @@ async def run_sensor(
         )
         runtime.name_probe = name_probe
 
+        # 7c4. Honey-name listener. Passive: it joins the mDNS group and
+        # watches for lookups of names that exist only in planted bait.
+        honey_names = create_honey_name_monitor(
+            config=config,
+            db=db,
+            event_bus=event_bus,
+            scan_loop=scan_loop,
+            ip_manager=ip_manager,
+        )
+        runtime.honey_names = honey_names
+
         # 7d. Wire orchestrator into scan loop for auto-deploy
         scan_loop.set_orchestrator(orchestrator.inner)
         logger.info("Decoy orchestrator wired to scan loop for auto-deploy")
@@ -1594,6 +1649,12 @@ async def run_sensor(
 
         runtime.name_probe_start_attempted = True
         await name_probe.start()
+
+        # After decoys resumed, so bait moved to its honey name on upgrade is
+        # in the first watch list.
+        if honey_names is not None:
+            runtime.honey_names_start_attempted = True
+            await honey_names.start()
 
         # 9. Configure and start uvicorn
         uvicorn_kwargs: dict[str, Any] = {}

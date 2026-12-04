@@ -313,3 +313,65 @@ def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
         min_interval_seconds=15 * 60 + _uniform(key("interval", "min"), 30 * 60 + 1),
         confirm_delay_seconds=(low, high),
     )
+
+
+# -- Honey names ------------------------------------------------------------------
+
+# A honey name is a host that exists only inside one planted bait file. It
+# resolves by multicast (mDNS for ``.local``), so a lookup reaches every host
+# on the segment, the sensor included, and only something that read the file
+# would make one. Names are always two words: a bare ``postgres`` or ``db`` is
+# a name a household device might look up for its own reasons.
+HONEY_NAME_DOMAIN = "local"
+HONEY_NAME_SHAPES = ("stem_qualifier", "prefix_stem")
+_HONEY_SHAPE_WEIGHTS = (3, 2)
+_HONEY_SEPARATORS = ("-", "")
+_HONEY_SEPARATOR_WEIGHTS = (4, 1)
+HONEY_LABEL_MIN = 4
+HONEY_LABEL_MAX = 20
+
+
+def compile_honey_name(
+    seed: bytes, *, decoy_type: str, decoy_id: int, attempt: int = 0
+) -> str:
+    """Draw one decoy's honey name, ``<label>.local``.
+
+    The same seed, decoy and attempt always give the same name. The caller
+    raises ``attempt`` to step past a name that collides with something on the
+    LAN; the result is then persisted, so a restart serves the stored name.
+    """
+    if attempt < 0:
+        raise ValueError("attempt must not be negative")
+
+    def key(*parts: str) -> bytes:
+        return derive_key(
+            seed, "honey_name", decoy_type, str(int(decoy_id)), str(int(attempt)), *parts
+        )
+
+    corpus = _corpus("honey_names")
+    stems: list[str] = corpus["stems"]
+    shape_point = _uniform(key("shape"), sum(_HONEY_SHAPE_WEIGHTS))
+    shape = HONEY_NAME_SHAPES[0] if shape_point < _HONEY_SHAPE_WEIGHTS[0] else HONEY_NAME_SHAPES[1]
+    separator_point = _uniform(key("separator"), sum(_HONEY_SEPARATOR_WEIGHTS))
+    separator = (
+        _HONEY_SEPARATORS[0]
+        if separator_point < _HONEY_SEPARATOR_WEIGHTS[0]
+        else _HONEY_SEPARATORS[1]
+    )
+    stem = stems[_uniform(key("stem"), len(stems))]
+    if shape == "stem_qualifier":
+        qualifiers: list[str] = corpus["qualifiers"]
+        other = qualifiers[_uniform(key("qualifier"), len(qualifiers))]
+        first, second = stem, other
+    else:
+        prefixes: list[str] = corpus["prefixes"]
+        other = prefixes[_uniform(key("prefix"), len(prefixes))]
+        first, second = other, stem
+    # Words run together only before a number ("pg01"); two words with no
+    # separator ("appdbdev") stop reading as a host name.
+    if not separator and not second.isdigit():
+        separator = "-"
+    label = f"{first}{separator}{second}"
+    if not HONEY_LABEL_MIN <= len(label) <= HONEY_LABEL_MAX:
+        label = f"{first}-{second}"[:HONEY_LABEL_MAX].rstrip("-")
+    return f"{label}.{HONEY_NAME_DOMAIN}"

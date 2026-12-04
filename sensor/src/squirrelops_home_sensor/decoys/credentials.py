@@ -282,17 +282,25 @@ class CredentialGenerator:
     # .env file
     # -----------------------------------------------------------------
 
-    def generate_env_file(self) -> GeneratedCredential:
+    def generate_env_file(self, *, db_host: str | None = None) -> GeneratedCredential:
         """Generate a realistic multi-line .env file with API keys.
 
         Contains a mix of common environment variables with fake secrets.
+
+        With ``db_host`` (a honey name), the file always carries a
+        ``DATABASE_URL`` pointing at that host, and the credential records the
+        host so a lookup of it can be traced back to this file. Without it the
+        output is unchanged from earlier releases, for callers outside the
+        honey-name scope.
         """
 
         def _random_hex(n: int) -> str:
             return secrets.token_hex(n)
 
         replacements = {
-            "{db_url}": f"postgresql://app:{secrets.token_urlsafe(12)}@db.local:5432/prod",
+            "{db_url}": (
+                f"postgresql://app:{secrets.token_urlsafe(12)}@{db_host or 'db.local'}:5432/prod"
+            ),
             "{aws_key}": f"AKIA{''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(16))}",
             "{aws_secret}": secrets.token_urlsafe(30),
             "{api_key}": f"sk-{_random_hex(24)}",
@@ -306,6 +314,10 @@ class CredentialGenerator:
         # Pick 5-8 env vars
         count = _RNG.randint(5, 8)
         templates = _RNG.sample(_ENV_VAR_TEMPLATES, count)
+        database_template = "DATABASE_URL={db_url}"
+        if db_host is not None and database_template not in templates:
+            # Keep the file's size and order distribution: swap one line out.
+            templates[_RNG.randrange(len(templates))] = database_template
 
         lines = ["# Application environment configuration", ""]
         for tmpl in templates:
@@ -320,6 +332,7 @@ class CredentialGenerator:
             credential_type="env_file",
             credential_value=value,
             planted_location=".env",
+            canary_hostname=db_host,
         )
 
     # -----------------------------------------------------------------

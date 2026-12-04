@@ -374,6 +374,7 @@ struct AlertDetailView: View {
             }
             return ports.count >= 2 ? "Port Scan Detected" : "Decoy Activity"
         case "decoy.credential_trip": return "Credential Accessed"
+        case "decoy.bait_followed": return "Bait Followed"
         case "device.new": return "New Device"
         case "device.verification_needed": return "Device Verification"
         case "device.mac_changed": return "MAC Address Changed"

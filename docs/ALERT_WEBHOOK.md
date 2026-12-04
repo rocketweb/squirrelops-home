@@ -59,7 +59,7 @@ Field notes:
   optional fields may appear under the same schema; ignore keys you do not know.
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
-  `device.new`, `device.verification_needed`, `device.mac_changed`,
+  `decoy.bait_followed`, `device.new`, `device.verification_needed`, `device.mac_changed`,
   `security.arp_conflict`, `security.name_poisoning`, `security.port_risk`,
   and `security.vendor_advisory`. Automate blocks only on the types you mean
   to.
@@ -71,6 +71,10 @@ Field notes:
   either compromised or running an attack tool, and devices marked as trusted
   scanners still raise it. Later confirmations from the same device update the
   existing alert rather than open a new one.
+- `decoy.bait_followed` is High and names a device that tried to reach a host
+  found only in a decoy's planted files. Its summary names the planted file and
+  the decoy, never the host itself. Later attempts from the same device on the
+  same bait update the existing alert.
 - `source.mac` and `source.device_id` are present only when device identifiers
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;

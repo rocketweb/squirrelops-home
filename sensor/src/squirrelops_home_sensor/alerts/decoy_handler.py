@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 import aiosqlite
 
+from squirrelops_home_sensor.alerts.bait_followed import BaitFollowedRecorder
 from squirrelops_home_sensor.alerts.types import (
     AlertType,
     Severity,
@@ -84,6 +85,9 @@ class DecoyAlertHandler:
         self._db = db
         self._event_bus = event_bus
         self._incident_grouper = incident_grouper
+        self._bait_followed = BaitFollowedRecorder(
+            db=db, event_bus=event_bus, incident_grouper=incident_grouper
+        )
         # EventBus schedules subscriber callbacks independently. Serialize the
         # read-modify-write alert path so a fast port scan cannot race several
         # "first" alerts into the database.
@@ -92,7 +96,7 @@ class DecoyAlertHandler:
     def subscribe_to(self, event_bus: EventBusProtocol) -> None:
         """Subscribe to decoy events on the given event bus."""
         event_bus.subscribe(
-            ["decoy.trip", "decoy.credential_trip"],
+            ["decoy.trip", "decoy.credential_trip", "decoy.bait_followed"],
             self._on_decoy_event,
         )
 
@@ -113,6 +117,19 @@ class DecoyAlertHandler:
                 "Ignored %s callback without a valid source event sequence",
                 event_type,
             )
+            return
+
+        if event_type == "decoy.bait_followed":
+            # A lookup of a honey name: evidence always, an alert unless the
+            # device is the operator's own scanner. Not a connection, so no
+            # decoy_connections row or counter change.
+            async with self._event_lock:
+                try:
+                    await self._bait_followed.record(
+                        payload, source_event_seq=source_event_seq
+                    )
+                except Exception:
+                    logger.exception("Failed to record a honey-name lookup")
             return
 
         async with self._event_lock:

@@ -210,6 +210,7 @@ struct ModelsTests {
         #expect(AlertType.macChanged.rawValue == "device.mac_changed")
         #expect(AlertType.decoyTrip.rawValue == "decoy.trip")
         #expect(AlertType.credentialTrip.rawValue == "decoy.credential_trip")
+        #expect(AlertType.baitFollowed.rawValue == "decoy.bait_followed")
         #expect(AlertType.sensorOffline.rawValue == "system.sensor_offline")
         #expect(AlertType.learningComplete.rawValue == "system.learning_complete")
     }

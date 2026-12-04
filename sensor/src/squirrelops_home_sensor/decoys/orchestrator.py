@@ -25,6 +25,13 @@ import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
+from squirrelops_home_sensor.decoys.honey_names import (
+    database_host,
+    draw_honey_name,
+    is_honey_name,
+    reserved_labels,
+    swap_database_host,
+)
 from squirrelops_home_sensor.decoys.profile import DecoyProfile, compile_profile
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
@@ -243,8 +250,12 @@ def _generate_credentials(
     password_filename: str = "passwords.txt",
     canary_enabled: bool = False,
     canary_domain: str = "canary.local",
+    honey_name: str | None = None,
 ) -> list:
-    """Generate appropriate planted credentials for a decoy type."""
+    """Generate appropriate planted credentials for a decoy type.
+
+    ``honey_name`` is the dev server's planted database host.
+    """
     from squirrelops_home_sensor.decoys.credentials import CredentialGenerator
 
     gen = CredentialGenerator(
@@ -257,7 +268,9 @@ def _generate_credentials(
         creds.append(gen.generate_ssh_key())
         return creds
     elif decoy_type == "dev_server":
-        return [gen.generate_env_file()]
+        if honey_name is None:
+            raise ValueError("a dev server's bait needs its honey name")
+        return [gen.generate_env_file(db_host=honey_name)]
     elif decoy_type == "home_assistant":
         return [gen.generate_ha_token()]
     else:
@@ -738,12 +751,6 @@ class DecoyOrchestrator:
         name = _DECOY_NAMES[decoy_type]
         now = datetime.now(UTC).isoformat()
         bind_address = await self._get_bind_address()
-        creds = _generate_credentials(
-            decoy_type,
-            password_filename=self._credential_filename,
-            canary_enabled=self._canary_enabled,
-            canary_domain=self._canary_domain,
-        )
 
         # Build default config per decoy type
         config: dict = {}
@@ -759,6 +766,24 @@ class DecoyOrchestrator:
         )
         await self._db.commit()
         decoy_id = cursor.lastrowid
+
+        # The honey name is keyed on the decoy's ID, so bait is generated
+        # once the row exists.
+        honey_name = None
+        if decoy_type == "dev_server":
+            honey_name = draw_honey_name(
+                self._deployment_secret,
+                decoy_type=decoy_type,
+                decoy_id=decoy_id,
+                reserved=await reserved_labels(self._db),
+            )
+        creds = _generate_credentials(
+            decoy_type,
+            password_filename=self._credential_filename,
+            canary_enabled=self._canary_enabled,
+            canary_domain=self._canary_domain,
+            honey_name=honey_name,
+        )
 
         # Persist planted credentials
         for cred in creds:
@@ -797,10 +822,11 @@ class DecoyOrchestrator:
         )
 
         cursor = await self._db.execute(
-            "SELECT * FROM planted_credentials WHERE decoy_id = ?",
+            "SELECT * FROM planted_credentials WHERE decoy_id = ? ORDER BY id",
             (decoy_id,),
         )
-        rows = await cursor.fetchall()
+        rows = list(await cursor.fetchall())
+        rows = await self._serve_honey_env(decoy_id, rows)
         credentials = [
             GeneratedCredential(
                 credential_type=row["credential_type"],
@@ -840,6 +866,65 @@ class DecoyOrchestrator:
             await self._db.commit()
             logger.info("Replaced invalid SSH bait for decoy %d; historical rows retained", decoy_id)
         return served
+
+    async def _serve_honey_env(self, decoy_id: int, rows: list) -> list:
+        """Serve one ``.env`` per decoy, giving bait from before honey names its host.
+
+        Earlier releases planted a database host every install shared. On the
+        first load after upgrade the served ``.env`` takes this decoy's honey
+        name in place of that host and nothing else changes: same variables,
+        same secrets, same order. The original row stays for history and is no
+        longer served. A file with no ``DATABASE_URL`` line is left as it was.
+        """
+        env_rows = [row for row in rows if row["credential_type"] == "env_file"]
+        if not env_rows:
+            return rows
+        current = next(
+            (row for row in reversed(env_rows) if is_honey_name(row["canary_hostname"])),
+            env_rows[-1],
+        )
+        retired = {row["id"] for row in env_rows if row["id"] != current["id"]}
+        kept = [row for row in rows if row["id"] not in retired]
+        if is_honey_name(current["canary_hostname"]):
+            return kept
+        if database_host(current["credential_value"]) is None:
+            return kept
+
+        type_cursor = await self._db.execute(
+            "SELECT decoy_type FROM decoys WHERE id = ?", (decoy_id,)
+        )
+        decoy_row = await type_cursor.fetchone()
+        decoy_type = decoy_row["decoy_type"] if decoy_row is not None else "dev_server"
+        honey_name = draw_honey_name(
+            self._deployment_secret,
+            decoy_type=decoy_type,
+            decoy_id=decoy_id,
+            reserved=await reserved_labels(self._db),
+        )
+        swapped = swap_database_host(current["credential_value"], honey_name)
+        if swapped is None:
+            return kept
+        now = datetime.now(UTC).isoformat()
+        insert = await self._db.execute(
+            """INSERT INTO planted_credentials
+               (credential_type, credential_value, planted_location,
+                decoy_id, canary_hostname, created_at)
+               VALUES ('env_file', ?, ?, ?, ?, ?)""",
+            (swapped, current["planted_location"], decoy_id, honey_name, now),
+        )
+        await self._db.commit()
+        logger.info(
+            "Moved decoy %d's .env database host to its honey name; original row retained",
+            decoy_id,
+        )
+        replacement = {
+            "id": insert.lastrowid,
+            "credential_type": "env_file",
+            "credential_value": swapped,
+            "planted_location": current["planted_location"],
+            "canary_hostname": honey_name,
+        }
+        return [replacement if row["id"] == current["id"] else row for row in kept]
 
     # -----------------------------------------------------------------
     # Deployment

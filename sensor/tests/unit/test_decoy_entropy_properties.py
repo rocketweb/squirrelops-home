@@ -137,3 +137,19 @@ def test_decoy_modules_carry_no_wire_identity_literals(module: str) -> None:
         f"{module}: version, server, or date-shaped literals must come from the "
         f"compiled profile, not the source: {offenders}"
     )
+
+
+def test_dev_server_env_database_host_is_not_shared_across_installs() -> None:
+    from squirrelops_home_sensor.decoys.honey_names import database_host, draw_honey_name
+    from squirrelops_home_sensor.decoys.orchestrator import _generate_credentials
+
+    hosts = set()
+    for seed in SEEDS:
+        name = draw_honey_name(seed, decoy_type="dev_server", decoy_id=7, reserved=set())
+        env = next(
+            cred for cred in _generate_credentials("dev_server", honey_name=name)
+            if cred.planted_location == ".env"
+        )
+        hosts.add(database_host(env.credential_value))
+    assert None not in hosts
+    assert len(hosts) >= len(SEEDS) * 3 // 4
