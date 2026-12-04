@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -34,6 +35,11 @@ from squirrelops_home_sensor.db.queries import (
     increment_decoy_credential_trip_count,
     insert_decoy_connection,
     mark_credential_tripped,
+)
+from squirrelops_home_sensor.selftest.registry import (
+    ProbeOutcome,
+    ProbeRegistry,
+    ProbeTicket,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,6 +64,20 @@ class IncidentGrouperProtocol(Protocol):
     ) -> None: ...
 
 
+@dataclass(frozen=True)
+class _AlertDraft:
+    alert_type: AlertType
+    severity: Severity
+    title: str
+    detail: dict[str, Any]
+    source_ip: Any
+    source_mac: str | None
+    device_id: int | None
+    decoy_id: Any
+    dest_port: Any
+    created_at: str
+
+
 # -- Handler ---------------------------------------------------------------
 
 class DecoyAlertHandler:
@@ -80,10 +100,12 @@ class DecoyAlertHandler:
         db: aiosqlite.Connection,
         event_bus: EventBusProtocol,
         incident_grouper: IncidentGrouperProtocol | None = None,
+        probe_registry: ProbeRegistry | None = None,
     ) -> None:
         self._db = db
         self._event_bus = event_bus
         self._incident_grouper = incident_grouper
+        self._probe_registry = probe_registry
         # EventBus schedules subscriber callbacks independently. Serialize the
         # read-modify-write alert path so a fast port scan cannot race several
         # "first" alerts into the database.
@@ -116,6 +138,10 @@ class DecoyAlertHandler:
             return
 
         async with self._event_lock:
+            ticket = self._claim_probe(event_type, payload)
+            if ticket is not None:
+                await self._handle_probe(ticket, payload, source_event_seq)
+                return
             try:
                 is_new_alert = False
                 suppressed_as_trusted = False
@@ -195,6 +221,97 @@ class DecoyAlertHandler:
                 await self._persist_event(event_type, payload)
             except Exception:
                 logger.exception("Failed to persist decoy %s record", event_type)
+
+    def _claim_probe(
+        self, event_type: str, payload: dict[str, Any]
+    ) -> ProbeTicket | None:
+        """Recognise a tripwire self-test probe, after the decoy answered it.
+
+        Only a plain ``decoy.trip`` can match. Credential use always takes the
+        real path, so a holder of a probe ticket cannot hide one.
+        """
+        if (
+            self._probe_registry is None
+            or event_type != "decoy.trip"
+            or payload.get("credential_used")
+        ):
+            return None
+        source_ip = payload.get("source_ip")
+        source_port = self._coerce_int(payload.get("source_port"))
+        decoy_id = self._coerce_int(payload.get("decoy_id"))
+        if not isinstance(source_ip, str) or source_port is None or decoy_id is None:
+            return None
+        return self._probe_registry.claim(
+            source_ip=source_ip,
+            source_port=source_port,
+            decoy_id=decoy_id,
+        )
+
+    async def _handle_probe(
+        self,
+        ticket: ProbeTicket,
+        payload: dict[str, Any],
+        source_event_seq: int,
+    ) -> None:
+        """Prove stages 2 and 3 for a probe and stop before any alert exists.
+
+        The evidence row is written with ``self_test = 1`` and the decoy's
+        counters are left alone. The handler then takes the same decision a
+        stranger's connection gets and builds the complete alert, but never
+        inserts it, groups it, or publishes ``alert.new``.
+        """
+        evidence_row_id: int | None = None
+        try:
+            evidence_row_id = await insert_decoy_connection(
+                self._db,
+                decoy_id=int(payload["decoy_id"]),
+                source_ip=str(payload.get("source_ip", "unknown")),
+                port=int(payload.get("dest_port") or 0),
+                timestamp=payload.get("timestamp")
+                or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                protocol=payload.get("protocol"),
+                request_path=payload.get("request_path"),
+                event_seq=source_event_seq,
+                intruder_intent=payload.get("intruder_intent"),
+                narrative_stage=payload.get("narrative_stage"),
+                interaction_type=payload.get("interaction_type"),
+                self_test=True,
+            )
+            if self._is_discovery_probe(payload):
+                ticket.complete(
+                    ProbeOutcome(
+                        event_seq=source_event_seq,
+                        evidence_row_id=evidence_row_id,
+                        alert_path_reached=False,
+                        reason="the handler filed the probe as service discovery",
+                    )
+                )
+                return
+            # Trusted-scanner status belongs to a source, not to the path a
+            # stranger's connection takes, so the probe does not consult it.
+            await self._build_alert(AlertType.DECOY_TRIP, payload)
+        except Exception as exc:
+            logger.exception("Tripwire self-test probe failed in the alert handler")
+            ticket.complete(
+                ProbeOutcome(
+                    event_seq=source_event_seq,
+                    evidence_row_id=evidence_row_id,
+                    alert_path_reached=False,
+                    reason=f"alert handler error ({type(exc).__name__})",
+                )
+            )
+            return
+        logger.debug(
+            "Tripwire self-test probe reached the alert path for decoy %s",
+            payload.get("decoy_id"),
+        )
+        ticket.complete(
+            ProbeOutcome(
+                event_seq=source_event_seq,
+                evidence_row_id=evidence_row_id,
+                alert_path_reached=True,
+            )
+        )
 
     async def _is_trusted_scanner(self, payload: dict[str, Any]) -> bool:
         """Whether the source is a device the operator marked as their own scanner.
@@ -689,14 +806,17 @@ class DecoyAlertHandler:
             "vendor": row["vendor"],
         }
 
-    async def _create_alert(
+    async def _build_alert(
         self,
         alert_type: AlertType,
         payload: dict[str, Any],
-        *,
-        source_event_seq: int,
-    ) -> int | None:
-        """Insert an alert unless its source event predates a history clear."""
+    ) -> _AlertDraft:
+        """Everything a decoy alert row says, computed without writing it.
+
+        The real path inserts the draft. A tripwire self-test probe stops
+        here: reaching a complete draft proves the alert path would have
+        raised the alert, without anything the operator could see.
+        """
         severity = severity_for_alert_type(alert_type)
         source_ip = payload.get("source_ip", "unknown")
         dest_port = payload.get("dest_port", "?")
@@ -781,6 +901,37 @@ class DecoyAlertHandler:
             if device["vendor"]:
                 detail_obj["vendor"] = device["vendor"]
 
+        return _AlertDraft(
+            alert_type=alert_type,
+            severity=severity,
+            title=title,
+            detail=detail_obj,
+            source_ip=source_ip,
+            source_mac=source_mac,
+            device_id=device_id,
+            decoy_id=decoy_id,
+            dest_port=dest_port,
+            created_at=now,
+        )
+
+    async def _create_alert(
+        self,
+        alert_type: AlertType,
+        payload: dict[str, Any],
+        *,
+        source_event_seq: int,
+    ) -> int | None:
+        """Insert an alert unless its source event predates a history clear."""
+        draft = await self._build_alert(alert_type, payload)
+        severity = draft.severity
+        title = draft.title
+        detail_obj = draft.detail
+        source_ip = draft.source_ip
+        source_mac = draft.source_mac
+        device_id = draft.device_id
+        decoy_id = draft.decoy_id
+        dest_port = draft.dest_port
+        now = draft.created_at
         detail_json = json.dumps(detail_obj)
 
         cursor = await self._db.execute(

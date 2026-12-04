@@ -324,6 +324,7 @@ The home view shows two things at a glance:
 - A deployment breakdown that keeps fake hosts, their nested service decoys, and host listeners separate
 - Sensor version and uptime
 - Learning-status progress when explicitly enabled; it does not indicate active baseline collection
+- **Detection**: when the sensor last proved that a decoy connection still becomes an alert (see [Detection self-test](#detection-self-test))
 
 **Network Map** — A categorized grid of all discovered devices, grouped by type:
 - Infrastructure (routers, switches)
@@ -806,6 +807,61 @@ For degraded classic listeners, a **Restart** button appears on the card. Fake
 hosts restart from Squirrel Scouts, and the Studio Build Mac uses its host
 toggle. Restart, stop, remove, and hostname changes apply to the whole fake host
 rather than one service row.
+
+### Detection self-test
+
+A decoy that listens but cannot raise an alert is worse than no decoy, because
+you believe you are covered. The sensor therefore proves, on a schedule, that
+each active decoy still turns a connection into an alert. It walks four stages
+and records the first one that fails:
+
+| Stage | What is proven |
+|-------|----------------|
+| 1. Listener | The decoy accepts a connection on its address and port |
+| 2. Evidence | The connection was recorded as a decoy event |
+| 3. Alert path | The alert pipeline matched it and built the alert it would raise |
+| 4. Delivery | Each enabled alert method accepts a labelled test message (on demand only) |
+
+The test connection is recognised only after the decoy has answered it, inside
+the alert pipeline. The decoy itself cannot tell it from any other client, and
+the test connection never becomes an alert, a notification, a connection count,
+an incident, or an entry in a decoy's Recent Connections. Its evidence is kept
+for seven days.
+
+**When it runs.** A few minutes after the sensor starts, then once a day at a
+minute chosen per install, and whenever you click **Run self-test** on the
+Dashboard. The daily run does not send test messages, because a daily test in
+Slack trains people to ignore the channel; it reads each method's last real
+delivery instead. **Run self-test** sends one message per enabled method,
+clearly labelled as a test, with no device, address, or decoy in it.
+
+**What you see.**
+
+- The Dashboard shows *Detection last verified: today 04:12*. The line turns
+  amber when the last pass is older than 36 hours, judged by your Mac's clock,
+  so a sensor that is up but stuck still produces a warning. It turns red when
+  the last run failed and names each failing decoy and stage.
+- Each decoy card shows *Verified today 04:12*, *Not verified yet*, or
+  *Self-test failed at stage N*.
+- A failed run raises one High alert, **Detection Self-Test**, naming each
+  failing decoy and stage. It resolves itself on the next passing run. If no
+  run has passed for 48 hours, the same alert opens with the reason
+  *not verified*.
+
+A decoy that is restarting during a run is reported as skipped, not as a
+failure.
+
+**Test from this Mac.** A test from the sensor itself reaches each fake host
+directly, without crossing the proxy ARP and port forwarding a device on your
+network goes through. When the app runs on a different Mac than the sensor,
+**Test from this Mac** connects to each fake host across the network and
+reports the same stages, proving the path an intruder would take. The button is
+not shown when the app runs on the sensor's own Mac; there, the honest display
+is that the local path is verified and the network path is not.
+
+**Not covered yet.** On the Studio Build Mac the self-test covers the AI API
+listeners (ports 11434, 1234, and 8765). An SSH or SMB login test needs a
+real login with the planted password and is planned separately.
 
 ### Decoy Detail Sheet
 

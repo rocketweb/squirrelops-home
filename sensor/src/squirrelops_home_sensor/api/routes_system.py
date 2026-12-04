@@ -22,6 +22,7 @@ from squirrelops_home_sensor.api.routes_scouts import (
     get_mimic_orchestrator,
     get_scout_scheduler,
 )
+from squirrelops_home_sensor.api.routes_self_test import get_self_test_service
 from squirrelops_home_sensor.compatibility import SENSOR_API_PROTOCOL_VERSION
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER
 from squirrelops_home_sensor.profiles import (
@@ -63,6 +64,25 @@ class DeepDecoyStatus(BaseModel):
     reason: str | None = None
 
 
+class TripwireFailure(BaseModel):
+    decoy_id: int | None = None
+    method: str | None = None
+    name: str | None = None
+    stage: int | None = None
+    stage_name: str | None = None
+    reason: str | None = None
+
+
+class TripwireStatus(BaseModel):
+    """When detection was last proven end to end (tripwire self-test)."""
+
+    last_passed_at: str | None = None
+    last_run_at: str | None = None
+    result: str | None = None
+    failing: list[TripwireFailure] = []
+    stale: bool = False
+
+
 class StatusResponse(BaseModel):
     version: str
     api_protocol_version: int
@@ -73,6 +93,7 @@ class StatusResponse(BaseModel):
     alert_count: int
     event_seq: int
     deep_decoy: DeepDecoyStatus | None = None
+    tripwire: TripwireStatus | None = None
 
 
 class ProfileResponse(BaseModel):
@@ -108,6 +129,7 @@ async def status(
     config: dict = Depends(get_config),
     mimic_orchestrator=Depends(get_mimic_orchestrator),
     deep_orchestrator=Depends(get_deep_decoy_orchestrator),
+    self_test=Depends(get_self_test_service),
     _auth: dict = Depends(verify_client_cert),
 ):
     """System status with counts. Requires authentication."""
@@ -167,6 +189,11 @@ async def status(
         alert_count=alert_count,
         event_seq=event_seq,
         deep_decoy=deep_status,
+        tripwire=(
+            None
+            if self_test is None
+            else TripwireStatus(**await self_test.tripwire_status())
+        ),
     )
 
 

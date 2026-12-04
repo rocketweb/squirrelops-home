@@ -37,6 +37,7 @@ public enum AlertType: String, Codable, Sendable {
     case credentialTrip = "decoy.credential_trip"
     case sensorOffline = "system.sensor_offline"
     case learningComplete = "system.learning_complete"
+    case tripwireFailed = "system.tripwire_failed"
     case reviewReminder = "device.review_reminder"
     case behavioralAnomaly = "behavioral.anomaly"
     case securityARPConflict = "security.arp_conflict"
@@ -1394,6 +1395,9 @@ public struct StatusResponse: Codable, Sendable {
     public let alertCount: Int
     public let eventSeq: Int?
     public let deepDecoy: DeepDecoyStatus?
+    /// When detection was last proven end to end. `nil` from a sensor that
+    /// predates the tripwire self-test.
+    public let tripwire: TripwireStatus?
 
     public init(
         profile: String,
@@ -1404,7 +1408,8 @@ public struct StatusResponse: Codable, Sendable {
         version: String? = nil,
         apiProtocolVersion: Int? = nil,
         eventSeq: Int? = nil,
-        deepDecoy: DeepDecoyStatus? = nil
+        deepDecoy: DeepDecoyStatus? = nil,
+        tripwire: TripwireStatus? = nil
     ) {
         self.version = version
         self.apiProtocolVersion = apiProtocolVersion
@@ -1415,6 +1420,24 @@ public struct StatusResponse: Codable, Sendable {
         self.alertCount = alertCount
         self.eventSeq = eventSeq
         self.deepDecoy = deepDecoy
+        self.tripwire = tripwire
+    }
+
+    /// The same status with a different profile or alert count; everything
+    /// else, the tripwire summary included, carries over.
+    public func replacing(profile: String? = nil, alertCount: Int? = nil) -> StatusResponse {
+        StatusResponse(
+            profile: profile ?? self.profile,
+            learningMode: learningMode,
+            deviceCount: deviceCount,
+            decoyCount: decoyCount,
+            alertCount: alertCount ?? self.alertCount,
+            version: version,
+            apiProtocolVersion: apiProtocolVersion,
+            eventSeq: eventSeq,
+            deepDecoy: deepDecoy,
+            tripwire: tripwire
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1427,6 +1450,7 @@ public struct StatusResponse: Codable, Sendable {
         case alertCount = "alert_count"
         case eventSeq = "event_seq"
         case deepDecoy = "deep_decoy"
+        case tripwire
     }
 }
 
@@ -1991,5 +2015,289 @@ public struct MimicDeployResponse: Codable, Sendable {
         }
         let noun = deployed == 1 ? "mimic" : "mimics"
         return "Deployed \(deployed) \(noun)."
+    }
+}
+
+
+// MARK: - Tripwire self-test
+
+/// One thing the last self-test found broken: a decoy at a stage, or a
+/// delivery method (stage 4).
+public struct TripwireFailure: Codable, Sendable, Equatable {
+    public let decoyId: Int?
+    public let method: String?
+    public let name: String?
+    public let stage: Int?
+    public let stageName: String?
+    public let reason: String?
+
+    public init(
+        decoyId: Int? = nil,
+        method: String? = nil,
+        name: String? = nil,
+        stage: Int? = nil,
+        stageName: String? = nil,
+        reason: String? = nil
+    ) {
+        self.decoyId = decoyId
+        self.method = method
+        self.name = name
+        self.stage = stage
+        self.stageName = stageName
+        self.reason = reason
+    }
+
+    /// "Dev Server (alert path)" or "slack (delivery)".
+    public var label: String {
+        let subject = name ?? method ?? "Decoy"
+        guard let stageName, !stageName.isEmpty else { return subject }
+        return "\(subject) (\(stageName))"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case decoyId = "decoy_id"
+        case method, name, stage
+        case stageName = "stage_name"
+        case reason
+    }
+}
+
+/// The `tripwire` block of `GET /system/status`.
+public struct TripwireStatus: Codable, Sendable, Equatable {
+    public let lastPassedAt: String?
+    public let lastRunAt: String?
+    public let result: String?
+    public let failing: [TripwireFailure]
+    public let stale: Bool
+
+    public init(
+        lastPassedAt: String? = nil,
+        lastRunAt: String? = nil,
+        result: String? = nil,
+        failing: [TripwireFailure] = [],
+        stale: Bool = false
+    ) {
+        self.lastPassedAt = lastPassedAt
+        self.lastRunAt = lastRunAt
+        self.result = result
+        self.failing = failing
+        self.stale = stale
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        lastPassedAt = try container.decodeIfPresent(String.self, forKey: .lastPassedAt)
+        lastRunAt = try container.decodeIfPresent(String.self, forKey: .lastRunAt)
+        result = try container.decodeIfPresent(String.self, forKey: .result)
+        failing = try container.decodeIfPresent([TripwireFailure].self, forKey: .failing) ?? []
+        stale = try container.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case lastPassedAt = "last_passed_at"
+        case lastRunAt = "last_run_at"
+        case result, failing, stale
+    }
+}
+
+public struct SelfTestDecoyResult: Codable, Sendable, Equatable, Identifiable {
+    public let decoyId: Int
+    public let name: String
+    public let decoyType: String
+    public let address: String
+    public let port: Int
+    public let status: String
+    public let lastStagePassed: Int
+    public let failedStage: Int?
+    public let reason: String?
+
+    public var id: Int { decoyId }
+
+    enum CodingKeys: String, CodingKey {
+        case decoyId = "decoy_id"
+        case name
+        case decoyType = "decoy_type"
+        case address, port, status
+        case lastStagePassed = "last_stage_passed"
+        case failedStage = "failed_stage"
+        case reason
+    }
+}
+
+public struct SelfTestDeliveryCheck: Codable, Sendable, Equatable {
+    public let method: String
+    public let ok: Bool
+    public let source: String
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case method, ok, source, error
+    }
+}
+
+/// One run, as `POST /system/self-test` and the app ticket result return it.
+public struct SelfTestRunResult: Codable, Sendable, Equatable {
+    public let runId: Int?
+    public let mode: String
+    public let result: String
+    public let startedAt: String
+    public let finishedAt: String
+    public let reason: String?
+    public let decoys: [SelfTestDecoyResult]
+    public let delivery: [SelfTestDeliveryCheck]
+    public let failing: [TripwireFailure]
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case mode, result
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case reason, decoys, delivery, failing
+    }
+}
+
+/// Per decoy service: when a local run last proved it, and when this Mac
+/// last proved the LAN path to it.
+public struct SelfTestDecoyVerification: Codable, Sendable, Equatable, Identifiable {
+    public let decoyId: Int
+    public let name: String
+    public let decoyType: String
+    public let address: String
+    public let port: Int
+    public let lastVerifiedAt: String?
+    public let lanVerifiedAt: String?
+    public let lastResult: String?
+    public let failedStage: Int?
+    public let reason: String?
+
+    public var id: Int { decoyId }
+
+    public init(
+        decoyId: Int,
+        name: String,
+        decoyType: String,
+        address: String,
+        port: Int,
+        lastVerifiedAt: String? = nil,
+        lanVerifiedAt: String? = nil,
+        lastResult: String? = nil,
+        failedStage: Int? = nil,
+        reason: String? = nil
+    ) {
+        self.decoyId = decoyId
+        self.name = name
+        self.decoyType = decoyType
+        self.address = address
+        self.port = port
+        self.lastVerifiedAt = lastVerifiedAt
+        self.lanVerifiedAt = lanVerifiedAt
+        self.lastResult = lastResult
+        self.failedStage = failedStage
+        self.reason = reason
+    }
+
+    /// Fake hosts sit behind proxy ARP and port forwarding, which only a
+    /// probe from another machine crosses.
+    public var isFakeHost: Bool { decoyType == "mimic" || decoyType == "deep" }
+
+    enum CodingKeys: String, CodingKey {
+        case decoyId = "decoy_id"
+        case name
+        case decoyType = "decoy_type"
+        case address, port
+        case lastVerifiedAt = "last_verified_at"
+        case lanVerifiedAt = "lan_verified_at"
+        case lastResult = "last_result"
+        case failedStage = "failed_stage"
+        case reason
+    }
+}
+
+/// `GET /system/self-test`.
+public struct SelfTestDetail: Codable, Sendable, Equatable {
+    public let summary: TripwireStatus
+    public let decoys: [SelfTestDecoyVerification]
+    public let lanTestAvailable: Bool
+    public let nextScheduledAt: String?
+
+    public init(
+        summary: TripwireStatus,
+        decoys: [SelfTestDecoyVerification] = [],
+        lanTestAvailable: Bool = false,
+        nextScheduledAt: String? = nil
+    ) {
+        self.summary = summary
+        self.decoys = decoys
+        self.lanTestAvailable = lanTestAvailable
+        self.nextScheduledAt = nextScheduledAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        summary = try TripwireStatus(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        decoys = try container.decodeIfPresent(
+            [SelfTestDecoyVerification].self, forKey: .decoys
+        ) ?? []
+        lanTestAvailable = try container.decodeIfPresent(Bool.self, forKey: .lanTestAvailable) ?? false
+        nextScheduledAt = try container.decodeIfPresent(String.self, forKey: .nextScheduledAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try summary.encode(to: encoder)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(decoys, forKey: .decoys)
+        try container.encode(lanTestAvailable, forKey: .lanTestAvailable)
+        try container.encodeIfPresent(nextScheduledAt, forKey: .nextScheduledAt)
+    }
+
+    /// Verification for one decoy row. A fake host's card covers several
+    /// service rows; it is only as verified as its least recent service.
+    public func verification(forDecoyIDs ids: [Int]) -> SelfTestDecoyVerification? {
+        let matches = decoys.filter { ids.contains($0.decoyId) }
+        guard !matches.isEmpty else { return nil }
+        if let failed = matches.first(where: { $0.lastResult == "failed" }) {
+            return failed
+        }
+        if matches.contains(where: { $0.lastVerifiedAt == nil }) {
+            return matches.first(where: { $0.lastVerifiedAt == nil })
+        }
+        return matches.min { ($0.lastVerifiedAt ?? "") < ($1.lastVerifiedAt ?? "") }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case decoys
+        case lanTestAvailable = "lan_test_available"
+        case nextScheduledAt = "next_scheduled_at"
+    }
+}
+
+public struct SelfTestTicketRequest: Encodable, Sendable {
+    public let sourcePort: Int
+    public let decoyId: Int?
+
+    public init(sourcePort: Int, decoyId: Int?) {
+        self.sourcePort = sourcePort
+        self.decoyId = decoyId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourcePort = "source_port"
+        case decoyId = "decoy_id"
+    }
+}
+
+public struct SelfTestTicket: Codable, Sendable, Equatable {
+    public let nonce: String
+    public let decoyId: Int
+    public let name: String
+    public let address: String
+    public let port: Int
+    public let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case nonce
+        case decoyId = "decoy_id"
+        case name, address, port
+        case expiresAt = "expires_at"
     }
 }

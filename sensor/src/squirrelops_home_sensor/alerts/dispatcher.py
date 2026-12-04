@@ -58,6 +58,20 @@ class MethodConfig:
 class _DeliveryFailureState:
     consecutive_failures: int = 0
     retry_after: float = 0.0
+    last_success_at: str | None = None
+    last_failure_at: str | None = None
+    last_error: str | None = None
+
+
+# The labelled event a tripwire self-test sends to each delivery method on
+# demand. It names no source, device, or decoy, so a receiver that automates
+# a response (block a MAC, page someone) has nothing to act on.
+TRIPWIRE_TEST_ALERT_TYPE = "system.tripwire_test"
+TRIPWIRE_TEST_TITLE = "SquirrelOps test message: alert delivery check"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class AlertDeliveryError(RuntimeError):
@@ -100,6 +114,84 @@ class AlertDispatcher:
         ] = OrderedDict()
         self._renotify_cooldown = renotify_cooldown
         self._max_tracked_alerts = max_tracked_alerts
+
+    def _current_methods(self) -> list[MethodConfig]:
+        """The delivery methods in effect now."""
+        return self._methods
+
+    def delivery_health(self) -> list[dict[str, Any]]:
+        """Last outcome per enabled method, from deliveries already attempted.
+
+        Read-only: this sends nothing. A method that has never delivered has
+        no timestamps and is not reported as failing.
+        """
+        health: list[dict[str, Any]] = []
+        for method in self._current_methods():
+            state = self._failure_states.get(method.name, _DeliveryFailureState())
+            health.append(
+                {
+                    "method": method.name,
+                    "last_success_at": state.last_success_at,
+                    "last_failure_at": state.last_failure_at,
+                    "last_error": state.last_error,
+                    "consecutive_failures": state.consecutive_failures,
+                    "failing": state.consecutive_failures > 0,
+                }
+            )
+        return health
+
+    def method_names(self) -> list[str]:
+        return [method.name for method in self._current_methods()]
+
+    async def send_test_event(self, method_name: str) -> tuple[bool, str | None]:
+        """Send one labelled test event to a single method, ignoring thresholds.
+
+        Returns ``(accepted, error type)``. The outcome updates that method's
+        delivery health like any delivery would.
+        """
+        method = next(
+            (m for m in self._current_methods() if m.name == method_name),
+            None,
+        )
+        if method is None:
+            return False, "MethodNotEnabled"
+        now = _utc_now_iso()
+        payload: AlertPayload = {
+            "id": None,
+            "alert_type": TRIPWIRE_TEST_ALERT_TYPE,
+            "severity": Severity.LOW.value,
+            "title": TRIPWIRE_TEST_TITLE,
+            "summary": (
+                "This is a test from the SquirrelOps tripwire self-test. "
+                "No action is needed."
+            ),
+            "source_ip": None,
+            "source_mac": None,
+            "created_at": now,
+            "incident_id": None,
+            "read_at": None,
+            "actioned_at": None,
+            "alert_count": None,
+            "event_type": "alert.test",
+        }
+        state = self._failure_states.setdefault(method.name, _DeliveryFailureState())
+        try:
+            await method.handler(payload)
+        except Exception as exc:
+            state.consecutive_failures += 1
+            state.last_failure_at = now
+            state.last_error = type(exc).__name__
+            logger.error(
+                "Self-test delivery check failed for method %s (error=%s)",
+                method.name,
+                type(exc).__name__,
+            )
+            return False, type(exc).__name__
+        state.consecutive_failures = 0
+        state.retry_after = 0.0
+        state.last_success_at = now
+        state.last_error = None
+        return True, None
 
     def subscribe_to(self, event_bus: EventBusProtocol) -> None:
         """Subscribe to new alerts and to material changes to open ones."""
@@ -257,7 +349,7 @@ class AlertDispatcher:
         self.record_delivered_summary(alert_payload)
         alert_payload = {**alert_payload, "event_type": event_type}
 
-        for method in self._methods:
+        for method in self._current_methods():
             if not method.accepts(severity):
                 continue
 
@@ -278,6 +370,8 @@ class AlertDispatcher:
                     self._failure_backoff_max,
                 )
                 state.retry_after = now + delay
+                state.last_failure_at = _utc_now_iso()
+                state.last_error = type(exc).__name__
                 # Do not interpolate exception text or retain a traceback here.
                 # HTTP client exceptions commonly embed credential-bearing URLs.
                 logger.error(
@@ -291,6 +385,8 @@ class AlertDispatcher:
             else:
                 state.consecutive_failures = 0
                 state.retry_after = 0.0
+                state.last_success_at = _utc_now_iso()
+                state.last_error = None
 
 
 def build_methods_from_config(
@@ -405,12 +501,8 @@ class ConfigurableAlertDispatcher(AlertDispatcher):
         self._sensor_version = sensor_version
         super().__init__(methods=[])
 
-    async def dispatch(
-        self,
-        alert_payload: AlertPayload,
-        *,
-        event_type: str = "alert.new",
-    ) -> None:
+    def _current_methods(self) -> list[MethodConfig]:
+        """Rebuild from live config so changes apply without a restart."""
         self._methods = [
             MethodConfig(m)
             for m in build_methods_from_config(
@@ -419,7 +511,7 @@ class ConfigurableAlertDispatcher(AlertDispatcher):
                 sensor_version=self._sensor_version,
             )
         ]
-        await super().dispatch(alert_payload, event_type=event_type)
+        return self._methods
 
 
 # -- Response contract ------------------------------------------------

@@ -242,6 +242,62 @@ class MimicOrchestrator:
             return True
         return mimic.bind_address in verified_ips
 
+    async def self_test_targets(self) -> list[dict[str, Any]]:
+        """Where each running fake-host service listens, for the tripwire self-test.
+
+        Read-only. The self-test connects to these like any client would; this
+        changes nothing a client of the fake host can see. ``state`` is
+        ``restarting`` while lifecycle work owns the lock, so a host being
+        rebuilt is skipped rather than reported as broken.
+        """
+        busy = self._lifecycle_lock.is_locked
+        services: dict[int, list[int]] = {}
+        for service_id, primary_id in self._service_to_primary.items():
+            services.setdefault(primary_id, []).append(service_id)
+        targets: list[dict[str, Any]] = []
+        for primary_id, mimic in list(self._active_mimics.items()):
+            ids = sorted(set(services.get(primary_id, [])) | {primary_id})
+            placeholders = ",".join("?" for _ in ids)
+            cursor = await self._db.execute(
+                f"""SELECT id, name, port, protocol
+                    FROM decoys
+                    WHERE id IN ({placeholders})
+                      AND decoy_type = 'mimic'
+                      AND status = 'active'
+                    ORDER BY id""",
+                ids,
+            )
+            rows = await cursor.fetchall()
+            operational = self.is_mimic_operational(primary_id)
+            remaps = mimic.port_remaps
+            for row in rows:
+                if str(row["protocol"] or "tcp").lower() != "tcp":
+                    continue
+                advertised_port = int(row["port"])
+                connect_port = remaps.get(advertised_port, advertised_port)
+                if busy:
+                    state, reason = "restarting", "decoy restarting"
+                elif not operational:
+                    state, reason = "unavailable", "fake host is not published on the network"
+                elif not connect_port:
+                    state, reason = "unavailable", "listener has no bound port"
+                else:
+                    state, reason = "ready", None
+                targets.append(
+                    {
+                        "decoy_id": int(row["id"]),
+                        "name": str(row["name"]),
+                        "decoy_type": "mimic",
+                        "connect_host": mimic.backend_bind_address,
+                        "connect_port": int(connect_port or 0),
+                        "advertised_host": mimic.bind_address,
+                        "advertised_port": advertised_port,
+                        "state": state,
+                        "reason": reason,
+                    }
+                )
+        return targets
+
     def _backend_bind_kwargs(self, advertised_ip: str) -> dict[str, str]:
         """Pass a separate backend address only for namespace-separated Linux."""
         backend_ip = self._backend_bind_address_for(advertised_ip)

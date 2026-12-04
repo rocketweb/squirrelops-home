@@ -64,6 +64,10 @@ class FakeMimic:
     def port_remaps(self):
         return dict(self._port_remaps)
 
+    @property
+    def backend_bind_address(self):
+        return self.bind_address
+
     def rename_identity(
         self,
         hostname,
@@ -2668,3 +2672,48 @@ async def test_operator_disable_publishes_one_stop_and_records_no_failure(
     assert row["status"] == "stopped"
     assert row["failure_count"] == 0
     assert _status_events(mimic_setup, 1) == ["stopped"]
+
+
+@pytest.mark.asyncio
+async def test_self_test_targets_report_each_running_service(mimic_setup, db):
+    assert await mimic_setup.orchestrator.evaluate_and_deploy() == 1
+
+    [target] = await mimic_setup.orchestrator.self_test_targets()
+
+    row = await (
+        await db.execute("SELECT id, name FROM decoys WHERE decoy_type = 'mimic'")
+    ).fetchone()
+    assert target == {
+        "decoy_id": row["id"],
+        "name": row["name"],
+        "decoy_type": "mimic",
+        "connect_host": "192.168.1.200",
+        # The listener's backend port behind port forwarding, not the
+        # advertised one: a local probe does not cross the forwarding rules.
+        "connect_port": 50000,
+        "advertised_host": "192.168.1.200",
+        "advertised_port": 8080,
+        "state": "ready",
+        "reason": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_self_test_targets_report_restarting_while_lifecycle_is_busy(mimic_setup):
+    assert await mimic_setup.orchestrator.evaluate_and_deploy() == 1
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_lifecycle():
+        async with mimic_setup.orchestrator._lifecycle_lock:
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_lifecycle())
+    await entered.wait()
+    try:
+        [target] = await mimic_setup.orchestrator.self_test_targets()
+    finally:
+        release.set()
+        await holder
+    assert (target["state"], target["reason"]) == ("restarting", "decoy restarting")

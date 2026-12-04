@@ -181,6 +181,48 @@ class DeepDecoyOrchestrator:
             return "degraded"
         return persisted_status
 
+    async def self_test_targets(self) -> list[dict[str, Any]]:
+        """Where the Studio Build Mac's synthetic API listeners are, for the self-test.
+
+        Read-only, and only the AI workbench surfaces: an SSH or SMB login
+        self-test needs its own deception review first. ``campaign_decoy_id``
+        lets the control surface put back the campaign a probe advanced.
+        """
+        active = self._active
+        if active is None:
+            return []
+        busy = self._lifecycle_lock.locked()
+        bind_address = self._backend_bind_address_for(active.virtual_ip)
+        targets: list[dict[str, Any]] = []
+        for advertised_port, _surface in _AI_SURFACES:
+            service_id = active.service_ids.get(advertised_port)
+            if service_id is None:
+                continue
+            backend_port = active.backend_ports.get(advertised_port, 0)
+            if busy:
+                state, reason = "restarting", "decoy restarting"
+            elif self.effective_status(service_id, "active") != "active":
+                state, reason = "unavailable", "Studio services or Bonjour publication are incomplete"
+            elif not backend_port:
+                state, reason = "unavailable", "listener has no bound port"
+            else:
+                state, reason = "ready", None
+            targets.append(
+                {
+                    "decoy_id": int(service_id),
+                    "name": "Studio Build Mac",
+                    "decoy_type": "deep",
+                    "connect_host": bind_address,
+                    "connect_port": int(backend_port),
+                    "advertised_host": active.virtual_ip,
+                    "advertised_port": int(advertised_port),
+                    "state": state,
+                    "reason": reason,
+                    "campaign_decoy_id": int(active.primary_id),
+                }
+            )
+        return targets
+
     def _schedule(self, coroutine: Any) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():

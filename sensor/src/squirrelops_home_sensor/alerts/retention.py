@@ -6,6 +6,8 @@ Runs as a daily background task. Purges:
   - ``decoy_connections`` older than retention period
   - ``canary_observations`` older than retention period
   - ``incidents`` that are closed and older than retention period
+  - tripwire self-test evidence (``decoy_connections.self_test = 1``) after
+    seven days, and ``self_test_runs`` older than the retention period
 
 Active incidents and their linked alerts are always preserved regardless
 of age. Sequence numbers (events.seq) are never reused because the
@@ -24,6 +26,9 @@ import aiosqlite
 
 logger = logging.getLogger(__name__)
 _DAILY_INTERVAL_SECONDS = 24 * 60 * 60
+# Self-test evidence proves the alert path worked. It is not forensic
+# evidence of anyone, so it is kept only long enough to explain a recent run.
+SELF_TEST_EVIDENCE_DAYS = 7
 
 
 @dataclass
@@ -35,6 +40,8 @@ class PurgeResult:
     decoy_connections_purged: int = 0
     canary_observations_purged: int = 0
     incidents_purged: int = 0
+    self_test_connections_purged: int = 0
+    self_test_runs_purged: int = 0
 
     @property
     def total_purged(self) -> int:
@@ -44,6 +51,8 @@ class PurgeResult:
             + self.decoy_connections_purged
             + self.canary_observations_purged
             + self.incidents_purged
+            + self.self_test_connections_purged
+            + self.self_test_runs_purged
         )
 
 
@@ -75,14 +84,24 @@ class AlertRetentionService:
         Order of operations matters -- alerts are purged before incidents
         to respect foreign key relationships.
         """
-        cutoff = datetime.now(UTC) - timedelta(days=self._retention_days)
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(days=self._retention_days)
         cutoff_str = _format_iso(cutoff)
+        self_test_cutoff_str = _format_iso(
+            now - timedelta(days=SELF_TEST_EVIDENCE_DAYS)
+        )
 
         result = PurgeResult()
         await self._db.execute("SAVEPOINT alert_retention")
         try:
             result.alerts_purged = await self._purge_alerts(cutoff_str)
             result.incidents_purged = await self._purge_incidents(cutoff_str)
+            result.self_test_connections_purged = (
+                await self._purge_self_test_connections(self_test_cutoff_str)
+            )
+            result.self_test_runs_purged = await self._purge_self_test_runs(
+                cutoff_str
+            )
             result.decoy_connections_purged = await self._purge_decoy_connections(
                 cutoff_str
             )
@@ -101,13 +120,16 @@ class AlertRetentionService:
         if result.total_purged > 0:
             logger.info(
                 "Retention purge complete: %d total records purged "
-                "(alerts=%d, events=%d, connections=%d, observations=%d, incidents=%d)",
+                "(alerts=%d, events=%d, connections=%d, observations=%d, "
+                "incidents=%d, self-test evidence=%d, self-test runs=%d)",
                 result.total_purged,
                 result.alerts_purged,
                 result.events_purged,
                 result.decoy_connections_purged,
                 result.canary_observations_purged,
                 result.incidents_purged,
+                result.self_test_connections_purged,
+                result.self_test_runs_purged,
             )
 
         return result
@@ -196,6 +218,22 @@ class AlertRetentionService:
         """Purge decoy connection records older than cutoff."""
         cursor = await self._db.execute(
             "DELETE FROM decoy_connections WHERE timestamp < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
+    async def _purge_self_test_connections(self, cutoff_str: str) -> int:
+        """Purge tripwire self-test evidence older than seven days."""
+        cursor = await self._db.execute(
+            "DELETE FROM decoy_connections WHERE self_test = 1 AND timestamp < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
+    async def _purge_self_test_runs(self, cutoff_str: str) -> int:
+        """Purge self-test run records older than the retention period."""
+        cursor = await self._db.execute(
+            "DELETE FROM self_test_runs WHERE started_at < ?",
             (cutoff_str,),
         )
         return cursor.rowcount

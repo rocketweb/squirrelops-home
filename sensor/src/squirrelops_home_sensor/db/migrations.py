@@ -2078,6 +2078,54 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v14(db: aiosqlite.Connection) -> None:
+    """V14: tripwire self-test results and self-test evidence marking.
+
+    ``self_test_runs`` records each run of the detection self-test and the
+    first stage each decoy failed. ``decoy_connections.self_test`` marks the
+    evidence rows a probe produced so they stay out of connection counts,
+    campaign grading, incident grouping, and the Recent Connections card.
+    Existing rows are real connections and keep the default of 0.
+    """
+    await db.execute("SAVEPOINT squirrelops_v14")
+    try:
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS self_test_runs (
+                id          INTEGER PRIMARY KEY,
+                started_at  TEXT NOT NULL,
+                finished_at TEXT,
+                mode        TEXT NOT NULL
+                            CHECK(mode IN ('scheduled', 'on_demand', 'from_app')),
+                result      TEXT NOT NULL
+                            CHECK(result IN ('passed', 'failed', 'partial', 'skipped')),
+                detail      TEXT NOT NULL
+            )"""
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_self_test_runs_started "
+            "ON self_test_runs(started_at)"
+        )
+        if not await _column_exists(db, "decoy_connections", "self_test"):
+            await db.execute(
+                "ALTER TABLE decoy_connections "
+                "ADD COLUMN self_test INTEGER NOT NULL DEFAULT 0"
+            )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conn_self_test "
+            "ON decoy_connections(self_test, timestamp) WHERE self_test = 1"
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+            (14, datetime.now(UTC).isoformat()),
+        )
+        await db.execute("RELEASE SAVEPOINT squirrelops_v14")
+        await db.commit()
+    except BaseException:
+        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v14")
+        await db.execute("RELEASE SAVEPOINT squirrelops_v14")
+        raise
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2093,6 +2141,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _apply_v11),
     (12, _apply_v12),
     (13, _apply_v13),
+    (14, _apply_v14),
 ]
 
 

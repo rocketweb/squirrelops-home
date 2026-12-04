@@ -31,6 +31,16 @@ severity to High until you change it; a hand-edited configuration with no
 Delivery is best effort. A failing method is paused with exponential backoff and
 never blocks other methods or the sensor itself.
 
+**Test messages.** When the operator clicks **Run self-test**, every enabled
+method receives one event with `alert.type` set to `system.tripwire_test`,
+severity `low`, `alert.id` set to `null`, and a title that says it is a test.
+It carries no source address, MAC, device, or decoy, so an automation that acts
+on those fields has nothing to act on. The envelope `event` is `alert.new`. Drop
+or log `system.tripwire_test` if your receiver should not page anyone for it.
+
+A failing detection self-test raises an ordinary `system.tripwire_failed` alert
+(severity `high`) through the same path.
+
 ## Event shape, `squirrelops.alert/1`
 
 ```json

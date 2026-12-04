@@ -382,6 +382,7 @@ struct AlertDetailView: View {
         case "security.vendor_advisory": return "Vendor Advisory"
         case "system.sensor_offline": return "Sensor Offline"
         case "system.learning_complete": return "Learning Complete"
+        case "system.tripwire_failed": return "Detection Self-Test"
         default: return alert.alertType
         }
     }

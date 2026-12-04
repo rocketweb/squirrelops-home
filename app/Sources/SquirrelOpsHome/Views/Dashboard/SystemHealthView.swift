@@ -112,6 +112,8 @@ struct SystemHealthView: View {
                     .foregroundStyle(Theme.textSecondary(colorScheme))
             }
 
+            DetectionVerificationView(appState: appState)
+
             if let profile = appState.resourceProfile {
                 Text(
                     "\(profile.profile.capitalized) profile ceiling: up to "

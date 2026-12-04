@@ -50,7 +50,10 @@ struct AlertFeedView: View {
                 "security.vendor_advisory",
             ]
         ),
-        ("System", ["system.sensor_offline", "system.learning_complete"]),
+        (
+            "System",
+            ["system.sensor_offline", "system.learning_complete", "system.tripwire_failed"]
+        ),
     ]
 
     private static let isoFormatter = ISO8601DateFormatter()
