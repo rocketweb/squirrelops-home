@@ -69,6 +69,7 @@ class AlertType(enum.Enum):
     SECURITY_ROGUE_DHCP = "security.rogue_dhcp"
     SECURITY_DNS_CHANGED = "security.dns_changed"
     SECURITY_ROGUE_IPV6_ROUTER = "security.rogue_ipv6_router"
+    SECURITY_NAME_POISONING = "security.name_poisoning"
 
 
 # -- Severity mapping ------------------------------------------------
@@ -90,6 +91,7 @@ ALERT_SEVERITY_MAP: dict[AlertType, Severity] = {
     AlertType.SECURITY_ROGUE_DHCP: Severity.HIGH,
     AlertType.SECURITY_DNS_CHANGED: Severity.HIGH,
     AlertType.SECURITY_ROGUE_IPV6_ROUTER: Severity.HIGH,
+    AlertType.SECURITY_NAME_POISONING: Severity.CRITICAL,
 }
 
 

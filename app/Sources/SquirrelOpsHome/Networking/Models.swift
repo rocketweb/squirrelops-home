@@ -46,6 +46,7 @@ public enum AlertType: String, Codable, Sendable {
     case securityRogueDHCP = "security.rogue_dhcp"
     case securityDNSChanged = "security.dns_changed"
     case securityRogueIPv6Router = "security.rogue_ipv6_router"
+    case securityNamePoisoning = "security.name_poisoning"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()

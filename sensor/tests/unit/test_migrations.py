@@ -948,6 +948,8 @@ class TestMigrationV13:
         await db.execute("DELETE FROM schema_version WHERE version >= 13")
         await db.execute("ALTER TABLE devices DROP COLUMN trusted_scanner")
         await db.execute("DROP TABLE network_identity_pins")
+        await db.execute("DROP TABLE name_probe_observations")
+        await db.execute("DROP TABLE name_probe_history")
         await db.commit()
 
         await apply_migrations(db)
@@ -987,28 +989,30 @@ class TestMigrationRunnerGaps:
         cursor = await db.execute("SELECT version FROM schema_version ORDER BY version")
         return [row[0] for row in await cursor.fetchall()]
 
+    @staticmethod
+    async def _tables(db: aiosqlite.Connection) -> set[str]:
+        cursor = await db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        return {row[0] for row in await cursor.fetchall()}
+
     @pytest.mark.asyncio
-    async def test_a_later_merged_lower_migration_still_runs(
-        self, tmp_path, monkeypatch
-    ) -> None:
+    async def test_v14_runs_on_a_database_already_at_v15(self, tmp_path, monkeypatch) -> None:
+        # Router Guard (15) shipping before the name-probe tables (14).
         from squirrelops_home_sensor.db import migrations
 
+        real = list(migrations._MIGRATIONS)
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 14])
         await apply_migrations(db)
         assert 14 not in await self._versions(db)
+        assert "name_probe_observations" not in await self._tables(db)
+        assert "network_identity_pins" in await self._tables(db)
 
-        calls: list[int] = []
-        merged = sorted(
-            [*migrations._MIGRATIONS, (14, self._recording(14, calls))],
-            key=lambda entry: entry[0],
-        )
-        monkeypatch.setattr(migrations, "_MIGRATIONS", merged)
-
+        monkeypatch.setattr(migrations, "_MIGRATIONS", real)
         await apply_migrations(db)
         await apply_migrations(db)
 
-        assert calls == [14]
-        assert 14 in await self._versions(db)
+        assert {14, 15} <= set(await self._versions(db))
+        assert {"name_probe_observations", "name_probe_history"} <= await self._tables(db)
         await db.close()
 
     @pytest.mark.asyncio
@@ -1017,18 +1021,19 @@ class TestMigrationRunnerGaps:
     ) -> None:
         from squirrelops_home_sensor.db import migrations
 
+        real = list(migrations._MIGRATIONS)
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 14])
         await apply_migrations(db)
 
         calls: list[int] = []
-        merged = [
-            *migrations._MIGRATIONS[:-1],
-            (14, self._recording(14, calls)),
-            migrations._MIGRATIONS[-1],
-            (16, self._recording(16, calls)),
+        spied = [
+            (version, self._recording(version, calls) if version == 14 else migrate)
+            for version, migrate in real
         ]
-        monkeypatch.setattr(migrations, "_MIGRATIONS", merged)
-
+        monkeypatch.setattr(
+            migrations, "_MIGRATIONS", [*spied, (16, self._recording(16, calls))]
+        )
         await apply_migrations(db)
 
         assert calls == [14, 16]

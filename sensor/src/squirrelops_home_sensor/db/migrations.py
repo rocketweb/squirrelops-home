@@ -2065,6 +2065,46 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v14(db: aiosqlite.Connection) -> None:
+    """V14: name-probe observations and history.
+
+    ``name_probe_observations`` records every probe and every answer. The
+    probed name is stored only on rows where something answered, and the
+    table is pruned with alert retention. ``name_probe_history`` holds a keyed
+    digest of every name ever probed, never the name, so a name is not reused.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_observations (
+            id INTEGER PRIMARY KEY,
+            probed_at TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            answered_by_ip TEXT,
+            answered_by_mac TEXT,
+            answer TEXT,
+            confirmed INTEGER NOT NULL DEFAULT 0,
+            probe_round TEXT NOT NULL,
+            stage TEXT NOT NULL CHECK(stage IN ('probe', 'confirm')),
+            probed_name TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_name_probe_observations_at
+            ON name_probe_observations(probed_at);
+        CREATE INDEX IF NOT EXISTS idx_name_probe_observations_round
+            ON name_probe_observations(probe_round);
+        CREATE TABLE IF NOT EXISTS name_probe_history (
+            digest TEXT PRIMARY KEY,
+            probed_at TEXT NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (14, now),
+    )
+    await db.commit()
+
+
 async def _apply_v15(db: aiosqlite.Connection) -> None:
     """V15: network_identity_pins.
 
@@ -2116,6 +2156,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _apply_v11),
     (12, _apply_v12),
     (13, _apply_v13),
+    (14, _apply_v14),
     (15, _apply_v15),
 ]
 

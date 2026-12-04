@@ -52,6 +52,7 @@ struct AlertFeedView: View {
                 "security.rogue_dhcp",
                 "security.dns_changed",
                 "security.rogue_ipv6_router",
+                "security.name_poisoning",
             ]
         ),
         ("System", ["system.sensor_offline", "system.learning_complete"]),

@@ -122,6 +122,12 @@ class HomeAssistantConfig(StrictConfigModel):
     token: str = Field(default="", max_length=8192)
 
 
+class TripwiresConfig(StrictConfigModel):
+    """Detections that add traffic from the sensor host. Off until enabled."""
+
+    name_poisoning: bool = False
+
+
 class LearningModeConfig(StrictConfigModel):
     enabled: bool = False
     started_at: str | None = None
@@ -185,6 +191,7 @@ class Settings(BaseModel):
     profiles: ProfilesConfig = Field(default_factory=ProfilesConfig)
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
     scouts: ScoutsConfig = Field(default_factory=ScoutsConfig)
+    tripwires: TripwiresConfig = Field(default_factory=TripwiresConfig)
     learning_mode: LearningModeConfig = Field(default_factory=LearningModeConfig)
     pairing: PairingConfig = Field(default_factory=PairingConfig)
     alert_methods: dict[str, Any] = Field(default_factory=dict)

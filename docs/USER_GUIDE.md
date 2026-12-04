@@ -976,6 +976,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | Rogue DHCP Server | High, Critical when correlated | A DHCP server you have not accepted is handing out leases |
 | DNS Changed | High, Critical when correlated | The sensor host is told to use a DNS resolver you have not accepted. The title calls out an IPv6 link-local resolver appearing when none was accepted |
 | Rogue IPv6 Router | High, Critical when correlated | A device you have not accepted is advertising itself as an IPv6 router. The title calls out a router appearing on a network that had none |
+| Name Poisoning | Critical | A device answered name lookups for names that no device on the network owns, a common first step for an attacker capturing credentials on a home network. Raised only when **Detect name poisoning** is on (see Tripwires in Settings). One alert per answering device; later confirmations update it and bring it back if you had read it. Devices marked as trusted scanners still raise it. Opening the alert shows which lookup protocols the device answered over (mDNS, LLMNR, NetBIOS), the addresses it gave, and how many times it has been confirmed |
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
@@ -1081,7 +1082,7 @@ Solicitation and reads the host's resolver list.
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks, ARP identity conflicts, and Router Guard), System (Sensor Disconnected)
+- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1242,6 +1243,15 @@ When a returning device's fingerprint confidence falls between 0.50 and the
 threshold, the device manager publishes a verification-needed event instead of
 auto-approval. That event raises a Device Needs Verification alert unless the
 device is approved; review device identity and trust in Devices.
+
+### Tripwires
+
+**Detect name poisoning** watches for a device that answers name lookups meant
+for other devices, a common first step for an attacker on a home network. It is
+off by default because it adds a small amount of network traffic from the
+sensor. When it is on, a device caught doing this raises a Critical **Name
+Poisoning** alert naming the device. The change takes effect without a sensor
+restart.
 
 ### Credential Decoys
 

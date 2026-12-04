@@ -113,7 +113,9 @@ class TestFreshDatabase:
         assert "events" in names
         assert "decoy_hosts" in names
         assert "schema_version" in names
-        assert len(names) == 20
+        assert "name_probe_observations" in names
+        assert "name_probe_history" in names
+        assert len(names) == 22
 
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:

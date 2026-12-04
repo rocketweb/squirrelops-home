@@ -34,6 +34,7 @@ class PurgeResult:
     events_purged: int = 0
     decoy_connections_purged: int = 0
     canary_observations_purged: int = 0
+    name_probe_observations_purged: int = 0
     incidents_purged: int = 0
 
     @property
@@ -43,6 +44,7 @@ class PurgeResult:
             + self.events_purged
             + self.decoy_connections_purged
             + self.canary_observations_purged
+            + self.name_probe_observations_purged
             + self.incidents_purged
         )
 
@@ -89,6 +91,9 @@ class AlertRetentionService:
             result.canary_observations_purged = (
                 await self._purge_canary_observations(cutoff_str)
             )
+            result.name_probe_observations_purged = (
+                await self._purge_name_probe_observations(cutoff_str)
+            )
             await self._detach_old_event_references(cutoff_str)
             result.events_purged = await self._purge_events(cutoff_str)
         except BaseException:
@@ -101,12 +106,14 @@ class AlertRetentionService:
         if result.total_purged > 0:
             logger.info(
                 "Retention purge complete: %d total records purged "
-                "(alerts=%d, events=%d, connections=%d, observations=%d, incidents=%d)",
+                "(alerts=%d, events=%d, connections=%d, observations=%d, "
+                "name_probe_observations=%d, incidents=%d)",
                 result.total_purged,
                 result.alerts_purged,
                 result.events_purged,
                 result.decoy_connections_purged,
                 result.canary_observations_purged,
+                result.name_probe_observations_purged,
                 result.incidents_purged,
             )
 
@@ -204,6 +211,14 @@ class AlertRetentionService:
         """Purge canary observation records older than cutoff."""
         cursor = await self._db.execute(
             "DELETE FROM canary_observations WHERE observed_at < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
+    async def _purge_name_probe_observations(self, cutoff_str: str) -> int:
+        """Purge name-probe observations, and the names they hold, older than cutoff."""
+        cursor = await self._db.execute(
+            "DELETE FROM name_probe_observations WHERE probed_at < ?",
             (cutoff_str,),
         )
         return cursor.rowcount

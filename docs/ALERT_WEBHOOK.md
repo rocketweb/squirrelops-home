@@ -60,11 +60,19 @@ Field notes:
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
   `device.new`, `device.verification_needed`, `device.mac_changed`,
-  `security.arp_conflict`, `security.port_risk`,
+  `security.arp_conflict`, `security.name_poisoning`, `security.port_risk`,
   `security.vendor_advisory`, and the four Router Guard types
   `security.router_impersonation`, `security.rogue_dhcp`,
   `security.dns_changed`, and `security.rogue_ipv6_router`. Automate blocks
   only on the types you mean to.
+- `security.name_poisoning` is Critical and names a device that answered name
+  lookups no device on the network owns, which is how credential-capture tools
+  intercept other devices' connections. It is raised only when the operator has
+  turned on **Detect name poisoning** in Settings. Isolating `source.mac`
+  automatically on this type is a reasonable policy: a device that does this is
+  either compromised or running an attack tool, and devices marked as trusted
+  scanners still raise it. Later confirmations from the same device update the
+  existing alert rather than open a new one.
 - **Do not auto-block on the Router Guard types.** They report that the
   identity of the gateway, DHCP server, DNS resolvers, or an IPv6 router
   changed. When you replace or reset your router, the new hardware is the

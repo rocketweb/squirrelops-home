@@ -31,6 +31,7 @@ struct AlertRow: View {
         case "security.rogue_dhcp": return "Rogue DHCP server"
         case "security.dns_changed": return "DNS changed"
         case "security.rogue_ipv6_router": return "Rogue IPv6 router"
+        case "security.name_poisoning": return "Name poisoning"
         case "system.sensor_offline": return "Sensor offline"
         case "system.learning_complete": return "Learning complete"
         default: return alert.alertType

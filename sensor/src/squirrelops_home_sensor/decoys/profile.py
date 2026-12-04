@@ -237,3 +237,79 @@ def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:
             for index, entry in enumerate(entries)
         ]
     return tuple(entries)
+
+
+# -- Name-probe profile ---------------------------------------------------------
+
+# Shapes a stray lookup takes on a real network: a mistyped hostname, a stale
+# name built from words this LAN already uses, an old appliance or share name.
+NAME_PROBE_SHAPES = ("typo", "stale", "legacy")
+_SEPARATORS = ("-", "", "_")
+_SEPARATOR_WEIGHTS = (14, 5, 1)
+
+
+@dataclass(frozen=True)
+class NameProbeProfile:
+    """Per-install distribution the name-probe draws from.
+
+    The profile fixes the shape of this install's lookups and their rhythm.
+    Each probe then draws inside it with the CSPRNG, so the profile says what
+    an install's stray lookups tend to look like without making any one of
+    them predictable.
+    """
+
+    shape_weights: tuple[tuple[str, int], ...]
+    separator: str
+    suffix_percent: int
+    devices: tuple[str, ...]
+    places: tuple[str, ...]
+    legacy: tuple[str, ...]
+    qualifiers: tuple[str, ...]
+    mean_interval_seconds: int
+    min_interval_seconds: int
+    confirm_delay_seconds: tuple[int, int]
+
+
+def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
+    """Compile the name-probe distribution for one install."""
+
+    def key(*parts: str) -> bytes:
+        return derive_key(seed, "name_probe", *parts)
+
+    corpus = _corpus("lookup_names")
+
+    def subset(field_name: str, keep_percent: int) -> tuple[str, ...]:
+        entries = list(corpus[field_name])
+        kept = tuple(
+            entry
+            for index, entry in enumerate(entries)
+            if _uniform(key("subset", field_name, str(index)), 100) < keep_percent
+        )
+        # Never empty: an install with no stems would fall back to one shape.
+        return kept or (entries[_uniform(key("subset", field_name, "floor"), len(entries))],)
+
+    separator_point = _uniform(key("separator"), sum(_SEPARATOR_WEIGHTS))
+    separator = _SEPARATORS[-1]
+    for candidate, weight in zip(_SEPARATORS, _SEPARATOR_WEIGHTS, strict=True):
+        separator_point -= weight
+        if separator_point < 0:
+            separator = candidate
+            break
+
+    low = 15 + _uniform(key("confirm", "low"), 61)
+    high = 150 + _uniform(key("confirm", "high"), 451)
+    return NameProbeProfile(
+        shape_weights=tuple(
+            (shape, 1 + _uniform(key("shape", shape), 10)) for shape in NAME_PROBE_SHAPES
+        ),
+        separator=separator,
+        suffix_percent=10 + _uniform(key("suffix"), 36),
+        devices=subset("devices", 55 + _uniform(key("keep", "devices"), 31)),
+        places=subset("places", 55 + _uniform(key("keep", "places"), 31)),
+        legacy=subset("legacy", 40 + _uniform(key("keep", "legacy"), 41)),
+        qualifiers=subset("qualifiers", 50 + _uniform(key("keep", "qualifiers"), 41)),
+        # A handful of lookups a day: the mean gap is three to eight hours.
+        mean_interval_seconds=3 * 3600 + _uniform(key("interval", "mean"), 5 * 3600 + 1),
+        min_interval_seconds=15 * 60 + _uniform(key("interval", "min"), 30 * 60 + 1),
+        confirm_delay_seconds=(low, high),
+    )

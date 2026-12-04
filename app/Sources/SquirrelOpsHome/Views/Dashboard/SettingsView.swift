@@ -51,6 +51,7 @@ struct SettingsView: View {
     @State private var haEventsEnabled = false
     @State private var haEventsMinSeverity: String = "high"
     @State private var credentialFilename: String = "passwords.txt"
+    @State private var namePoisoningEnabled = false
 
     // Home Assistant
     @State private var haEnabled = false
@@ -102,6 +103,7 @@ struct SettingsView: View {
             RouterGuardSettingsSection(appState: appState)
             fingerprintSection
             credentialSection
+            tripwireSection
             if selectedProfile == "standard" || selectedProfile == "full" {
                 llmConfigSection
             }
@@ -581,6 +583,42 @@ struct SettingsView: View {
         .cornerRadius(Spacing.radiusLg)
     }
 
+    private var tripwireSection: some View {
+        VStack(alignment: .leading, spacing: Spacing.s12) {
+            Text("TRIPWIRES")
+                .font(Typography.caption)
+                .tracking(Typography.captionTracking)
+                .foregroundStyle(Theme.textTertiary(colorScheme))
+
+            Text("Detect a device that answers name lookups meant for other devices, a common first step for an attacker on a home network. Off by default because it adds a small amount of network traffic from the sensor.")
+                .font(Typography.bodySmall)
+                .foregroundStyle(Theme.textSecondary(colorScheme))
+
+            Toggle("Detect name poisoning", isOn: $namePoisoningEnabled)
+                .font(Typography.body)
+                .foregroundStyle(Theme.textPrimary(colorScheme))
+                .disabled(isLoading)
+                .onChange(of: namePoisoningEnabled) { _, newValue in
+                    guard !isLoading else { return }
+                    saveError = nil
+                    Task {
+                        do {
+                            let body: [String: AnyCodableValue] = [
+                                "tripwires": .object(["name_poisoning": .bool(newValue)])
+                            ]
+                            try await appState.sensorClient?.request(.updateConfig(body: body))
+                        } catch {
+                            saveError = "Failed to save tripwire setting: \(error.localizedDescription)"
+                        }
+                    }
+                }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Spacing.md)
+        .background(Theme.backgroundSecondary(colorScheme))
+        .cornerRadius(Spacing.radiusLg)
+    }
+
     private var homeAssistantSection: some View {
         VStack(alignment: .leading, spacing: Spacing.s12) {
             Text("HOME ASSISTANT")
@@ -968,6 +1006,11 @@ struct SettingsView: View {
 
             if case .string(let filename) = config["credential_filename"] {
                 credentialFilename = filename
+            }
+
+            if case .object(let tripwires) = config["tripwires"],
+               case .bool(let enabled) = tripwires["name_poisoning"] {
+                namePoisoningEnabled = enabled
             }
 
             if case .object(let ha) = config["home_assistant"] {

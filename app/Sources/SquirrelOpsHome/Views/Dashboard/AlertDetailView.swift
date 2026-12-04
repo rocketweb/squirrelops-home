@@ -489,6 +489,7 @@ struct AlertDetailView: View {
         case "security.router_impersonation", "security.rogue_dhcp",
              "security.dns_changed", "security.rogue_ipv6_router":
             return NetworkIdentityKind(alertType: alert.alertType)?.alertTypeLabel ?? alert.alertType
+        case "security.name_poisoning": return "Name Poisoning"
         case "system.sensor_offline": return "Sensor Offline"
         case "system.learning_complete": return "Learning Complete"
         default: return alert.alertType

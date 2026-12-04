@@ -55,17 +55,25 @@ _AI_SURFACES = (
 )
 
 
+async def load_deployment_secret(secret_store: Any) -> bytes | None:
+    """Read the stable persona seed from encrypted storage, or None if unset."""
+    encoded = await secret_store.get(DEEP_SECRET_KEY)
+    if encoded is None:
+        return None
+    try:
+        value = base64.urlsafe_b64decode(encoded.encode("ascii"))
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError("Stored deep-decoy persona seed is invalid") from exc
+    if len(value) != 32:
+        raise RuntimeError("Stored deep-decoy persona seed has an invalid length")
+    return value
+
+
 async def load_or_create_deployment_secret(secret_store: Any) -> bytes:
     """Load the stable persona seed from encrypted storage, creating it once."""
-    encoded = await secret_store.get(DEEP_SECRET_KEY)
-    if encoded is not None:
-        try:
-            value = base64.urlsafe_b64decode(encoded.encode("ascii"))
-        except (ValueError, UnicodeError) as exc:
-            raise RuntimeError("Stored deep-decoy persona seed is invalid") from exc
-        if len(value) != 32:
-            raise RuntimeError("Stored deep-decoy persona seed has an invalid length")
-        return value
+    existing = await load_deployment_secret(secret_store)
+    if existing is not None:
+        return existing
 
     value = secrets.token_bytes(32)
     await secret_store.set(DEEP_SECRET_KEY, base64.urlsafe_b64encode(value).decode("ascii"))

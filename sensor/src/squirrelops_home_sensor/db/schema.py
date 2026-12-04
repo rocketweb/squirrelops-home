@@ -31,6 +31,8 @@ _TABLE_NAMES: list[str] = [
     "service_profiles",
     "virtual_ips",
     "mimic_templates",
+    "name_probe_observations",
+    "name_probe_history",
     "schema_version",
 ]
 
