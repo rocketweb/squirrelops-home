@@ -12,22 +12,9 @@ from datetime import UTC, datetime
 
 import aiosqlite
 
-from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL, SCHEMA_VERSION
+from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
 
 logger = logging.getLogger(__name__)
-
-
-async def _get_current_version(db: aiosqlite.Connection) -> int:
-    """Return the current schema version, or 0 if the table does not exist."""
-    cursor = await db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return 0
-    cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-    row = await cursor.fetchone()
-    return row[0] if row and row[0] is not None else 0
 
 
 async def _apply_v1(db: aiosqlite.Connection) -> None:
@@ -2133,17 +2120,46 @@ _MIGRATIONS: list[tuple[int, callable]] = [
 ]
 
 
+# Versions below this were applied by a runner that tracked only the highest
+# recorded version, so a missing row among them does not prove the migration
+# never ran. From this version on, every migration is applied unless its own
+# row is recorded.
+_GAP_FILL_FROM_VERSION = 14
+
+
+async def _recorded_versions(db: aiosqlite.Connection) -> set[int]:
+    """Every version recorded in schema_version, or none on a new database."""
+    cursor = await db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
+    )
+    if await cursor.fetchone() is None:
+        return set()
+    cursor = await db.execute("SELECT version FROM schema_version")
+    return {row[0] for row in await cursor.fetchall()}
+
+
 async def apply_migrations(db: aiosqlite.Connection) -> None:
-    """Apply all pending migrations to bring the database to the current version.
+    """Apply every pending migration, in ascending version order.
 
-    Safe to call multiple times -- skips already-applied migrations.
+    A migration at or above ``_GAP_FILL_FROM_VERSION`` is pending until its
+    own version is recorded, even when a higher version already is. Two
+    branches can claim adjacent versions and merge in either order, so a
+    database may reach 15 before 14 exists. Such a migration can therefore
+    run after higher-numbered ones and must not depend on their absence.
+
+    A migration below that version keeps the original rule: it is pending
+    only while it is above the highest recorded version.
+
+    Safe to call multiple times: applied migrations are skipped.
     """
-    current = await _get_current_version(db)
-
-    if current >= SCHEMA_VERSION:
-        return
+    recorded = await _recorded_versions(db)
+    highest = max(recorded, default=0)
 
     for target_version, migrate_fn in _MIGRATIONS:
-        if current < target_version:
-            await migrate_fn(db)
-            current = target_version
+        if target_version in recorded:
+            continue
+        if target_version < _GAP_FILL_FROM_VERSION and target_version <= highest:
+            continue
+        await migrate_fn(db)
+        recorded.add(target_version)
+        highest = max(highest, target_version)
