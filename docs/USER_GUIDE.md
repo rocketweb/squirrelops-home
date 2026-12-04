@@ -1073,9 +1073,14 @@ connection comes up.
 - **Linux DHCP.** On Linux the DHCP check sees the servers whose answers reach
   the sensor host: answers to the host itself, and answers that other devices
   ask to have broadcast. A rogue server that answers other devices only
-  directly is not visible. A server counts as present for a day after it was
-  last seen, so a Rogue DHCP Server alert resolves a day after the rogue was
-  last seen, once your own server has been seen again.
+  directly is not visible. A server that answers the sensor host when it joins
+  the network is seen, whichever answer the host accepts. When the helper
+  starts while the host already holds a lease, the check reports unknown until
+  the host next renews, which is normally half the lease time. A server counts
+  as present for a day after it was last seen, so with a lease longer than two
+  days the check also reports unknown between renewals. A Rogue DHCP Server
+  alert resolves a day after the rogue was last seen, once your own server has
+  been seen again.
 - **IPv6 on Linux.** Routers announce themselves at least every half hour.
   Until the sensor has listened that long, a router that stops announcing does
   not by itself resolve an alert.
