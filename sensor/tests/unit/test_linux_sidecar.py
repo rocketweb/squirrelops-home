@@ -36,7 +36,7 @@ async def test_ping_exposes_only_reviewed_capabilities() -> None:
     assert result == {
         "status": "ok",
         "protocol_version": 1,
-        "capabilities": [*CAPABILITIES, "name_probe", "network_identity"],
+        "capabilities": [*CAPABILITIES, "name_probe", "name_listener", "network_identity"],
     }
 
 

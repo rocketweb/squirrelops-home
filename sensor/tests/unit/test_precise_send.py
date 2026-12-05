@@ -24,12 +24,16 @@ else:
     _SO_TIMESTAMP, _SCM_TIMESTAMP = 0x400, 0x02
 
 # How late a send may land. Grid timing runs only on Linux, where a sleep ends
-# within microseconds; macOS coalesces the child's timers by several
-# milliseconds whatever the sensor is doing, so there the bound is loose.
+# within microseconds. macOS coalesces the child's timers by several
+# milliseconds whatever the sensor is doing, and by how much depends on the
+# hardware and OS release (a median of 6 to 10 ms, worst near 10 ms, on an
+# Apple silicon desktop running macOS 27). No macOS lookup is timed to a grid,
+# so there the tests only show the child sends in order, on its own clock, and
+# without waiting for the event loop; the bound is set well above that spread.
 if sys.platform == "linux":
     _TYPICAL_NS, _WORST_NS = 500_000, 2_000_000
 else:
-    _TYPICAL_NS, _WORST_NS = 6_000_000, 10_000_000
+    _TYPICAL_NS, _WORST_NS = 15_000_000, 30_000_000
 
 
 class _Receiver:

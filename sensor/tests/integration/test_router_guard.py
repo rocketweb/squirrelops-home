@@ -16,6 +16,7 @@ import pytest
 
 from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
 from squirrelops_home_sensor.db.migrations import apply_migrations
+from squirrelops_home_sensor.db.schema import SCHEMA_VERSION
 from squirrelops_home_sensor.devices.classifier import DeviceClassifier
 from squirrelops_home_sensor.devices.manager import DeviceManager
 from squirrelops_home_sensor.devices.signatures import SignatureDB
@@ -710,7 +711,9 @@ async def test_migration_to_v17_keeps_existing_data(tmp_path) -> None:
     async with aiosqlite.connect(path) as conn:
         await apply_migrations(conn)
         version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
-        assert version[0] == 17
+        assert version[0] == SCHEMA_VERSION
+        applied = await (await conn.execute("SELECT version FROM schema_version")).fetchall()
+        assert 17 in {row[0] for row in applied}
         assert (await (await conn.execute("SELECT COUNT(*) FROM devices")).fetchone())[0] == 1
         assert (await (await conn.execute("SELECT COUNT(*) FROM home_alerts")).fetchone())[0] == 1
 
