@@ -50,5 +50,41 @@
     "choices": []
   },
   "window_seconds": 4.0,
-  "one_protocol_per_lookup": true
+  "one_protocol_per_lookup": true,
+  "connect_back": {
+    "smb": null,
+    "http": {
+      "port": 80,
+      "request_line": "GET / HTTP/1.1",
+      "headers": [
+        [
+          "Host",
+          "{host}"
+        ],
+        [
+          "User-Agent",
+          "curl/{version}"
+        ],
+        [
+          "Accept",
+          "*/*"
+        ]
+      ],
+      "lowercase_host": false,
+      "version_source": "",
+      "version_fallback": "8.5.0",
+      "hold_seconds": [
+        0.0,
+        0.01
+      ]
+    },
+    "delay_seconds": [
+      0.001,
+      0.01
+    ],
+    "connect_timeout_seconds": 6.0,
+    "reply_timeout_seconds": 4.0,
+    "deadline_seconds": 20.0,
+    "max_reply_bytes": 65536
+  }
 }

@@ -41,5 +41,99 @@
     ]
   },
   "window_seconds": 4.0,
-  "one_protocol_per_lookup": false
+  "one_protocol_per_lookup": false,
+  "connect_back": {
+    "smb": {
+      "port": 445,
+      "multi_protocol_dialects": [
+        "NT LM 0.12",
+        "SMB 2.002",
+        "SMB 2.???"
+      ],
+      "smb1_flags": 8,
+      "smb1_flags2": 51201,
+      "smb1_pid": 1,
+      "smb1_tid": 65535,
+      "smb1_uid": 65535,
+      "smb1_mid": 0,
+      "dialects": [
+        514,
+        528,
+        768,
+        770,
+        785
+      ],
+      "security_mode": 1,
+      "capabilities": 127,
+      "process_id": 65279,
+      "credit_charge": 0,
+      "credit_request": 0,
+      "preauth_hashes": [
+        1
+      ],
+      "ciphers": [
+        2,
+        1,
+        4,
+        3
+      ],
+      "signing_algorithms": [
+        2,
+        1
+      ],
+      "hold_seconds": [
+        0.05,
+        0.6
+      ]
+    },
+    "http": {
+      "port": 80,
+      "request_line": "GET / HTTP/1.1",
+      "headers": [
+        [
+          "Host",
+          "{host}"
+        ],
+        [
+          "Upgrade-Insecure-Requests",
+          "1"
+        ],
+        [
+          "Accept",
+          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        ],
+        [
+          "User-Agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+        ],
+        [
+          "Accept-Language",
+          "en-US,en;q=0.9"
+        ],
+        [
+          "Accept-Encoding",
+          "gzip, deflate"
+        ],
+        [
+          "Connection",
+          "keep-alive"
+        ]
+      ],
+      "lowercase_host": true,
+      "version_source": "safari",
+      "version_fallback": "26.1",
+      "hold_seconds": [
+        1.0,
+        4.0
+      ]
+    },
+    "delay_seconds": [
+      0.002,
+      0.025
+    ],
+    "connect_timeout_seconds": 6.0,
+    "reply_timeout_seconds": 4.0,
+    "deadline_seconds": 20.0,
+    "max_reply_bytes": 65536
+  }
 }

@@ -1,0 +1,14 @@
+{
+  "kind": "smb",
+  "host": "old-nas.local",
+  "server": "refused",
+  "events": [
+    {
+      "connect": [
+        "192.0.2.66",
+        445
+      ]
+    }
+  ],
+  "outcome": "unreachable"
+}

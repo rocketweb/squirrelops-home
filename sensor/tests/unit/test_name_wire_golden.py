@@ -179,7 +179,9 @@ def record(monkeypatch: pytest.MonkeyPatch) -> _Recording:
     monkeypatch.setattr(name_wire, "secrets", seeded)
     monkeypatch.setattr(resolved_timing, "secrets", seeded)
 
-    async def exchange(self: Any, channels: list[Any], legs: Any) -> list[Any]:
+    async def exchange(
+        self: Any, channels: list[Any], legs: Any, on_answer: Any = None
+    ) -> list[Any]:
         if callable(legs):
             legs = legs(START_USEC)
         recording.exchanges.append(_describe(recording, channels, legs))

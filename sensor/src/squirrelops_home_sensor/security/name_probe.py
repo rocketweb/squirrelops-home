@@ -16,6 +16,11 @@ their own random schedule until they retire, the way a host keeps looking for a
 printer that is long gone. Which names recur, and when, never depends on an
 answer either.
 
+When a lookup is answered, the sensor sometimes connects to the answering
+host the way the program that asked would (``name_connect``). Whether it
+does is drawn before the lookup goes out, at the install's own rate. The
+connection never raises anything; only answers are evidence.
+
 The feature is off unless the operator turns it on, because it adds traffic
 from the sensor host. The schedule, names, and per-platform protocol choice
 come from the install's profile and the CSPRNG; nothing here is aligned to
@@ -37,7 +42,7 @@ import secrets
 import socket
 import sys
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -50,10 +55,18 @@ from squirrelops_home_sensor.decoys.profile import (
 )
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
 from squirrelops_home_sensor.security import probe_schedule
+from squirrelops_home_sensor.security.name_connect import (
+    GUID_BYTES,
+    KIND_HTTP,
+    KIND_SMB,
+    SALT_BYTES,
+    ConnectPlan,
+)
 from squirrelops_home_sensor.security.name_wire import (
     LINUX_WIRE,
     MACOS_WIRE,
     NBNS_PORT,
+    PROTOCOL_LLMNR,
     PROTOCOL_MDNS,
     PROTOCOL_NBNS,
     Destinations,
@@ -106,7 +119,9 @@ class NameProbeTransport(Protocol):
 
     async def protocols(self) -> frozenset[str]: ...
 
-    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]: ...
+    async def probe(
+        self, name: str, protocols: Iterable[str], connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]: ...
 
 
 class MacOSNameProbeTransport:
@@ -120,6 +135,7 @@ class MacOSNameProbeTransport:
             wire=MACOS_WIRE,
             destinations=Destinations(nbns=(broadcast, NBNS_PORT) if broadcast else None),
             interface_ip=interface_ip,
+            lan=subnet,
         )
         self._protocols = frozenset(
             {PROTOCOL_MDNS} | ({PROTOCOL_NBNS} if broadcast else set())
@@ -128,8 +144,10 @@ class MacOSNameProbeTransport:
     async def protocols(self) -> frozenset[str]:
         return self._protocols
 
-    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
-        return await self._local.probe(name, protocols)
+    async def probe(
+        self, name: str, protocols: Iterable[str], connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]:
+        return await self._local.probe(name, protocols, connect)
 
 
 class LinuxLocalNameProbeTransport:
@@ -137,16 +155,19 @@ class LinuxLocalNameProbeTransport:
 
     one_protocol_per_lookup = LINUX_WIRE.one_protocol_per_lookup
 
-    def __init__(self, *, interface_ip: str | None = None) -> None:
+    def __init__(self, *, interface_ip: str | None = None, subnet: str | None = None) -> None:
         self._interface_ip = interface_ip
+        self._subnet = subnet
 
     async def protocols(self) -> frozenset[str]:
         return linux_probe_protocols()
 
-    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
+    async def probe(
+        self, name: str, protocols: Iterable[str], connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]:
         protocols = frozenset(protocols)
-        transport = await linux_local_transport(self._interface_ip, protocols)
-        return await transport.probe(name, protocols)
+        transport = await linux_local_transport(self._interface_ip, protocols, lan=self._subnet)
+        return await transport.probe(name, protocols, connect)
 
 
 class SidecarNameProbeTransport:
@@ -161,8 +182,12 @@ class SidecarNameProbeTransport:
     async def protocols(self) -> frozenset[str]:
         return frozenset(await self._client.name_probe_protocols())
 
-    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
-        return await self._client.name_probe(name, sorted(protocols))
+    async def probe(
+        self, name: str, protocols: Iterable[str], connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]:
+        # The helper connects from the host's own network stack, as the
+        # host's own client would; it checks the plan against its LAN.
+        return await self._client.name_probe(name, sorted(protocols), connect=connect)
 
 
 def lookup_protocols(
@@ -172,6 +197,78 @@ def lookup_protocols(
     if not one_per_lookup or len(available) <= 1:
         return available
     return frozenset({(rng or secrets.SystemRandom()).choice(sorted(available))})
+
+
+@dataclass(frozen=True)
+class ConnectDraw:
+    """One lookup's connection, drawn before the lookup is sent.
+
+    Every field is drawn whether or not the lookup is answered, and whether
+    or not the connection happens, so the random stream, and with it
+    everything the sensor does next, never depends on an answer.
+    """
+
+    connect: bool
+    delay: float
+    hold: float
+    salt: bytes
+
+
+def draw_connect(rng: secrets.SystemRandom, percent: int) -> ConnectDraw:
+    return ConnectDraw(
+        connect=rng.random() * 100 < percent,
+        delay=rng.random(),
+        hold=rng.random(),
+        salt=rng.randbytes(SALT_BYTES),
+    )
+
+
+def connect_kind(protocols: frozenset[str]) -> str:
+    """The client a lookup like this one comes from.
+
+    NetBIOS names are looked up by SMB clients; a lookup that includes it is
+    an SMB client's. Any other is a browser's.
+    """
+    return KIND_SMB if PROTOCOL_NBNS in protocols else KIND_HTTP
+
+
+def connect_host(name: str, protocols: frozenset[str]) -> str:
+    """The name as the client was given it: ``NAME.local`` for mDNS, else bare."""
+    if PROTOCOL_MDNS in protocols and PROTOCOL_LLMNR not in protocols:
+        return f"{name}.local"
+    return name
+
+
+def install_client_guid(seed: bytes) -> bytes:
+    """This install's SMB client GUID: stable, as a host's own is, and not
+    the host's hardware ID. A random (version 4) UUID in RFC 4122 byte
+    order, as a client that copies a ``uuid_t`` into the field sends it."""
+    raw = bytearray(derive_key(seed, "name_probe", "smb_client_guid")[:GUID_BYTES])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return bytes(raw)
+
+
+def connect_plan(
+    draw: ConnectDraw,
+    *,
+    name: str,
+    protocols: frozenset[str],
+    client_guid: bytes,
+    own: Iterable[str],
+) -> ConnectPlan | None:
+    """The plan a lookup carries, or None when this lookup never connects."""
+    if not draw.connect:
+        return None
+    return ConnectPlan(
+        kind=connect_kind(protocols),
+        host=connect_host(name, protocols),
+        delay=draw.delay,
+        hold=draw.hold,
+        salt=draw.salt,
+        client_guid=client_guid,
+        own=frozenset(str(address) for address in own),
+    )
 
 
 def create_name_probe_transport(
@@ -186,7 +283,7 @@ def create_name_probe_transport(
         return SidecarNameProbeTransport(LinuxNetworkHelperClient(helper_socket))
     if sys.platform == "darwin":
         return MacOSNameProbeTransport(subnet=subnet, interface_ip=sensor_ip)
-    return LinuxLocalNameProbeTransport(interface_ip=sensor_ip)
+    return LinuxLocalNameProbeTransport(interface_ip=sensor_ip, subnet=subnet)
 
 
 # -- Findings -----------------------------------------------------------------
@@ -240,6 +337,8 @@ class ProbeEvent:
     started_at: str
     ended_at: str
     answers: tuple[NameAnswer, ...]
+    # The client the lookup would connect as if answered, or None.
+    connect: str | None = None
 
 
 ProbeObserver = Callable[[ProbeEvent], None]
@@ -291,6 +390,7 @@ class NameProbe:
         self._config = config
         self._profile: NameProbeProfile = compile_name_probe_profile(seed)
         self._history_key = derive_key(seed, "name_probe", "history")
+        self._client_guid = install_client_guid(seed)
         self._transport = transport
         self._recorder = recorder
         self._self_addresses = self_addresses
@@ -417,7 +517,9 @@ class NameProbe:
 
     # -- One round ---------------------------------------------------------------
 
-    async def run_round(self, *, follow_up: bool | None = None) -> list[PoisoningFinding]:
+    async def run_round(
+        self, *, follow_up: bool | None = None, connect: bool | None = None
+    ) -> list[PoisoningFinding]:
         """One lookup, and sometimes a second after the confirm delay.
 
         Whether the second follows is drawn before the first goes out, at
@@ -426,6 +528,9 @@ class NameProbe:
         confirmed when it answers a second unrelated name within the hold
         window, in this round or a later one. ``follow_up`` fixes the draw,
         for tests and the lab tool.
+
+        Whether each lookup connects to an answering host is drawn here too,
+        before anything is sent; ``connect`` fixes those draws.
         """
         available = await self._transport.protocols()
         if not available:
@@ -438,6 +543,12 @@ class NameProbe:
         )
         if follow_up is None:
             follow_up = self._rng.random() * 100 < self._profile.follow_up_percent
+        # Both lookups' connections are drawn now, used or not.
+        draws = [
+            draw_connect(self._rng, self._profile.connect_back_percent) for _ in range(2)
+        ]
+        if connect is not None:
+            draws = [replace(draw, connect=connect) for draw in draws]
         max_length = NETBIOS_MAX_LENGTH if PROTOCOL_NBNS in protocols else DEFAULT_MAX_LENGTH
         vocabulary, reserved = await self._name_context()
         used = await self._used_digests()
@@ -449,7 +560,9 @@ class NameProbe:
             logger.warning("Name-probe skipped: no acceptable name this round")
             return []
         round_id = secrets.token_hex(8)
-        findings = await self._lookup_and_confirm(round_id, _STAGE_PROBE, first_name, protocols)
+        findings = await self._lookup_and_confirm(
+            round_id, _STAGE_PROBE, first_name, protocols, draws[0]
+        )
         if not follow_up:
             return findings
 
@@ -462,14 +575,30 @@ class NameProbe:
         except NoNameAvailableError:
             logger.warning("Name-probe follow-up skipped: no acceptable name")
             return findings
-        findings += await self._lookup_and_confirm(round_id, _STAGE_CONFIRM, second_name, protocols)
+        findings += await self._lookup_and_confirm(
+            round_id, _STAGE_CONFIRM, second_name, protocols, draws[1]
+        )
         return findings
 
     async def _lookup_and_confirm(
-        self, round_id: str, stage: str, name: str, protocols: frozenset[str]
+        self,
+        round_id: str,
+        stage: str,
+        name: str,
+        protocols: frozenset[str],
+        draw: ConnectDraw,
     ) -> list[PoisoningFinding]:
         probed_at = self._timestamp()
-        positives = await self._positives(await self._lookup(stage, name, protocols, probed_at))
+        plan = connect_plan(
+            draw,
+            name=name,
+            protocols=protocols,
+            client_guid=self._client_guid,
+            own=self._self_addresses(),
+        )
+        positives = await self._positives(
+            await self._lookup(stage, name, protocols, probed_at, plan)
+        )
         held = await self._held_evidence(name, probed_at) if positives else []
         await self._record(round_id, stage, probed_at, name, protocols, positives)
         findings = self._match(held, positives, probed_at, round_id)
@@ -481,9 +610,14 @@ class NameProbe:
         return [finding for finding, _ in findings]
 
     async def _lookup(
-        self, stage: str, name: str, protocols: frozenset[str], started_at: str
+        self,
+        stage: str,
+        name: str,
+        protocols: frozenset[str],
+        started_at: str,
+        plan: ConnectPlan | None,
     ) -> list[NameAnswer]:
-        answers = await self._transport.probe(name, protocols)
+        answers = await self._transport.probe(name, protocols, plan)
         if self._observer is not None:
             self._observer(
                 ProbeEvent(
@@ -493,6 +627,7 @@ class NameProbe:
                     started_at=started_at,
                     ended_at=self._timestamp(),
                     answers=tuple(answers),
+                    connect=plan.kind if plan is not None else None,
                 )
             )
         return answers

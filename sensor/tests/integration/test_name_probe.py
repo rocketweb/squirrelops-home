@@ -59,14 +59,16 @@ class StubNetwork:
         self.one_protocol_per_lookup = one_protocol_per_lookup
         self.names: list[str] = []
         self.sent: list[frozenset[str]] = []
+        self.plans: list[Any] = []
 
     async def protocols(self) -> frozenset[str]:
         return self._protocols
 
-    async def probe(self, name: str, protocols) -> list[NameAnswer]:
+    async def probe(self, name: str, protocols, connect=None) -> list[NameAnswer]:
         index = len(self.names)
         self.names.append(name)
         self.sent.append(frozenset(protocols))
+        self.plans.append(connect)
         if self._poison_all:
             sources = [self._poison_all]
         else:
@@ -105,10 +107,11 @@ class RepeatAnswerer(StubNetwork):
         super().__init__()
         self._source = source
 
-    async def probe(self, name: str, protocols) -> list[NameAnswer]:
+    async def probe(self, name: str, protocols, connect=None) -> list[NameAnswer]:
         heard = name in self.names
         self.names.append(name)
         self.sent.append(frozenset(protocols))
+        self.plans.append(connect)
         if not heard:
             return []
         return [NameAnswer(protocol, self._source, self._source) for protocol in sorted(protocols)]
@@ -525,9 +528,9 @@ async def _run_weeks(
 
     original = network.probe
 
-    async def timed(name: str, protocols) -> list[NameAnswer]:
+    async def timed(name: str, protocols, connect=None) -> list[NameAnswer]:
         asked.append((name, name_probe_module._format(clock())))
-        return await original(name, protocols)
+        return await original(name, protocols, connect)
 
     network.probe = timed  # type: ignore[method-assign]
     try:
@@ -774,3 +777,218 @@ async def test_disabled_tripwire_sends_nothing_and_enabling_takes_effect_live(db
     assert network.names
     assert ticks == 5
     assert len(network.names) <= 2 * 2
+
+
+# -- Connecting to an answering host -------------------------------------------------
+
+
+async def _plans(network: StubNetwork, rounds: int) -> list[Any]:
+    """What a fresh install's lookups would connect as, round after round."""
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    await create_all_tables(conn)
+    try:
+        probe = NameProbe(
+            db=conn,
+            config=_config(),
+            seed=SEED,
+            transport=network,
+            recorder=NamePoisoningAlertRecorder(db=conn, event_bus=EventBus(EventLog(conn))),
+            self_addresses=lambda: {SENSOR_IP},
+            rng=random.Random(20261205),  # type: ignore[arg-type]
+            sleep=NoSleep(),
+        )
+        for _ in range(rounds):
+            await probe.run_round()
+        return list(zip(network.names, network.plans, strict=True))
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_connections_never_depend_on_an_answer() -> None:
+    answered = await _plans(StubNetwork(poison_all=POISONER_IP), 60)
+    silent = await _plans(StubNetwork(), 60)
+    # The same draws give the same lookups carrying the same plans, answered or not.
+    assert answered == silent
+    assert {plan is None for _, plan in answered} == {True, False}
+
+
+@pytest.mark.asyncio
+async def test_connections_come_at_the_install_rate(db, event_bus) -> None:
+    network = StubNetwork()
+    probe = _probe(db, event_bus, network, rng=random.Random(11))
+    for _ in range(400):
+        await probe.run_round()
+    rate = 100 * sum(plan is not None for plan in network.plans) / len(network.plans)
+    profile = compile_name_probe_profile(SEED)
+    assert 50 <= profile.connect_back_percent <= 85
+    assert abs(rate - profile.connect_back_percent) < 10
+
+
+@pytest.mark.asyncio
+async def test_the_rate_is_drawn_per_install() -> None:
+    rates = {
+        compile_name_probe_profile(hashlib.sha256(f"seed-{i}".encode()).digest()).connect_back_percent
+        for i in range(40)
+    }
+    assert len(rates) > 5
+    assert min(rates) >= 50 and max(rates) <= 85
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocols", "one_per_lookup", "kind", "suffix"),
+    [
+        (frozenset({"mdns", "nbns"}), False, "smb", ".local"),
+        (frozenset({"mdns"}), False, "http", ".local"),
+        (frozenset({"llmnr"}), True, "http", ""),
+    ],
+)
+async def test_the_client_follows_the_lookup(
+    db, event_bus, protocols, one_per_lookup, kind, suffix
+) -> None:
+    network = StubNetwork(protocols=protocols, one_protocol_per_lookup=one_per_lookup)
+    probe = _probe(db, event_bus, network)
+    await probe.run_round(follow_up=True, connect=True)
+    assert len(network.plans) == 2
+    for name, plan in zip(network.names, network.plans, strict=True):
+        assert plan.kind == kind
+        assert plan.host == name + suffix
+        # Never one of the sensor's own addresses, and the install's own client ID.
+        assert plan.own == {SENSOR_IP}
+        assert plan.client_guid == name_probe_module.install_client_guid(SEED)
+    # Each connection gets its own random fields.
+    assert network.plans[0].salt != network.plans[1].salt
+
+
+@pytest.mark.asyncio
+async def test_connect_can_be_pinned_off(db, event_bus) -> None:
+    network = StubNetwork(poison_all=POISONER_IP)
+    probe = _probe(db, event_bus, network)
+    await probe.run_round(follow_up=True, connect=False)
+    assert network.plans == [None, None]
+
+
+def test_the_install_client_guid_is_stable_and_shaped_like_a_random_uuid() -> None:
+    import uuid
+
+    guid = name_probe_module.install_client_guid(SEED)
+    assert guid == name_probe_module.install_client_guid(SEED)
+    assert guid != name_probe_module.install_client_guid(hashlib.sha256(b"other").digest())
+    parsed = uuid.UUID(bytes=guid)
+    assert parsed.version == 4 and parsed.variant == uuid.RFC_4122
+
+
+class _ConnectingNetwork(StubNetwork):
+    """A poisoner with an SMB server: every answered lookup with a plan is connected to."""
+
+    def __init__(self) -> None:
+        super().__init__(poison_all=POISONER_IP)
+        self.connections: list[tuple[str, int, list[bytes]]] = []
+
+    async def probe(self, name: str, protocols, connect=None) -> list[NameAnswer]:
+        from squirrelops_home_sensor.security.name_connect import MACOS_CLIENTS, ConnectBack
+
+        answers = await super().probe(name, protocols, connect)
+        if connect is None:
+            return answers
+        written: list[bytes] = []
+
+        async def opener(host: str, port: int):
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"\x00\x00\x00\x45\xfeSMB" + b"\x00" * 0x41)
+            reader.feed_eof()
+
+            class Writer:
+                def write(self, data: bytes) -> None:
+                    written.append(data)
+
+                async def drain(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+                async def wait_closed(self) -> None:
+                    pass
+
+            self.connections.append((host, port, written))
+            return reader, Writer()
+
+        async def no_wait(_seconds: float) -> None:
+            pass
+
+        follow = ConnectBack(
+            connect, MACOS_CLIENTS, lan="192.0.2.0/24", open_connection=opener, sleep=no_wait
+        )
+        for answer in answers:
+            follow.offer(answer.source_ip, answer.address)
+        await follow.finish()
+        return answers
+
+
+@pytest.mark.asyncio
+async def test_a_connection_raises_no_alert_and_stores_nothing(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    seen = _capture(event_bus)
+    network = _ConnectingNetwork()
+
+    assert await _probe(db, event_bus, network).run_round(follow_up=False, connect=True) == []
+    await _drain()
+
+    [(host, port, written)] = network.connections
+    assert (host, port) == (POISONER_IP, 445)
+    assert written
+    # One answered lookup: held as evidence, nothing raised, by the lookup or
+    # by the connection, and nothing it received stored anywhere.
+    assert await _alerts(db) == []
+    assert seen == []
+    rows = await _observations(db)
+    assert len(rows) == len(PROTOCOLS)
+    assert {row["answer"] for row in rows} == {POISONER_IP}
+
+
+@pytest.mark.asyncio
+async def test_every_transport_carries_the_plan_and_the_lan(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from squirrelops_home_sensor.security import name_wire
+
+    plan = name_probe_module.connect_plan(
+        name_probe_module.ConnectDraw(connect=True, delay=0.1, hold=0.2, salt=bytes(32)),
+        name="old-nas",
+        protocols=frozenset({"mdns"}),
+        client_guid=bytes(16),
+        own={SENSOR_IP},
+    )
+    assert plan is not None
+    mac = MacOSNameProbeTransport(subnet="192.0.2.0/24", interface_ip=SENSOR_IP)
+    assert mac._local.lan == "192.0.2.0/24"
+    probe = AsyncMock(return_value=[])
+    monkeypatch.setattr(mac._local, "probe", probe)
+    await mac.probe("old-nas", {"mdns"}, plan)
+    assert probe.await_args.args[2] is plan
+
+    built = AsyncMock(return_value=AsyncMock(probe=AsyncMock(return_value=[])))
+    monkeypatch.setattr(name_probe_module, "linux_local_transport", built)
+    linux = LinuxLocalNameProbeTransport(interface_ip=SENSOR_IP, subnet="192.0.2.0/24")
+    await linux.probe("old-nas", {"mdns"}, plan)
+    assert built.await_args.kwargs["lan"] == "192.0.2.0/24"
+    assert built.return_value.probe.await_args.args[2] is plan
+
+    client = AsyncMock()
+    client.name_probe.return_value = []
+    await SidecarNameProbeTransport(client).probe("old-nas", {"mdns"}, plan)
+    assert client.name_probe.await_args.kwargs["connect"] is plan
+    assert name_wire.LINUX_WIRE.connect_back.smb is None
+
+
+def test_no_draw_means_no_plan() -> None:
+    draw = name_probe_module.ConnectDraw(connect=False, delay=0.1, hold=0.2, salt=bytes(32))
+    assert (
+        name_probe_module.connect_plan(
+            draw, name="x", protocols=frozenset({"mdns"}), client_guid=bytes(16), own=set()
+        )
+        is None
+    )
