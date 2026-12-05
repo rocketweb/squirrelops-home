@@ -1,7 +1,7 @@
 # Spec: Router Guard
 
-Status: built for 2.3.0. Drafted 2026-12-02; updated 2026-12-05 to describe what was built.
-Control surface.
+Status: built for 2.3.0 (schema V17). Drafted 2026-12-02; updated 2026-12-05 to describe what was
+built. Control surface.
 
 ## Problem
 
