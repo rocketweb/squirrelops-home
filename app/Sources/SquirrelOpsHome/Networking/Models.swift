@@ -35,6 +35,7 @@ public enum AlertType: String, Codable, Sendable {
     case macChanged = "device.mac_changed"
     case decoyTrip = "decoy.trip"
     case credentialTrip = "decoy.credential_trip"
+    case baitFollowed = "decoy.bait_followed"
     case sensorOffline = "system.sensor_offline"
     case learningComplete = "system.learning_complete"
     case reviewReminder = "device.review_reminder"

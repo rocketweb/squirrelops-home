@@ -187,6 +187,13 @@ def mock_subsystems() -> dict[str, Any]:
     mocks["create_mdns_advertiser"] = mock_create_mdns
     mocks["mdns"] = mock_mdns
 
+    # Honey-name listener: never open a real mDNS socket in these tests.
+    mock_honey_names = MagicMock()
+    mock_honey_names.start = AsyncMock()
+    mock_honey_names.stop = AsyncMock()
+    mocks["honey_names"] = mock_honey_names
+    mocks["create_honey_name_monitor"] = MagicMock(return_value=mock_honey_names)
+
     # Peer-verified local pairing socket
     mock_local_pairing = AsyncMock()
     mock_local_pairing.start = AsyncMock()
@@ -293,6 +300,12 @@ def patched(mock_subsystems: dict[str, Any]):
             patch(
                 "squirrelops_home_sensor.__main__.create_mdns_advertiser",
                 mock_subsystems["create_mdns_advertiser"],
+            )
+        )
+        stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.create_honey_name_monitor",
+                mock_subsystems["create_honey_name_monitor"],
             )
         )
         stack.enter_context(
@@ -536,6 +549,23 @@ class TestEntryPointStartup:
         await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
 
         mock_subsystems["scan_loop"].start.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_starts_and_stops_honey_name_monitor(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        mock_subsystems["create_honey_name_monitor"].assert_called_once()
+        mock_subsystems["honey_names"].start.assert_awaited_once()
+        mock_subsystems["honey_names"].stop.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_starts_decoy_orchestrator(

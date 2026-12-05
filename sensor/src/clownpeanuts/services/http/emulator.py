@@ -13,7 +13,11 @@ import socket
 import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from clownpeanuts.services.http.express import ExpressApp
 
 logger = logging.getLogger(__name__)
 
@@ -107,10 +111,12 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     # listening address avoids leaving a decoy offline while prior connections
     # finish their TCP TIME_WAIT lifecycle.
     allow_reuse_address = True
-    request_queue_size = MAX_CONCURRENT_REQUESTS
 
-    def __init__(self, *args, **kwargs):
-        self._request_slots = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+    def __init__(self, *args, max_connections: int | None = None, backlog: int | None = None,
+                 **kwargs):
+        limit = MAX_CONCURRENT_REQUESTS if max_connections is None else max_connections
+        self.request_queue_size = limit if backlog is None else backlog
+        self._request_slots = threading.BoundedSemaphore(limit)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
@@ -443,6 +449,9 @@ class Emulator:
         routes: List of route dicts with keys: path, method, status, headers, body.
         on_request: Optional callback invoked for each request with
             (client_address, method, path, headers, body).
+        app: Serve this Express application over Node's http transport
+            (``node_transport``) instead of ``routes`` over the stdlib
+            HTTP/1.0 handler.
     """
 
     def __init__(
@@ -451,11 +460,14 @@ class Emulator:
         port: int = 0,
         routes: list[dict] | None = None,
         on_request: Callable | None = None,
+        *,
+        app: ExpressApp | None = None,
     ) -> None:
         self._bind_address = bind_address
         self._port = port
         self._routes = routes or []
         self._on_request = on_request
+        self._node_app = app
         self._server: _BoundedThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._alive = False
@@ -496,11 +508,18 @@ class Emulator:
 
     def start(self) -> None:
         """Start the HTTP server in a background thread."""
+        from clownpeanuts.services.http import node_transport
+
+        handler = node_transport.NodeHandler if self._node_app is not None else _EmulatorHandler
+        node = self._node_app is not None
         self._server = _BoundedThreadingHTTPServer(
             (self._bind_address, self._port),
-            _EmulatorHandler,
+            handler,
+            max_connections=node_transport.NODE_MAX_CONNECTIONS if node else None,
+            backlog=node_transport.NODE_LISTEN_BACKLOG if node else None,
         )
         self._server._emulator = self  # type: ignore[attr-defined]
+        node_transport.mark_listening(self._server)
         self._server.daemon_threads = True
 
         self._thread = threading.Thread(
@@ -514,7 +533,10 @@ class Emulator:
     def stop(self) -> None:
         """Stop the HTTP server and wait for the thread to exit."""
         if self._server is not None:
+            from clownpeanuts.services.http import node_transport
+
             self._server.shutdown()
+            node_transport.close_connections(self._server)
             self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)

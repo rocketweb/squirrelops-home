@@ -1,0 +1,484 @@
+"""Honey names end to end: bait, the upgrade swap, and the alert.
+
+Addresses are documentation addresses (RFC 5737); MACs use the documentation
+prefix 00:00:5e:00:53.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import struct
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from squirrelops_home_sensor.alerts.bait_followed import TITLE, issue_key_for
+from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
+from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
+from squirrelops_home_sensor.alerts.types import AlertType
+from squirrelops_home_sensor.decoys.honey_names import (
+    database_host,
+    honey_name_rows,
+    vouched_labels,
+)
+from squirrelops_home_sensor.decoys.name_listener import HoneyNameMonitor, QueryCollector
+from squirrelops_home_sensor.decoys.orchestrator import DecoyOrchestrator
+from squirrelops_home_sensor.decoys.profile import compile_env_template
+from squirrelops_home_sensor.security.name_wire import encode_dns_name
+
+SEED = hashlib.sha256(b"honey-integration-seed").digest()
+PEER = "192.0.2.40"
+PEER_MAC = "00:00:5e:00:53:40"
+SENSOR = "192.0.2.10"
+NOW = "2026-12-03T10:00:00.000000Z"
+LEGACY_ENV = (
+    "# Application environment configuration\n\n"
+    "API_KEY=sk-example-only\n"
+    "DATABASE_URL=postgresql://app:example-secret@db.local:5432/prod\n"
+    "REDIS_URL=redis://localhost:6379/0\n"
+    "SENTRY_DSN=https://0123456789abcdef0123456789abcdef@sentry.io/123456\n"  # secretscan:allow
+    "JWT_SECRET=example-only"
+)
+
+
+def upgraded(host: str | None, decoy_id: int, lines: str) -> str:
+    """What a legacy file becomes: this decoy's host and template, written out by hand."""
+    template = compile_env_template(SEED, decoy_type="dev_server", decoy_id=decoy_id)
+    body = (
+        lines.replace("app:example-secret@db.local:5432/prod",
+                      f"{template.db_user}:example-secret@{host}:5432/{template.db_name}")
+        .replace("redis://localhost:6379/0", template.redis_url)
+        .replace("@sentry.io/123456", f"@{template.sentry_path}")
+    )
+    return f"{template.header}\n\n{body}" if template.header else body
+
+
+def orchestrator(db: Any) -> DecoyOrchestrator:
+    return DecoyOrchestrator(
+        event_bus=AsyncMock(),
+        db=db,
+        max_decoys=8,
+        bind_address="192.0.2.10",
+        deployment_secret=SEED,
+    )
+
+
+async def insert_decoy(db: Any, decoy_id: int, decoy_type: str = "dev_server") -> None:
+    await db.execute(
+        """INSERT INTO decoys (id, name, decoy_type, bind_address, port, status, config,
+           created_at, updated_at)
+           VALUES (?, 'Dev Server', ?, '192.0.2.10', 3000, 'active', '{}', ?, ?)""",
+        (decoy_id, decoy_type, NOW, NOW),
+    )
+    await db.commit()
+
+
+async def insert_credential(
+    db: Any, decoy_id: int, value: str, *, canary_hostname: str | None = None
+) -> int:
+    cursor = await db.execute(
+        """INSERT INTO planted_credentials
+           (credential_type, credential_value, planted_location, decoy_id,
+            canary_hostname, created_at)
+           VALUES ('env_file', ?, '.env', ?, ?, ?)""",
+        (value, decoy_id, canary_hostname, NOW),
+    )
+    await db.commit()
+    return int(cursor.lastrowid)
+
+
+async def credential_rows(db: Any, decoy_id: int) -> list[Any]:
+    cursor = await db.execute(
+        "SELECT * FROM planted_credentials WHERE decoy_id = ? ORDER BY id", (decoy_id,)
+    )
+    return list(await cursor.fetchall())
+
+
+class TestBait:
+    async def test_new_dev_server_serves_its_honey_name(self, db: Any) -> None:
+        instance = orchestrator(db)
+        decoy, _created = await instance._create_and_persist("dev_server")
+        rows = await credential_rows(db, decoy.decoy_id)
+        assert len(rows) == 1
+        honey = rows[0]["canary_hostname"]
+        assert honey and honey.endswith(".local")
+        assert database_host(rows[0]["credential_value"]) == honey
+        assert decoy._env_content == rows[0]["credential_value"]
+
+        served = await instance._load_credentials(decoy.decoy_id)
+        assert [cred.credential_value for cred in served] == [rows[0]["credential_value"]]
+        assert len(await credential_rows(db, decoy.decoy_id)) == 1
+
+    async def test_honey_name_avoids_names_on_the_lan(self, db: Any) -> None:
+        from squirrelops_home_sensor.decoys.profile import compile_honey_name
+
+        await insert_decoy(db, 1, "file_share")  # take ID 1 so the next decoy is 2
+        expected_first = compile_honey_name(SEED, decoy_type="dev_server", decoy_id=2)
+        await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen)
+               VALUES ('192.0.2.50', '00:00:5e:00:53:50', ?, ?, ?)""",
+            (expected_first.upper(), NOW, NOW),
+        )
+        await db.commit()
+        decoy, _ = await orchestrator(db)._create_and_persist("dev_server")
+        assert decoy.decoy_id == 2
+        honey = (await credential_rows(db, 2))[0]["canary_hostname"]
+        assert honey != expected_first
+
+
+class TestUpgradeSwap:
+    async def test_legacy_env_takes_its_honey_name_and_template_once(self, db: Any) -> None:
+        await insert_decoy(db, 5)
+        legacy_id = await insert_credential(db, 5, LEGACY_ENV)
+        instance = orchestrator(db)
+
+        first = await instance._load_credentials(5)
+        assert len(first) == 1
+        honey = first[0].canary_hostname
+        assert honey and honey.endswith(".local")
+        lines = LEGACY_ENV.removeprefix("# Application environment configuration\n\n")
+        assert first[0].credential_value == upgraded(honey, 5, lines)
+
+        rows = await credential_rows(db, 5)
+        assert [row["id"] for row in rows][0] == legacy_id
+        assert rows[0]["credential_value"] == LEGACY_ENV
+        assert rows[0]["canary_hostname"] is None
+        assert rows[1]["canary_hostname"] == honey
+
+        second = await instance._load_credentials(5)
+        assert second == first
+        assert len(await credential_rows(db, 5)) == 2
+
+    async def test_env_without_a_database_line_loses_only_the_shared_values(
+        self, db: Any
+    ) -> None:
+        await insert_decoy(db, 6)
+        content = "# Application environment configuration\n\nAPI_KEY=sk-example-only"
+        await insert_credential(db, 6, content)
+        instance = orchestrator(db)
+        served = await instance._load_credentials(6)
+        assert [cred.credential_value for cred in served] == [
+            upgraded(None, 6, "API_KEY=sk-example-only")
+        ]
+        assert served[0].canary_hostname is None
+        assert await instance._load_credentials(6) == served
+        assert len(await credential_rows(db, 6)) == 2
+
+    async def test_a_drawn_env_without_a_database_line_is_left_alone(self, db: Any) -> None:
+        await insert_decoy(db, 8)
+        await insert_credential(db, 8, "API_KEY=sk-example-only")
+        served = await orchestrator(db)._load_credentials(8)
+        assert [cred.credential_value for cred in served] == ["API_KEY=sk-example-only"]
+        assert len(await credential_rows(db, 8)) == 1
+
+    async def test_an_early_honey_file_keeps_its_name_and_gains_its_template(
+        self, db: Any
+    ) -> None:
+        # Bait written by a build with honey names but before drawn templates.
+        await insert_decoy(db, 9)
+        early = LEGACY_ENV.replace("@db.local:", "@pg-early.local:")
+        await insert_credential(db, 9, early, canary_hostname="pg-early.local")
+        instance = orchestrator(db)
+        served = await instance._load_credentials(9)
+        lines = LEGACY_ENV.removeprefix("# Application environment configuration\n\n")
+        assert served[0].canary_hostname == "pg-early.local"
+        assert served[0].credential_value == upgraded("pg-early.local", 9, lines)
+        assert await instance._load_credentials(9) == served
+        assert len(await credential_rows(db, 9)) == 2
+
+    async def test_retired_canary_rows_are_untouched_and_never_watched(self, db: Any) -> None:
+        await insert_decoy(db, 7, "file_share")
+        cursor = await db.execute(
+            """INSERT INTO planted_credentials
+               (credential_type, credential_value, planted_location, decoy_id,
+                canary_hostname, created_at)
+               VALUES ('github_pat', 'ghp_example', 'passwords.txt', 7, ?, ?)""",
+            ("0123456789abcdef0123456789abcdef.canary.local", NOW),
+        )
+        await db.commit()
+        await orchestrator(db)._load_credentials(7)
+        row = await (
+            await db.execute("SELECT * FROM planted_credentials WHERE id = ?", (cursor.lastrowid,))
+        ).fetchone()
+        assert row["canary_hostname"] == "0123456789abcdef0123456789abcdef.canary.local"
+        assert await honey_name_rows(db) == []
+
+
+async def name_device(db: Any, label: str, *, status: str | None) -> None:
+    cursor = await db.execute(
+        """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen)
+           VALUES ('192.0.2.60', '00:00:5e:00:53:60', ?, ?, ?)""",
+        (label, NOW, NOW),
+    )
+    if status is not None:
+        await db.execute(
+            "INSERT INTO device_trust (device_id, status, updated_at) VALUES (?, ?, ?)",
+            (cursor.lastrowid, status, NOW),
+        )
+    await db.commit()
+
+
+class TestNameTakenLater:
+    async def test_an_approved_device_taking_the_name_moves_the_bait(self, db: Any) -> None:
+        await insert_decoy(db, 11)
+        await insert_credential(db, 11, LEGACY_ENV)
+        instance = orchestrator(db)
+        first = (await instance._load_credentials(11))[0]
+        old_name = first.canary_hostname
+        await name_device(db, old_name.split(".")[0].upper(), status="approved")
+
+        moved = (await instance._load_credentials(11))[0]
+        assert moved.canary_hostname != old_name
+        assert database_host(moved.credential_value) == moved.canary_hostname
+        assert moved.credential_value == first.credential_value.replace(
+            f"@{old_name}:", f"@{moved.canary_hostname}:"
+        )
+        assert len(await credential_rows(db, 11)) == 3
+        assert await instance._load_credentials(11) == [moved]
+        assert len(await credential_rows(db, 11)) == 3
+
+    @pytest.mark.parametrize("status", [None, "unknown", "rejected"])
+    async def test_an_unapproved_device_cannot_move_or_unwatch_the_bait(
+        self, db: Any, event_bus: Any, status: str | None
+    ) -> None:
+        await insert_decoy(db, 12)
+        await insert_credential(db, 12, LEGACY_ENV)
+        instance = orchestrator(db)
+        first = (await instance._load_credentials(12))[0]
+        await name_device(db, first.canary_hostname.split(".")[0], status=status)
+
+        assert await instance._load_credentials(12) == [first]
+        assert first.canary_hostname not in await vouched_labels(db)
+        assert first.canary_hostname.split(".")[0] not in await vouched_labels(db)
+
+    async def test_the_sensors_own_hostname_is_vouched_for(
+        self, db: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.decoys.honey_names.socket.gethostname",
+            lambda: "Test-Sensor.local",
+        )
+        assert "test-sensor" in await vouched_labels(db)
+
+
+async def honey_setup(db: Any) -> tuple[int, str]:
+    await insert_decoy(db, 9)
+    await insert_credential(db, 9, LEGACY_ENV)
+    await orchestrator(db)._load_credentials(9)
+    rows = await honey_name_rows(db)
+    assert len(rows) == 1
+    return rows[0]["credential_id"], rows[0]["name"]
+
+
+async def add_device(db: Any, *, trusted: bool = False) -> int:
+    cursor = await db.execute(
+        """INSERT INTO devices (ip_address, mac_address, hostname, vendor, first_seen,
+           last_seen, trusted_scanner)
+           VALUES (?, ?, 'test-host-a', 'Example', ?, ?, ?)""",
+        (PEER, PEER_MAC, NOW, NOW, int(trusted)),
+    )
+    await db.commit()
+    return int(cursor.lastrowid)
+
+
+async def lookup(handler: DecoyAlertHandler, seq: int, credential_id: int, name: str,
+                 timestamp: str = "2026-12-03T10:05:00.000000Z") -> None:
+    await handler._on_decoy_event(
+        {
+            "seq": seq,
+            "event_type": "decoy.bait_followed",
+            "payload": {
+                "source_ip": PEER,
+                "source_mac": PEER_MAC,
+                "honey_name": name,
+                "credential_id": credential_id,
+                "planted_location": ".env",
+                "decoy_id": 9,
+                "decoy_name": "Dev Server",
+                "protocol": "mdns",
+                "timestamp": timestamp,
+            },
+        }
+    )
+
+
+async def alerts(db: Any) -> list[Any]:
+    cursor = await db.execute(
+        "SELECT * FROM home_alerts WHERE alert_type = ? ORDER BY id",
+        (AlertType.DECOY_BAIT_FOLLOWED.value,),
+    )
+    return list(await cursor.fetchall())
+
+
+async def observations(db: Any) -> list[Any]:
+    return list(await (await db.execute("SELECT * FROM canary_observations")).fetchall())
+
+
+async def seed_event(db: Any, seq: int) -> None:
+    await db.execute(
+        "INSERT INTO events (seq, event_type, payload, created_at) VALUES (?, 'decoy.bait_followed', '{}', ?)",
+        (seq, NOW),
+    )
+    await db.commit()
+
+
+class TestAlert:
+    async def test_a_lookup_raises_one_high_alert_for_the_right_bait(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        credential_id, name = await honey_setup(db)
+        device_id = await add_device(db)
+        await db.execute(
+            """INSERT INTO decoy_connections (decoy_id, source_ip, port, request_path, timestamp)
+               VALUES (9, ?, 3000, '/.env', '2026-12-03T10:01:00+00:00')""",
+            (PEER,),
+        )
+        await db.commit()
+        grouper = IncidentGrouper(db=db, event_bus=event_bus)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus, incident_grouper=grouper)
+        await seed_event(db, 101)
+        await lookup(handler, 101, credential_id, name)
+
+        rows = await alerts(db)
+        assert len(rows) == 1
+        alert = rows[0]
+        assert alert["severity"] == "high"
+        assert alert["title"] == TITLE
+        assert alert["device_id"] == device_id
+        assert alert["decoy_id"] == 9
+        assert alert["issue_key"] == issue_key_for(credential_id, PEER, PEER_MAC)
+        assert alert["incident_id"] is not None
+        detail = json.loads(alert["detail"])
+        assert detail["credential_id"] == credential_id
+        assert detail["planted_location"] == ".env"
+        assert detail["decoy_name"] == "Dev Server"
+        assert detail["fetch_to_lookup_seconds"] == 240
+        obs = await observations(db)
+        assert [(row["credential_id"], row["queried_by_ip"]) for row in obs] == [
+            (credential_id, PEER)
+        ]
+
+    async def test_a_repeat_lookup_updates_the_open_alert(self, db: Any, event_bus: Any) -> None:
+        credential_id, name = await honey_setup(db)
+        await add_device(db)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 201)
+        await seed_event(db, 202)
+        await lookup(handler, 201, credential_id, name)
+        await db.execute("UPDATE home_alerts SET read_at = ?", (NOW,))
+        await db.commit()
+        await lookup(handler, 202, credential_id, name, timestamp="2026-12-03T11:00:00.000000Z")
+
+        rows = await alerts(db)
+        assert len(rows) == 1
+        assert rows[0]["read_at"] is None
+        assert json.loads(rows[0]["detail"])["lookup_count"] == 2
+        assert len(await observations(db)) == 2
+
+    async def test_trusted_scanner_keeps_evidence_without_an_alert(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        credential_id, name = await honey_setup(db)
+        await add_device(db, trusted=True)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 301)
+        await lookup(handler, 301, credential_id, name)
+        assert await alerts(db) == []
+        assert len(await observations(db)) == 1
+
+    async def test_a_lookup_never_counts_as_a_decoy_connection(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        credential_id, name = await honey_setup(db)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 401)
+        await lookup(handler, 401, credential_id, name)
+        decoy = await (await db.execute("SELECT * FROM decoys WHERE id = 9")).fetchone()
+        assert decoy["connection_count"] == 0
+        assert decoy["credential_trip_count"] == 0
+        assert await (await db.execute("SELECT * FROM decoy_connections")).fetchall() == []
+
+
+def mdns_query(name: str) -> bytes:
+    return (
+        struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0)
+        + encode_dns_name(name.split("."))
+        + struct.pack("!HH", 1, 1)
+    )
+
+
+class _CollectorListener:
+    """The monitor's listener, fed by a real collector instead of a socket."""
+
+    def __init__(self) -> None:
+        self.collector: QueryCollector | None = None
+
+    async def start(self, names: Any, on_query: Any) -> None:
+        self.collector = QueryCollector(on_query=on_query)
+        self.collector.set_names(names)
+
+    async def set_names(self, names: Any) -> None:
+        assert self.collector is not None
+        self.collector.set_names(names)
+
+    async def stop(self) -> None:
+        return None
+
+
+class TestEndToEnd:
+    async def wait_for(self, predicate: Any) -> None:
+        for _ in range(200):
+            if await predicate():
+                return
+            await asyncio.sleep(0.01)
+
+    async def test_only_a_peer_lookup_of_a_honey_name_alerts(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        _credential_id, name = await honey_setup(db)
+        await add_device(db)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        handler.subscribe_to(event_bus)
+        listener = _CollectorListener()
+        monitor = HoneyNameMonitor(
+            db=db,
+            event_bus=event_bus,
+            listener=listener,
+            self_addresses=lambda: {SENSOR},
+            arp_mac=lambda ip: PEER_MAC if ip == PEER else None,
+            refresh_seconds=3600,
+        )
+        await monitor.start()
+        assert listener.collector is not None
+        # A bait name that is not a honey name, and the sensor's own lookup.
+        listener.collector.receive(mdns_query("db-prod-01.internal"), PEER)
+        listener.collector.receive(mdns_query(name), SENSOR)
+        await asyncio.sleep(0.05)
+        assert await alerts(db) == []
+        # The real thing, sent three times the way a resolver retries.
+        for _ in range(3):
+            listener.collector.receive(mdns_query(name.upper()), PEER)
+
+        async def raised() -> bool:
+            return len(await alerts(db)) == 1
+
+        await self.wait_for(raised)
+        await asyncio.sleep(0.05)
+        await monitor.stop()
+        rows = await alerts(db)
+        assert len(rows) == 1
+        assert len(await observations(db)) == 1
+
+
+@pytest.fixture(autouse=True)
+def _no_real_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("integration tests must not open an mDNS socket")
+
+    monkeypatch.setattr(
+        "squirrelops_home_sensor.decoys.name_listener.open_mdns_listen_socket", refuse
+    )
+

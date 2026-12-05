@@ -172,6 +172,52 @@ struct AlertDetailPresentationTests {
         #expect(!rows.map(\.label).contains("Issue Key"))
     }
 
+    // MARK: - Bait followed
+
+    @Test("A bait-followed alert shows the device, the bait it used, and how soon")
+    func baitFollowedRouting() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "decoy.bait_followed",
+            detail: .object([
+                "issue_key": .string("bait:4:00:00:5e:00:53:40"),
+                "honey_name": .string("pg-01.local"),
+                "planted_location": .string(".env"),
+                "credential_id": .int(4),
+                "protocol": .string("mdns"),
+                "lookup_count": .int(2),
+                "first_seen": .string("2026-12-03T10:05:00Z"),
+                "last_seen": .string("2026-12-03T11:00:00Z"),
+                "fetched_at": .string("2026-12-03T10:01:00Z"),
+                "fetch_to_lookup_seconds": .int(240),
+                "decoy_name": .string("Dev Server"),
+                "hostname": .string("test-host-a"),
+            ]),
+            sourceIp: "192.0.2.40", sourceMac: "00:00:5E:00:53:40", deviceId: 3, decoyId: 9,
+            riskDescription: "Risk text.", remediation: "Fix text."
+        ))
+        #expect(presentation.sections == [.source, .details, .decoy, .guidance])
+        let rows = presentation.rows(.details)
+        #expect(rows.map(\.label) == [
+            "Looked Up", "Planted In", "Lookup Over", "Lookups", "Bait Fetched",
+            "Fetch to Lookup", "First Seen", "Last Seen",
+        ])
+        #expect(rows[0].value == "pg-01.local")
+        #expect(rows[2].value == "mDNS")
+        #expect(rows[5].value == "4 min")
+        #expect(!rows.map(\.label).contains("Issue Key"))
+        #expect(!rows.map(\.label).contains("Credential Id"))
+    }
+
+    @Test("Fetch-to-lookup delays read the way a person says them")
+    func friendlyDelay() {
+        #expect(AlertDetailPresentation.friendlyDelay(-3) == "0 s")
+        #expect(AlertDetailPresentation.friendlyDelay(45) == "45 s")
+        #expect(AlertDetailPresentation.friendlyDelay(600) == "10 min")
+        #expect(AlertDetailPresentation.friendlyDelay(7200) == "2 h")
+        #expect(AlertDetailPresentation.friendlyDelay(7500) == "2 h 5 min")
+        #expect(AlertDetailPresentation.friendlyDelay(90000) == "1 d 1 h")
+    }
+
     // MARK: - Other alert types
 
     @Test("New and unverified devices show the device the sensor recorded",
@@ -273,8 +319,8 @@ struct AlertDetailPresentationTests {
     }
 
     @Test("No alert type produces an empty card", arguments: [
-        "decoy.trip", "decoy.credential_trip", "device.new", "device.verification_needed",
-        "device.mac_changed", "device.review_reminder", "behavioral.anomaly",
+        "decoy.trip", "decoy.credential_trip", "decoy.bait_followed", "device.new",
+        "device.verification_needed", "device.mac_changed", "device.review_reminder", "behavioral.anomaly",
         "security.arp_conflict", "security.port_risk", "security.vendor_advisory",
         "system.sensor_offline", "system.learning_complete", "unrecognized.type",
     ])

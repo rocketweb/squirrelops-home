@@ -1,0 +1,12 @@
+HTTP/1.1 308 Permanent Redirect
+X-Powered-By: Express
+location: /admin?next=1
+Refresh: 0;url=/admin?next=1
+Date: <masked>
+Connection: close
+Transfer-Encoding: chunked
+
+d
+/admin?next=1
+0
+

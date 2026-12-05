@@ -32,6 +32,10 @@ CONSTANT_OBSERVABLES = {
     "header:Content-Type",
     "header:X-Powered-By",
     "status",
+    # Next.js sends these on every page, and send on every static file.
+    "header:Accept-Ranges",
+    "header:Cache-Control",
+    "header:Vary",
 }
 
 # Whole responses that are fixed strings in the imitated product itself (its
@@ -79,11 +83,12 @@ def test_no_attacker_visible_observable_is_constant_across_seeds(decoy_type: str
         if len(seen) == 1 and key.split(" ", 2)[-1] not in CONSTANT_OBSERVABLES
     )
     # Bait routes whose body is the planted credential itself are the
-    # credentials' entropy, not the profile's; they are fixed here on purpose.
+    # credentials' entropy, not the profile's; they are fixed here on purpose,
+    # and so are the length and ETag computed from that body.
     constant = [
         key
         for key in constant
-        if not _is_bait_body(decoy_type, key)
+        if not _is_bait_derived(decoy_type, key)
         and key not in PRODUCT_CONSTANT_RESPONSES.get(decoy_type, set())
     ]
     assert constant == [], (
@@ -92,13 +97,17 @@ def test_no_attacker_visible_observable_is_constant_across_seeds(decoy_type: str
     )
 
 
-def _is_bait_body(decoy_type: str, key: str) -> bool:
-    bait_paths = {
-        "file_share": {"GET /passwords.txt body", "GET /.ssh/id_rsa body"},
-        "dev_server": {"GET /.env body"},
+_BAIT_DERIVED = ("body", "header:Content-Length", "header:ETag")
+
+
+def _is_bait_derived(decoy_type: str, key: str) -> bool:
+    bait_routes = {
+        "file_share": {"GET /passwords.txt", "GET /.ssh/id_rsa"},
+        "dev_server": {"GET /.env"},
         "home_assistant": set(),
     }
-    return key in bait_paths[decoy_type]
+    method, path, observable = key.split(" ", 2)
+    return f"{method} {path}" in bait_routes[decoy_type] and observable in _BAIT_DERIVED
 
 
 def test_two_decoys_on_one_install_do_not_share_their_listing() -> None:
@@ -137,3 +146,38 @@ def test_decoy_modules_carry_no_wire_identity_literals(module: str) -> None:
         f"{module}: version, server, or date-shaped literals must come from the "
         f"compiled profile, not the source: {offenders}"
     )
+
+
+def _dev_server_env(seed: bytes) -> str:
+    from squirrelops_home_sensor.decoys.honey_names import draw_honey_name
+    from squirrelops_home_sensor.decoys.orchestrator import _generate_credentials
+    from squirrelops_home_sensor.decoys.profile import compile_env_template
+
+    name = draw_honey_name(seed, decoy_type="dev_server", decoy_id=7, reserved=set())
+    template = compile_env_template(seed, decoy_type="dev_server", decoy_id=7)
+    return next(
+        cred.credential_value
+        for cred in _generate_credentials("dev_server", honey_name=name, env_template=template)
+        if cred.planted_location == ".env"
+    )
+
+
+def test_dev_server_env_database_host_is_not_shared_across_installs() -> None:
+    from squirrelops_home_sensor.decoys.honey_names import database_host
+
+    hosts = {database_host(_dev_server_env(seed)) for seed in SEEDS}
+    assert None not in hosts
+    assert len(hosts) >= len(SEEDS) * 3 // 4
+
+
+def test_dev_server_env_template_values_are_not_shared_across_installs() -> None:
+    from squirrelops_home_sensor.decoys.credentials import has_legacy_env_template
+    from squirrelops_home_sensor.decoys.profile import compile_env_template
+
+    templates = [compile_env_template(seed, decoy_type="dev_server", decoy_id=7) for seed in SEEDS]
+    assert len({template.sentry_path for template in templates}) == len(SEEDS)
+    assert len({(t.header, t.db_user, t.db_name, t.redis_url) for t in templates}) >= len(SEEDS) // 2
+    for seed in SEEDS:
+        env = _dev_server_env(seed)
+        assert not has_legacy_env_template(env)
+        assert "sentry.io/123456" not in env

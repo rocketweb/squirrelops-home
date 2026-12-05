@@ -389,3 +389,132 @@ async def test_client_rejects_malformed_name_probe_answers() -> None:
     client._call = AsyncMock(return_value={"not": "a list"})  # type: ignore[method-assign]
     with pytest.raises(SidecarProtocolError):
         await client.name_probe("files", ["llmnr"])
+
+
+# -- Name listener ---------------------------------------------------------------
+
+
+def _mdns_query(name: str) -> bytes:
+    import struct
+
+    from squirrelops_home_sensor.security.name_wire import encode_dns_name
+
+    return (
+        struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0)
+        + encode_dns_name(name.split("."))
+        + struct.pack("!HH", 1, 1)
+    )
+
+
+class _FakeReceiver:
+    instances: list[_FakeReceiver] = []
+
+    def __init__(self, collector: object, *, interface_ip: str) -> None:
+        self.collector = collector
+        self.interface_ip = interface_ip
+        self.started = 0
+        self.stopped = 0
+        _FakeReceiver.instances.append(self)
+
+    async def start(self) -> None:
+        self.started += 1
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+
+@pytest.mark.asyncio
+async def test_name_listener_accepts_only_a_bounded_list_of_honey_names() -> None:
+    server = _server()
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        for params in (
+            {},
+            {"names": "pg-01.local"},
+            {"names": ["pg-01.local"], "extra": 1},
+            {"names": ["pg-01.internal"]},
+            {"names": ["0123456789abcdef0123456789abcdef.local"]},
+            {"names": [7]},
+            {"names": [f"pg-{index:03d}.local" for index in range(257)]},
+        ):
+            with pytest.raises(ValueError):
+                await server.dispatch("start_name_listener", params)
+        for params in ({}, {"cursor": -1}, {"cursor": True}, {"cursor": 0, "x": 1}):
+            with pytest.raises(ValueError):
+                await server.dispatch("get_name_queries", params)
+        with pytest.raises(ValueError):
+            await server.dispatch("stop_name_listener", {"now": True})
+    assert server._name_receiver is None
+
+
+@pytest.mark.asyncio
+async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None:
+    _FakeReceiver.instances.clear()
+    server = _server()
+    server._owned_aliases.add("192.168.50.200")
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        started = await server.dispatch("start_name_listener", {"names": ["pg-01.local"]})
+        again = await server.dispatch(
+            "start_name_listener", {"names": ["pg-01.local", "coredb-old.local"]}
+        )
+    assert len(_FakeReceiver.instances) == 1
+    receiver = _FakeReceiver.instances[0]
+    assert receiver.interface_ip == "192.168.50.10"
+    assert receiver.started == 1
+    assert again["cursor"] == started["cursor"]
+
+    collector = server._name_collector
+    assert collector is not None
+    for source in ("192.168.50.10", "192.168.50.200", "198.51.100.9"):
+        collector.receive(_mdns_query("pg-01.local"), source)
+    collector.receive(_mdns_query("printer.local"), "192.168.50.66")
+    collector.receive(_mdns_query("CoreDB-Old.local"), "192.168.50.66")
+
+    result = await server.dispatch("get_name_queries", {"cursor": started["cursor"]})
+    assert [(q["name"], q["source_ip"], q["protocol"]) for q in result["queries"]] == [
+        ("coredb-old.local", "192.168.50.66", "mdns")
+    ]
+    later = await server.dispatch("get_name_queries", {"cursor": result["cursor"]})
+    assert later == {"queries": [], "cursor": result["cursor"]}
+
+    await server.dispatch("stop_name_listener", {})
+    assert receiver.stopped == 1
+    assert server._name_collector is None
+    assert await server.dispatch("get_name_queries", {"cursor": 0}) == {
+        "queries": [],
+        "cursor": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_client_name_listener_refuses_bad_lists_and_malformed_results() -> None:
+    client = LinuxNetworkHelperClient("/tmp/test.sock")
+    client._call = AsyncMock(return_value={"cursor": 0})  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        await client.start_name_listener(["db.example.com"])
+    client._call.assert_not_awaited()
+    assert await client.start_name_listener(["pg-01.local"]) == 0
+
+    good = {"name": "pg-01.local", "source_ip": "192.168.50.66", "protocol": "mdns",
+            "observed_at": "2026-12-03T10:00:00Z"}
+    client._call = AsyncMock(return_value={"queries": [good], "cursor": 4})  # type: ignore[method-assign]
+    queries, cursor = await client.get_name_queries(3)
+    assert cursor == 4
+    assert [(q.name, q.source_ip) for q in queries] == [("pg-01.local", "192.168.50.66")]
+
+    for bad in (
+        {"queries": [good], "cursor": 2},
+        {"queries": [{**good, "name": "printer.local.example"}], "cursor": 4},
+        {"queries": [{**good, "protocol": "llmnr"}], "cursor": 4},
+        {"queries": [{**good, "source_ip": 5}], "cursor": 4},
+        {"queries": "nope", "cursor": 4},
+        [],
+    ):
+        client._call = AsyncMock(return_value=bad)  # type: ignore[method-assign]
+        with pytest.raises(SidecarProtocolError):
+            await client.get_name_queries(3)

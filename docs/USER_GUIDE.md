@@ -433,7 +433,7 @@ listener they control.
 
 | Type | Icon | Description |
 |------|------|-------------|
-| Dev Server | `</>` | Python HTTP server with a static React-style page, `/api/health`, and `/.env`; Express-style headers, no Express, Next.js, or Flask runtime |
+| Dev Server | `</>` | Python HTTP server that answers like a Next.js 16 development server behind Express: Next's development error and 404 pages, `/api/health`, and `/.env` as a static file; no Express, Next.js, or Node runtime |
 | Home Assistant | House | Static HTTP login form and fixed authentication-error routes; no running Home Assistant instance |
 | File Share | Folder | HTTP directory listing with an nginx-style banner, `passwords.txt`, and `/.ssh/id_rsa`; no SMB or AFP service |
 | Mimic | Device-specific | A fake host grouped from one source's observed ports, HTTP samples, banners, local TLS identity, and mDNS records; partial protocol emulation |
@@ -970,6 +970,7 @@ Every individual connection is still retained in the decoy's forensic log.
 |------|----------|---------|
 | Credential Trip | Critical | A supported HTTP decoy recognized submitted planted credentials, or the Studio Build Mac guest's `sshd`/`smbd` accepted a login with the planted password |
 | Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity or ransomware intent is reached and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
+| Bait Followed | High | A device tried to reach a host that exists only in a decoy's planted files, so whoever took the bait is now acting on it. One alert per device and bait; later attempts update it and bring it back if you had read it. Opening the alert shows which planted file the host came from, which decoy served it, and how long after fetching the file the device used it. Devices marked as trusted scanners are recorded in the decoy's evidence without an alert |
 | Security Insight | Medium–High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
 | ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing. A conflict that involves the default gateway's address is raised as Router Impersonation instead |
 | Router Impersonation | Critical | The default gateway answered from a MAC address other than the router you accepted, several devices answered for the gateway address at once, or the default gateway moved to a different address. See [Router Guard](#router-guard) |

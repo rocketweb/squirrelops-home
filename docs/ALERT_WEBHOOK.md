@@ -59,7 +59,7 @@ Field notes:
   optional fields may appear under the same schema; ignore keys you do not know.
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
-  `device.new`, `device.verification_needed`, `device.mac_changed`,
+  `decoy.bait_followed`, `device.new`, `device.verification_needed`, `device.mac_changed`,
   `security.arp_conflict`, `security.name_poisoning`, `security.port_risk`,
   `security.vendor_advisory`, and the four Router Guard types
   `security.router_impersonation`, `security.rogue_dhcp`,
@@ -73,6 +73,10 @@ Field notes:
   either compromised or running an attack tool, and devices marked as trusted
   scanners still raise it. Later confirmations from the same device update the
   existing alert rather than open a new one.
+- `decoy.bait_followed` is High and names a device that tried to reach a host
+  found only in a decoy's planted files. Its summary names the planted file and
+  the decoy, never the host itself. Later attempts from the same device on the
+  same bait update the existing alert.
 - **Do not auto-block on the Router Guard types.** They report that the
   identity of the gateway, DHCP server, DNS resolvers, or an IPv6 router
   changed. When you replace or reset your router, the new hardware is the

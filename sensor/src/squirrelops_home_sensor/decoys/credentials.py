@@ -9,12 +9,15 @@ credential values are guaranteed unique within a generator instance.
 from __future__ import annotations
 
 import dataclasses
+import re
 import secrets
 import string
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+
+from squirrelops_home_sensor.decoys.profile import EnvTemplate
 
 _RNG = secrets.SystemRandom()
 
@@ -61,12 +64,72 @@ _ENV_VAR_TEMPLATES = [
     "AWS_SECRET_ACCESS_KEY={aws_secret}",
     "API_KEY={api_key}",
     "SECRET_KEY={secret_key}",
-    "REDIS_URL=redis://localhost:6379/0",
+    "REDIS_URL={redis_url}",
     "SMTP_PASSWORD={smtp_pass}",
     "GITHUB_TOKEN={gh_token}",
-    "SENTRY_DSN=https://{sentry_key}@sentry.io/123456",
+    "SENTRY_DSN=https://{sentry_key}@{sentry_path}",
     "JWT_SECRET={jwt_secret}",
 ]
+
+# The values every .env shared before templates were drawn per decoy. Callers
+# without a template (mimic decoys) still write these.
+LEGACY_ENV_TEMPLATE = EnvTemplate(
+    header="# Application environment configuration",
+    db_user="app",
+    db_name="prod",
+    redis_url="redis://localhost:6379/0",
+    sentry_path="sentry.io/123456",
+)
+
+_LEGACY_DATABASE_LINE = re.compile(
+    r"^(?P<head>DATABASE_URL=postgresql://)app(?P<middle>:[^@\s]*@[^:/\s]+:5432/)prod$",
+    re.MULTILINE,
+)
+_LEGACY_SENTRY_LINE = re.compile(
+    r"^(?P<head>SENTRY_DSN=https://[0-9a-f]{32}@)sentry\.io/123456$",
+    re.MULTILINE,
+)
+
+
+def has_legacy_env_template(content: str) -> bool:
+    """True for a ``.env`` written with the shared template.
+
+    Every such file starts with the shared header, which no drawn template
+    uses, so the test does not mistake a drawn file for a legacy one.
+    """
+    return content.startswith(f"{LEGACY_ENV_TEMPLATE.header}\n")
+
+
+def apply_env_template(content: str, template: EnvTemplate) -> str:
+    """Replace a legacy ``.env``'s shared values with ``template``'s.
+
+    Variables, secrets, the database host, and line order stay as they were,
+    so the result is the file the generator would have written with this
+    template. A file that is not legacy is returned unchanged.
+    """
+    if not has_legacy_env_template(content):
+        return content
+    legacy = LEGACY_ENV_TEMPLATE
+    body = content.removeprefix(f"{legacy.header}\n\n").removeprefix(f"{legacy.header}\n")
+    body = _LEGACY_DATABASE_LINE.sub(
+        lambda match: (
+            f"{match.group('head')}{template.db_user}{match.group('middle')}{template.db_name}"
+        ),
+        body,
+    )
+    body = re.sub(
+        r"^REDIS_URL=redis://localhost:6379/0$",
+        lambda _: f"REDIS_URL={template.redis_url}",
+        body,
+        flags=re.MULTILINE,
+    )
+    body = _LEGACY_SENTRY_LINE.sub(
+        lambda match: f"{match.group('head')}{template.sentry_path}",
+        body,
+    )
+    if template.header:
+        return f"{template.header}\n\n{body}"
+    return body
 
 
 @dataclasses.dataclass(frozen=True)
@@ -282,17 +345,33 @@ class CredentialGenerator:
     # .env file
     # -----------------------------------------------------------------
 
-    def generate_env_file(self) -> GeneratedCredential:
+    def generate_env_file(
+        self,
+        *,
+        db_host: str | None = None,
+        template: EnvTemplate | None = None,
+    ) -> GeneratedCredential:
         """Generate a realistic multi-line .env file with API keys.
 
         Contains a mix of common environment variables with fake secrets.
+
+        With ``db_host`` (a honey name), the file always carries a
+        ``DATABASE_URL`` pointing at that host, and the credential records the
+        host so a lookup of it can be traced back to this file. ``template``
+        gives the file its decoy's own non-secret values. Without either the
+        output is unchanged from earlier releases, for callers outside the
+        honey-name scope.
         """
+        env = template or LEGACY_ENV_TEMPLATE
 
         def _random_hex(n: int) -> str:
             return secrets.token_hex(n)
 
         replacements = {
-            "{db_url}": f"postgresql://app:{secrets.token_urlsafe(12)}@db.local:5432/prod",
+            "{db_url}": (
+                f"postgresql://{env.db_user}:{secrets.token_urlsafe(12)}"
+                f"@{db_host or 'db.local'}:5432/{env.db_name}"
+            ),
             "{aws_key}": f"AKIA{''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(16))}",
             "{aws_secret}": secrets.token_urlsafe(30),
             "{api_key}": f"sk-{_random_hex(24)}",
@@ -301,13 +380,19 @@ class CredentialGenerator:
             "{gh_token}": f"ghp_{''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))}",
             "{sentry_key}": _random_hex(16),
             "{jwt_secret}": secrets.token_urlsafe(32),
+            "{redis_url}": env.redis_url,
+            "{sentry_path}": env.sentry_path,
         }
 
         # Pick 5-8 env vars
         count = _RNG.randint(5, 8)
         templates = _RNG.sample(_ENV_VAR_TEMPLATES, count)
+        database_template = "DATABASE_URL={db_url}"
+        if db_host is not None and database_template not in templates:
+            # Keep the file's size and order distribution: swap one line out.
+            templates[_RNG.randrange(len(templates))] = database_template
 
-        lines = ["# Application environment configuration", ""]
+        lines = [env.header, ""] if env.header else []
         for tmpl in templates:
             line = tmpl
             for placeholder, val in replacements.items():
@@ -320,6 +405,7 @@ class CredentialGenerator:
             credential_type="env_file",
             credential_value=value,
             planted_location=".env",
+            canary_hostname=db_host,
         )
 
     # -----------------------------------------------------------------

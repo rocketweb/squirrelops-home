@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from squirrelops_home_sensor.decoys import corpora
 
-PROFILE_SCHEMA = "squirrelops.decoy-profile/1"
+PROFILE_SCHEMA = "squirrelops.decoy-profile/2"
 
 _MIN_SEED_BYTES = 32
 _DOMAIN = b"squirrelops.decoy.v1"
@@ -64,14 +64,18 @@ def _uniform(key: bytes, n: int) -> int:
     return int.from_bytes(key[:8], "big") % n
 
 
-def _weighted(key: bytes, entries: list[dict[str, Any]]) -> str:
+def _weighted_entry(key: bytes, entries: list[dict[str, Any]]) -> dict[str, Any]:
     total = sum(int(entry["weight"]) for entry in entries)
     point = _uniform(key, total)
     for entry in entries:
         point -= int(entry["weight"])
         if point < 0:
-            return str(entry["version"])
-    return str(entries[-1]["version"])
+            return entry
+    return entries[-1]
+
+
+def _weighted(key: bytes, entries: list[dict[str, Any]]) -> str:
+    return str(_weighted_entry(key, entries)["version"])
 
 
 @cache
@@ -101,12 +105,18 @@ class DecoyProfile:
     app_version: str
     uptime_seconds: int
     listing: tuple[ListingEntry, ...] = ()
+    project_root: str | None = None
+    """The dev server's project directory, which its error pages name."""
+    env_modified: datetime | None = None
+    """When the dev server's ``public/.env`` was last written."""
     schema: str = field(default=PROFILE_SCHEMA)
 
     def to_json(self) -> str:
         data = asdict(self)
         for entry in data["listing"]:
             entry["modified"] = entry["modified"].isoformat()
+        if self.env_modified is not None:
+            data["env_modified"] = self.env_modified.isoformat()
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -123,7 +133,12 @@ class DecoyProfile:
             )
             for entry in data.pop("listing", [])
         )
-        return cls(listing=listing, **data)
+        env_modified = data.pop("env_modified", None)
+        return cls(
+            listing=listing,
+            env_modified=None if env_modified is None else datetime.fromisoformat(env_modified),
+            **data,
+        )
 
 
 def compile_profile(
@@ -180,6 +195,8 @@ def compile_profile(
             hostname="",
             app_version=app_version,
             uptime_seconds=uptime_seconds,
+            project_root=_compile_project_root(key),
+            env_modified=_drawn_time(key, "env_modified", with_millis=True),
         )
 
     hostnames = _corpus("hostnames")["home_assistant"]
@@ -194,6 +211,23 @@ def compile_profile(
         app_version=app_version,
         uptime_seconds=uptime_seconds,
     )
+
+
+def _drawn_time(key, *parts: str, with_millis: bool = False) -> datetime:
+    """A time inside the listing window, so nothing is dated the day of install."""
+    day = _uniform(key(*parts, "day"), _LISTING_WINDOW_DAYS)
+    second = _uniform(key(*parts, "second"), 86400)
+    millis = _uniform(key(*parts, "millis"), 1000) if with_millis else 0
+    return _LISTING_EPOCH + timedelta(days=day, seconds=second, milliseconds=millis)
+
+
+def _compile_project_root(key) -> str:
+    """A macOS project directory: ``/Users/<user>/<parent>/<app>``."""
+    paths = _corpus("dev_paths")
+    user = paths["users"][_uniform(key("project_root", "user"), len(paths["users"]))]
+    parent = str(_weighted_entry(key("project_root", "parent"), paths["parents"])["value"])
+    app = paths["apps"][_uniform(key("project_root", "app"), len(paths["apps"]))]
+    return f"/Users/{user}/{parent}/{app}"
 
 
 def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:
@@ -341,4 +375,118 @@ def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
         quiet_start_minutes=22 * 60 + _uniform(key("quiet", "start"), 211),
         quiet_minutes=6 * 60 + _uniform(key("quiet", "length"), 181),
         quiet_percent=5 + _uniform(key("quiet", "share"), 16),
+    )
+
+
+# -- Honey names ------------------------------------------------------------------
+
+# A honey name is a host that exists only inside one planted bait file. It
+# resolves by multicast (mDNS for ``.local``), so a lookup reaches every host
+# on the segment, the sensor included, and only something that read the file
+# would make one. Names are always two words: a bare ``postgres`` or ``db`` is
+# a name a household device might look up for its own reasons.
+HONEY_NAME_DOMAIN = "local"
+HONEY_NAME_SHAPES = ("stem_qualifier", "prefix_stem")
+_HONEY_SHAPE_WEIGHTS = (3, 2)
+_HONEY_SEPARATORS = ("-", "")
+_HONEY_SEPARATOR_WEIGHTS = (4, 1)
+HONEY_LABEL_MIN = 4
+HONEY_LABEL_MAX = 20
+
+
+def compile_honey_name(
+    seed: bytes, *, decoy_type: str, decoy_id: int, attempt: int = 0
+) -> str:
+    """Draw one decoy's honey name, ``<label>.local``.
+
+    The same seed, decoy and attempt always give the same name. The caller
+    raises ``attempt`` to step past a name that collides with something on the
+    LAN; the result is then persisted, so a restart serves the stored name.
+    """
+    if attempt < 0:
+        raise ValueError("attempt must not be negative")
+
+    def key(*parts: str) -> bytes:
+        return derive_key(
+            seed, "honey_name", decoy_type, str(int(decoy_id)), str(int(attempt)), *parts
+        )
+
+    corpus = _corpus("honey_names")
+    stems: list[str] = corpus["stems"]
+    shape_point = _uniform(key("shape"), sum(_HONEY_SHAPE_WEIGHTS))
+    shape = HONEY_NAME_SHAPES[0] if shape_point < _HONEY_SHAPE_WEIGHTS[0] else HONEY_NAME_SHAPES[1]
+    separator_point = _uniform(key("separator"), sum(_HONEY_SEPARATOR_WEIGHTS))
+    separator = (
+        _HONEY_SEPARATORS[0]
+        if separator_point < _HONEY_SEPARATOR_WEIGHTS[0]
+        else _HONEY_SEPARATORS[1]
+    )
+    stem = stems[_uniform(key("stem"), len(stems))]
+    if shape == "stem_qualifier":
+        qualifiers: list[str] = corpus["qualifiers"]
+        other = qualifiers[_uniform(key("qualifier"), len(qualifiers))]
+        first, second = stem, other
+    else:
+        prefixes: list[str] = corpus["prefixes"]
+        other = prefixes[_uniform(key("prefix"), len(prefixes))]
+        first, second = other, stem
+    # Words run together only before a number ("pg01"); two words with no
+    # separator ("appdbdev") stop reading as a host name.
+    if not separator and not second.isdigit():
+        separator = "-"
+    label = f"{first}{separator}{second}"
+    if not HONEY_LABEL_MIN <= len(label) <= HONEY_LABEL_MAX:
+        label = f"{first}-{second}"[:HONEY_LABEL_MAX].rstrip("-")
+    return f"{label}.{HONEY_NAME_DOMAIN}"
+
+
+# -- .env template ------------------------------------------------------------------
+
+# Earlier releases wrote the same header, database user and name, Redis URL and
+# Sentry project into every dev server's .env, so any copy of the file named
+# the product. These are the non-secret values a real project picks once and
+# keeps; each decoy draws its own.
+
+
+@dataclass(frozen=True)
+class EnvTemplate:
+    """The non-secret values of one dev server's ``.env``."""
+
+    header: str | None
+    db_user: str
+    db_name: str
+    redis_url: str
+    sentry_path: str
+    """What follows ``@`` in ``SENTRY_DSN``: ingest host and project ID."""
+
+
+def compile_env_template(seed: bytes, *, decoy_type: str, decoy_id: int) -> EnvTemplate:
+    """Draw one decoy's ``.env`` template values. Same seed and decoy, same values."""
+
+    def key(*parts: str) -> bytes:
+        return derive_key(seed, "env_template", decoy_type, str(int(decoy_id)), *parts)
+
+    def number(field_name: str, bounds: list[int]) -> int:
+        low, high = int(bounds[0]), int(bounds[1])
+        return low + _uniform(key("sentry", field_name), high - low + 1)
+
+    corpus = _corpus("env_template")
+
+    def pick(field_name: str) -> str:
+        return str(_weighted_entry(key(field_name), corpus[field_name])["value"])
+
+    sentry = _weighted_entry(key("sentry"), corpus["sentry"])
+    org = number("org", sentry["org"]) if "org" in sentry else None
+    if "project_after_org" in sentry:
+        # Projects in the newer ID space are created after their organisation.
+        project = (org or 0) + number("project", sentry["project_after_org"])
+    else:
+        project = number("project", sentry["project"])
+    header = pick("header")
+    return EnvTemplate(
+        header=header or None,
+        db_user=pick("db_user"),
+        db_name=pick("db_name"),
+        redis_url=pick("redis_url"),
+        sentry_path=str(sentry["value"]).format(org=org, project=project),
     )

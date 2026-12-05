@@ -39,7 +39,7 @@ struct AlertFeedView: View {
     ]
 
     private static let alertTypes: [(label: String, types: [String])] = [
-        ("Decoy Trip", ["decoy.trip", "decoy.credential_trip"]),
+        ("Decoy Trip", ["decoy.trip", "decoy.credential_trip", "decoy.bait_followed"]),
         ("New Device", ["device.new", "device.verification_needed"]),
         ("MAC Changed", ["device.mac_changed"]),
         (

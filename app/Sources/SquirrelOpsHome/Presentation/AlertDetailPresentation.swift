@@ -68,6 +68,8 @@ struct AlertDetailPresentation {
             return [.status, .networkIdentity, .guidance]
         case "security.name_poisoning":
             return [.status, .source, .details, .guidance]
+        case "decoy.bait_followed":
+            return [.status, .source, .details, .decoy, .guidance]
         case "device.new", "device.verification_needed", "device.review_reminder",
              "behavioral.anomaly":
             return [.status, .device, .details, .guidance]
@@ -201,6 +203,19 @@ struct AlertDetailPresentation {
                 }
                 break
             }
+            if alert.alertType == "decoy.bait_followed" {
+                add("Looked Up", string("honey_name"), mono: true)
+                add("Planted In", string("planted_location"), mono: true)
+                add("Lookup Over", string("protocol").map(Self.friendlyLookupProtocol))
+                add("Lookups", string("lookup_count"), mono: true)
+                addTime("Bait Fetched", string("fetched_at"))
+                add("Fetch to Lookup", int("fetch_to_lookup_seconds").map(Self.friendlyDelay))
+                addTime("First Seen", string("first_seen"))
+                if (int("lookup_count") ?? 1) > 1 {
+                    addTime("Last Seen", string("last_seen"))
+                }
+                break
+            }
             // Only for types without a dedicated card: their primitive fields
             // are all the sensor recorded.
             guard !Self.dedicatedTypes.contains(alert.alertType),
@@ -296,8 +311,20 @@ struct AlertDetailPresentation {
         "device.mac_changed", "decoy.trip", "decoy.credential_trip",
         "security.router_impersonation", "security.rogue_dhcp",
         "security.dns_changed", "security.rogue_ipv6_router",
-        "security.name_poisoning",
+        "decoy.bait_followed", "security.name_poisoning",
     ]
+
+    /// Seconds from fetching bait to using it, as a reader would say it.
+    static func friendlyDelay(_ seconds: Int) -> String {
+        let seconds = max(seconds, 0)
+        if seconds < 60 { return "\(seconds) s" }
+        if seconds < 3600 { return "\(seconds / 60) min" }
+        if seconds < 86400 {
+            let minutes = (seconds % 3600) / 60
+            return minutes == 0 ? "\(seconds / 3600) h" : "\(seconds / 3600) h \(minutes) min"
+        }
+        return "\(seconds / 86400) d \((seconds % 86400) / 3600) h"
+    }
 
     private static func friendlyLookupProtocol(_ value: String) -> String {
         switch value {

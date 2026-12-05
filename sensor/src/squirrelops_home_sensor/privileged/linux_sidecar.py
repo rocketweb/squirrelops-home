@@ -35,6 +35,14 @@ from typing import Any
 from zeroconf import ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
 
+from squirrelops_home_sensor.decoys.honey_names import is_honey_name
+from squirrelops_home_sensor.decoys.name_listener import (
+    MAX_BUFFERED_QUERIES,
+    MAX_WATCHED_NAMES,
+    MdnsReceiver,
+    NameQuery,
+    QueryCollector,
+)
 from squirrelops_home_sensor.netvalidation import is_valid_ipv4
 from squirrelops_home_sensor.privileged.helper import (
     DNSQuery,
@@ -75,8 +83,9 @@ CAPABILITIES = (
 )
 # Reported by ping but not required by ``is_available``. A sensor paired with
 # an older helper keeps every required feature: it has no name-probe
-# transport, and it treats a missing network identity observation as unknown.
-OPTIONAL_CAPABILITIES = ("name_probe", "network_identity")
+# transport or name listener, and it treats a missing network identity
+# observation as unknown.
+OPTIONAL_CAPABILITIES = ("name_probe", "name_listener", "network_identity")
 MAX_NAME_PROBE_ANSWERS = 64
 
 _SERVICE_TYPE_RE = re.compile(r"^_[a-z0-9-]{1,32}\._(?:tcp|udp)(?:\.local\.)?$")
@@ -428,6 +437,50 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             answers.append(NameAnswer(item["protocol"], item["source_ip"], item["address"]))
         return answers
 
+    async def start_name_listener(self, names: list[str]) -> int:
+        """Watch the host network for lookups of ``names``; returns the read cursor."""
+        if len(names) > MAX_WATCHED_NAMES or not all(is_honey_name(name) for name in names):
+            raise ValueError("invalid honey-name watch list")
+        result = await self._call("start_name_listener", {"names": names})
+        cursor = result.get("cursor") if isinstance(result, dict) else None
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+            raise SidecarProtocolError("invalid name-listener cursor")
+        return cursor
+
+    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int]:
+        result = await self._call("get_name_queries", {"cursor": cursor})
+        if not isinstance(result, dict):
+            raise SidecarProtocolError("invalid name-listener result")
+        queries = result.get("queries")
+        next_cursor = result.get("cursor")
+        if (
+            not isinstance(queries, list)
+            or len(queries) > MAX_BUFFERED_QUERIES
+            or isinstance(next_cursor, bool)
+            or not isinstance(next_cursor, int)
+            or next_cursor < cursor
+        ):
+            raise SidecarProtocolError("invalid name-listener result")
+        parsed: list[NameQuery] = []
+        for item in queries:
+            if not isinstance(item, dict) or not all(
+                isinstance(item.get(key), str)
+                for key in ("name", "source_ip", "protocol", "observed_at")
+            ):
+                raise SidecarProtocolError("invalid name-listener query")
+            if not is_honey_name(item["name"]) or item["protocol"] != "mdns":
+                raise SidecarProtocolError("invalid name-listener query")
+            ipaddress.IPv4Address(item["source_ip"])
+            parsed.append(
+                NameQuery(
+                    item["name"], item["source_ip"], item["protocol"], item["observed_at"][:64]
+                )
+            )
+        return parsed, next_cursor
+
+    async def stop_name_listener(self) -> None:
+        await self._call("stop_name_listener", {})
+
     async def register_mdns(
         self,
         *,
@@ -494,6 +547,8 @@ class LinuxNetworkHelperServer:
         self._mdns_services: dict[str, ServiceInfo] = {}
         self._mdns_registrations: dict[str, dict[str, Any]] = {}
         self._dispatch_lock = asyncio.Lock()
+        self._name_collector: QueryCollector | None = None
+        self._name_receiver: MdnsReceiver | None = None
 
     def _peer_uid(self, writer: asyncio.StreamWriter) -> int:
         transport_socket = writer.get_extra_info("socket")
@@ -679,6 +734,15 @@ class LinuxNetworkHelperServer:
             return sorted(self._name_probe_protocols())
         if method == "name_probe":
             return await self._name_probe(params)
+        if method == "start_name_listener":
+            return await self._start_name_listener(params)
+        if method == "get_name_queries":
+            return self._get_name_queries(params)
+        if method == "stop_name_listener":
+            if params:
+                raise ValueError("stop_name_listener does not accept parameters")
+            await self._stop_name_listener()
+            return {"success": True}
         if method == "register_mdns":
             return await self._register_mdns(params)
         if method == "unregister_mdns":
@@ -1028,6 +1092,66 @@ class LinuxNetworkHelperServer:
                 break
         return results
 
+    async def _start_name_listener(self, params: dict[str, Any]) -> dict[str, int]:
+        """Receive mDNS queries on the host network and keep those for ``names``.
+
+        Passive: the receiver joins the mDNS group and never sends. Queries
+        from this host and its decoy aliases, and from outside the LAN, are
+        dropped here. Calling it again replaces the watch list.
+        """
+        names = params.get("names")
+        if (
+            set(params) != {"names"}
+            or not isinstance(names, list)
+            or len(names) > MAX_WATCHED_NAMES
+            or not all(isinstance(name, str) and is_honey_name(name) for name in names)
+        ):
+            raise ValueError("names must be a list of honey names")
+        if self._name_collector is None:
+            host_ip = self._host_lan_ip()
+            collector = QueryCollector(
+                own_addresses=lambda: {host_ip, *self._owned_aliases},
+                allowed_network=self.allowed_subnet,
+            )
+            receiver = MdnsReceiver(collector, interface_ip=host_ip)
+            await receiver.start()
+            self._name_collector = collector
+            self._name_receiver = receiver
+        self._name_collector.set_names(names)
+        _queries, cursor = self._name_collector.since(0)
+        return {"cursor": cursor}
+
+    def _get_name_queries(self, params: dict[str, Any]) -> dict[str, Any]:
+        cursor = params.get("cursor")
+        if (
+            set(params) != {"cursor"}
+            or isinstance(cursor, bool)
+            or not isinstance(cursor, int)
+            or cursor < 0
+        ):
+            raise ValueError("cursor must be a non-negative integer")
+        if self._name_collector is None:
+            return {"queries": [], "cursor": cursor}
+        queries, next_cursor = self._name_collector.since(cursor)
+        return {
+            "queries": [
+                {
+                    "name": query.name,
+                    "source_ip": query.source_ip,
+                    "protocol": query.protocol,
+                    "observed_at": query.observed_at,
+                }
+                for query in queries
+            ],
+            "cursor": next_cursor,
+        }
+
+    async def _stop_name_listener(self) -> None:
+        if self._name_receiver is not None:
+            await self._name_receiver.stop()
+        self._name_receiver = None
+        self._name_collector = None
+
     async def _ssdp_msearch(self, params: dict[str, Any]) -> list[dict[str, str]]:
         timeout = self._bounded_timeout(params.get("timeout"))
         from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
@@ -1220,6 +1344,7 @@ class LinuxNetworkHelperServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        await self._stop_name_listener()
         with contextlib.suppress(Exception):
             await self.network_identity.stop()
         # Do not remove aliases or packet-filter state merely because the
