@@ -1257,7 +1257,8 @@ it forwards from the internet and names the device behind each one.
 - **Each internet connection is separate.** A router with two internet
   connections (for example a second line or a mobile backup) keeps a forward
   list for each, and the sensor reads every one. The same forward on both
-  connections shows as two entries, and each needs its own **Expected**: a
+  connections shows as two entries, labeled **Connection 1** and
+  **Connection 2** in the app, and each needs its own **Expected**: a
   forward you accepted on one connection is a new way in on the other, so it
   alerts. Two connections can also use the same outside port for different
   devices; both forwards are shown. The sensor recognizes a connection by how

@@ -634,6 +634,11 @@ public struct AcceptDevicePortsResponse: Codable, Sendable, Equatable {
 /// the mapping. It is shown as is, as plain text, and never trusted.
 public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable {
     public let mappingId: Int
+    /// The router's WAN connection service that lists the forward. Two
+    /// forwards that differ only here are the same forward on two internet
+    /// connections. `nil` from an older sensor or for a row no read has
+    /// listed since the upgrade.
+    public let wanService: String?
     public let protocol_: String
     public let externalPort: Int
     public let internalIp: String
@@ -655,6 +660,7 @@ public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable 
 
     public init(
         mappingId: Int,
+        wanService: String? = nil,
         protocol_: String = "tcp",
         externalPort: Int,
         internalIp: String,
@@ -673,6 +679,7 @@ public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable 
         canMarkExpected: Bool = true
     ) {
         self.mappingId = mappingId
+        self.wanService = wanService
         self.protocol_ = protocol_
         self.externalPort = externalPort
         self.internalIp = internalIp
@@ -693,6 +700,7 @@ public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable 
 
     enum CodingKeys: String, CodingKey {
         case mappingId = "mapping_id"
+        case wanService = "wan_service"
         case protocol_ = "protocol"
         case externalPort = "external_port"
         case internalIp = "internal_ip"
@@ -709,6 +717,22 @@ public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable 
         case acceptedAt = "accepted_at"
         case state
         case canMarkExpected = "can_mark_expected"
+    }
+
+    /// "Connection 1", "Connection 2", by mapping id, when the forwards shown
+    /// come from more than one internet connection; empty otherwise. The
+    /// router's service identities are not meaningful to a person, so they
+    /// are numbered in a stable order instead.
+    public static func connectionNames(_ mappings: [PortMapping]) -> [Int: String] {
+        let services = Set(mappings.compactMap(\.wanService)).sorted()
+        guard services.count > 1 else { return [:] }
+        var names: [Int: String] = [:]
+        for mapping in mappings {
+            guard let service = mapping.wanService,
+                  let index = services.firstIndex(of: service) else { continue }
+            names[mapping.mappingId] = "Connection \(index + 1)"
+        }
+        return names
     }
 
     /// "Internet 2222 → 22/tcp", the forward as the router reports it.

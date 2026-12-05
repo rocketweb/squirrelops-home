@@ -497,6 +497,7 @@ struct AlertDetailView: View {
 
     private func portForwardsSection(_ presentation: AlertDetailPresentation) -> some View {
         let mappings = presentation.exposureMappings
+        let connections = PortMapping.connectionNames(mappings)
         return VStack(alignment: .leading, spacing: Spacing.s12) {
             sectionHeader(Self.title(for: .portForwards))
 
@@ -507,12 +508,16 @@ struct AlertDetailView: View {
 
                 ForEach(Array(mappings.enumerated()), id: \.element.id) { index, mapping in
                     if index > 0 { Divider() }
-                    portForwardRow(mapping, canAccept: presentation.exposureIsOpen)
+                    portForwardRow(
+                        mapping,
+                        canAccept: presentation.exposureIsOpen,
+                        connection: connections[mapping.mappingId]
+                    )
                 }
 
                 if presentation.exposureIsOpen, mappings.contains(where: \.canMarkExpected) {
                     Divider()
-                    Text("Mark a forward Expected if you set it up on purpose. It covers that device, protocol, and internal port, so a renewed lease or a new external port stays quiet.")
+                    Text("Mark a forward Expected if you set it up on purpose. It covers that device, protocol, and internal port on that internet connection, so a renewed lease or a new external port stays quiet.")
                         .font(Typography.caption)
                         .foregroundStyle(Theme.textTertiary(colorScheme))
                         .fixedSize(horizontal: false, vertical: true)
@@ -527,7 +532,11 @@ struct AlertDetailView: View {
         }
     }
 
-    private func portForwardRow(_ mapping: PortMapping, canAccept: Bool) -> some View {
+    private func portForwardRow(
+        _ mapping: PortMapping,
+        canAccept: Bool,
+        connection: String? = nil
+    ) -> some View {
         HStack(alignment: .top, spacing: Spacing.sm) {
             SeverityDot(severity: mapping.severity)
             VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -557,6 +566,11 @@ struct AlertDetailView: View {
                     .tracking(Typography.monoTracking)
                     .foregroundStyle(Theme.textSecondary(colorScheme))
                     .textSelection(.enabled)
+                if let connection {
+                    Text(connection)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                }
                 Text(mapping.stateLabel)
                     .font(Typography.caption)
                     .foregroundStyle(Theme.textTertiary(colorScheme))

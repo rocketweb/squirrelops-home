@@ -52,6 +52,7 @@ struct InternetExposureCard: View {
             Text("\(open.count) port\(open.count == 1 ? "" : "s") forwarded from the internet")
                 .font(Typography.bodySmall)
                 .foregroundStyle(Theme.textPrimary(colorScheme))
+            let connections = PortMapping.connectionNames(open)
             ForEach(open) { mapping in
                 HStack(spacing: Spacing.sm) {
                     SeverityDot(severity: mapping.acceptedAt == nil ? mapping.severity : "low")
@@ -62,6 +63,11 @@ struct InternetExposureCard: View {
                     Spacer()
                     if mapping.acceptedAt != nil {
                         Text("Expected")
+                            .font(Typography.caption)
+                            .foregroundStyle(Theme.textTertiary(colorScheme))
+                    }
+                    if let connection = connections[mapping.mappingId] {
+                        Text(connection)
                             .font(Typography.caption)
                             .foregroundStyle(Theme.textTertiary(colorScheme))
                     }
