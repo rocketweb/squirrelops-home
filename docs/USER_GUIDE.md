@@ -1107,7 +1107,14 @@ What it cannot tell you:
 - **Forwards you set by hand** in the router's admin page appear only on
   routers that include them in the UPnP list. Many do not.
 - **UPnP turned off** means the router reports nothing. That is the good
-  outcome, and the dashboard card says so.
+  outcome, and the dashboard card says so. The sensor concludes it only when
+  other devices answer its UPnP search and the router does not.
+- **When nobody answers.** If no device on the network answers the sensor's
+  UPnP search, the sensor could not look, and the card says so. It does not
+  report UPnP as off, and it keeps the forwards and findings it already knows.
+  A VPN or a network privacy setting on the sensor's computer can cause this.
+  The search always leaves from the sensor's verified LAN address, so a VPN
+  that takes over the default route does not carry it into the tunnel.
 - **Where it runs.** The audit needs the router address the macOS helper
   verifies, so the Linux container does not read the router yet. It runs on the Squirrel
   Scouts interval, so the Lite profile, which turns Scouts off, does not run it.

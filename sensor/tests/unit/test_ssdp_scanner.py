@@ -273,10 +273,12 @@ class TestGatewayServices:
             ]
 
         monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
-        services = await scanner.gateway_services("192.0.2.1")
+        discovery = await scanner.gateway_services("192.0.2.1")
 
         assert fetched == ["http://192.0.2.1:5000/rootDesc.xml"]
-        assert [(s.service_type, s.control_url) for s in services] == [
+        assert discovery.responders == 2
+        assert discovery.gateway_answered
+        assert [(s.service_type, s.control_url) for s in discovery.services] == [
             (
                 "urn:schemas-upnp-org:service:WANIPConnection:1",
                 "http://192.0.2.1:5000/ctl/IPConn",
@@ -291,4 +293,53 @@ class TestGatewayServices:
             return [(_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.50")]
 
         monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
-        assert await scanner.gateway_services("192.0.2.1") == []
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.services == ()
+        assert discovery.responders == 1
+        assert not discovery.gateway_answered
+
+    @pytest.mark.asyncio
+    async def test_silence_from_the_whole_lan_is_reported_as_silence(self, monkeypatch) -> None:
+        scanner = SSDPScanner(http_transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+
+        async def fake_msearch():
+            return []
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.responders == 0
+        assert discovery.services == ()
+
+
+class TestMulticastInterface:
+    """M-SEARCH leaves from the verified LAN address, never the default route.
+
+    With a VPN up, the default route (and the multicast route with it) points
+    into the tunnel, so an unpinned M-SEARCH never reaches the LAN.
+    """
+
+    def test_the_socket_is_pinned_to_the_lan_address(self) -> None:
+        import socket
+
+        sock = SSDPScanner(multicast_interface_ip="127.0.0.1")._open_msearch_socket()
+        try:
+            assert sock.getsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, 4) == (
+                socket.inet_aton("127.0.0.1")
+            )
+        finally:
+            sock.close()
+
+    def test_without_a_lan_address_the_socket_is_left_to_the_system(self) -> None:
+        import socket
+
+        sock = SSDPScanner()._open_msearch_socket()
+        try:
+            assert sock.getsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, 4) == bytes(4)
+        finally:
+            sock.close()
+
+    @pytest.mark.asyncio
+    async def test_an_address_that_cannot_be_pinned_sends_nothing(self, caplog) -> None:
+        scanner = SSDPScanner(collect_timeout=0.1, multicast_interface_ip="192.0.2.123")
+        assert await scanner._send_msearch_local() == []
+        assert "not sending M-SEARCH" in caplog.text

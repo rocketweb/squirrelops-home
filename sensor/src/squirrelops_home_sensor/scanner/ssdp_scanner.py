@@ -19,6 +19,7 @@ import httpx
 from defusedxml.common import DefusedXmlException
 
 from squirrelops_home_sensor.network.upnp_igd import (
+    GatewayDiscovery,
     WanConnectionService,
     parse_igd_description,
 )
@@ -130,6 +131,11 @@ class SSDPScanner:
         Seconds to collect SSDP responses.
     xml_fetch_timeout:
         Seconds to wait for each XML fetch.
+    multicast_interface_ip:
+        The sensor's verified LAN address. The M-SEARCH leaves from it
+        (``IP_MULTICAST_IF``) rather than following the multicast route, which
+        points into the tunnel while a VPN is up. Applies to the local path;
+        the Linux sidecar sends from the host's own namespace.
     """
 
     def __init__(
@@ -138,10 +144,12 @@ class SSDPScanner:
         xml_fetch_timeout: float = 2.0,
         *,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        multicast_interface_ip: str | None = None,
     ) -> None:
         self._collect_timeout = collect_timeout
         self._xml_fetch_timeout = xml_fetch_timeout
         self._http_transport = http_transport
+        self._multicast_interface_ip = multicast_interface_ip
 
     async def scan(self) -> list[SSDPResult]:
         """Send M-SEARCH and return discovered device results."""
@@ -201,16 +209,19 @@ class SSDPScanner:
                 by_ip[r.ip] = r
         return list(by_ip.values())
 
-    async def gateway_services(self, gateway_ip: str) -> list[WanConnectionService]:
+    async def gateway_services(self, gateway_ip: str) -> GatewayDiscovery:
         """The UPnP WAN connection services the gateway itself announces.
 
         Used by the internet exposure audit. Only SSDP answers sent from the
         gateway address count, and only description documents on that same
         address are fetched (``_is_safe_location_url`` pins each LOCATION to
         its responder). Other devices that claim to be an Internet Gateway
-        Device are ignored without a request.
+        Device are ignored without a request, but they are counted: a LAN that
+        answers while the gateway stays silent is a gateway without UPnP, and
+        a LAN where nobody answers is one the sensor could not hear.
         """
         responses = await self._send_msearch()
+        responders = {source_ip for _, source_ip in responses}
         locations: list[str] = []
         for raw, source_ip in responses:
             if source_ip != gateway_ip:
@@ -235,7 +246,11 @@ class SSDPScanner:
                 for service in parse_igd_description(text, location):
                     if service not in services:
                         services.append(service)
-        return services
+        return GatewayDiscovery(
+            services=tuple(services),
+            responders=len(responders),
+            gateway_answered=gateway_ip in responders,
+        )
 
     def _http_client(self) -> httpx.AsyncClient:
         # UPnP devices commonly use self-signed certificates. The request sends
@@ -270,8 +285,17 @@ class SSDPScanner:
         responses: list[tuple[str, str]] = []
 
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock = self._open_msearch_socket()
+        except OSError:
+            # Never fall back to the default route: with a VPN up it carries
+            # the search into the tunnel, where no LAN device can answer.
+            logger.warning(
+                "Cannot send multicast from the LAN address; not sending M-SEARCH",
+                exc_info=True,
+            )
+            return responses
+
+        try:
             sock.settimeout(0)
 
             sock.sendto(M_SEARCH_REQUEST.encode(), (SSDP_ADDR, SSDP_PORT))
@@ -300,6 +324,22 @@ class SSDPScanner:
 
         logger.info("SSDP collected %d responses", len(responses))
         return responses
+
+    def _open_msearch_socket(self) -> socket.socket:
+        """A UDP socket for the M-SEARCH, pinned to the LAN address if known."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if self._multicast_interface_ip:
+                sock.setsockopt(
+                    socket.IPPROTO_IP,
+                    socket.IP_MULTICAST_IF,
+                    socket.inet_aton(self._multicast_interface_ip),
+                )
+        except OSError:
+            sock.close()
+            raise
+        return sock
 
     @staticmethod
     def _is_safe_location_url(url: str, source_ip: str) -> bool:

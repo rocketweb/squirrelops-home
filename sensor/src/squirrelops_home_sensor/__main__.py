@@ -178,6 +178,16 @@ async def resolve_runtime_network(config: dict[str, Any]) -> None:
     )
 
 
+def _lan_sensor_ip(config: dict[str, Any]) -> str | None:
+    """The helper-verified LAN address, or None when the LAN is unverified.
+
+    SSDP sends its multicast from this address. Without it the search follows
+    the multicast route, which a VPN points into its tunnel.
+    """
+    context = config.get("_lan_context")
+    return context.get("sensor_ip") if context else None
+
+
 def _sensor_ip_for_config(config: dict[str, Any], fallback: str) -> str:
     context = config.get("_lan_context")
     return context["sensor_ip"] if context else _detect_sensor_ip(fallback)
@@ -274,6 +284,7 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
     from squirrelops_home_sensor.privileged.helper import create_privileged_ops
     from squirrelops_home_sensor.scanner.loop import ScanLoop
     from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+    from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
 
     # Build signature DB. Runtime overrides in the data dir win, then the
     # packaged signatures bundled into Docker/wheels are used.
@@ -347,6 +358,9 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
             config=config,
             security_analyzer=security_analyzer,
             drift_monitor=drift_monitor,
+            ssdp_scanner=SSDPScanner(
+                multicast_interface_ip=_lan_sensor_ip(config),
+            ),
         ),
         llm=llm,
     )
@@ -815,7 +829,9 @@ def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> An
     return InternetExposureAudit(
         ledger=ledger,
         gateway=gateway,
-        discover=SSDPScanner().gateway_services,
+        discover=SSDPScanner(
+            multicast_interface_ip=verified.sensor_ip if verified else None,
+        ).gateway_services,
         client_factory=IGDClient,
         nat_pmp_probe=probe_nat_pmp,
     )

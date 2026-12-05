@@ -780,6 +780,10 @@ public struct InternetExposureStatus: Codable, Sendable, Equatable {
             return "The router did not finish answering. The next cycle tries again."
         case "no_upnp":
             return "Your router does not offer UPnP port mapping, so devices cannot open ports through it."
+        case "discovery_silent":
+            return "No device on your network answered the sensor's UPnP search, so it could not check your router. A VPN or a network privacy setting on the sensor's computer can cause this. The last known forwards are kept."
+        case "error":
+            return "The last check failed before it reached the router. The next cycle tries again."
         default:
             return nil
         }

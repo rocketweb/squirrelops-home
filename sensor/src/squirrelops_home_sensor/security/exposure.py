@@ -40,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -50,6 +50,7 @@ import aiosqlite
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
 from squirrelops_home_sensor.devices.decoy_filter import is_decoy_device_ip
 from squirrelops_home_sensor.network.upnp_igd import (
+    GatewayDiscovery,
     PortMappingEntry,
     PortMappingTable,
     WanConnectionService,
@@ -970,7 +971,8 @@ class InternetExposureAudit:
         Returns the verified gateway and sensor address, or None when the
         sensor has not verified its LAN (the audit then sends nothing).
     discover:
-        Returns the WAN connection services the gateway announces
+        Runs one SSDP search and reports the gateway's WAN connection
+        services and how many LAN hosts answered
         (``SSDPScanner.gateway_services``).
     client_factory:
         Builds a mapping reader pinned to the gateway (``IGDClient``).
@@ -987,7 +989,7 @@ class InternetExposureAudit:
         *,
         ledger: ExposureLedger,
         gateway: Callable[[], GatewayContext | None],
-        discover: Callable[[str], Awaitable[Sequence[WanConnectionService]]],
+        discover: Callable[[str], Awaitable[GatewayDiscovery]],
         client_factory: Callable[[str], _MappingReader],
         nat_pmp_probe: Callable[[str, str], Awaitable[bool]] | None,
         gateway_pin_intact: Callable[[], Awaitable[bool]] | None = None,
@@ -1028,22 +1030,44 @@ class InternetExposureAudit:
                 await self._ledger.record_status("error")
                 return AuditOutcome("error")
 
-            status = "ok" if report.igd_found else "no_upnp"
+            if report.igd_found is None:
+                status = "discovery_silent"
+                logger.warning(
+                    "Internet exposure audit heard no SSDP answer from any LAN host; "
+                    "the router's UPnP state is unknown"
+                )
+            else:
+                status = "ok" if report.igd_found else "no_upnp"
             result = await self._ledger.record(report, status=status)
             return AuditOutcome(status, result.new_alerts)
 
     async def _query(self, context: GatewayContext) -> RouterReport:
-        services = list(await self._discover(context.gateway_ip))
+        discovery = await self._discover(context.gateway_ip)
         table: PortMappingTable | None = None
-        if services:
+        if discovery.services:
             client = self._client_factory(context.gateway_ip)
-            table = _merge([await client.read_port_mappings(service) for service in services])
+            table = _merge(
+                [await client.read_port_mappings(service) for service in discovery.services]
+            )
             if table.refused and not table.answered:
                 table = None
         natpmp = None
         if self._nat_pmp_probe is not None:
             natpmp = await self._nat_pmp_probe(context.gateway_ip, context.sensor_ip)
-        return RouterReport(igd_found=bool(services), table=table, natpmp=natpmp)
+
+        if discovery.services:
+            igd_found: bool | None = True
+        elif discovery.lan_audible:
+            # Other hosts answered and the gateway offered no WAN service.
+            igd_found = False
+        else:
+            # Nobody answered: the sensor could not hear the LAN, which says
+            # nothing about the router. A silent NAT-PMP probe on the same
+            # path proves nothing either; an answer still counts.
+            igd_found = None
+            if natpmp is False:
+                natpmp = None
+        return RouterReport(igd_found=igd_found, table=table, natpmp=natpmp)
 
 
 def _merge(tables: Iterable[PortMappingTable]) -> PortMappingTable:

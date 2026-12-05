@@ -587,6 +587,10 @@ struct EndpointTests {
         #expect(status.mappings.first?.deviceId == nil)
         #expect(status.mappings.first?.forwardLabel == "Internet 3074 \u{2192} 3074/udp")
         #expect(InternetExposureStatus(lastStatus: "no_upnp").auditNote?.contains("UPnP") == true)
+        #expect(
+            InternetExposureStatus(lastStatus: "discovery_silent").auditNote?
+                .contains("could not check your router") == true
+        )
     }
 }
 

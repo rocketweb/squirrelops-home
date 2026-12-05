@@ -41,9 +41,14 @@ struct InternetExposureCard: View {
         let open = status.mappings.filter { $0.state == "active" }
         if let auditNote = status.auditNote {
             note(auditNote)
-        } else if open.isEmpty {
-            note("Your router reports no ports forwarded from the internet.")
+        }
+        if open.isEmpty {
+            if status.auditNote == nil {
+                note("Your router reports no ports forwarded from the internet.")
+            }
         } else {
+            // Shown even when the last check could not reach the router: these
+            // are the last forwards it reported, and none is closed on silence.
             Text("\(open.count) port\(open.count == 1 ? "" : "s") forwarded from the internet")
                 .font(Typography.bodySmall)
                 .foregroundStyle(Theme.textPrimary(colorScheme))

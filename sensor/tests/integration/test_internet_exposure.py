@@ -21,6 +21,7 @@ from squirrelops_home_sensor.alerts.dispatcher import (
 )
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
 from squirrelops_home_sensor.network.upnp_igd import (
+    GatewayDiscovery,
     PortMappingEntry,
     PortMappingTable,
     WanConnectionService,
@@ -678,7 +679,7 @@ class TestAudit:
 
         async def discover(gateway_ip: str):
             calls.append("discover")
-            return []
+            return GatewayDiscovery((), responders=0, gateway_answered=False)
 
         async def probe(gateway_ip: str, sensor_ip: str) -> bool:
             calls.append("probe")
@@ -702,7 +703,7 @@ class TestAudit:
 
         async def discover(gateway_ip: str):
             calls.append("discover")
-            return []
+            return GatewayDiscovery((), responders=0, gateway_answered=False)
 
         async def pin_ok() -> bool:
             return False
@@ -729,7 +730,7 @@ class TestAudit:
 
         async def discover(gateway_ip: str):
             assert gateway_ip == GATEWAY
-            return services
+            return GatewayDiscovery(tuple(services), responders=5, gateway_answered=True)
 
         async def probe(gateway_ip: str, sensor_ip: str) -> bool:
             assert (gateway_ip, sensor_ip) == (GATEWAY, SENSOR)
@@ -751,7 +752,8 @@ class TestAudit:
     @pytest.mark.asyncio
     async def test_no_igd_on_the_gateway_reports_upnp_off(self, seeded, ledger) -> None:
         async def discover(gateway_ip: str):
-            return []
+            # Other devices answered; the gateway did not.
+            return GatewayDiscovery((), responders=12, gateway_answered=False)
 
         audit = InternetExposureAudit(
             ledger=ledger,
@@ -765,6 +767,62 @@ class TestAudit:
         status = await ledger.status()
         assert status["upnp_enabled"] is False
         assert status["natpmp_enabled"] is None
+
+
+class TestDiscoverySilence:
+    """No device on the LAN answered SSDP: the sensor could not look.
+
+    That is not "the router has no UPnP". A VPN that captures multicast, a
+    host privacy setting, or a filtering switch all produce it. The audit
+    records that it could not check and changes nothing else.
+    """
+
+    def _audit(self, ledger, *, natpmp: bool) -> InternetExposureAudit:
+        async def discover(gateway_ip: str):
+            return GatewayDiscovery((), responders=0, gateway_answered=False)
+
+        async def probe(gateway_ip: str, sensor_ip: str) -> bool:
+            return natpmp
+
+        return InternetExposureAudit(
+            ledger=ledger,
+            gateway=lambda: GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR),
+            discover=discover,
+            client_factory=lambda gateway_ip: FakeClient(PortMappingTable((), True, True)),
+            nat_pmp_probe=probe,
+        )
+
+    @pytest.mark.asyncio
+    async def test_silence_is_not_reported_as_upnp_off(self, seeded, ledger) -> None:
+        outcome = await self._audit(ledger, natpmp=False).run()
+
+        assert outcome.status == "discovery_silent"
+        status = await ledger.status()
+        assert status["last_status"] == "discovery_silent"
+        assert status["upnp_enabled"] is None
+        # A silent NAT-PMP probe on a network the sensor cannot hear proves nothing.
+        assert status["natpmp_enabled"] is None
+
+    @pytest.mark.asyncio
+    async def test_silence_never_closes_an_open_upnp_finding(self, seeded, ledger, clock) -> None:
+        await _read(ledger, clock, _m(2222, 22), natpmp=True)
+        audit = self._audit(ledger, natpmp=False)
+        for _ in range(LOW_FINDING_MISSES + 2):
+            assert (await audit.run()).status == "discovery_silent"
+
+        low = [a for a in await _alerts(seeded, include_low=True) if a["severity"] == "low"]
+        assert {a["issue_key"] for a in low} == {"exposure:upnp-enabled", "exposure:natpmp-enabled"}
+        assert all(a["actioned_at"] is None for a in low)
+        status = await ledger.status()
+        assert status["upnp_enabled"] is True
+        assert status["natpmp_enabled"] is True
+        (mapping,) = status["mappings"]
+        assert mapping["internal_port"] == 22
+
+    @pytest.mark.asyncio
+    async def test_a_nat_pmp_answer_still_counts_when_ssdp_is_silent(self, seeded, ledger) -> None:
+        await self._audit(ledger, natpmp=True).run()
+        assert (await ledger.status())["natpmp_enabled"] is True
 
 
 class TestAuditFailure:
@@ -816,3 +874,30 @@ class TestStartupWiring:
         audit = create_exposure_audit(config, db, event_bus)
         assert audit._gateway() == GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR)
         assert audit._ledger._sensor_ip == SENSOR
+        # The search leaves from the LAN address, not the (possibly VPN) route.
+        assert audit._discover.__self__._multicast_interface_ip == SENSOR
+
+
+class TestScanLoopSsdpInterface:
+    @pytest.mark.asyncio
+    async def test_the_scan_loop_sends_ssdp_from_the_verified_lan_address(
+        self, db, event_bus, tmp_path
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import create_scan_loop
+
+        config = {
+            "sensor": {"data_dir": str(tmp_path)},
+            "network": {"subnet": "192.0.2.0/24"},
+            "_lan_context": {
+                "interface": "en0",
+                "sensor_ip": SENSOR,
+                "gateway_ip": GATEWAY,
+                "subnet": "192.0.2.0/24",
+            },
+        }
+        wrapper = create_scan_loop(config, db, event_bus)
+        assert wrapper._loop._ssdp_scanner._multicast_interface_ip == SENSOR
+
+        del config["_lan_context"]
+        wrapper = create_scan_loop(config, db, event_bus)
+        assert wrapper._loop._ssdp_scanner._multicast_interface_ip is None

@@ -79,6 +79,26 @@ class WanConnectionService:
 
 
 @dataclass(frozen=True)
+class GatewayDiscovery:
+    """What one SSDP search learned about the gateway.
+
+    ``responders`` counts the distinct LAN hosts that answered at all. Zero
+    means the sensor heard nobody, which says nothing about the gateway: a
+    VPN that captures multicast, a host privacy setting, or a filtering
+    switch all look the same. Only when other hosts answer does a gateway
+    without WAN connection services mean UPnP is off.
+    """
+
+    services: tuple[WanConnectionService, ...]
+    responders: int
+    gateway_answered: bool
+
+    @property
+    def lan_audible(self) -> bool:
+        return self.responders > 0
+
+
+@dataclass(frozen=True)
 class PortMappingEntry:
     """One row of the router's port mapping table, validated."""
 

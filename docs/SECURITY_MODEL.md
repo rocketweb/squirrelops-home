@@ -172,7 +172,11 @@ is the address the privileged helper verified (`lan_context`); without one, as
 on the Linux deployment today, the audit sends nothing. Only SSDP answers from
 the gateway address are used, each description is fetched from that same
 address, and a control URL whose host is not the gateway's IPv4 literal is
-refused before any request. Redirects and environment proxies are disabled,
+refused before any request. The M-SEARCH is sent from the verified LAN
+address (`IP_MULTICAST_IF`); if that cannot be set, nothing is sent rather
+than letting the search follow a VPN's route. When no LAN host answers, the
+audit records that it could not look and changes no state, so silence never
+reads as "UPnP off". Redirects and environment proxies are disabled,
 each answer is capped at 64 KiB and parsed with `defusedxml`, and a read stops
 at 256 entries and two minutes. When Router Guard pins the gateway, the audit
 will also require the pin to be intact.
