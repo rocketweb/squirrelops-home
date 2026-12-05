@@ -2347,8 +2347,10 @@ async def _apply_v18(db: aiosqlite.Connection) -> None:
     lands a schema version first.
 
     V18 follows the name-probe tripwire (V14 to V16) and Router Guard (V17).
-    It must not ship before them: ``apply_migrations`` records the highest
-    version applied, so a database already at V18 would never run V14 to V17.
+    It does not depend on their tables, and the order in which they ship does
+    not matter: from ``_GAP_FILL_FROM_VERSION`` on, ``apply_migrations`` runs
+    every version whose own row is missing, so a database that reached V18
+    first still gets V14 to V17 when they arrive.
     """
     if not await _column_exists(db, "device_open_ports", "banner_identity"):
         await db.execute(
@@ -2416,7 +2418,9 @@ async def _apply_v19(db: aiosqlite.Connection) -> None:
 
     Tables are created with IF NOT EXISTS so the version can be renumbered if
     another feature lands a schema version first. V19 follows known-device
-    drift (V18) and must not ship before V14 to V18.
+    drift (V18) and does not depend on any table from V14 to V18, so it may
+    reach a database before them: ``apply_migrations`` still runs each of
+    those versions whose own row is missing.
     """
     await db.execute(
         """CREATE TABLE IF NOT EXISTS port_mappings (
