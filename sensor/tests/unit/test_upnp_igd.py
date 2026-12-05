@@ -21,8 +21,10 @@ from squirrelops_home_sensor.network.upnp_igd import (
     MAX_SOAP_BYTES,
     IGDClient,
     WanConnectionService,
+    distinct_identities,
     is_gateway_url,
     parse_igd_description,
+    wan_service_identity,
 )
 from tests.http_streams import StreamingMockTransport
 
@@ -241,6 +243,54 @@ class TestParseDescription:
         """Only a UPnP device description can say the gateway offers no WAN
         service. A maintenance page or any other document says nothing."""
         assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") is None
+
+
+class TestWanServiceIdentity:
+    """How the exposure ledger tells WAN connection services apart."""
+
+    def test_family_and_path_name_a_service(self) -> None:
+        assert wan_service_identity(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn") == (
+            "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn"
+        )
+        assert _service(WANIP_V1).identity == wan_service_identity(
+            WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn"
+        )
+
+    def test_a_new_port_after_a_router_restart_keeps_the_identity(self) -> None:
+        before = _service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn")
+        after = _service(WANIP_V1, f"http://{GATEWAY}:41952/ctl/IPConn")
+        assert before.identity == after.identity
+
+    def test_two_versions_at_one_control_url_are_one_service(self) -> None:
+        assert _service(WANIP_V1).identity == _service(WANIP_V2).identity
+
+    def test_paths_queries_and_families_tell_services_apart(self) -> None:
+        identities = {
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl/IPConn").identity,
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl/IPConn2").identity,
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl?wan=1").identity,
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl?wan=2").identity,
+            _service(WANPPP_V1, f"http://{GATEWAY}/ctl/IPConn").identity,
+        }
+        assert len(identities) == 5
+
+    def test_two_servers_on_one_path_are_named_by_their_full_control_urls(self) -> None:
+        first = _service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn")
+        second = _service(WANIP_V1, f"http://{GATEWAY}:5001/ctl/IPConn")
+        other = _service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/Other")
+        named = distinct_identities([first, second, other])
+        assert [service.identity for service in named] == [
+            f"urn:schemas-upnp-org:service:WANIPConnection http://{GATEWAY}:5000/ctl/IPConn",
+            f"urn:schemas-upnp-org:service:WANIPConnection http://{GATEWAY}:5001/ctl/IPConn",
+            other.identity,
+        ]
+        assert [service.control_url for service in named] == [
+            first.control_url, second.control_url, other.control_url,
+        ]
+
+    def test_one_control_url_declared_twice_is_not_a_collision(self) -> None:
+        services = [_service(WANIP_V1), _service(WANIP_V2)]
+        assert distinct_identities(services) == tuple(services)
 
 
 class TestGatewayUrl:

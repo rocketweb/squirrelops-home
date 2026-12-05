@@ -29,8 +29,9 @@ from __future__ import annotations
 import ipaddress
 import logging
 import unicodedata
-from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import defusedxml.ElementTree as ElementTree
 import httpx
@@ -82,10 +83,76 @@ _SOAP_ENVELOPE = (
 
 @dataclass(frozen=True)
 class WanConnectionService:
-    """A gateway's WAN connection service and its absolute control URL."""
+    """A gateway's WAN connection service and its absolute control URL.
+
+    ``identity`` names the service in the exposure ledger, so the forwards
+    each WAN connection lists are kept apart (``wan_service_identity``). It
+    defaults to the service family and the control URL's path;
+    ``distinct_identities`` widens it when two services would share one.
+    """
 
     service_type: str
     control_url: str
+    identity: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.identity:
+            object.__setattr__(
+                self, "identity", wan_service_identity(self.service_type, self.control_url)
+            )
+
+
+def _service_family(service_type: str) -> str:
+    """``urn:...:WANIPConnection:2`` -> ``urn:...:WANIPConnection``."""
+    head, _, version = service_type.rpartition(":")
+    return head if head and version.isdigit() else service_type
+
+
+def wan_service_identity(service_type: str, control_url: str) -> str:
+    """How the exposure ledger names a WAN connection service.
+
+    The service family (WANIPConnection or WANPPPConnection, any version) and
+    the control URL's path and query. Distinct WAN connections on one UPnP
+    server must differ in one of those, or a request could not reach them
+    separately, and both are fixed by the router's firmware. The host is
+    always the gateway, and the port is left out because many routers' UPnP
+    servers pick a new one each time they start: keying on it would make
+    every forward look new after a router restart. A version is left out
+    because a router that declares v1 and v2 of a service at one control URL
+    serves one table through both.
+    """
+    family = _service_family(service_type)
+    try:
+        parts = urlsplit(control_url)
+    except ValueError:
+        return f"{family} {control_url}"
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    return f"{family} {path}"
+
+
+def distinct_identities(
+    services: Iterable[WanConnectionService],
+) -> tuple[WanConnectionService, ...]:
+    """The services, with identities that tell every distinct one apart.
+
+    Two services share a default identity only when they are reached at the
+    same path on different ports or schemes, for example two UPnP servers on
+    one gateway. Those, and only those, are named by their full control URL
+    instead. Services at one control URL in the same family keep one identity
+    because they are one table.
+    """
+    services = tuple(services)
+    urls: dict[str, set[str]] = {}
+    for service in services:
+        urls.setdefault(service.identity, set()).add(service.control_url)
+    return tuple(
+        replace(service, identity=f"{_service_family(service.service_type)} {service.control_url}")
+        if len(urls[service.identity]) > 1
+        else service
+        for service in services
+    )
 
 
 @dataclass(frozen=True)
@@ -148,6 +215,10 @@ class PortMappingEntry:
     description: str | None
     enabled: bool
     lease_duration: int  # seconds; 0 means permanent
+    # The identity of the WAN connection service whose table listed it
+    # (``WanConnectionService.identity``). The audit sets it when it merges
+    # the reads; the reader leaves it empty.
+    wan_service: str = ""
 
 
 @dataclass(frozen=True)

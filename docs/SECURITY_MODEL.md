@@ -373,13 +373,27 @@ The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
 creates nothing and its answer carries no external address, and the probe
 never sends NAT-PMP opcode 0, whose answer is the public address.
 
-An operator's "Expected" is keyed on the device (or, for a device not in
-inventory, its address) and never passes to another device. The router
-forwards to an address, so when the address behind an active mapping comes to
-lead to a different device, to a device the inventory has just identified, or
-to the sensor or a decoy, the old row ends and the forward is recorded and
-alerted as a new mapping. A mapping to the sensor or a decoy can never be
-accepted.
+An operator's "Expected" is keyed on the WAN connection service and the
+device (or, for a device not in inventory, its address) and never passes to
+another device or another internet connection. The router forwards to an
+address, so when the address behind an active mapping comes to lead to a
+different device, to a device the inventory has just identified, or to the
+sensor or a decoy, the old row ends and the forward is recorded and alerted as
+a new mapping. A mapping to the sensor or a decoy can never be accepted.
+
+A gateway with several internet connections lists one table per WAN
+connection service, and each table is its own: two connections can use the
+same external port for different internal destinations. The audit tags every
+entry with the service that listed it and the ledger keys each row on that
+service as well as on protocol, external port, internal address, and internal
+port (schema V24), so an accepted forward on one connection cannot hide a
+forward to the sensor on another. A service is named by its family
+(`WANIPConnection` or `WANPPPConnection`) and its control URL's path, which the
+router's firmware fixes; the port is left out because many UPnP servers pick a
+new one at each start, and two services that would share a name (one path on
+two ports) are named by their full control URLs instead. The same forward on a
+second connection is a second way in, so it is a new exposure that alerts, and
+Expected on one connection does not cover it.
 
 A mapping's description is chosen by whichever device asked for it. It is
 bounded, stripped of control and format characters, stored locally, and shown

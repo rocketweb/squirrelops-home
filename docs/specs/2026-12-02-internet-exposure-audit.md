@@ -1,6 +1,6 @@
 # Spec: Internet exposure audit
 
-Status: built for SquirrelOps Home 2.3.0 (schema V19), 2026-12-05. Control surface. The draft
+Status: built for SquirrelOps Home 2.3.0 (schema V19, with the WAN service key in V24), 2026-12-05. Control surface. The draft
 below is kept as written; [As built](#as-built) records what changed and the owner's decisions.
 
 ## Problem
@@ -215,6 +215,24 @@ What 2.3.0 ships, where it differs from the draft above.
   inventory later identifies there, and a known device's acceptance never passes to its old
   address. An alert that resolves because its forward moved says "no longer reaches the same
   device" rather than "no longer open".
+- **Every WAN service is its own table (schema V24).** The audit reads every WAN connection
+  service the gateway declares. It used to merge their entries on protocol and external port
+  alone, so when two internet connections used one external port for different internal
+  destinations only the first survived: an accepted NAS forward on one connection hid a forward
+  to the sensor on another, and no alert was raised. The audit now tags each entry with the
+  identity of the service that listed it (`PortMappingEntry.wan_service`) and drops only exact
+  repeats within one service. `port_mappings.wan_service` holds that identity and leads the unique
+  index over active rows, so a row is found by service, protocol, external port, internal address,
+  and internal port. A service's identity (`wan_service_identity`) is its family
+  (`WANIPConnection` or `WANPPPConnection`, version dropped) and its control URL's path and query.
+  The port is left out because many UPnP servers pick a new port at each start, and keying on it
+  would make every forward look new after a router restart; the version is left out because v1
+  and v2 of a service at one control URL serve one table. When two services would share an
+  identity (one path on two ports or schemes), `distinct_identities` names each by its full
+  control URL. The schema change is V24; V23 is held for a change built alongside this one, and
+  the gap-filling migration runner applies it when it lands. Rows from before V24 have no service:
+  the next read adopts each active one into the first service that lists the same router key,
+  acceptance included, and a legacy row nobody lists is removed as usual.
 - **Own schedule.** The draft ran the audit on the Squirrel Scouts interval, and the first build
   did, as a Scouts cycle hook. Turning Scouts off (the Lite profile, or `scouts.enabled: false`)
   then silently stopped it. The audit now has its own scheduler in the sensor lifecycle. It waits
@@ -233,6 +251,13 @@ What 2.3.0 ships, where it differs from the draft above.
   and no summary carries a MAC or IP address.
 
 ### Owner decisions
+
+- **Expected is per WAN service.** Acceptance is keyed on WAN service, device (or address),
+  protocol, and internal port. The same device, protocol, and internal port reached through a
+  second WAN service is a second way in from the internet, so it is a new exposure: it alerts and
+  needs its own Expected. A router that lists one forward on two services therefore shows it
+  twice. An acceptance on a pre-V24 row that is already removed passes to no later mapping,
+  because the sensor cannot tell which connection it covered.
 
 - **Exposure to the sensor host or a decoy is never acceptable** (open question 3). There is no
   setting for an internet-facing decoy, and an `exposure:sensor` alert cannot be marked Expected.

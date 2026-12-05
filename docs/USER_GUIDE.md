@@ -1249,10 +1249,20 @@ it forwards from the internet and names the device behind each one.
   scanners from everywhere. It cannot be marked Expected.
 - **Expected.** If you set up a forward on purpose, open its alert and click
   **Expected** next to it. Expected covers that device, protocol, and internal
-  port, so a renewed lease or a new external port does not alert again. A
-  different internal port, or the same port on another device, still alerts.
+  port on that internet connection, so a renewed lease or a new external port
+  does not alert again. A different internal port, the same port on another
+  device, or the same forward on another internet connection still alerts.
   The sensor records which paired Mac accepted it. The alert resolves when every
   forward in it is Expected or gone.
+- **Each internet connection is separate.** A router with two internet
+  connections (for example a second line or a mobile backup) keeps a forward
+  list for each, and the sensor reads every one. The same forward on both
+  connections shows as two entries, and each needs its own **Expected**: a
+  forward you accepted on one connection is a new way in on the other, so it
+  alerts. Two connections can also use the same outside port for different
+  devices; both forwards are shown. The sensor recognizes a connection by how
+  the router names its forward list, so a router restart does not make known
+  forwards look new.
 - **Expected stays with the device.** The router forwards to an address, not
   to a device. If that address later belongs to a different device (DHCP gave
   it to another machine, the inventory has just identified the machine there,
