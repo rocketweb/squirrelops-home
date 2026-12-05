@@ -232,7 +232,11 @@ What 2.3.0 ships, where it differs from the draft above.
   control URL. The schema change is V24; V23 is held for a change built alongside this one, and
   the gap-filling migration runner applies it when it lands. Rows from before V24 have no service:
   the next read adopts each active one into the first service that lists the same router key,
-  acceptance included, and a legacy row nobody lists is removed as usual.
+  and a legacy row nobody lists is removed as usual. The adopted row keeps its acceptance only
+  when the audit read the gateway's complete service list (`PortMappingTable.wan_services`) and
+  the adopting service is the only one on it, and so the only one listing the key. Otherwise the
+  acceptance may have been for another connection: the row is adopted without it, leaves the
+  alert that reported it, and alerts again for the operator to confirm once.
 - **Own schedule.** The draft ran the audit on the Squirrel Scouts interval, and the first build
   did, as a Scouts cycle hook. Turning Scouts off (the Lite profile, or `scouts.enabled: false`)
   then silently stopped it. The audit now has its own scheduler in the sensor lifecycle. It waits

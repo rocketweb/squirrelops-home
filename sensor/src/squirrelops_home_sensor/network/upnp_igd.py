@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -57,6 +58,12 @@ WAN_CONNECTION_FAMILIES: tuple[str, ...] = (
     "urn:schemas-upnp-org:service:WANIPConnection",
     "urn:schemas-upnp-org:service:WANPPPConnection",
 )
+# A UPnP service type names its domain, type, and version:
+# urn:<domain>:service:<type>:<version>. One that does not is not recognized.
+_SERVICE_TYPE_RE = re.compile(r"urn:[A-Za-z0-9.-]+:service:([A-Za-z0-9_.-]{1,64}):[0-9]+")
+# A service of either type, under any domain or capitalisation, is a WAN
+# connection service the reader may not be able to use.
+_WAN_CONNECTION_TYPE_NAMES = frozenset({"wanipconnection", "wanpppconnection"})
 
 MAX_MAPPING_ENTRIES = 256
 MAX_SOAP_BYTES = 64 * 1024
@@ -234,12 +241,17 @@ class PortMappingTable:
 
     ``refused`` is true when the audit would not send the request at all,
     because the control URL or service type failed validation.
+
+    ``wan_services`` is set on the audit's merged table: the identity of every
+    WAN connection service the gateway offers, or None when the audit cannot
+    be sure it saw them all (a description it could not read in full).
     """
 
     entries: tuple[PortMappingEntry, ...]
     complete: bool
     answered: bool
     refused: bool = False
+    wan_services: tuple[str, ...] | None = None
 
 
 # -- Device description --------------------------------------------------------
@@ -257,8 +269,27 @@ def _child_text(element, name: str) -> str | None:
 
 
 def _is_wan_connection(service_type: str | None) -> bool:
-    return service_type is not None and any(
-        service_type.startswith(family + ":") for family in WAN_CONNECTION_FAMILIES
+    if service_type is None:
+        return False
+    if any(service_type.startswith(family + ":") for family in WAN_CONNECTION_FAMILIES):
+        return True
+    match = _SERVICE_TYPE_RE.fullmatch(service_type)
+    return match is not None and match.group(1).lower() in _WAN_CONNECTION_TYPE_NAMES
+
+
+def _is_unrecognized_service(element) -> bool:
+    """A service with a control URL whose type does not say what it is.
+
+    Its type is missing, empty, or not a UPnP service type. It may be the
+    port mapping service, so a description declaring one cannot show the
+    gateway offers none.
+    """
+    if not _child_text(element, "controlURL"):
+        return False
+    service_type = _child_text(element, "serviceType")
+    return service_type is None or (
+        not _is_wan_connection(service_type)
+        and _SERVICE_TYPE_RE.fullmatch(service_type) is None
     )
 
 
@@ -294,8 +325,10 @@ def parse_igd_description(xml_text: str, location_url: str) -> IgdDescription | 
     connection service anywhere: that, and nothing else, means this document
     offers no port mapping service. A declared WAN connection service the
     sensor cannot use (no control URL, one that does not resolve, an unknown
-    version, or a root device that is not an InternetGatewayDevice v1 or v2)
-    makes the result incomplete; the usable services are still returned.
+    version or domain, or a root device that is not an InternetGatewayDevice
+    v1 or v2) makes the result incomplete; the usable services are still
+    returned. So does any service with a control URL whose type is missing or
+    is not a UPnP service type: it could be the port mapping service.
 
     A document whose root lacks the UPnP namespace is still searched for an
     IGD root device and its services, so a sloppy router is read, but it is
@@ -320,11 +353,19 @@ def parse_igd_description(xml_text: str, location_url: str) -> IgdDescription | 
     if root_device is None:
         return None
 
-    declared = [
-        element for element in root_device.iter()
-        if _local(element.tag) == "service"
-        and _is_wan_connection(_child_text(element, "serviceType"))
+    service_elements = [
+        element for element in root_device.iter() if _local(element.tag) == "service"
     ]
+    declared = [
+        element for element in service_elements
+        if _is_wan_connection(_child_text(element, "serviceType"))
+    ]
+    unrecognized = sum(1 for element in service_elements if _is_unrecognized_service(element))
+    if unrecognized:
+        logger.warning(
+            "A UPnP description declares %d service(s) whose type the sensor does not "
+            "recognize; it cannot rule out a port mapping service", unrecognized,
+        )
     is_igd = _child_text(root_device, "deviceType") in IGD_DEVICE_TYPES
     if not is_igd:
         if not well_formed:
@@ -334,11 +375,11 @@ def parse_igd_description(xml_text: str, location_url: str) -> IgdDescription | 
                 "A UPnP description declares a WAN connection service outside an "
                 "Internet Gateway Device; it is not read"
             )
-        return IgdDescription((), complete=not declared)
+        return IgdDescription((), complete=not declared and not unrecognized)
 
     base = _child_text(root, "URLBase") or location_url
     services: list[WanConnectionService] = []
-    unusable = 0
+    unusable = unrecognized
     for element in declared:
         service_type = _child_text(element, "serviceType")
         control = _child_text(element, "controlURL")
@@ -353,10 +394,10 @@ def parse_igd_description(xml_text: str, location_url: str) -> IgdDescription | 
         service = WanConnectionService(service_type, absolute)
         if service not in services:
             services.append(service)
-    if unusable:
+    if unusable > unrecognized:
         logger.warning(
             "A UPnP description declares %d WAN connection service(s) the sensor "
-            "cannot read", unusable,
+            "cannot read", unusable - unrecognized,
         )
     if not services and not well_formed:
         return None

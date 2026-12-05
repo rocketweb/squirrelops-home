@@ -34,7 +34,9 @@ Rules (docs/specs/2026-12-02-internet-exposure-audit.md):
    port for different destinations and both are seen. The same forward
    through a second WAN service is a second way in from the internet: a new
    exposure that alerts, and Expected never passes from one service to
-   another.
+   another. A row from before services were told apart (V24) keeps Expected
+   when it is adopted only if the gateway has that one WAN service; on any
+   other gateway the operator confirms it again.
 6. A mapping is gone only after ``REMOVAL_CONFIRM_READS`` consecutive complete
    reads without it. An incomplete read never removes anything. An alert
    closes when its last entry is gone or accepted.
@@ -354,8 +356,12 @@ class ExposureLedger:
         address, and internal port. A row recorded before the ledger kept WAN
         services apart (``wan_service`` NULL, schema before V24) is adopted by
         the first entry in this read with the same router key: it takes that
-        entry's service and carries on, acceptance included. A legacy row no
-        entry adopts is missed like any other.
+        entry's service and carries on. Its acceptance carries on only when
+        that service is the gateway's one and only WAN service, as far as the
+        audit can tell. Otherwise the operator may have approved the forward
+        on another connection, so the adopted row loses its acceptance and is
+        reported again, once, for them to confirm. A legacy row no entry
+        adopts is missed like any other.
         """
         cursor = await self._db.execute(
             "SELECT * FROM port_mappings WHERE removed_at IS NULL"
@@ -363,6 +369,15 @@ class ExposureLedger:
         rows = [dict(row) for row in await cursor.fetchall()]
         active = {_key(row): row for row in rows if row["wan_service"] is not None}
         legacy = {_key4(row): row for row in rows if row["wan_service"] is None}
+        # Which services list each router key in this read.
+        listed_by: dict[tuple[str, int, str, int], set[str]] = {}
+        for entry in table.entries:
+            if entry.enabled and entry.wan_service:
+                listed_by.setdefault(
+                    (entry.protocol, entry.external_port, entry.internal_client,
+                     entry.internal_port),
+                    set(),
+                ).add(entry.wan_service)
         seen: set[int] = set()
         new_ids: list[int] = []
         touched: set[int] = set()
@@ -378,11 +393,13 @@ class ExposureLedger:
             if row is None:
                 row = legacy.pop(key[1:], None)
                 if row is not None:
-                    await self._db.execute(
-                        "UPDATE port_mappings SET wan_service = ? WHERE id = ?",
-                        (entry.wan_service, row["id"]),
+                    sole_service = table.wan_services is not None and (
+                        set(table.wan_services) == listed_by[key[1:]] == {entry.wan_service}
                     )
-                    row["wan_service"] = entry.wan_service
+                    if await self._adopt_legacy(
+                        row, entry.wan_service, keep_acceptance=sole_service, touched=touched
+                    ):
+                        new_ids.append(row["id"])
                     active[key] = row
             device = await self._device_for_ip(entry.internal_client)
             device_id = device["id"] if device is not None else None
@@ -452,6 +469,44 @@ class ExposureLedger:
                 if removed_at is not None and row.get("alert_id") is not None:
                     touched.add(row["alert_id"])
         return seen, new_ids, touched
+
+    async def _adopt_legacy(
+        self,
+        row: dict[str, Any],
+        wan_service: str,
+        *,
+        keep_acceptance: bool,
+        touched: set[int],
+    ) -> bool:
+        """Give a pre-V24 row the WAN service that lists it.
+
+        Without ``keep_acceptance`` an accepted row loses its acceptance and
+        leaves the alert that reported it, and True is returned: the row is
+        to be reported afresh for the operator to confirm.
+        """
+        if keep_acceptance or row["accepted_at"] is None:
+            await self._db.execute(
+                "UPDATE port_mappings SET wan_service = ? WHERE id = ?",
+                (wan_service, row["id"]),
+            )
+            row["wan_service"] = wan_service
+            return False
+        logger.info(
+            "Port mapping %d was approved before the sensor told WAN connections "
+            "apart and is listed where that approval may not apply; it is reported "
+            "again for confirmation",
+            row["id"],
+        )
+        await self._db.execute(
+            """UPDATE port_mappings
+               SET wan_service = ?, accepted_at = NULL, accepted_by = NULL, alert_id = NULL
+               WHERE id = ?""",
+            (wan_service, row["id"]),
+        )
+        if row["alert_id"] is not None:
+            touched.add(row["alert_id"])
+        row.update(wan_service=wan_service, accepted_at=None, accepted_by=None, alert_id=None)
+        return True
 
     async def _discard_unconfirmed(self, seen: set[int], now_iso: str) -> None:
         """Mappings from reads before the first complete one that it did not list.
@@ -1016,9 +1071,10 @@ class ExposureLedger:
     ) -> tuple[str | None, str | None]:
         """An earlier acceptance for this WAN service, device, protocol, and port.
 
-        A row recorded before V24 has no WAN service and passes its acceptance
-        on only by being adopted (``_apply_table``): the sensor cannot tell
-        which connection it was on.
+        A row recorded before V24 has no WAN service and keeps its acceptance
+        only when it is adopted on a gateway with that one service
+        (``_apply_table``): otherwise the sensor cannot tell which connection
+        it was on.
         """
         device_clause, device_args = _accept_key_clause(device_id, internal_ip)
         cursor = await self._db.execute(
@@ -1164,6 +1220,15 @@ class InternetExposureAudit:
                 # may hold a WAN service this read never asked. What was read
                 # still counts, but it cannot prove a mapping went away.
                 table = replace(table, complete=False)
+            if table is not None:
+                table = replace(
+                    table,
+                    wan_services=(
+                        tuple(service.identity for service in services)
+                        if discovery.complete
+                        else None
+                    ),
+                )
         natpmp = None
         if self._nat_pmp_probe is not None:
             natpmp = await self._nat_pmp_probe(context.gateway_ip, context.sensor_ip)

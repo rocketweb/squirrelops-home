@@ -8,7 +8,6 @@ import SwiftUI
 struct InternetExposureCard: View {
     let appState: AppState
     @Environment(\.colorScheme) private var colorScheme
-    @State private var status: InternetExposureStatus?
     @State private var loadFailed = false
 
     var body: some View {
@@ -19,7 +18,7 @@ struct InternetExposureCard: View {
                 .foregroundStyle(Theme.textTertiary(colorScheme))
 
             VStack(alignment: .leading, spacing: Spacing.sm) {
-                if let status {
+                if let status = appState.internetExposure {
                     content(status)
                 } else if loadFailed {
                     note("The sensor did not report its router audit.")
@@ -38,7 +37,7 @@ struct InternetExposureCard: View {
 
     @ViewBuilder
     private func content(_ status: InternetExposureStatus) -> some View {
-        let open = status.mappings.filter { $0.state == "active" }
+        let open = status.openMappings
         if let auditNote = status.auditNote {
             note(auditNote)
         }
@@ -52,7 +51,7 @@ struct InternetExposureCard: View {
             Text("\(open.count) port\(open.count == 1 ? "" : "s") forwarded from the internet")
                 .font(Typography.bodySmall)
                 .foregroundStyle(Theme.textPrimary(colorScheme))
-            let connections = PortMapping.connectionNames(open)
+            let connections = status.connectionNames
             ForEach(open) { mapping in
                 HStack(spacing: Spacing.sm) {
                     SeverityDot(severity: mapping.acceptedAt == nil ? mapping.severity : "low")
@@ -66,7 +65,7 @@ struct InternetExposureCard: View {
                             .font(Typography.caption)
                             .foregroundStyle(Theme.textTertiary(colorScheme))
                     }
-                    if let connection = connections[mapping.mappingId] {
+                    if let connection = connections.name(for: mapping) {
                         Text(connection)
                             .font(Typography.caption)
                             .foregroundStyle(Theme.textTertiary(colorScheme))
@@ -95,15 +94,12 @@ struct InternetExposureCard: View {
     }
 
     private func load() async {
-        guard let client = appState.sensorClient else { return }
+        guard appState.sensorClient != nil else { return }
         do {
-            let fetched: InternetExposureStatus = try await client.request(.internetExposure)
-            await MainActor.run {
-                status = fetched
-                loadFailed = false
-            }
+            try await appState.refreshInternetExposure()
+            await MainActor.run { loadFailed = false }
         } catch {
-            await MainActor.run { loadFailed = status == nil }
+            await MainActor.run { loadFailed = appState.internetExposure == nil }
         }
     }
 }

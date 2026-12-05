@@ -751,7 +751,9 @@ class TestEndToEnd:
             event_bus=event_bus,
             listener=listener,
             self_addresses=lambda: {SENSOR},
-            hardware_sighting=lambda ip: HardwareSighting(PEER_MAC, NOW) if ip == PEER else None,
+            hardware_sighting=lambda ip, at=None: (
+                HardwareSighting(PEER_MAC, NOW) if ip == PEER else None
+            ),
             refresh_seconds=3600,
         )
         await monitor.start()
@@ -803,7 +805,9 @@ class TestEndToEnd:
             event_bus=event_bus,
             listener=listener,
             self_addresses=lambda: {SENSOR},
-            hardware_sighting=lambda ip: HardwareSighting(arp[ip], NOW) if ip in arp else None,
+            hardware_sighting=lambda ip, at=None: (
+                HardwareSighting(arp[ip], NOW) if ip in arp else None
+            ),
             refresh_seconds=3600,
         )
         await monitor.start()
@@ -821,6 +825,112 @@ class TestEndToEnd:
         assert alert["source_mac"] == PEER_MAC
         [observation] = await observations(db)
         assert observation["queried_by_mac"] == PEER_MAC
+
+
+    async def test_a_lookup_the_network_helper_buffered_keeps_the_device_seen_when_it_arrived(
+        self, db: Any, event_bus: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On Linux the network helper holds a lookup until the sensor polls it.
+
+        A sweep between the helper receiving the lookup and the sensor reading
+        it gives the address to a trusted scanner. The lookup must still be
+        attributed to the device the sweeps had seen there when the helper
+        received it.
+        """
+        from unittest.mock import MagicMock
+
+        from squirrelops_home_sensor.decoys.name_listener import SidecarNameQueryListener
+        from squirrelops_home_sensor.privileged.linux_sidecar import (
+            LinuxNetworkHelperClient,
+            LinuxNetworkHelperServer,
+        )
+        from squirrelops_home_sensor.scanner.loop import ScanLoop
+
+        _credential_id, name = await honey_setup(db)
+        await add_device(db)
+        scanner_mac = "00:00:5e:00:53:41"
+        await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen,
+               trusted_scanner) VALUES ('192.0.2.41', ?, 'test-scanner', ?, ?, 1)""",
+            (scanner_mac, NOW, NOW),
+        )
+        await db.commit()
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        handler.subscribe_to(event_bus)
+
+        class _Receiver:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _Receiver
+        )
+        helper = LinuxNetworkHelperServer(
+            socket_path="/nonexistent/helper.sock",
+            allowed_subnet="192.0.2.0/24",
+            interface="test0",
+        )
+        monkeypatch.setattr(helper, "_host_lan_ip", lambda: SENSOR)
+        client = LinuxNetworkHelperClient("/nonexistent/helper.sock")
+
+        async def call(method: str, params: Any = None, **_kwargs: Any) -> Any:
+            # Through JSON, as over the helper socket.
+            reply = await helper.dispatch(method, json.loads(json.dumps(params or {})))
+            return json.loads(json.dumps(reply))
+
+        client._call = call  # type: ignore[method-assign]
+        scan_loop = ScanLoop(
+            device_manager=MagicMock(),
+            event_bus=MagicMock(),
+            privileged_ops=MagicMock(),
+            subnet="192.0.2.0/24",
+            scan_interval=300,
+            port_scanner=MagicMock(),
+            mdns_browser=MagicMock(),
+            ssdp_scanner=MagicMock(),
+        )
+        listener = SidecarNameQueryListener(client, poll_seconds=3600)
+        monitor = HoneyNameMonitor(
+            db=db,
+            event_bus=event_bus,
+            listener=listener,
+            self_addresses=lambda: {SENSOR},
+            hardware_sighting=scan_loop.arp_sighting,
+            refresh_seconds=3600,
+        )
+        scan_loop._record_arp_sightings([(PEER, PEER_MAC)])
+        await asyncio.sleep(0.02)
+        await monitor.start()
+        try:
+            assert helper._name_collector is not None
+            helper._name_collector.receive(mdns_query(name), PEER)
+            await asyncio.sleep(0.02)
+            # The next sweep, before the sensor polls, finds the scanner there.
+            scan_loop._record_arp_sightings([(PEER, scanner_mac)])
+            await asyncio.sleep(0.02)
+            await listener._read()
+
+            async def raised() -> bool:
+                return len(await alerts(db)) == 1
+
+            await self.wait_for(raised)
+        finally:
+            await monitor.stop()
+        cursor = await db.execute(
+            "SELECT payload FROM events WHERE event_type = 'decoy.bait_followed'"
+        )
+        [published] = [json.loads(row["payload"]) for row in await cursor.fetchall()]
+        assert published["source_hardware"]["mac"].lower() == PEER_MAC
+        [alert] = await alerts(db)
+        assert alert["source_mac"].lower() == PEER_MAC
+        [observation] = await observations(db)
+        assert observation["queried_by_mac"].lower() == PEER_MAC
 
 
 @pytest.fixture(autouse=True)

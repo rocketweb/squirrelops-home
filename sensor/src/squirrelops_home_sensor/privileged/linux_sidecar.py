@@ -22,6 +22,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -29,6 +30,8 @@ import socket
 import stat
 import struct
 import subprocess
+import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -140,8 +143,11 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         *,
         sensor_ip: str | None = None,
         rpc_timeout: float = RPC_TIMEOUT_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._socket_path = socket_path
+        # The sensor's monotonic clock, which its ARP sightings are kept on.
+        self._clock = clock
         self._sensor_ip = sensor_ip or os.environ.get(
             "SQUIRRELOPS_SENSOR_BRIDGE_IP",
             "172.30.0.2",
@@ -479,7 +485,13 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         then. The cursor belongs to the listener named, so it can be lower than
         ``cursor`` when that is a new one. ``dropped`` counts lookups after
         ``cursor`` the helper overwrote before this read.
+
+        Each lookup comes with its age, so its ``received_at`` is placed on
+        this sensor's clock without comparing the two processes' clocks. It
+        is measured from before the request, which can only place the
+        receipt early, never after a sweep that followed it.
         """
+        asked_at = self._clock()
         result = await self._call("get_name_queries", {"cursor": cursor})
         if not isinstance(result, dict):
             raise SidecarProtocolError("invalid name-listener result")
@@ -522,10 +534,22 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                 raise SidecarProtocolError("invalid name-listener query")
             if not is_honey_name(item["name"]) or item["protocol"] != "mdns":
                 raise SidecarProtocolError("invalid name-listener query")
+            age = item.get("age")
+            if (
+                isinstance(age, bool)
+                or not isinstance(age, int | float)
+                or not math.isfinite(age)
+                or age < 0
+            ):
+                raise SidecarProtocolError("invalid name-listener query age")
             ipaddress.IPv4Address(item["source_ip"])
             parsed.append(
                 NameQuery(
-                    item["name"], item["source_ip"], item["protocol"], item["observed_at"][:64]
+                    item["name"],
+                    item["source_ip"],
+                    item["protocol"],
+                    item["observed_at"][:64],
+                    asked_at - float(age),
                 )
             )
         return NameQueryBatch(parsed, next_cursor, listener, watch, dropped)
@@ -1225,7 +1249,8 @@ class LinuxNetworkHelperServer:
             raise ValueError("cursor must be a non-negative integer")
         if self._name_collector is None:
             return {"queries": [], "cursor": cursor, "listener": None, "watch": None, "dropped": 0}
-        queries, next_cursor, dropped = self._name_collector.since(cursor)
+        collector = self._name_collector
+        queries, next_cursor, dropped = collector.since(cursor)
         return {
             "queries": [
                 {
@@ -1233,6 +1258,9 @@ class LinuxNetworkHelperServer:
                     "source_ip": query.source_ip,
                     "protocol": query.protocol,
                     "observed_at": query.observed_at,
+                    # Seconds since it was received, on this process's clock;
+                    # the sensor places that on its own.
+                    "age": collector.age(query),
                 }
                 for query in queries
             ],

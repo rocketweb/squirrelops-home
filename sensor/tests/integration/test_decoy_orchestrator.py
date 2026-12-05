@@ -737,10 +737,9 @@ class TestDegradationRecovery:
     """DEGRADED decoys are retried when their scheduled retry is due."""
 
     @pytest.fixture
-    def orchestrator(self):
-        event_bus = AsyncMock()
-        event_bus.publish = AsyncMock(return_value=1)
-        db = AsyncMock()
+    def orchestrator(self, db, event_bus):
+        # A real bus and database: a health change is saved and announced in
+        # one event transaction.
         return DecoyOrchestrator(event_bus=event_bus, db=db, max_decoys=8)
 
     @pytest.mark.asyncio

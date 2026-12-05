@@ -520,9 +520,9 @@ class _ScanLoopWrapper:
         """The hardware address a recent ARP sweep saw at ``ip``."""
         return self._loop.latest_mac_for(ip)
 
-    def arp_sighting(self, ip: str) -> Any:
-        """The hardware address a recent ARP sweep saw at ``ip``, and when."""
-        return self._loop.arp_sighting(ip)
+    def arp_sighting(self, ip: str, at: float | None = None) -> Any:
+        """The hardware address a recent ARP sweep saw at ``ip`` as of ``at``, and when."""
+        return self._loop.arp_sighting(ip, at)
 
     def set_classifier_mode(self, mode: str, config: dict[str, Any]) -> None:
         """Rebuild the optional LLM fallback for a live profile change."""

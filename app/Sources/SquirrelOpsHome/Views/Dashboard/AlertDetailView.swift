@@ -497,7 +497,11 @@ struct AlertDetailView: View {
 
     private func portForwardsSection(_ presentation: AlertDetailPresentation) -> some View {
         let mappings = presentation.exposureMappings
-        let connections = PortMapping.connectionNames(mappings)
+        // Numbered as the dashboard card numbers them, so a connection has
+        // the same name in both.
+        let connections = (
+            appState.internetExposure?.connectionNames ?? ConnectionNames(openMappings: [])
+        ).including(mappings)
         return VStack(alignment: .leading, spacing: Spacing.s12) {
             sectionHeader(Self.title(for: .portForwards))
 
@@ -511,7 +515,7 @@ struct AlertDetailView: View {
                     portForwardRow(
                         mapping,
                         canAccept: presentation.exposureIsOpen,
-                        connection: connections[mapping.mappingId]
+                        connection: connections.name(for: mapping)
                     )
                 }
 
@@ -747,6 +751,12 @@ struct AlertDetailView: View {
                 throw SensorClientError.connectionFailed("Sensor is not connected")
             }
             let detail: AlertDetail = try await client.request(.alert(id: alertId))
+            if !AlertDetailPresentation(detail).exposureMappings.isEmpty {
+                // The card's numbering names this alert's connections; bring
+                // it up to date, or keep the last one if the sensor does not
+                // answer.
+                try? await appState.refreshInternetExposure()
+            }
             await MainActor.run {
                 alertDetail = detail
                 isLoading = false

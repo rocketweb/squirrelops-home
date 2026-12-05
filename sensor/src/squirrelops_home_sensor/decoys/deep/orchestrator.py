@@ -559,8 +559,13 @@ class DeepDecoyOrchestrator:
         campaigns: NarrativeStore,
     ) -> Callable[[GuestConnectionTelemetry], None]:
         def callback(telemetry: GuestConnectionTelemetry) -> None:
+            # Who was behind the address as the telemetry arrives, before the
+            # trip waits for the loop and for campaign grading.
+            hardware = source_hardware(self._hardware_sighting, telemetry.source_ip)
             self._schedule(
-                self._handle_guest_connection(primary_id, persona, campaigns, telemetry)
+                self._handle_guest_connection(
+                    primary_id, persona, campaigns, telemetry, hardware
+                )
             )
 
         return callback
@@ -572,8 +577,11 @@ class DeepDecoyOrchestrator:
         campaigns: NarrativeStore,
     ) -> Callable[[GuestAuthenticationTelemetry], None]:
         def callback(telemetry: GuestAuthenticationTelemetry) -> None:
+            hardware = source_hardware(self._hardware_sighting, telemetry.source_ip)
             self._schedule(
-                self._handle_guest_authentication(primary_id, persona, campaigns, telemetry)
+                self._handle_guest_authentication(
+                    primary_id, persona, campaigns, telemetry, hardware
+                )
             )
 
         return callback
@@ -583,7 +591,10 @@ class DeepDecoyOrchestrator:
         service_ids: dict[int, int],
     ) -> Callable[[DecoyConnectionEvent], None]:
         def callback(event: DecoyConnectionEvent) -> None:
-            self._schedule(self._publish_trip(event, service_ids.get(event.dest_port)))
+            hardware = source_hardware(self._hardware_sighting, event.source_ip)
+            self._schedule(
+                self._publish_trip(event, service_ids.get(event.dest_port), hardware=hardware)
+            )
 
         return callback
 
@@ -625,6 +636,7 @@ class DeepDecoyOrchestrator:
         persona: StudioMiniPersona,
         campaigns: NarrativeStore,
         telemetry: GuestConnectionTelemetry,
+        hardware: dict[str, Any] | None,
     ) -> None:
         campaign = await campaigns.observe(
             decoy_id=primary_id,
@@ -649,7 +661,7 @@ class DeepDecoyOrchestrator:
         )
         active = self._active
         service_id = None if active is None else active.service_ids.get(event.dest_port)
-        await self._publish_trip(event, service_id)
+        await self._publish_trip(event, service_id, hardware=hardware)
 
     async def _handle_guest_authentication(
         self,
@@ -657,6 +669,7 @@ class DeepDecoyOrchestrator:
         persona: StudioMiniPersona,
         campaigns: NarrativeStore,
         telemetry: GuestAuthenticationTelemetry,
+        hardware: dict[str, Any] | None,
     ) -> None:
         """Turn a guest login into evidence, and into a credential trip when it used the bait.
 
@@ -702,6 +715,7 @@ class DeepDecoyOrchestrator:
         await self._publish_trip(
             event,
             service_id,
+            hardware=hardware,
             extra={
                 "username": telemetry.username,
                 "auth_method": telemetry.method,
@@ -714,15 +728,16 @@ class DeepDecoyOrchestrator:
         event: DecoyConnectionEvent,
         service_id: int | None,
         *,
+        hardware: dict[str, Any] | None,
         extra: dict[str, Any] | None = None,
     ) -> None:
+        """Publish a trip with the sighting its callback captured on arrival."""
         if service_id is None:
             logger.error(
                 "Discarding deep-decoy telemetry for unknown service port %d",
                 event.dest_port,
             )
             return
-        hardware = source_hardware(self._hardware_sighting, event.source_ip)
         attribution = {"source_hardware": hardware} if hardware is not None else {}
         await self._event_bus.publish(
             "decoy.trip",

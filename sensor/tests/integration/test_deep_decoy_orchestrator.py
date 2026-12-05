@@ -153,6 +153,7 @@ async def _orchestrator(
     guest_factory: Any | None = None,
     ai_factory: Any | None = None,
     grading_exclusion: Any | None = None,
+    hardware_sighting: Any | None = None,
 ) -> tuple[DeepDecoyOrchestrator, _Events]:
     events = _Events()
     ip_manager = _IPManager(calls)
@@ -170,6 +171,7 @@ async def _orchestrator(
             guest_factory=guest_factory or (lambda **kwargs: _Guest(calls, **kwargs)),
             ai_factory=ai_factory or (lambda **kwargs: _AI(calls, **kwargs)),
             grading_exclusion=grading_exclusion,
+            hardware_sighting=hardware_sighting,
         ),
         events,
     )
@@ -865,4 +867,78 @@ async def test_grading_exclusion_reaches_the_shared_campaign_store(tmp_path) -> 
         saved = await store.get(primary_id, "192.0.2.10")
         assert saved is not None and saved.observation_count == 1
         assert asked == [("192.0.2.10", 50001), ("192.0.2.10", 50002)]
+        await orchestrator.stop_all()
+
+
+# ---------------------------------------------------------------------------
+# Attribution
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_deep_trips_keep_the_hardware_seen_when_their_telemetry_arrived(tmp_path) -> None:
+    """The address passes to a trusted scanner while a trip waits for the loop.
+
+    Every deep-decoy trip is handled later than its telemetry arrives, and
+    a guest's waits on campaign grading first. Each must name the hardware
+    a sweep had seen at the address when its telemetry arrived.
+    """
+    from squirrelops_home_sensor.decoys.deep.guest_runtime import GuestConnectionTelemetry
+    from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
+    from squirrelops_home_sensor.events.attribution import HardwareSighting
+
+    peer, peer_mac, scanner_mac = "192.0.2.44", "00:00:5e:00:53:44", "00:00:5e:00:53:41"
+    arp = {peer: peer_mac}
+
+    def sighting(ip: str, *_at: Any) -> HardwareSighting | None:
+        return HardwareSighting(arp[ip], "2026-12-05T12:00:00.000000Z") if ip in arp else None
+
+    calls: list[str] = []
+    guests: list[_Guest] = []
+    ais: list[_AI] = []
+
+    def guest_factory(**kwargs):
+        guest = _Guest(calls, **kwargs)
+        guests.append(guest)
+        return guest
+
+    def ai_factory(**kwargs):
+        ai = _AI(calls, **kwargs)
+        ais.append(ai)
+        return ai
+
+    async with aiosqlite.connect(tmp_path / "attribution.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        orchestrator, events = await _orchestrator(
+            db, calls, guest_factory=guest_factory, ai_factory=ai_factory,
+            hardware_sighting=sighting,
+        )
+        assert await orchestrator.start()
+        [guest] = guests
+        ai_port = next(
+            port for port in orchestrator._active.service_ids if port not in (22, 445)
+        )
+        arrived = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+
+        guest.kwargs["on_connection"](
+            GuestConnectionTelemetry(peer, 51001, 22, "tcp", "ssh.connect", arrived)
+        )
+        guest.kwargs["on_authentication"](_auth(source_ip=peer, timestamp=arrived))
+        ais[0].on_connection(
+            DecoyConnectionEvent(
+                source_ip=peer, source_port=51002, dest_port=ai_port, protocol="tcp",
+                timestamp=arrived,
+            )
+        )
+        # The next sweep, before any of them is handled, finds the scanner there.
+        arp[peer] = scanner_mac
+        await _settle()
+
+        trips = [
+            payload for kind, payload in events.items
+            if kind in ("decoy.trip", "decoy.credential_trip")
+        ]
+        assert len(trips) == 4
+        assert {trip["source_hardware"]["mac"] for trip in trips} == {peer_mac}
         await orchestrator.stop_all()

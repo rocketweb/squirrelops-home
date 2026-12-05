@@ -719,22 +719,6 @@ public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable 
         case canMarkExpected = "can_mark_expected"
     }
 
-    /// "Connection 1", "Connection 2", by mapping id, when the forwards shown
-    /// come from more than one internet connection; empty otherwise. The
-    /// router's service identities are not meaningful to a person, so they
-    /// are numbered in a stable order instead.
-    public static func connectionNames(_ mappings: [PortMapping]) -> [Int: String] {
-        let services = Set(mappings.compactMap(\.wanService)).sorted()
-        guard services.count > 1 else { return [:] }
-        var names: [Int: String] = [:]
-        for mapping in mappings {
-            guard let service = mapping.wanService,
-                  let index = services.firstIndex(of: service) else { continue }
-            names[mapping.mappingId] = "Connection \(index + 1)"
-        }
-        return names
-    }
-
     /// "Internet 2222 → 22/tcp", the forward as the router reports it.
     public var forwardLabel: String {
         "Internet \(externalPort) \u{2192} \(internalPort)/\(protocol_)"
@@ -760,6 +744,46 @@ public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable 
             default: return flag.replacingOccurrences(of: "_", with: " ").capitalized
             }
         }
+    }
+}
+
+/// "Connection 1", "Connection 2": the names the app gives the router's
+/// internet connections. The router's service identities mean nothing to a
+/// person, so they are numbered in a stable order instead.
+///
+/// The numbering is made once, from the open forwards the exposure status
+/// reports (the dashboard card's list), and every view that names a
+/// connection uses it, so one connection has one name everywhere. A view
+/// showing a connection that has no open forward, such as an alert's closed
+/// forward, numbers it after the others (``including(_:)``). Names are shown
+/// only when there is more than one connection to tell apart.
+public struct ConnectionNames: Sendable, Equatable {
+    /// Service identities in numbering order.
+    private let services: [String]
+
+    public init(openMappings: [PortMapping]) {
+        services = Set(openMappings.compactMap(\.wanService)).sorted()
+    }
+
+    private init(services: [String]) {
+        self.services = services
+    }
+
+    /// The same numbering, with any connection of ``mappings`` it lacks
+    /// numbered after the rest.
+    public func including(_ mappings: [PortMapping]) -> ConnectionNames {
+        let known = Set(services)
+        let extra = Set(mappings.compactMap(\.wanService)).subtracting(known).sorted()
+        return ConnectionNames(services: services + extra)
+    }
+
+    /// The name of the connection ``mapping`` is on, or nil when there is
+    /// only one connection or the router did not say which.
+    public func name(for mapping: PortMapping) -> String? {
+        guard services.count > 1,
+              let service = mapping.wanService,
+              let index = services.firstIndex(of: service) else { return nil }
+        return "Connection \(index + 1)"
     }
 }
 
@@ -799,6 +823,17 @@ public struct InternetExposureStatus: Codable, Sendable, Equatable {
         case upnpEnabled = "upnp_enabled"
         case natpmpEnabled = "natpmp_enabled"
         case mappings
+    }
+
+    /// The forwards the router reports open now: the dashboard card's list.
+    public var openMappings: [PortMapping] {
+        mappings.filter { $0.state == "active" }
+    }
+
+    /// The app's names for the router's internet connections, numbered from
+    /// ``openMappings``.
+    public var connectionNames: ConnectionNames {
+        ConnectionNames(openMappings: openMappings)
     }
 
     /// One line on where the audit stands, or nil when it read the router.

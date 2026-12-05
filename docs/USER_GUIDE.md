@@ -1271,6 +1271,14 @@ it forwards from the internet and names the device behind each one.
   devices; both forwards are shown. The sensor recognizes a connection by how
   the router names its forward list, so a router restart does not make known
   forwards look new.
+- **Upgrade note: Expected from a 2.3.0 development build.** Builds before
+  forwards were tracked per connection did not record which connection a
+  forward you marked Expected was on. On the first audit after the upgrade,
+  such a forward stays Expected only if the router has a single internet
+  connection. On a router with more than one, or one whose connections the
+  sensor could not all read, it alerts once more so you can mark it Expected
+  again on the connection where it applies. Upgrades from 2.2.1 are not
+  affected.
 - **Expected stays with the device.** The router forwards to an address, not
   to a device. If that address later belongs to a different device (DHCP gave
   it to another machine, the inventory has just identified the machine there,
@@ -1311,13 +1319,15 @@ What it cannot tell you:
   request fails, the answer is too large, compressed, or not valid XML, or it
   points at another address), the sensor could not look either. The same goes
   for an answer that is valid XML but not a UPnP description, such as the
-  router's maintenance or login page, and for a description that lists a port
-  forwarding service without saying where to reach it. The card says so, UPnP
-  is not reported as off, and the forwards and findings it already knows are
-  kept. Only a proper UPnP description that lists no port forwarding service
-  counts as UPnP off. If the router offers several descriptions or services
-  and only some can be read, the sensor reads the forwards it can reach but
-  does not treat any forward as gone until a read covers every one.
+  router's maintenance or login page, for a description that lists a port
+  forwarding service without saying where to reach it, and for one that lists
+  a service, with somewhere to reach it, without saying what kind of service
+  it is. The card says so, UPnP is not reported as off, and the forwards and
+  findings it already knows are kept. Only a proper UPnP description that
+  lists no port forwarding service counts as UPnP off. If the router offers
+  several descriptions or services and only some can be read, the sensor reads
+  the forwards it can reach but does not treat any forward as gone until a
+  read covers every one.
 - **Where it runs.** The audit needs the router address the macOS helper
   verifies, so the Linux container does not read the router yet. It has its own
   schedule, separate from Squirrel Scouts, so it runs on every profile,

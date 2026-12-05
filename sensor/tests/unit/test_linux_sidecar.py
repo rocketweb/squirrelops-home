@@ -569,10 +569,17 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
     collector.receive(_mdns_query("printer.local"), "192.168.50.66")
     collector.receive(_mdns_query("CoreDB-Old.local"), "192.168.50.66")
 
+    collector_clock = [500.0]
+    collector._clock = lambda: collector_clock[0]  # type: ignore[method-assign]
+    collector.receive(_mdns_query("pg-01.local"), "192.168.50.67")
+    collector_clock[0] = 503.25
     result = await server.dispatch("get_name_queries", {"cursor": 0})
     assert [(q["name"], q["source_ip"], q["protocol"]) for q in result["queries"]] == [
-        ("coredb-old.local", "192.168.50.66", "mdns")
+        ("coredb-old.local", "192.168.50.66", "mdns"),
+        ("pg-01.local", "192.168.50.67", "mdns"),
     ]
+    # Each lookup's age on the helper's clock, so the sensor need not trust it.
+    assert result["queries"][1]["age"] == 3.25
     assert result["listener"] == started["listener"]
     assert result["watch"] == again["watch"]
     assert result["dropped"] == 0
@@ -634,12 +641,15 @@ async def test_client_name_listener_refuses_bad_lists_and_malformed_results() ->
             await client.start_name_listener(["pg-01.local"])
 
     good = {"name": "pg-01.local", "source_ip": "192.168.50.66", "protocol": "mdns",
-            "observed_at": "2026-12-03T10:00:00Z"}
+            "observed_at": "2026-12-03T10:00:00Z", "age": 2.5}
     ok = {"queries": [good], "cursor": 4, "listener": listener, "watch": watch, "dropped": 1}
     client._call = AsyncMock(return_value=ok)  # type: ignore[method-assign]
+    client._clock = lambda: 1000.0  # type: ignore[method-assign]
     batch = await client.get_name_queries(3)
     assert (batch.cursor, batch.listener, batch.watch, batch.dropped) == (4, listener, watch, 1)
     assert [(q.name, q.source_ip) for q in batch.queries] == [("pg-01.local", "192.168.50.66")]
+    # Received 2.5 seconds before the request, placed on the sensor's clock.
+    assert batch.queries[0].received_at == 997.5
     # A new listener numbers from the start, so its cursor can be below the one asked for.
     client._call = AsyncMock(  # type: ignore[method-assign]
         return_value={"queries": [], "cursor": 0, "listener": None, "watch": None, "dropped": 0}
@@ -664,6 +674,12 @@ async def test_client_name_listener_refuses_bad_lists_and_malformed_results() ->
         {**ok, "queries": [{**good, "name": "printer.local.example"}]},
         {**ok, "queries": [{**good, "protocol": "llmnr"}]},
         {**ok, "queries": [{**good, "source_ip": 5}]},
+        {**ok, "queries": [{key: value for key, value in good.items() if key != "age"}]},
+        {**ok, "queries": [{**good, "age": -0.1}]},
+        {**ok, "queries": [{**good, "age": True}]},
+        {**ok, "queries": [{**good, "age": "2"}]},
+        {**ok, "queries": [{**good, "age": float("inf")}]},
+        {**ok, "queries": [{**good, "age": None}]},
         {**ok, "queries": "nope"},
         [],
     ):

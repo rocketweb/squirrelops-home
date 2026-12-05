@@ -402,13 +402,87 @@ async def test_the_monitor_wakes_for_a_due_retry(db, event_bus, host):
     await monitor.start()
     try:
         # The retry is due 0.5 seconds after the failed check; the budget is
-        # generous only so a loaded machine does not flake.
+        # generous only so a loaded machine does not flake. Wait for the saved
+        # recovery too, under the event-ordering lock: the save is one
+        # transaction on this connection, so a read in the middle of it sees
+        # the uncommitted row, and stopping the monitor then rolls it back.
         for _ in range(1000):
             if listener.running:
-                break
+                async with event_bus.serialized():
+                    if (await _row(db))["status"] == "active":
+                        break
             await asyncio.sleep(0.01)
     finally:
         await monitor.stop()
 
     assert listener.running
     assert (await _row(db))["status"] == "active"
+
+
+# ---------------------------------------------------------------------------
+# The hold is saved before the degrade is announced
+# ---------------------------------------------------------------------------
+
+
+class _SensorDied(BaseException):
+    """The process stops here; nothing after it runs and nothing is committed."""
+
+
+async def _file_database(path):
+    import aiosqlite
+
+    from squirrelops_home_sensor.db.schema import create_all_tables
+
+    conn = await aiosqlite.connect(str(path))
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA foreign_keys = ON")
+    await create_all_tables(conn)
+    return conn
+
+
+async def test_a_crash_as_the_degrade_is_announced_keeps_the_operator_hold(
+    tmp_path, host, monkeypatch,
+):
+    """The sensor dies the moment it announces the degraded listener.
+
+    Whatever clients and the event log have heard by then, the row the next
+    start reads must already carry the degrade and the operator hold, or the
+    restart resumes a listener the operator was told is down.
+    """
+    import aiosqlite
+
+    from squirrelops_home_sensor.events.bus import EventBus
+    from squirrelops_home_sensor.events.log import EventLog
+
+    path = tmp_path / "sensor.db"
+    conn = await _file_database(path)
+    await _insert_row(conn)
+    bus = EventBus(EventLog(conn))
+    first = _sensor(conn, bus, restart_max_attempts=0)
+    assert await first.resume_active() == 1
+    host.listener.running = False
+
+    broadcast = bus._broadcast
+
+    def die_on_degrade(seq, event_type, payload, source_id):
+        if event_type == "decoy.health_changed" and payload.get("health") == "degraded":
+            raise _SensorDied
+        broadcast(seq, event_type, payload, source_id)
+
+    monkeypatch.setattr(bus, "_broadcast", die_on_degrade)
+    with pytest.raises(_SensorDied):
+        await first.check_health()
+    await conn.close()  # anything not committed is lost with the process
+
+    reopened = await aiosqlite.connect(str(path))
+    reopened.row_factory = aiosqlite.Row
+    try:
+        row = await _row(reopened)
+        assert row["status"] == "degraded"
+        assert row["held_for_operator"] == 1
+        built_before = len(host.built_for(1))
+        second = _sensor(reopened, EventBus(EventLog(reopened)), restart_max_attempts=0)
+        assert await second.resume_active() == 0
+        assert len(host.built_for(1)) == built_before, "the held listener was started again"
+    finally:
+        await reopened.close()
