@@ -388,6 +388,11 @@ class DecoyOrchestrator:
             raise ValueError("restart_max_attempts must not be negative")
         self._restart_max_attempts = restart_max_attempts
         self._restart_window = timedelta(seconds=restart_window_seconds)
+        # Listeners degraded by a failed health check while automatic
+        # restarts are off. They wait for an operator enable or restart; the
+        # after-scan pass, which brings back listeners that could not bind
+        # while networking was down, leaves them alone.
+        self._held_for_operator: set[int] = set()
         # Serializes each decoy's lifecycle: an operator enable, disable, or
         # restart and an automatic health restart never interleave.
         self._decoy_locks: dict[int, asyncio.Lock] = {}
@@ -736,6 +741,8 @@ class DecoyOrchestrator:
             _CLASSIC_TYPES,
         )
         for row in await cursor.fetchall():
+            if row["id"] in self._held_for_operator:
+                continue
             if await self.enable_decoy(row["id"]):
                 recovered += 1
 
@@ -1317,6 +1324,7 @@ class DecoyOrchestrator:
             )
             record.failure_count = 1
             record.last_failure_at = now
+            self._held_for_operator.add(decoy.decoy_id)
             await self._mark_degraded(record, now)
             return
         logger.warning(
@@ -1450,6 +1458,7 @@ class DecoyOrchestrator:
 
     async def restart_decoy(self, decoy_id: int) -> bool:
         """Actually restart a classic decoy listener from persisted config."""
+        self._held_for_operator.discard(decoy_id)
         async with self._decoy_lock(decoy_id):
             return await self._restart_decoy(decoy_id)
 
@@ -1471,6 +1480,7 @@ class DecoyOrchestrator:
 
     async def enable_decoy(self, decoy_id: int) -> bool:
         """Start a classic decoy from its persisted row."""
+        self._held_for_operator.discard(decoy_id)
         async with self._decoy_lock(decoy_id):
             return await self._enable_decoy(decoy_id)
 

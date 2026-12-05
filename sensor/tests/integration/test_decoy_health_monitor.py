@@ -220,6 +220,37 @@ async def test_zero_attempts_marks_a_dead_listener_degraded_without_restarting(d
     assert orchestrator.get_decoy(1).health == DecoyHealth.DEGRADED
     assert decoy.start_count == starts_after_deploy
 
+    # The after-scan pass brings back listeners that could not bind while the
+    # network was down; it must not restart one the operator chose to leave
+    # down after a crash.
+    enabled: list[int] = []
+
+    async def spy_enable(decoy_id: int) -> bool:
+        enabled.append(decoy_id)
+        return False
+
+    orchestrator.enable_decoy = spy_enable  # type: ignore[method-assign]
+    await orchestrator.auto_deploy([])
+    assert enabled == []
+
+
+async def test_after_scan_recovery_still_runs_for_other_degraded_listeners(db, event_bus):
+    """With automatic restarts off, a listener degraded for another reason
+    (it could not bind while networking was down) is still brought back."""
+    await _insert_row(db)
+    await db.execute("UPDATE decoys SET status = 'degraded' WHERE id = 1")
+    await db.commit()
+    orchestrator = DecoyOrchestrator(event_bus=event_bus, db=db, restart_max_attempts=0)
+    enabled: list[int] = []
+
+    async def spy_enable(decoy_id: int) -> bool:
+        enabled.append(decoy_id)
+        return False
+
+    orchestrator.enable_decoy = spy_enable  # type: ignore[method-assign]
+    await orchestrator.auto_deploy([])
+    assert enabled == [1]
+
 
 async def test_a_decoy_being_disabled_is_not_brought_back(db, event_bus):
     """The health check must not 'heal' a listener the operator is stopping."""

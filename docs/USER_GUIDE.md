@@ -1965,13 +1965,13 @@ badge alone does not say which, so check the sensor log.
    default) within `decoys.restart_window_seconds` (5 minutes by default),
    the listener is marked Degraded. A degraded classic listener is retried
    every 30 minutes, and again after network scans. Setting
-   `decoys.restart_max_attempts` to 0 turns off the health check's restarts:
-   a listener that stops answering is marked Degraded at its first failed
-   check, and the 30-minute retry leaves it alone. The after-scan retry still
-   starts degraded classic listeners in this release, so with 0 a degraded
-   listener can come back after the next network scan without a click on
-   **Restart**. The sensor reads these settings at startup, so a change takes
-   effect after a sensor restart.
+   `decoys.restart_max_attempts` to 0 turns automatic restarts off: a
+   listener that stops answering is marked Degraded at its first failed check
+   and stays down until you click **Restart** or enable it again. Neither the
+   30-minute retry nor the retry after network scans brings it back. A
+   listener that could not start because the network was not up yet is still
+   started once networking returns. The sensor reads these settings at
+   startup, so a change takes effect after a sensor restart.
 4. This scheduled restart covers classic listeners only. Fake hosts and the
    Studio Build Mac keep their own retries: a fake host whose restart failed
    is replaced on a later Squirrel Scouts cycle, and an enabled Studio Build
