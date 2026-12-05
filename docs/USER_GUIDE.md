@@ -1124,13 +1124,18 @@ a device that offers FTP now offers FTP too. Telnet, MySQL, PostgreSQL, and
 Android Debug Bridge are not copied.
 
 Once MySQL (port 3306) is found open on a device, the sensor checks that port
-again only once a day, not on every scan. MariaDB blocks a computer after 100
+again only once a week, not on every scan. MariaDB blocks a computer after 100
 connections in a row that never log in, and a port check counts as one, so
 checking every scan would lock the sensor's computer out of your database
-within a couple of hours. A device where 3306 is not open is still checked on
-every scan. As a result, a MySQL service that appears on an approved device is
-confirmed by the next day's check, so its New Service alert can take up to a
-day.
+within a couple of hours. The count goes back to zero only when that computer
+logs in successfully, when the database restarts, or when an administrator runs
+FLUSH HOSTS, so even a daily check would reach 100 in about three months. A
+weekly check takes about two years. A device where 3306 is not open is still
+checked on every scan. As a result, a MySQL service that appears on an approved
+device is confirmed by the next weekly check, so its New Service alert can take
+up to a week. A MySQL service that stops is likewise noticed at the next weekly
+check, so its MySQL security insight can stay open for up to a week after the
+port closes.
 
 ### Internet Exposure
 

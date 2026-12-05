@@ -2073,13 +2073,27 @@ class TestProbeCooldown:
         (device,) = device_manager.get_known_devices()
         assert 3306 in device.open_ports, "a deferred port stays known open"
 
-        stale = (datetime.now(UTC) - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        # Two days after the last probe: still inside the weekly cooldown.
+        await self._age_mysql(db, days=2)
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {}, inconclusive_ports={"192.168.1.1": frozenset({3306})}
+        )
+        await scan_loop.run_single_scan()
+        third = mock_port_scanner.scan_with_banners.await_args.kwargs
+        assert third["deferred"] == {"192.168.1.1": frozenset({3306})}
+
+        await self._age_mysql(db, days=8)
+        fourth = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
+        assert fourth["deferred"] == {}
+
+    @staticmethod
+    async def _age_mysql(db: aiosqlite.Connection, *, days: int) -> None:
+        """Pretend the last probe that proved 3306 open was ``days`` ago."""
+        stale = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         await db.execute(
             "UPDATE device_open_ports SET last_seen = ? WHERE port = 3306", (stale,)
         )
         await db.commit()
-        third = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
-        assert third["deferred"] == {}
 
     async def test_lookup_failure_defers_cooldown_ports_everywhere(
         self,
