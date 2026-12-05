@@ -869,3 +869,16 @@ async def _wait_for(db, sql: str, timeout: float = 3.0) -> None:
             return
         await asyncio.sleep(0.02)
     raise AssertionError(f"timed out waiting for: {sql}")
+
+
+def test_daily_minute_comes_from_the_install_secret_not_the_sensor_id():
+    """The sensor id is not secret and may be missing; the schedule key is.
+
+    Two installs with the same (or a missing, defaulted) sensor id must not
+    share the daily run minute when their deployment secrets differ.
+    """
+    from squirrelops_home_sensor.selftest.service import daily_minute_for
+
+    minutes = {daily_minute_for("squirrelops", key=bytes([n]) * 32) for n in range(16)}
+    assert len(minutes) > 1
+    assert daily_minute_for("a", key=b"k" * 32) == daily_minute_for("b", key=b"k" * 32)

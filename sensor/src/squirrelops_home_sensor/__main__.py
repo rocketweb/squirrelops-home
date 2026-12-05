@@ -1783,6 +1783,7 @@ async def run_sensor(
         from squirrelops_home_sensor.api.routes_self_test import (
             get_self_test_service as _get_self_test_dep,
         )
+        from squirrelops_home_sensor.decoys.profile import derive_key
         from squirrelops_home_sensor.selftest.service import SelfTestService
         from squirrelops_home_sensor.selftest.targets import OrchestratorTargetSource
 
@@ -1797,6 +1798,7 @@ async def run_sensor(
             ),
             dispatcher=alert_dispatcher,
             sensor_id=str(config.get("sensor", {}).get("id") or "squirrelops"),
+            schedule_key=derive_key(deployment_secret, "selftest", "schedule"),
         )
         runtime.self_test = self_test
 

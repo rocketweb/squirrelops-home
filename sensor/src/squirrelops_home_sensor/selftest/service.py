@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -95,9 +96,18 @@ def _route_source_address(host: str, port: int) -> str:
         return str(udp.getsockname()[0])
 
 
-def daily_minute_for(sensor_id: str) -> int:
-    """A stable per-install minute of the UTC day, so installs do not align."""
-    digest = hashlib.sha256(f"tripwire-self-test:{sensor_id}".encode()).digest()
+def daily_minute_for(sensor_id: str, *, key: bytes | None = None) -> int:
+    """A stable per-install minute of the UTC day, so installs do not align.
+
+    With ``key`` (derived from the deployment secret) the minute is keyed and
+    unpredictable: the sensor id is sent in webhook events and may be missing,
+    in which case every such install would share one minute. The id alone is
+    used only where no key is available (tests, ad hoc use).
+    """
+    if key is not None:
+        digest = hmac.new(key, b"tripwire-self-test:daily-minute", hashlib.sha256).digest()
+    else:
+        digest = hashlib.sha256(f"tripwire-self-test:{sensor_id}".encode()).digest()
     return int.from_bytes(digest[:4], "big") % (24 * 60)
 
 
@@ -118,6 +128,7 @@ class SelfTestService:
         startup_delay: float = STARTUP_DELAY_SECONDS,
         staleness_interval: float = STALENESS_CHECK_SECONDS,
         rng: random.Random | None = None,
+        schedule_key: bytes | None = None,
     ) -> None:
         self._db = db
         self._bus = event_bus
@@ -125,6 +136,7 @@ class SelfTestService:
         self._targets = targets
         self._dispatcher = dispatcher
         self._sensor_id = sensor_id
+        self._schedule_key = schedule_key
         self._now = now or (lambda: datetime.now(UTC))
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
@@ -689,7 +701,7 @@ class SelfTestService:
     # -- Schedule --------------------------------------------------------
 
     def next_scheduled_after(self, moment: datetime) -> datetime:
-        minute = daily_minute_for(self._sensor_id)
+        minute = daily_minute_for(self._sensor_id, key=self._schedule_key)
         day = moment.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         candidate = day + timedelta(minutes=minute)
         if candidate <= moment:
