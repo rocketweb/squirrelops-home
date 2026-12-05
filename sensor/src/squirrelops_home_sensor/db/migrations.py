@@ -2495,6 +2495,225 @@ async def _apply_v22(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v23(db: aiosqlite.Connection) -> None:
+    """V23: delivery state machine for the durable alert outbox.
+
+    The release review of 2.3.0 found that the V20 outbox kept state it
+    needed for correctness in places a restart or housekeeping erased: the
+    time an unqueued event was first raised (in memory), what each method was
+    last told about an alert (on delivered rows, pruned after seven days),
+    and when a method last dropped or expired an event (also on those rows).
+    This version gives each a home that only an alert's own deletion removes.
+
+    - ``alert_deliveries`` is rebuilt with a ``sending`` state (a row claimed
+      by a send in flight, so a newer event queues beside it rather than
+      moving it), ``episode`` (the alert episode of the row's event), and
+      ``raised_at`` (when the first event the row carries was raised, from
+      ``events.created_at``). ``notified_severity`` and ``notified_title``
+      move to ``alert_delivery_notified``.
+    - ``alert_delivery_notified``: per alert and method, the episode and the
+      summary last delivered, when, and when the last update went (the
+      five-minute cooldown). ``certain`` is cleared when a send may have
+      reached the receiver without being acknowledged.
+    - ``alert_delivery_episodes``: per alert, its current episode and whether
+      it is open. A dismissal or resolution closes it; the next notifiable
+      event opens a new one, which every method is told about afresh.
+    - ``alert_delivery_held``: alert events that could not be queued, with
+      when they were raised, retried in order and reported when they age out.
+    - ``alert_delivery_levels``: per open row and severity, the latest event
+      of that severity the row carries. When a minimum severity is raised, a
+      row whose latest event falls below it goes back to the latest event
+      the method still takes instead of being cancelled with it.
+    - ``alert_delivery_methods`` gains ``last_problem_at`` and
+      ``delivered_since_problem`` (the last drop or expiry, and whether a send
+      has succeeded since) and ``report_due``, set with a drop or expiry and
+      cleared with the ``system.delivery_failed`` alert that reports it, so a
+      restart between the two still reports it.
+
+    Existing rows are carried over: ``raised_at`` takes ``enqueued_at``,
+    ``episode`` is 1, the notified summary comes from each alert's latest
+    delivered row that still has one, and the problem state from the
+    expired and dropped rows. Every step checks before it acts, so the
+    migration is idempotent and safe to renumber; it follows V22.
+    """
+    await db.execute("SAVEPOINT squirrelops_v23")
+    try:
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS alert_delivery_notified (
+                   alert_id      INTEGER NOT NULL
+                                 REFERENCES home_alerts(id) ON DELETE CASCADE,
+                   method        TEXT NOT NULL,
+                   episode       INTEGER NOT NULL CHECK(episode >= 1),
+                   event_seq     INTEGER NOT NULL,
+                   severity      TEXT NOT NULL,
+                   title         TEXT NOT NULL,
+                   notified_at   TEXT NOT NULL,
+                   renotified_at TEXT,
+                   certain       INTEGER NOT NULL DEFAULT 1 CHECK(certain IN (0, 1)),
+                   PRIMARY KEY (alert_id, method)
+               )"""
+        )
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS alert_delivery_episodes (
+                   alert_id INTEGER PRIMARY KEY
+                            REFERENCES home_alerts(id) ON DELETE CASCADE,
+                   episode  INTEGER NOT NULL CHECK(episode >= 1),
+                   open     INTEGER NOT NULL CHECK(open IN (0, 1))
+               )"""
+        )
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS alert_delivery_held (
+                   seq           INTEGER PRIMARY KEY,
+                   alert_id      INTEGER NOT NULL
+                                 REFERENCES home_alerts(id) ON DELETE CASCADE,
+                   severity      TEXT,
+                   raised_at     TEXT NOT NULL,
+                   held_since    TEXT NOT NULL,
+                   attempts      INTEGER NOT NULL DEFAULT 1 CHECK(attempts >= 1),
+                   next_retry_at TEXT NOT NULL,
+                   last_error    TEXT
+               )"""
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_delivery_held_alert "
+            "ON alert_delivery_held(alert_id, seq)"
+        )
+
+        cursor = await db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'alert_deliveries'"
+        )
+        row = await cursor.fetchone()
+        if row is not None and "'sending'" not in str(row[0]):
+            await _v23_rebuild_deliveries(db)
+
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_deliveries_due "
+            "ON alert_deliveries(method, state, next_attempt_at)"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_open "
+            "ON alert_deliveries(alert_id, method) WHERE state = 'pending'"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_sending "
+            "ON alert_deliveries(alert_id, method) WHERE state = 'sending'"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_deliveries_alert "
+            "ON alert_deliveries(alert_id, method, state)"
+        )
+
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS alert_delivery_levels (
+                   delivery_id INTEGER NOT NULL
+                               REFERENCES alert_deliveries(id) ON DELETE CASCADE,
+                   severity    TEXT NOT NULL
+                               CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+                   event_seq   INTEGER NOT NULL,
+                   episode     INTEGER NOT NULL CHECK(episode >= 1),
+                   PRIMARY KEY (delivery_id, severity)
+               )"""
+        )
+        await db.execute(
+            """INSERT OR IGNORE INTO alert_delivery_levels
+                   (delivery_id, severity, event_seq, episode)
+               SELECT d.id, json_extract(e.payload, '$.severity'), d.event_seq, d.episode
+               FROM alert_deliveries d JOIN events e ON e.seq = d.event_seq
+               WHERE d.state IN ('pending', 'sending')
+                 AND json_valid(e.payload)
+                 AND json_extract(e.payload, '$.severity')
+                     IN ('low', 'medium', 'high', 'critical')"""
+        )
+
+        if not await _column_exists(db, "alert_delivery_methods", "last_problem_at"):
+            await db.execute("ALTER TABLE alert_delivery_methods ADD COLUMN last_problem_at TEXT")
+            await db.execute(
+                """UPDATE alert_delivery_methods SET last_problem_at = (
+                       SELECT MAX(finished_at) FROM alert_deliveries d
+                       WHERE d.method = alert_delivery_methods.method
+                         AND d.state IN ('expired', 'dropped'))"""
+            )
+        if not await _column_exists(db, "alert_delivery_methods", "delivered_since_problem"):
+            await db.execute(
+                "ALTER TABLE alert_delivery_methods ADD COLUMN delivered_since_problem "
+                "INTEGER NOT NULL DEFAULT 0 CHECK(delivered_since_problem IN (0, 1))"
+            )
+            await db.execute(
+                """UPDATE alert_delivery_methods SET delivered_since_problem = 1
+                   WHERE last_delivered_at IS NOT NULL
+                     AND (last_problem_at IS NULL OR last_delivered_at > last_problem_at)"""
+            )
+
+        if not await _column_exists(db, "alert_delivery_methods", "report_due"):
+            await db.execute(
+                "ALTER TABLE alert_delivery_methods ADD COLUMN report_due "
+                "INTEGER NOT NULL DEFAULT 0 CHECK(report_due IN (0, 1))"
+            )
+        await db.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+            (23, datetime.now(UTC).isoformat()),
+        )
+        await db.execute("RELEASE SAVEPOINT squirrelops_v23")
+        await db.commit()
+    except BaseException:
+        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v23")
+        await db.execute("RELEASE SAVEPOINT squirrelops_v23")
+        raise
+
+
+async def _v23_rebuild_deliveries(db: aiosqlite.Connection) -> None:
+    """Carry V20 delivery rows into the V23 table, notified state included."""
+    has_notified = await _column_exists(db, "alert_deliveries", "notified_title")
+    if has_notified:
+        # The latest delivered summary per alert and method, in episode 1.
+        await db.execute(
+            """INSERT OR IGNORE INTO alert_delivery_notified
+                   (alert_id, method, episode, event_seq, severity, title, notified_at,
+                    renotified_at, certain)
+               SELECT d.alert_id, d.method, 1, d.event_seq, d.notified_severity,
+                      d.notified_title, d.delivered_at,
+                      (SELECT MAX(u.delivered_at) FROM alert_deliveries u
+                       WHERE u.alert_id = d.alert_id AND u.method = d.method
+                         AND u.state = 'delivered' AND u.event_type = 'alert.updated'
+                         AND u.notified_title IS NOT NULL),
+                      1
+               FROM alert_deliveries d
+               WHERE d.state = 'delivered' AND d.notified_title IS NOT NULL
+                 AND d.delivered_at IS NOT NULL
+                 AND d.id = (SELECT x.id FROM alert_deliveries x
+                             WHERE x.alert_id = d.alert_id AND x.method = d.method
+                               AND x.state = 'delivered' AND x.notified_title IS NOT NULL
+                             ORDER BY x.delivered_at DESC, x.id DESC LIMIT 1)"""
+        )
+    # Every alert with delivery history is in its first episode; it is open
+    # unless the alert is now read, actioned, or resolved.
+    await db.execute(
+        """INSERT OR IGNORE INTO alert_delivery_episodes (alert_id, episode, open)
+           SELECT a.id, 1,
+                  CASE WHEN a.read_at IS NULL AND a.actioned_at IS NULL
+                            AND json_extract(a.detail, '$.resolved_at') IS NULL
+                       THEN 1 ELSE 0 END
+           FROM home_alerts a
+           WHERE a.id IN (SELECT alert_id FROM alert_deliveries)"""
+    )
+    await db.execute("DROP INDEX IF EXISTS idx_deliveries_due")
+    await db.execute("DROP INDEX IF EXISTS idx_deliveries_open")
+    await db.execute("DROP INDEX IF EXISTS idx_deliveries_alert")
+    await db.execute("ALTER TABLE alert_deliveries RENAME TO alert_deliveries_v20")
+    await db.execute(_V23_DELIVERIES)
+    await db.execute(
+        """INSERT INTO alert_deliveries
+               (id, alert_id, method, event_type, event_seq, episode, state, attempts,
+                next_attempt_at, last_error, last_attempt_at, raised_at, enqueued_at,
+                delivered_at, finished_at)
+           SELECT id, alert_id, method, event_type, event_seq, 1, state, attempts,
+                  next_attempt_at, last_error, last_attempt_at, enqueued_at, enqueued_at,
+                  delivered_at, finished_at
+           FROM alert_deliveries_v20"""
+    )
+    await db.execute("DROP TABLE alert_deliveries_v20")
+
+
 async def _apply_v24(db: aiosqlite.Connection) -> None:
     """V24: the WAN connection service each port mapping came from.
 
@@ -2592,6 +2811,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (20, _apply_v20),
     (21, _apply_v21),
     (22, _apply_v22),
+    (23, _apply_v23),
     (24, _apply_v24),
     (25, _apply_v25),
 ]

@@ -1062,7 +1062,9 @@ to be recognized. Use the exact supported bait/request format when testing.
 ### Alert Feed
 
 The **Alerts** tab shows stored alerts. Retention defaults to 90 days; active
-incidents and their linked alerts are preserved beyond that age. By default,
+incidents and their linked alerts are preserved beyond that age, and so is an
+alert whose delivery to an alert method is still pending, until it is
+delivered or given up. By default,
 only **active (undismissed) alerts** are shown. Choose **Actions → Show History**
 to include previously dismissed alerts.
 
@@ -1122,7 +1124,8 @@ When more than five alerts are due for Slack at once, whether after an outage
 or in a sudden burst, they arrive as one summary message; the webhook and Home
 Assistant always get each event, because automations need each one. A Slack
 message or webhook event sent late says so; a push notification does not.
-An alert that cannot be delivered within 24 hours is given up, and each method
+An alert that cannot be delivered within 24 hours of when it was raised is
+given up, counted from when it was raised even across a sensor restart, and each method
 holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
 first, Critical last). When that happens, or a method has been failing for 30
 minutes, you get an **Alert Delivery Failed** alert in the app and through your
@@ -1131,10 +1134,14 @@ hour with no further drops, when the method never stopped working). The
 dashboard shows a banner once a method has been failing for ten minutes, and
 each alert's detail view has a **Delivery** card. If an alert changes while its
 message is being sent, the change follows as an update rather than being lost.
-Settings are read before every message: turning a method off discards what was
-waiting for it, even partway through a backlog, and a new URL, a higher minimum
-severity, or turning off Include Device Identifiers applies from the next
-message. Alert delivery never follows an HTTP redirect, so a message only ever
+Settings are read immediately before every message: turning a method off
+discards what was waiting for it, even partway through a backlog, and a new URL,
+a higher minimum severity, or turning off Include Device Identifiers applies from
+the next message. An alert that was waiting when you raised a method's minimum
+severity still goes out, as its most recent state at or above the new minimum,
+if it reached that minimum while waiting; otherwise it is discarded. An alert you
+dismissed or resolved that becomes active again is announced again, as a new
+alert. Alert delivery never follows an HTTP redirect, so a message only ever
 goes to the address you configured; an endpoint that answers with a redirect
 is treated as failing until you enter its final URL.
 

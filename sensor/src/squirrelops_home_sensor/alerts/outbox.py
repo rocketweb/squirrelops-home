@@ -8,12 +8,41 @@ from the ``home_alerts`` row keeps every field the producer published (decoy
 name, campaign stage, summary) and lets one pending row per alert and method
 always carry the alert's latest state.
 
-Per-method health (failures, backoff, last delivery) lives in
-``alert_delivery_methods`` so a restart forgets neither. The watermark in
-``alert_delivery_watermark`` is a sequence at or below which every alert event
-has been enqueued; on startup the dispatcher re-reads alert events after it.
-It never passes an event that is not queued yet, so one that failed to queue
-is replayed after a restart.
+A row is a small state machine. Every transition names the row id and the
+event sequence it expects, so no decision made on an older state of the row
+can land on a newer one::
+
+    pending --claim--> sending --acknowledge--> delivered
+       |                  |
+       |                  +--release (failure, crash)--> pending
+       |                  +--cancel (configuration)----> cancelled
+       +--fold (newer event of the alert: same row, newer seq)
+       +--cancel (configuration, no-op update)--> cancelled
+       +--expire (24 hours after its first event was raised)--> expired
+       +--drop (queue full, event pruned)--> dropped
+
+At most one row per alert and method is ``pending`` and at most one is
+``sending``. A newer event that arrives during a send queues beside the
+claimed row instead of moving it, so a send acknowledges exactly what it
+carried.
+
+Other state the queue needs lives in tables that only the alert's own
+deletion removes, never housekeeping:
+
+- ``alert_delivery_notified``: per alert and method, the episode and summary
+  last delivered (the no-op and ``alert.new`` decisions, and the five-minute
+  update cooldown).
+- ``alert_delivery_episodes``: per alert, its episode number and whether it
+  is open. A dismissal or resolution closes an episode; the next notifiable
+  event opens a new one, whose first notice is ``alert.new``.
+- ``alert_delivery_held``: alert events whose enqueue failed, with when they
+  were raised, retried in order and reported when they age out.
+- ``alert_delivery_methods``: per method, failures, backoff, last delivery,
+  and the last drop or expiry with whether a send has succeeded since.
+
+``alert_delivery_watermark`` is the enqueue cursor: every alert event at or
+below it has been applied to the queue or is held. Events are read from the
+log in order, once each.
 
 This module only reads and writes those tables. ``AlertDispatcher`` decides
 what to enqueue, sends, and commits.
@@ -29,6 +58,7 @@ from typing import Any
 import aiosqlite
 
 PENDING = "pending"
+SENDING = "sending"
 DELIVERED = "delivered"
 EXPIRED = "expired"
 DROPPED = "dropped"
@@ -45,6 +75,8 @@ FAILING_ALERT_AFTER = timedelta(minutes=30)
 PROBLEM_QUIET_AFTER = timedelta(hours=1)
 # 2 ** 64 times any sane base is far past any cap and still fits a float.
 _MAX_BACKOFF_EXPONENT = 64
+# How many alert events one enqueue pass reads from the log at a time.
+EVENT_BATCH = 200
 
 # The log method is synchronous and never queued.
 UNQUEUED_METHODS = frozenset({"log"})
@@ -61,6 +93,14 @@ _SEVERITY_RANK_SQL = (
     "WHEN 'high' THEN 2 WHEN 'critical' THEN 3 ELSE 0 END"
 )
 
+# Queue depth counts alerts from producers, not the outbox's own reports.
+_COUNTED_SQL = "AND a.alert_type != 'system.delivery_failed'"
+
+_ROW_COLUMNS = (
+    "id, alert_id, method, event_type, event_seq, episode, state, attempts, "
+    "raised_at, next_attempt_at"
+)
+
 
 def method_label(method: str) -> str:
     return METHOD_LABELS.get(method, method.replace("_", " ").title())
@@ -75,15 +115,67 @@ def parse_iso(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def backoff_delay(failures: int, base: float, cap: float) -> float:
+    """``base`` doubling per failure, capped. The exponent is capped too:
+    2 ** 1024 no longer converts to a float."""
+    exponent = min(max(failures, 1) - 1, _MAX_BACKOFF_EXPONENT)
+    return min(base * (2**exponent), cap)
+
+
 @dataclass(frozen=True)
-class DueDelivery:
+class LoggedEvent:
+    """An alert event as persisted. ``payload`` is None if it is unreadable."""
+
+    seq: int
+    event_type: str
+    payload: dict[str, Any] | None
+    raised_at: str
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """One ``alert_deliveries`` row."""
+
     id: int
     alert_id: int
     method: str
     event_type: str
     event_seq: int
+    episode: int
+    state: str
     attempts: int
-    enqueued_at: str
+    raised_at: str
+    next_attempt_at: str
+
+
+@dataclass(frozen=True)
+class HeldEvent:
+    seq: int
+    alert_id: int
+    severity: str | None
+    raised_at: str
+    held_since: str
+    attempts: int
+    next_retry_at: str
+
+
+@dataclass(frozen=True)
+class Episode:
+    number: int
+    open: bool
+
+
+@dataclass(frozen=True)
+class Notified:
+    """What a method was last told about an alert."""
+
+    episode: int
+    event_seq: int
+    severity: str
+    title: str
+    notified_at: str
+    renotified_at: str | None
+    certain: bool
 
 
 @dataclass(frozen=True)
@@ -95,14 +187,33 @@ class MethodHealth:
     last_error: str | None = None
     last_delivered_at: str | None = None
     last_attempt_at: str | None = None
+    last_problem_at: str | None = None
+    delivered_since_problem: bool = False
 
 
-@dataclass(frozen=True)
-class NotifiedSummary:
-    severity: str
-    title: str
-    event_type: str
-    delivered_at: str
+def _delivery(row: Any) -> Delivery:
+    return Delivery(
+        id=int(row[0]),
+        alert_id=int(row[1]),
+        method=str(row[2]),
+        event_type=str(row[3]),
+        event_seq=int(row[4]),
+        episode=int(row[5]),
+        state=str(row[6]),
+        attempts=int(row[7]),
+        raised_at=str(row[8]),
+        next_attempt_at=str(row[9]),
+    )
+
+
+def normalized_time(raw: object, fallback: datetime) -> str:
+    """``events.created_at`` in the queue's own format, or ``fallback``."""
+    if isinstance(raw, str):
+        try:
+            return iso(parse_iso(raw))
+        except ValueError:
+            pass
+    return iso(fallback)
 
 
 class DeliveryOutbox:
@@ -111,7 +222,7 @@ class DeliveryOutbox:
     def __init__(self, db: aiosqlite.Connection) -> None:
         self._db = db
 
-    # -- Watermark -------------------------------------------------------
+    # -- Enqueue cursor --------------------------------------------------
 
     async def watermark(self) -> int:
         cursor = await self._db.execute(
@@ -127,43 +238,42 @@ class DeliveryOutbox:
             (seq,),
         )
 
-    async def alert_events_after(
-        self, seq: int, *, through: int | None = None
-    ) -> list[tuple[int, str, dict[str, Any]]]:
-        """Alert events after ``seq`` (and at or below ``through``), in order.
-
-        An event whose stored payload is not a JSON object is left out: it can
-        never be delivered, so it never holds the watermark back.
-        """
+    async def events_after(self, seq: int, limit: int, now: datetime) -> list[LoggedEvent]:
+        """The next alert events after ``seq``, in order, at most ``limit``."""
         cursor = await self._db.execute(
-            """SELECT seq, event_type, payload FROM events
-               WHERE seq > ? AND seq <= ? AND event_type IN ('alert.new', 'alert.updated')
-               ORDER BY seq""",
-            (seq, through if through is not None else 2**63 - 1),
+            """SELECT seq, event_type, payload, created_at FROM events
+               WHERE seq > ? AND event_type IN ('alert.new', 'alert.updated')
+               ORDER BY seq LIMIT ?""",
+            (seq, limit),
         )
-        events: list[tuple[int, str, dict[str, Any]]] = []
-        for row in await cursor.fetchall():
-            payload = _load_object(row[2])
-            if payload is not None:
-                events.append((int(row[0]), str(row[1]), payload))
-        return events
+        return [
+            LoggedEvent(int(row[0]), str(row[1]), _load_object(row[2]),
+                        normalized_time(row[3], now))
+            for row in await cursor.fetchall()
+        ]
 
-    # -- Enqueue ---------------------------------------------------------
-
-    async def queued_through(self, alert_id: int, method: str) -> int:
-        """The newest event sequence already queued for this alert and method.
-
-        An event at or below it has been processed for the method: it is in a
-        row, folded into a newer one, or was decided not to need a send. A
-        replay or retry of it is then a no-op, and an older event that
-        arrives late never overwrites newer state.
-        """
-        cursor = await self._db.execute(
-            "SELECT MAX(event_seq) FROM alert_deliveries WHERE alert_id = ? AND method = ?",
-            (alert_id, method),
-        )
+    async def latest_event_seq(self) -> int:
+        cursor = await self._db.execute("SELECT MAX(seq) FROM events")
         row = await cursor.fetchone()
         return int(row[0]) if row is not None and row[0] is not None else 0
+
+    async def event(self, seq: int, now: datetime) -> LoggedEvent | None:
+        cursor = await self._db.execute(
+            "SELECT seq, event_type, payload, created_at FROM events WHERE seq = ?", (seq,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return LoggedEvent(int(row[0]), str(row[1]), _load_object(row[2]),
+                           normalized_time(row[3], now))
+
+    async def event_exists(self, seq: int) -> bool:
+        """Whether an event is still in the log. Clear History deletes every
+        alert event, and retention keeps those not yet read, so an event read
+        earlier in a pass that is gone now belongs to a cleared alert, whose
+        id a new alert may already have reused."""
+        cursor = await self._db.execute("SELECT 1 FROM events WHERE seq = ?", (seq,))
+        return await cursor.fetchone() is not None
 
     async def alert_exists(self, alert_id: int) -> bool:
         cursor = await self._db.execute(
@@ -171,115 +281,404 @@ class DeliveryOutbox:
         )
         return await cursor.fetchone() is not None
 
-    async def last_notified(self, alert_id: int, method: str) -> NotifiedSummary | None:
-        """The summary this method last delivered in the current episode."""
+    # -- Held events -------------------------------------------------------
+
+    async def hold(
+        self,
+        *,
+        seq: int,
+        alert_id: int,
+        severity: str | None,
+        raised_at: str,
+        now: datetime,
+        error: str,
+        retry_base: float,
+        retry_max: float,
+    ) -> None:
+        """Keep an event that could not be applied, or count another failure."""
         cursor = await self._db.execute(
-            """SELECT notified_severity, notified_title, event_type, delivered_at
-               FROM alert_deliveries
-               WHERE alert_id = ? AND method = ? AND state = 'delivered'
-                 AND notified_title IS NOT NULL
-               ORDER BY delivered_at DESC, id DESC LIMIT 1""",
+            "SELECT attempts FROM alert_delivery_held WHERE seq = ?", (seq,)
+        )
+        row = await cursor.fetchone()
+        attempts = int(row[0]) + 1 if row is not None else 1
+        # The first retry is on the next pass: most failures are a moment's
+        # lock. After that the event backs off like a failing method.
+        delay = 0.0 if attempts == 1 else backoff_delay(attempts - 1, retry_base, retry_max)
+        next_retry = iso(now + timedelta(seconds=delay))
+        if row is None:
+            await self._db.execute(
+                """INSERT INTO alert_delivery_held
+                   (seq, alert_id, severity, raised_at, held_since, attempts,
+                    next_retry_at, last_error)
+                   VALUES (?, ?, ?, ?, ?, 1, ?, ?)""",
+                (seq, alert_id, severity, raised_at, iso(now), next_retry, error),
+            )
+        else:
+            await self._db.execute(
+                """UPDATE alert_delivery_held
+                   SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?""",
+                (attempts, next_retry, error, seq),
+            )
+
+    async def held_events(self) -> list[HeldEvent]:
+        cursor = await self._db.execute(
+            """SELECT seq, alert_id, severity, raised_at, held_since, attempts, next_retry_at
+               FROM alert_delivery_held ORDER BY seq"""
+        )
+        return [
+            HeldEvent(int(r[0]), int(r[1]), r[2], str(r[3]), str(r[4]), int(r[5]), str(r[6]))
+            for r in await cursor.fetchall()
+        ]
+
+    async def has_held_before(self, alert_id: int, seq: int) -> bool:
+        cursor = await self._db.execute(
+            "SELECT 1 FROM alert_delivery_held WHERE alert_id = ? AND seq < ? LIMIT 1",
+            (alert_id, seq),
+        )
+        return await cursor.fetchone() is not None
+
+    async def release_held(self, seq: int) -> None:
+        await self._db.execute("DELETE FROM alert_delivery_held WHERE seq = ?", (seq,))
+
+    async def next_held_retry_at(self) -> str | None:
+        cursor = await self._db.execute("SELECT MIN(next_retry_at) FROM alert_delivery_held")
+        row = await cursor.fetchone()
+        return row[0] if row is not None else None
+
+    # -- Episodes and what each method was told --------------------------
+
+    async def episode(self, alert_id: int) -> Episode | None:
+        cursor = await self._db.execute(
+            "SELECT episode, open FROM alert_delivery_episodes WHERE alert_id = ?", (alert_id,)
+        )
+        row = await cursor.fetchone()
+        return Episode(int(row[0]), bool(row[1])) if row is not None else None
+
+    async def set_episode(self, alert_id: int, number: int, is_open: bool) -> None:
+        await self._db.execute(
+            """INSERT INTO alert_delivery_episodes (alert_id, episode, open) VALUES (?, ?, ?)
+               ON CONFLICT(alert_id) DO UPDATE SET
+                   episode = excluded.episode, open = excluded.open""",
+            (alert_id, number, 1 if is_open else 0),
+        )
+
+    async def notified(self, alert_id: int, method: str) -> Notified | None:
+        cursor = await self._db.execute(
+            """SELECT episode, event_seq, severity, title, notified_at, renotified_at, certain
+               FROM alert_delivery_notified WHERE alert_id = ? AND method = ?""",
             (alert_id, method),
         )
         row = await cursor.fetchone()
         if row is None:
             return None
-        return NotifiedSummary(
-            severity=row[0] or "", title=row[1] or "", event_type=row[2], delivered_at=row[3]
+        return Notified(
+            episode=int(row[0]), event_seq=int(row[1]), severity=str(row[2]),
+            title=str(row[3]), notified_at=str(row[4]), renotified_at=row[5],
+            certain=bool(row[6]),
         )
 
-    async def last_renotified_at(self, alert_id: int, method: str) -> str | None:
-        """When this method last delivered an update in the current episode."""
-        cursor = await self._db.execute(
-            """SELECT MAX(delivered_at) FROM alert_deliveries
-               WHERE alert_id = ? AND method = ? AND state = 'delivered'
-                 AND event_type = 'alert.updated' AND notified_title IS NOT NULL""",
+    async def record_notified(
+        self,
+        *,
+        alert_id: int,
+        method: str,
+        episode: int,
+        event_seq: int,
+        severity: str,
+        title: str,
+        event_type: str,
+        now: str,
+    ) -> None:
+        """Record a delivery. An older one never overwrites a newer one."""
+        current = await self.notified(alert_id, method)
+        if current is not None and (current.episode, current.event_seq) > (episode, event_seq):
+            return
+        if event_type == "alert.updated":
+            renotified: str | None = now
+        elif current is not None and current.episode == episode:
+            renotified = current.renotified_at
+        else:
+            renotified = None
+        await self._db.execute(
+            """INSERT INTO alert_delivery_notified
+               (alert_id, method, episode, event_seq, severity, title, notified_at,
+                renotified_at, certain)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+               ON CONFLICT(alert_id, method) DO UPDATE SET
+                   episode = excluded.episode, event_seq = excluded.event_seq,
+                   severity = excluded.severity, title = excluded.title,
+                   notified_at = excluded.notified_at,
+                   renotified_at = excluded.renotified_at, certain = 1""",
+            (alert_id, method, episode, event_seq, severity, title, now, renotified),
+        )
+
+    async def mark_uncertain(self, alert_id: int, method: str) -> None:
+        """A send may have reached the receiver without being acknowledged."""
+        await self._db.execute(
+            "UPDATE alert_delivery_notified SET certain = 0 WHERE alert_id = ? AND method = ?",
             (alert_id, method),
         )
-        row = await cursor.fetchone()
-        return row[0] if row is not None else None
 
-    async def forget_notified(self, alert_id: int, before_seq: int) -> None:
-        """End a notification episode: the alert was dismissed or resolved.
+    # -- Rows --------------------------------------------------------------
 
-        A later reactivation with an unchanged title and severity is then
-        fresh news and is delivered again. Only deliveries of events before
-        the closing event belong to the episode it closes.
-        """
-        await self._db.execute(
-            """UPDATE alert_deliveries
-               SET notified_severity = NULL, notified_title = NULL
-               WHERE alert_id = ? AND state = 'delivered' AND event_seq < ?""",
-            (alert_id, before_seq),
+    async def get(self, delivery_id: int) -> Delivery | None:
+        cursor = await self._db.execute(
+            f"SELECT {_ROW_COLUMNS} FROM alert_deliveries WHERE id = ?", (delivery_id,)
         )
+        row = await cursor.fetchone()
+        return _delivery(row) if row is not None else None
 
-    async def upsert_pending(
+    async def open_row(self, alert_id: int, method: str, state: str) -> Delivery | None:
+        cursor = await self._db.execute(
+            f"""SELECT {_ROW_COLUMNS} FROM alert_deliveries
+                WHERE alert_id = ? AND method = ? AND state = ?""",
+            (alert_id, method, state),
+        )
+        row = await cursor.fetchone()
+        return _delivery(row) if row is not None else None
+
+    async def insert_pending(
         self,
         *,
         alert_id: int,
         method: str,
         event_type: str,
         event_seq: int,
+        episode: int,
+        severity: str,
+        raised_at: str,
         next_attempt_at: str,
         now: str,
     ) -> None:
-        """Queue the alert for the method, or fold it into the pending row.
-
-        A pending ``alert.new`` stays ``alert.new``: a receiver never sees an
-        update for an alert it was never told about. The pending row always
-        points at the newest event, so one send carries the latest state.
-        """
         cursor = await self._db.execute(
-            """SELECT id, event_type FROM alert_deliveries
-               WHERE alert_id = ? AND method = ? AND state = 'pending'""",
-            (alert_id, method),
+            """INSERT INTO alert_deliveries
+               (alert_id, method, event_type, event_seq, episode, state, attempts,
+                next_attempt_at, raised_at, enqueued_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)""",
+            (alert_id, method, event_type, event_seq, episode, next_attempt_at, raised_at, now),
         )
-        pending = await cursor.fetchone()
-        if pending is not None:
-            if pending[1] == "alert.new":
-                # The first notice is still owed; an update does not delay it.
-                await self._db.execute(
-                    "UPDATE alert_deliveries SET event_seq = MAX(event_seq, ?) WHERE id = ?",
-                    (event_seq, pending[0]),
-                )
-            else:
-                await self._db.execute(
-                    """UPDATE alert_deliveries
-                       SET event_seq = MAX(event_seq, ?),
-                           next_attempt_at = MAX(next_attempt_at, ?)
-                       WHERE id = ?""",
-                    (event_seq, next_attempt_at, pending[0]),
-                )
-            return
+        delivery_id = cursor.lastrowid
+        if delivery_id is None:
+            raise RuntimeError("Delivery insert did not return an id")
+        # A row id can be reused after Clear History empties the table.
+        await self._db.execute(
+            "DELETE FROM alert_delivery_levels WHERE delivery_id = ?", (delivery_id,)
+        )
+        await self._set_level(int(delivery_id), severity, event_seq, episode)
+
+    async def _set_level(
+        self, delivery_id: int, severity: str, event_seq: int, episode: int
+    ) -> None:
+        await self._db.execute(
+            """INSERT INTO alert_delivery_levels (delivery_id, severity, event_seq, episode)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(delivery_id, severity) DO UPDATE SET
+                   event_seq = excluded.event_seq, episode = excluded.episode
+               WHERE excluded.event_seq > alert_delivery_levels.event_seq""",
+            (delivery_id, severity, event_seq, episode),
+        )
+
+    async def severity_of(self, row: Delivery) -> str | None:
+        """The severity of the event a row carries now, as recorded when it
+        was queued."""
+        cursor = await self._db.execute(
+            "SELECT severity FROM alert_delivery_levels WHERE delivery_id = ? AND event_seq = ?",
+            (row.id, row.event_seq),
+        )
+        found = await cursor.fetchone()
+        return str(found[0]) if found is not None else None
+
+    async def latest_at_or_above(
+        self, delivery_id: int, severities: list[str]
+    ) -> tuple[int, int] | None:
+        """The latest event this row carries at one of ``severities``, with
+        its episode, or ``None``."""
+        if not severities:
+            return None
+        placeholders = ",".join("?" for _ in severities)
+        cursor = await self._db.execute(
+            f"""SELECT event_seq, episode FROM alert_delivery_levels
+                WHERE delivery_id = ? AND severity IN ({placeholders})
+                ORDER BY event_seq DESC LIMIT 1""",
+            (delivery_id, *severities),
+        )
+        row = await cursor.fetchone()
+        return (int(row[0]), int(row[1])) if row is not None else None
+
+    async def retarget(self, row: Delivery, *, event_seq: int, episode: int) -> bool:
+        """Move a pending row back to an earlier event it carries: its later
+        events fell below a raised minimum severity."""
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries SET event_seq = ?, episode = ?
+               WHERE id = ? AND state = 'pending' AND event_seq = ?""",
+            (event_seq, episode, row.id, row.event_seq),
+        )
+        if cursor.rowcount != 1:
+            return False
+        await self._db.execute(
+            "DELETE FROM alert_delivery_levels WHERE delivery_id = ? AND event_seq > ?",
+            (row.id, event_seq),
+        )
+        return True
+
+    async def insert_finished(
+        self,
+        *,
+        alert_id: int,
+        method: str,
+        event_type: str,
+        event_seq: int,
+        episode: int,
+        raised_at: str,
+        state: str,
+        error: str,
+        now: str,
+    ) -> None:
+        """A row born finished: an event given up before it could be queued."""
         await self._db.execute(
             """INSERT INTO alert_deliveries
-               (alert_id, method, event_type, event_seq, state, attempts,
-                next_attempt_at, enqueued_at)
-               VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)""",
-            (alert_id, method, event_type, event_seq, next_attempt_at, now),
+               (alert_id, method, event_type, event_seq, episode, state, attempts,
+                next_attempt_at, raised_at, enqueued_at, finished_at, last_error)
+               VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
+            (alert_id, method, event_type, event_seq, max(episode, 1), state, now,
+             raised_at, now, now, error),
         )
 
-    async def cancel_pending_update(
-        self, alert_id: int, method: str, event_seq: int, now: str
-    ) -> None:
-        """Drop a held update whose summary went back to what was delivered.
+    async def fold(
+        self,
+        row: Delivery,
+        *,
+        event_seq: int,
+        episode: int,
+        severity: str,
+        next_attempt_at: str,
+    ) -> bool:
+        """Move a pending row to a newer event of its alert.
 
-        The row records the event that cancelled it. If that row was being
-        sent at the time, the acknowledgement sees the newer event and queues
-        it, since the receiver then holds the in-flight state, not this one.
+        The row keeps when its first event was raised. A row moved into a new
+        episode is due now: the method has not been told about that episode.
         """
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries
+               SET event_seq = ?, episode = ?,
+                   event_type = CASE WHEN ? > episode THEN 'alert.new' ELSE event_type END,
+                   next_attempt_at = CASE WHEN ? > episode THEN ? ELSE next_attempt_at END
+               WHERE id = ? AND state = 'pending' AND event_seq = ?""",
+            (event_seq, episode, episode, episode, next_attempt_at, row.id, row.event_seq),
+        )
+        if cursor.rowcount != 1:
+            return False
+        await self._set_level(row.id, severity, event_seq, episode)
+        return True
+
+    async def transition(
+        self,
+        row: Delivery,
+        *,
+        to: str,
+        now: str,
+        error: str | None = None,
+        expected: str = PENDING,
+    ) -> bool:
+        """Finish a row as of the event it carries now; False if it moved."""
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries
+               SET state = ?, finished_at = ?, last_error = COALESCE(?, last_error)
+               WHERE id = ? AND state = ? AND event_seq = ?""",
+            (to, now, error, row.id, expected, row.event_seq),
+        )
+        return cursor.rowcount == 1
+
+    async def reschedule(self, row: Delivery, next_attempt_at: str) -> bool:
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries SET next_attempt_at = ?
+               WHERE id = ? AND state = 'pending' AND event_seq = ?""",
+            (next_attempt_at, row.id, row.event_seq),
+        )
+        return cursor.rowcount == 1
+
+    async def claim(self, row: Delivery, *, event_type: str, now: str) -> bool:
+        """``pending`` to ``sending`` for one send of exactly this event."""
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries
+               SET state = 'sending', event_type = ?, last_attempt_at = ?
+               WHERE id = ? AND state = 'pending' AND event_seq = ?""",
+            (event_type, now, row.id, row.event_seq),
+        )
+        return cursor.rowcount == 1
+
+    async def acknowledge(self, row: Delivery, *, now: str) -> bool:
+        """``sending`` to ``delivered``: the receiver has this row's event."""
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries
+               SET state = 'delivered', attempts = attempts + 1, delivered_at = ?,
+                   finished_at = ?, last_error = NULL
+               WHERE id = ? AND state = 'sending' AND event_seq = ?""",
+            (now, now, row.id, row.event_seq),
+        )
+        return cursor.rowcount == 1
+
+    async def release(
+        self, row: Delivery, *, now: str, error: str | None, attempted: bool
+    ) -> None:
+        """``sending`` back to ``pending``, merged with any newer pending row.
+
+        A newer event of the alert that arrived during the send is in its own
+        pending row. The merged row carries that newer event, the attempt
+        count, and the older time the first event was raised.
+        """
+        attempts = row.attempts + (1 if attempted else 0)
+        newer = await self.open_row(row.alert_id, row.method, PENDING)
+        if newer is not None:
+            await self._db.execute(
+                """UPDATE alert_deliveries
+                   SET raised_at = MIN(raised_at, ?), attempts = MAX(attempts, ?),
+                       last_error = COALESCE(?, last_error),
+                       last_attempt_at = COALESCE(?, last_attempt_at)
+                   WHERE id = ? AND state = 'pending'""",
+                (row.raised_at, attempts, error, now if attempted else None, newer.id),
+            )
+            # The older row's events stay owed at their severities.
+            await self._db.execute(
+                """INSERT INTO alert_delivery_levels (delivery_id, severity, event_seq, episode)
+                   SELECT ?, severity, event_seq, episode FROM alert_delivery_levels
+                   WHERE delivery_id = ?
+                   ON CONFLICT(delivery_id, severity) DO NOTHING""",
+                (newer.id, row.id),
+            )
+            await self._db.execute(
+                "DELETE FROM alert_delivery_levels WHERE delivery_id = ?", (row.id,)
+            )
+            await self._db.execute(
+                "DELETE FROM alert_deliveries WHERE id = ? AND state = 'sending'", (row.id,)
+            )
+            return
         await self._db.execute(
             """UPDATE alert_deliveries
-               SET state = 'cancelled', finished_at = ?, event_seq = MAX(event_seq, ?)
-               WHERE alert_id = ? AND method = ? AND state = 'pending'
-                 AND event_type = 'alert.updated'""",
-            (now, event_seq, alert_id, method),
+               SET state = 'pending', attempts = ?, last_error = COALESCE(?, last_error)
+               WHERE id = ? AND state = 'sending' AND event_seq = ?""",
+            (attempts, error, row.id, row.event_seq),
         )
 
-    async def enforce_depth(self, method: str, limit: int, now: str) -> int:
-        """Keep at most ``limit`` pending rows: drop the oldest, lowest first."""
+    async def claimed(self) -> list[Delivery]:
         cursor = await self._db.execute(
-            "SELECT COUNT(*) FROM alert_deliveries WHERE method = ? AND state = 'pending'",
+            f"SELECT {_ROW_COLUMNS} FROM alert_deliveries WHERE state = 'sending' ORDER BY id"
+        )
+        return [_delivery(row) for row in await cursor.fetchall()]
+
+    async def enforce_depth(self, method: str, limit: int, now: str) -> int:
+        """Keep at most ``limit`` pending rows: drop the oldest, lowest first.
+
+        Rows of ``system.delivery_failed`` alerts neither count nor are
+        dropped. They report drops, so dropping one to make room would hide a
+        loss, and with two full queues each drop's report would overflow the
+        other queue without end. They are bounded already: one open alert per
+        other method, folded into one pending row each.
+        """
+        cursor = await self._db.execute(
+            f"""SELECT COUNT(*) FROM alert_deliveries d
+                JOIN home_alerts a ON a.id = d.alert_id
+                WHERE d.method = ? AND d.state = 'pending' {_COUNTED_SQL}""",
             (method,),
         )
         overflow = int((await cursor.fetchone())[0]) - limit
@@ -288,16 +687,38 @@ class DeliveryOutbox:
         cursor = await self._db.execute(
             f"""SELECT d.id FROM alert_deliveries d
                 JOIN home_alerts a ON a.id = d.alert_id
-                WHERE d.method = ? AND d.state = 'pending'
-                ORDER BY {_SEVERITY_RANK_SQL} ASC, d.enqueued_at ASC, d.id ASC
+                WHERE d.method = ? AND d.state = 'pending' {_COUNTED_SQL}
+                ORDER BY {_SEVERITY_RANK_SQL} ASC, d.raised_at ASC, d.id ASC
                 LIMIT ?""",
             (method, overflow),
         )
         ids = [int(row[0]) for row in await cursor.fetchall()]
-        await self._finish(ids, DROPPED, now, error="QueueFull")
+        for delivery_id in ids:
+            await self._db.execute(
+                """UPDATE alert_deliveries
+                   SET state = 'dropped', finished_at = ?, last_error = 'QueueFull'
+                   WHERE id = ? AND state = 'pending'""",
+                (now, delivery_id),
+            )
         return len(ids)
 
-    # -- Send ------------------------------------------------------------
+    async def expire_old(self, method: str, cutoff: str, now: str) -> int:
+        """Expire pending rows whose first event was raised before ``cutoff``."""
+        cursor = await self._db.execute(
+            """UPDATE alert_deliveries SET state = 'expired', finished_at = ?
+               WHERE method = ? AND state = 'pending' AND raised_at < ?""",
+            (now, method, cutoff),
+        )
+        return cursor.rowcount
+
+    async def due_ids(self, method: str, now: str) -> list[int]:
+        cursor = await self._db.execute(
+            """SELECT id FROM alert_deliveries
+               WHERE method = ? AND state = 'pending' AND next_attempt_at <= ?
+               ORDER BY raised_at, id""",
+            (method, now),
+        )
+        return [int(row[0]) for row in await cursor.fetchall()]
 
     async def cancel_methods_not_in(self, methods: set[str], now: str) -> int:
         """Pending rows for a method that is no longer configured are cancelled.
@@ -305,17 +726,11 @@ class DeliveryOutbox:
         Turning a method off is the operator's decision, not a delivery
         failure, so it never raises a delivery alert.
         """
-        if not methods:
-            cursor = await self._db.execute(
-                """UPDATE alert_deliveries SET state = 'cancelled', finished_at = ?
-                   WHERE state = 'pending'""",
-                (now,),
-            )
-            return cursor.rowcount
         placeholders = ",".join("?" for _ in methods)
+        condition = f"AND method NOT IN ({placeholders})" if methods else ""
         cursor = await self._db.execute(
             f"""UPDATE alert_deliveries SET state = 'cancelled', finished_at = ?
-                WHERE state = 'pending' AND method NOT IN ({placeholders})""",
+                WHERE state = 'pending' {condition}""",
             (now, *sorted(methods)),
         )
         return cursor.rowcount
@@ -329,45 +744,11 @@ class DeliveryOutbox:
         )
         return cursor.rowcount
 
-    async def cancel_rows(self, delivery_ids: list[int], now: str) -> None:
-        """Cancel rows the method no longer takes (its minimum severity rose)."""
-        await self._finish(delivery_ids, CANCELLED, now, error=None)
-
-    async def expire_old(self, method: str, cutoff: str, now: str) -> int:
-        cursor = await self._db.execute(
-            """SELECT id FROM alert_deliveries
-               WHERE method = ? AND state = 'pending' AND enqueued_at < ?""",
-            (method, cutoff),
-        )
-        ids = [int(row[0]) for row in await cursor.fetchall()]
-        await self._finish(ids, EXPIRED, now, error=None)
-        return len(ids)
-
-    async def due(self, method: str, now: str) -> list[DueDelivery]:
-        cursor = await self._db.execute(
-            """SELECT id, alert_id, method, event_type, event_seq, attempts, enqueued_at
-               FROM alert_deliveries
-               WHERE method = ? AND state = 'pending' AND next_attempt_at <= ?
-               ORDER BY enqueued_at, id""",
-            (method, now),
-        )
-        return [
-            DueDelivery(
-                id=int(row[0]),
-                alert_id=int(row[1]),
-                method=row[2],
-                event_type=row[3],
-                event_seq=int(row[4]),
-                attempts=int(row[5]),
-                enqueued_at=row[6],
-            )
-            for row in await cursor.fetchall()
-        ]
-
     async def next_due_at(self) -> str | None:
-        """When the next send can happen: a row's own time, or its method's
-        backoff if that is later. Without the backoff, an outage would wake
-        the delivery loop every second only to find the method still paused."""
+        """When the next send or held retry can happen: a row's own time, or
+        its method's backoff if that is later. Without the backoff, an outage
+        would wake the delivery loop every second only to find the method
+        still paused."""
         cursor = await self._db.execute(
             """SELECT MIN(
                    CASE WHEN m.retry_after IS NOT NULL AND m.retry_after > d.next_attempt_at
@@ -378,78 +759,18 @@ class DeliveryOutbox:
                WHERE d.state = 'pending'"""
         )
         row = await cursor.fetchone()
-        return row[0] if row is not None else None
-
-    async def event_payload(self, seq: int) -> dict[str, Any] | None:
-        cursor = await self._db.execute("SELECT payload FROM events WHERE seq = ?", (seq,))
-        row = await cursor.fetchone()
-        return _load_object(row[0]) if row is not None else None
-
-    async def acknowledge(
-        self,
-        delivery_id: int,
-        *,
-        sent_seq: int,
-        now: str,
-        severity: str | None,
-        title: str | None,
-    ) -> int | None:
-        """Record that the event at ``sent_seq`` reached the method.
-
-        The row is marked delivered as of the event that was sent, whatever
-        happened to it while the send was in flight: an enqueue may have moved
-        it to a newer event, cancelled it as a no-op update, or dropped it for
-        depth, but the receiver has the sent state. Returns the newer event
-        sequence the row had moved to, which is still owed, or ``None``.
-        ``severity`` and ``title`` of ``None`` record a send whose episode was
-        closed while it was in flight.
-        """
-        cursor = await self._db.execute(
-            "SELECT state, event_seq FROM alert_deliveries WHERE id = ?", (delivery_id,)
-        )
-        row = await cursor.fetchone()
-        if row is None or row[0] == DELIVERED:
-            return None
-        newer = int(row[1]) if int(row[1]) > sent_seq else None
-        await self._db.execute(
-            """UPDATE alert_deliveries
-               SET state = 'delivered', event_seq = ?, attempts = attempts + 1,
-                   delivered_at = ?, finished_at = ?, notified_severity = ?,
-                   notified_title = ?
-               WHERE id = ?""",
-            (sent_seq, now, now, severity, title, delivery_id),
-        )
-        return newer
-
-    async def mark_failed(self, delivery_ids: list[int], error: str, now: str) -> None:
-        for delivery_id in delivery_ids:
-            await self._db.execute(
-                """UPDATE alert_deliveries
-                   SET attempts = attempts + 1, last_error = ?, last_attempt_at = ?
-                   WHERE id = ? AND state = 'pending'""",
-                (error, now, delivery_id),
-            )
-
-    async def mark_dropped(self, delivery_id: int, error: str, now: str) -> None:
-        await self._finish([delivery_id], DROPPED, now, error=error)
-
-    async def _finish(
-        self, ids: list[int], state: str, now: str, *, error: str | None
-    ) -> None:
-        for delivery_id in ids:
-            await self._db.execute(
-                """UPDATE alert_deliveries
-                   SET state = ?, finished_at = ?, last_error = COALESCE(?, last_error)
-                   WHERE id = ? AND state = 'pending'""",
-                (state, now, error, delivery_id),
-            )
+        rows_due = row[0] if row is not None else None
+        held_due = await self.next_held_retry_at()
+        candidates = [value for value in (rows_due, held_due) if value]
+        return min(candidates) if candidates else None
 
     # -- Method health ---------------------------------------------------
 
     async def health(self, method: str) -> MethodHealth:
         cursor = await self._db.execute(
             """SELECT consecutive_failures, retry_after, failing_since, last_error,
-                      last_delivered_at, last_attempt_at
+                      last_delivered_at, last_attempt_at, last_problem_at,
+                      delivered_since_problem
                FROM alert_delivery_methods WHERE method = ?""",
             (method,),
         )
@@ -464,6 +785,8 @@ class DeliveryOutbox:
             last_error=row[3],
             last_delivered_at=row[4],
             last_attempt_at=row[5],
+            last_problem_at=row[6],
+            delivered_since_problem=bool(row[7]),
         )
 
     async def record_failure(
@@ -480,10 +803,7 @@ class DeliveryOutbox:
         the backoff delay in seconds."""
         current = await self.health(method)
         failures = current.consecutive_failures + 1
-        # Cap the exponent, not only the result: 2 ** 1024 no longer converts
-        # to a float, and the retry time would never be stored.
-        exponent = min(failures - 1, _MAX_BACKOFF_EXPONENT)
-        delay = min(backoff_base * (2**exponent), backoff_max)
+        delay = backoff_delay(failures, backoff_base, backoff_max)
         now_iso = iso(now)
         await self._db.execute(
             """INSERT INTO alert_delivery_methods
@@ -505,27 +825,57 @@ class DeliveryOutbox:
         return await self.health(method), delay
 
     async def record_success(self, method: str, now: str) -> MethodHealth:
-        """Clear the method's failure state. Returns the state it had before."""
+        """Clear the method's failure state and note a success since any
+        problem. Returns the state it had before."""
         previous = await self.health(method)
         await self._db.execute(
             """INSERT INTO alert_delivery_methods
                (method, consecutive_failures, retry_after, failing_since, last_error,
-                last_attempt_at, last_delivered_at)
-               VALUES (?, 0, NULL, NULL, NULL, ?, ?)
+                last_attempt_at, last_delivered_at, delivered_since_problem)
+               VALUES (?, 0, NULL, NULL, NULL, ?, ?, 1)
                ON CONFLICT(method) DO UPDATE SET
                    consecutive_failures = 0, retry_after = NULL, failing_since = NULL,
                    last_error = NULL, last_attempt_at = excluded.last_attempt_at,
-                   last_delivered_at = excluded.last_delivered_at""",
+                   last_delivered_at = excluded.last_delivered_at,
+                   delivered_since_problem = 1""",
             (method, now, now),
         )
         return previous
+
+    async def record_problem(self, method: str, now: str) -> None:
+        """A row of this method was dropped or expired, or an event was given
+        up. Stored with the method, so pruning finished rows cannot erase it,
+        and marked as owing a report until ``report_done``."""
+        await self._db.execute(
+            """INSERT INTO alert_delivery_methods
+               (method, consecutive_failures, last_problem_at, delivered_since_problem,
+                report_due)
+               VALUES (?, 0, ?, 0, 1)
+               ON CONFLICT(method) DO UPDATE SET
+                   last_problem_at = excluded.last_problem_at,
+                   delivered_since_problem = 0, report_due = 1""",
+            (method, now),
+        )
+
+    async def report_done(self, method: str) -> None:
+        await self._db.execute(
+            "UPDATE alert_delivery_methods SET report_due = 0 WHERE method = ?", (method,)
+        )
+
+    async def reports_due(self) -> list[str]:
+        """Methods with a drop or expiry not yet reported (a restart came
+        between the two)."""
+        cursor = await self._db.execute(
+            "SELECT method FROM alert_delivery_methods WHERE report_due = 1 ORDER BY method"
+        )
+        return [str(row[0]) for row in await cursor.fetchall()]
 
     # -- Visibility and housekeeping -------------------------------------
 
     async def counts(self, method: str, since: str) -> dict[str, int]:
         cursor = await self._db.execute(
             """SELECT
-                   SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN state IN ('pending', 'sending') THEN 1 ELSE 0 END),
                    SUM(CASE WHEN state = 'expired' AND finished_at >= ? THEN 1 ELSE 0 END),
                    SUM(CASE WHEN state = 'dropped' AND finished_at >= ? THEN 1 ELSE 0 END)
                FROM alert_deliveries WHERE method = ?""",
@@ -538,20 +888,16 @@ class DeliveryOutbox:
             "dropped_24h": int(row[2] or 0),
         }
 
-    async def last_problem_at(self, method: str) -> str | None:
-        """When a row of this method last expired or was dropped."""
-        cursor = await self._db.execute(
-            """SELECT MAX(finished_at) FROM alert_deliveries
-               WHERE method = ? AND state IN ('expired', 'dropped')""",
-            (method,),
-        )
-        row = await cursor.fetchone()
-        return row[0] if row is not None else None
-
     async def prune_finished(self, cutoff: str) -> int:
+        # Levels matter only while a row is open.
+        await self._db.execute(
+            """DELETE FROM alert_delivery_levels WHERE delivery_id IN (
+                   SELECT id FROM alert_deliveries WHERE state NOT IN ('pending', 'sending'))"""
+        )
         cursor = await self._db.execute(
             """DELETE FROM alert_deliveries
-               WHERE state != 'pending' AND finished_at IS NOT NULL AND finished_at < ?""",
+               WHERE state NOT IN ('pending', 'sending')
+                 AND finished_at IS NOT NULL AND finished_at < ?""",
             (cutoff,),
         )
         return cursor.rowcount
@@ -588,7 +934,10 @@ async def delivery_status(
 
 
 async def alert_delivery_state(db: aiosqlite.Connection, alert_id: int) -> list[dict[str, Any]]:
-    """The latest delivery row per method for one alert, for ``GET /alerts/{id}``."""
+    """The latest delivery row per method for one alert, for ``GET /alerts/{id}``.
+
+    A row being sent right now reads as ``pending``: it is not delivered yet.
+    """
     cursor = await db.execute(
         """SELECT method, state, attempts, last_error, enqueued_at, delivered_at,
                   finished_at
@@ -603,7 +952,7 @@ async def alert_delivery_state(db: aiosqlite.Connection, alert_id: int) -> list[
         {
             "method": row[0],
             "label": method_label(row[0]),
-            "state": row[1],
+            "state": PENDING if row[1] == SENDING else row[1],
             "attempts": int(row[2] or 0),
             "last_error": row[3],
             "enqueued_at": row[4],

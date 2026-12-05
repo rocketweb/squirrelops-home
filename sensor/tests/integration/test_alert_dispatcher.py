@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from squirrelops_home_sensor.events.bus import EventBus
+from squirrelops_home_sensor.events.log import EventLog
+
 # -- Harness --------------------------------------------------------
 #
 # Delivery is durable: alerts are queued per method and sent by drain_once().
@@ -29,6 +32,13 @@ from tests.integration.outbox_harness import (  # noqa: E402
 @pytest.fixture
 def clock() -> Clock:
     return Clock()
+
+
+@pytest.fixture
+def event_bus(db, clock):
+    """The event log stamps events with the test clock: delivery age and
+    lateness are measured from when an event was raised."""
+    return EventBus(EventLog(db, clock=clock))
 
 
 # -- Tests -----------------------------------------------------------

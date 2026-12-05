@@ -21,7 +21,9 @@ severity to High until you change it; a hand-edited configuration with no
 
 ## When an event is sent
 
-- `alert.new`: a new alert row was created.
+- `alert.new`: a new alert row was created, or an alert that was dismissed or
+  resolved became active again. Each such episode of an alert is announced
+  with `alert.new` before any `alert.updated` for it.
 - `alert.updated`: an open alert changed in a way a person would notice, which
   means its severity or title changed (for example a decoy connection becoming a
   port scan, or a campaign reaching write activity). Connection-count bumps alone
@@ -45,21 +47,29 @@ queue survives a sensor restart. Delivery is at least once, within limits:
 - One queued event per alert. If an alert changes while its event is waiting,
   the waiting event is sent once, carrying the alert's latest title, severity,
   and summary. An alert you were never told about arrives as `alert.new`, never
-  as `alert.updated`.
+  as `alert.updated`, including when its first event was dropped, expired, or
+  could not be queued.
 - A change during a send is not lost. A send counts only for the version of the
   alert it carried. If the alert changes while that request is in flight, the
   newer version follows as `alert.updated`, under the usual update rules: only
   if its title or severity differs from what was just sent, and not within five
-  minutes of the previous update.
+  minutes of the previous update. If the send failed in a way that leaves it
+  unknown whether your endpoint got it, the newer version is sent even if it
+  matches what was sent before.
 - An alert that could not be queued at all, for example during a brief database
-  error, is retried on every delivery pass and again after a sensor restart. The
-  sensor logs each such failure as an error.
-- An event that cannot be delivered within **24 hours** is given up. Each method
+  error, is kept and retried: on the next delivery pass, then backing off to at
+  most 15 minutes, and at once after a sensor restart. Later events of the same
+  alert wait behind it, so they still arrive in order. The sensor logs each such
+  failure as an error.
+- An event that cannot be delivered within **24 hours** of when it was raised is
+  given up, whether it was waiting in the queue or could not be queued, and
+  however many restarts came between. Each method
   holds at most 500 waiting events; beyond that the oldest of the lowest
   severity are dropped first, and Critical events last. Either case, and a method
   failing for 30 minutes, raises a `system.delivery_failed` alert (Medium, one
   per method) in the app and through your other methods, never through the
-  method it is about. That alert resolves on its own: for a failing method, when
+  method it is about. These alerts are not counted toward, or dropped for, the
+  500-event limit. That alert resolves on its own: for a failing method, when
   the method delivers again; for events dropped or given up while the method
   was otherwise working (a full queue, or an event removed before it could be
   sent), once the method has delivered since and an hour has passed with no
@@ -73,9 +83,13 @@ queue survives a sensor restart. Delivery is at least once, within limits:
   message.
 - Turning a method off cancels its waiting events, including the rest of a
   backlog that is being sent at that moment. The method's settings are read
-  again before every send, so a changed URL, a raised minimum severity, or
-  turning off **Include Device Identifiers** applies from the next event on.
-  Waiting events below a raised minimum severity are cancelled.
+  again immediately before every send, Slack digests included, so a changed URL,
+  a raised minimum severity, or turning off **Include Device Identifiers**
+  applies from the next send on. A waiting alert whose latest state is below a
+  raised minimum severity is sent as the latest state the method still takes
+  (an alert that was Critical and has since dropped to Low still reaches a
+  method that now takes High and up, as the Critical alert it was); a waiting
+  alert that was never at or above the new minimum is cancelled.
 - Redirects are never followed (#114). A 3xx answer is a delivery failure,
   recorded as `RedirectRefusedError` and retried under the method's backoff;
   the event and its signature never go to the `Location` host, and the
@@ -197,9 +211,10 @@ Field notes:
   `null` unless the deep decoy supplied intent and stage. `stage_label` is
   `null` for a stage number this version does not name.
 - `delivery` is present only when the event is late: it took more than one
-  attempt or was sent a minute or more after it was queued (a retry, an outage,
+  attempt or was sent a minute or more after it was raised (a retry, an outage,
   or an update held by the five-minute limit). `attempt` counts from 1 and
-  `delayed_seconds` is the time since it was queued. Use it to refuse to block
+  `delayed_seconds` is the time from when the oldest change it carries was
+  raised to when the send started, across sensor restarts. Use it to refuse to block
   on a stale event, for example when `delayed_seconds` is over 600.
 - `title` is bounded to 256 characters, `summary` to 512, `decoy.name` to 128.
 - Nothing else rides along: no event sequence numbers, no read or action

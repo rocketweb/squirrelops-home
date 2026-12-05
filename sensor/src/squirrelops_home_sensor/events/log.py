@@ -8,6 +8,8 @@ reads from this log to catch clients up after reconnection.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 import aiosqlite
@@ -20,10 +22,17 @@ class EventLog:
     ----------
     db:
         An open ``aiosqlite.Connection`` with the schema already applied.
+    clock:
+        Returns the current UTC time for ``created_at``. By default SQLite
+        stamps the row. Injected by tests whose clock is not the wall clock:
+        the alert outbox measures delivery age from ``created_at``.
     """
 
-    def __init__(self, db: aiosqlite.Connection) -> None:
+    def __init__(
+        self, db: aiosqlite.Connection, *, clock: Callable[[], datetime] | None = None
+    ) -> None:
         self._db = db
+        self._clock = clock
 
     @property
     def db(self) -> aiosqlite.Connection:
@@ -54,10 +63,21 @@ class EventLog:
         ``db`` is the connection holding that transaction; by default the
         log's own. The event is stored if and only if the transaction commits.
         """
-        cursor = await (db or self._db).execute(
-            "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
-            (event_type, json.dumps(payload), source_id),
-        )
+        connection = db or self._db
+        payload_json = json.dumps(payload)
+        if self._clock is None:
+            cursor = await connection.execute(
+                "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
+                (event_type, payload_json, source_id),
+            )
+        else:
+            # The same text SQLite's default writes: milliseconds and a Z.
+            stamp = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            cursor = await connection.execute(
+                "INSERT INTO events (event_type, payload, source_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (event_type, payload_json, source_id, stamp),
+            )
         sequence = cursor.lastrowid
         if sequence is None:
             raise RuntimeError("Event append did not return a sequence number")

@@ -41,6 +41,13 @@ def clock() -> Clock:
     return Clock()
 
 
+@pytest.fixture
+def event_bus(db, clock):
+    """The event log stamps events with the test clock: delivery age and
+    lateness are measured from when an event was raised."""
+    return EventBus(EventLog(db, clock=clock))
+
+
 async def _sensor_database(tmp_path):
     """A database file opened and migrated the way the sensor opens its own."""
     from squirrelops_home_sensor.__main__ import open_db, run_migrations
@@ -535,6 +542,45 @@ class TestBounds:
         (problem,) = await delivery_alerts(db)
         assert json.loads(problem["detail"])["dropped_24h"] == 1
 
+    async def test_a_bus_without_transactional_publish_gets_the_report_after_commit(
+        self, db, event_bus, clock
+    ) -> None:
+        """A bus that cannot publish inside a transaction still hears of a
+        delivery problem: the event goes out once the alert row is committed."""
+        published: list[tuple[str, dict]] = []
+
+        class PlainBus:
+            def subscribe(self, event_types, callback) -> None:
+                return None
+
+            async def publish(self, event_type, payload, source_id=None) -> int:
+                cursor = await db.execute(
+                    "SELECT 1 FROM home_alerts WHERE id = ?", (payload["id"],)
+                )
+                assert await cursor.fetchone() is not None, "published before commit"
+                published.append((event_type, payload))
+                return 0
+
+        webhook = Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("webhook", webhook)], max_pending_per_method=1
+        )
+        await raise_alert(db, event_bus, title="dropped")
+        await raise_alert(db, event_bus, title="kept")
+        dispatcher._bus = PlainBus()
+        await dispatcher._report_delivery_problem("webhook")
+
+        assert [(t, p["alert_type"]) for t, p in published] in (
+            [],  # already raised through the real bus when the row dropped
+            [("alert.updated", "system.delivery_failed")],
+        )
+        await db.execute("DELETE FROM home_alerts WHERE alert_type = 'system.delivery_failed'")
+        await db.commit()
+        await dispatcher._report_delivery_problem("webhook")
+        assert [(t, p["alert_type"]) for t, p in published][-1] == (
+            "alert.new", "system.delivery_failed",
+        )
+
     async def test_critical_rows_are_dropped_last(self, db, event_bus, clock) -> None:
         down = Endpoint(failing=True)
         make_dispatcher(db, event_bus, clock, [("webhook", down)], max_pending_per_method=2)
@@ -641,8 +687,7 @@ class TestPrivacyAndHousekeeping:
         from squirrelops_home_sensor.alerts.retention import AlertRetentionService
 
         dispatcher = make_dispatcher(
-            db, event_bus, clock,
-            [("webhook", Endpoint(failing=True)), ("slack", Endpoint())],
+            db, event_bus, clock, [("webhook", Endpoint()), ("slack", Endpoint())]
         )
         old = await _raise_at(db, event_bus, "2026-01-02T10:00:00Z", "old")
         recent = await _raise_at(db, event_bus, _recent(), "recent")
@@ -654,6 +699,30 @@ class TestPrivacyAndHousekeeping:
         assert result.alerts_purged == 1
         assert {row["alert_id"] for row in await deliveries(db)} == {recent}
 
+    async def test_retention_keeps_an_alert_until_its_notice_is_finished(
+        self, db, event_bus, clock
+    ) -> None:
+        """Purging an alert with a notice still queued would cancel the notice
+        without telling anyone. It goes on the first purge after the notice is
+        delivered or reported."""
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        webhook = Endpoint(failing=True)
+        dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", webhook)])
+        old = await _raise_at(db, event_bus, "2026-01-02T10:00:00Z", "old")
+        await dispatcher.drain_once()
+
+        result = await AlertRetentionService(db=db, retention_days=30).purge()
+        assert result.alerts_purged == 0
+        assert [row["state"] for row in await deliveries(db)] == ["pending"]
+
+        webhook.failing = False
+        await recover(dispatcher, clock)
+        assert [p["id"] for p in webhook.sent] == [old]
+        result = await AlertRetentionService(db=db, retention_days=30).purge()
+        assert result.alerts_purged == 1
+        assert await deliveries(db) == []
+
     async def test_scheduled_retention_removes_delivery_rows_from_a_database_file(
         self, clock, tmp_path
     ) -> None:
@@ -663,8 +732,7 @@ class TestPrivacyAndHousekeeping:
         db, event_bus = await _sensor_database(tmp_path)
         try:
             dispatcher = make_dispatcher(
-                db, event_bus, clock,
-                [("webhook", Endpoint(failing=True)), ("slack", Endpoint())],
+                db, event_bus, clock, [("webhook", Endpoint()), ("slack", Endpoint())]
             )
             old = await _raise_at(db, event_bus, "2026-01-02T10:00:00Z", "old")
             recent = await _raise_at(db, event_bus, _recent(), "recent")

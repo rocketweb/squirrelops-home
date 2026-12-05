@@ -32,11 +32,19 @@ from tests.integration.outbox_harness import (
     settle,
     update_alert,
 )
+from tests.integration.outbox_harness import rows as _rows
 
 
 @pytest.fixture
 def clock() -> Clock:
     return Clock()
+
+
+@pytest.fixture
+def event_bus(db, clock):
+    """The event log stamps events with the test clock: delivery age and
+    lateness are measured from when an event was raised."""
+    return EventBus(EventLog(db, clock=clock))
 
 
 class DuringSend(Endpoint):
@@ -97,10 +105,12 @@ class TestChangeDuringSend:
             ("alert.updated", "high", "Port scan detected"),
         ]
         rows = await deliveries(db)
-        assert [(r["event_type"], r["state"], r["notified_title"]) for r in rows] == [
-            ("alert.new", "delivered", "1 connection"),
-            ("alert.updated", "delivered", "Port scan detected"),
+        assert [(r["event_type"], r["state"]) for r in rows] == [
+            ("alert.new", "delivered"),
+            ("alert.updated", "delivered"),
         ]
+        (notified,) = await _rows(db, "SELECT * FROM alert_delivery_notified")
+        assert (notified["severity"], notified["title"]) == ("high", "Port scan detected")
 
     async def test_a_change_back_to_the_delivered_state_during_a_send_is_resent(
         self, db, event_bus, clock
@@ -141,7 +151,9 @@ class TestChangeDuringSend:
         await recover(dispatcher, clock, 300)
 
         assert [p["title"] for p in webhook.sent] == ["a"]
-        assert [r["state"] for r in await deliveries(db)] == ["delivered"]
+        # The update queued beside the send in flight is cancelled once the
+        # send is acknowledged: the receiver already has it.
+        assert [r["state"] for r in await deliveries(db)] == ["delivered", "cancelled"]
 
     async def test_a_dismissal_during_a_send_still_ends_the_episode(
         self, db, event_bus, clock
@@ -245,13 +257,14 @@ class TestConfigurationDuringBacklog:
             "name": "slack", "handler": slack, "digest_handler": digest, "min_severity": "low",
         }]
         dispatcher = await self._backlog(db, event_bus, clock, methods, count=6)
-        original_render = dispatcher._render
+        original_claim = dispatcher._claim
 
-        async def render_then_disable(delivery, now):
+        async def claim_then_disable(name, delivery_ids, now):
+            claims = await original_claim(name, delivery_ids, now)
             methods.clear()
-            return await original_render(delivery, now)
+            return claims
 
-        dispatcher._render = render_then_disable  # type: ignore[method-assign]
+        dispatcher._claim = claim_then_disable  # type: ignore[method-assign]
         await dispatcher.drain_once()
 
         assert digest.batches == []
@@ -266,7 +279,7 @@ class TestConfigurationDuringBacklog:
 
 def _fail_next_upsert(dispatcher: AlertDispatcher) -> None:
     outbox = dispatcher._outbox
-    original = outbox.upsert_pending
+    original = outbox.insert_pending
     state = {"armed": True}
 
     async def flaky(**kwargs):
@@ -275,7 +288,7 @@ def _fail_next_upsert(dispatcher: AlertDispatcher) -> None:
             raise OSError("database is locked")
         return await original(**kwargs)
 
-    outbox.upsert_pending = flaky  # type: ignore[method-assign]
+    outbox.insert_pending = flaky  # type: ignore[method-assign]
 
 
 class TestEnqueueFailure:
@@ -304,7 +317,7 @@ class TestEnqueueFailure:
         second = await raise_alert(db, event_bus, title="second")
         # The second alert is queued and delivered before the process stops;
         # the first never made it into the queue.
-        await first_run._drain_method(first_run._methods()[0])
+        await first_run._drain_method("webhook")
         assert [p["id"] for p in webhook.sent] == [second]
 
         restarted = AlertDispatcher(
@@ -325,9 +338,12 @@ class TestEnqueueFailure:
     async def test_an_event_that_never_queues_is_given_up_after_the_age_limit(
         self, db, event_bus, clock, caplog
     ) -> None:
+        """A held event is reported, not dropped silently, 24 hours after it
+        was raised: an expired row for each method that takes it and a
+        ``system.delivery_failed`` alert."""
         webhook = Endpoint()
         dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", webhook)])
-        original = dispatcher._outbox.upsert_pending
+        original = dispatcher._outbox.insert_pending
         broken = {"on": True}
 
         async def always_fails(**kwargs):
@@ -335,32 +351,34 @@ class TestEnqueueFailure:
                 raise OSError("disk I/O error")
             return await original(**kwargs)
 
-        dispatcher._outbox.upsert_pending = always_fails  # type: ignore[method-assign]
-        await raise_alert(db, event_bus, title="stuck")
+        dispatcher._outbox.insert_pending = always_fails  # type: ignore[method-assign]
+        stuck = await raise_alert(db, event_bus, title="stuck")
         broken["on"] = False
         await raise_alert(db, event_bus, title="fine")
         broken["on"] = True
         await dispatcher.drain_once()
-        held_watermark = await DeliveryOutbox(db).watermark()
+        assert len(await _rows(db, "SELECT * FROM alert_delivery_held")) == 1
 
-        clock.advance(24 * 3600)
+        clock.advance(24 * 3600 + 1)
         with caplog.at_level(logging.ERROR):
             await dispatcher.drain_once()
+        await settle()
 
-        assert await DeliveryOutbox(db).watermark() > held_watermark
+        assert await _rows(db, "SELECT * FROM alert_delivery_held") == []
+        stuck_rows = [r for r in await deliveries(db) if r["alert_id"] == stuck]
+        assert [(r["state"], r["last_error"]) for r in stuck_rows] == [("expired", "NotQueued")]
+        (problem,) = await delivery_alerts(db)
+        assert problem["actioned_at"] is None
         assert any("is not delivered" in r.getMessage() for r in caplog.records)
         assert [p["title"] for p in webhook.sent] == ["fine"]
 
-    async def test_the_watermark_stops_below_an_event_not_yet_queued(
+    async def test_events_are_applied_in_log_order_whatever_order_callbacks_run(
         self, db, clock
     ) -> None:
-        """Watermark means every alert event at or below it is queued.
-
-        An event that a later event overtook (its callback has not run, or
-        it failed) holds the watermark below it, whatever order the
-        callbacks finish in.
-        """
-        bus = EventBus(EventLog(db))
+        """The watermark means every alert event at or below it is queued or
+        held. Events are read from the log in order, so a callback that runs
+        late, early, or never changes nothing."""
+        bus = EventBus(EventLog(db, clock=clock))
         webhook = Endpoint()
         dispatcher = AlertDispatcher(
             [{"name": "webhook", "handler": webhook, "min_severity": "low"}],
@@ -369,16 +387,15 @@ class TestEnqueueFailure:
         dispatcher._bus = bus  # serialize with the bus, but receive nothing live
         first = await raise_alert(db, bus, title="first")
         await raise_alert(db, bus, title="second")
-        events = await DeliveryOutbox(db).alert_events_after(0)
-        (first_seq, _, _), (second_seq, second_type, second_payload) = events[-2:]
-        before = await DeliveryOutbox(db).watermark()
+        cursor = await db.execute("SELECT MAX(seq) FROM events")
+        second_seq = (await cursor.fetchone())[0]
 
-        await dispatcher.enqueue(second_seq, second_type, second_payload)
+        await dispatcher._on_alert_event({"seq": second_seq})
 
-        assert await DeliveryOutbox(db).watermark() == before < first_seq
-        await dispatcher.drain_once()
-        assert sorted(p["title"] for p in webhook.sent) == ["first", "second"]
         assert await DeliveryOutbox(db).watermark() == second_seq
+        assert len(await deliveries(db)) == 2
+        await dispatcher.drain_once()
+        assert [p["title"] for p in webhook.sent] == ["first", "second"]
         assert first in {p["id"] for p in webhook.sent}
 
 

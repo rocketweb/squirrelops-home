@@ -1,8 +1,9 @@
 # Spec: Durable alert outbox
 
-Status: built for 2.3.0 (schema V20). Drafted 2026-12-02; owner decisions recorded 2026-12-05
-under "As built" at the end. Control surface. Where the design text below and "As built" differ,
-"As built" is what shipped.
+Status: built for 2.3.0 (schema V20, delivery state machine V23). Drafted 2026-12-02; owner
+decisions recorded 2026-12-05 under "As built" at the end. Control surface. Where the design text
+below and "As built" differ, "As built" is what shipped, and within "As built" the "Delivery
+invariants and state machine" section supersedes the earlier release review fixes it names.
 
 ## Problem
 
@@ -197,7 +198,8 @@ Owner decisions of 2026-12-05 are final.
 An external review of the 2.3.0 candidate (b1a084b) found these, each reproduced by a test that
 failed first.
 
-- **A send acknowledges only what it rendered.** The worker renders the row's event, and an
+- **A send acknowledges only what it rendered.** (Superseded: a send now claims its row, so a
+  newer event queues beside it. See "Delivery invariants and state machine".) The worker renders the row's event, and an
   enqueue during the send can move the row to a newer event, cancel it as a no-op update, or end
   the alert's episode. `DeliveryOutbox.acknowledge` marks the row delivered as of the event that
   was sent and returns the newer event if the row had moved. The dispatcher queues that one as
@@ -205,11 +207,14 @@ failed first.
   cooldown). A dismissal during a send clears that delivery's notified summary, so a later
   reactivation is still fresh news. `forget_notified` only touches deliveries of events before the
   closing event.
-- **Configuration is read before every send.** A drain reads the method again after rendering and
+- **Configuration is read before every send.** (Tightened: read with nothing awaited between
+  the read and the send, digests included.) A drain reads the method again after rendering and
   before each row. A method turned off has its queue cancelled; a new handler (URL, identifier
   setting) is used from the next row; rows below a raised minimum severity are cancelled. The
   digest decision uses the current configuration too.
-- **The watermark is contiguous.** It now means every alert event at or below it is queued. It
+- **The watermark is contiguous.** (Superseded: the watermark is now the cursor of one consumer
+  that reads alert events from the log in order; an event that cannot be queued is persisted as
+  held.) It now means every alert event at or below it is queued. It
   advances only over contiguous queued events, so an event whose enqueue failed, or one whose
   callback a later event overtook, holds it back and is replayed after a restart. Each delivery
   pass retries held events; a failure is logged as an error with its type only. Enqueue is
@@ -225,7 +230,8 @@ failed first.
   http(s) relay URL and a device token. Without them push is not queued or listed in
   `alert_delivery`, a self-test that names it returns `MethodNotConfigured`, and the handler, if
   ever called without them, raises `DeliveryNotConfiguredError` instead of returning.
-- **Drop and expiry alerts resolve.** A `system.delivery_failed` raised for a failing method still
+- **Drop and expiry alerts resolve.** (The evidence now lives in `alert_delivery_methods`, not in
+  rows that housekeeping prunes.) A `system.delivery_failed` raised for a failing method still
   resolves on its first success. One raised for drops or expiries while the method was otherwise
   working (queue overflow, `EventMissing`) resolves once the method is not failing, has delivered
   since the last drop or expiry, and an hour (`PROBLEM_QUIET_AFTER`) has passed with none. The
@@ -233,4 +239,117 @@ failed first.
   closes on a method that has not shown it works.
 - **Backoff exponent is capped.** The exponent is capped at 64 before the 900-second cap, so a
   failure count past 1,024 still stores its retry time.
+
+### Delivery invariants and state machine (second release review, 2026-12-05)
+
+The second review of the 2.3.0 candidate (7f09bc9) found more races in the outbox, each in an
+interleaving the earlier fixes had not considered. Rather than patch them one at a time, the
+delivery guarantees were written down as invariants, a randomized interleaving harness was
+built to check them against an oracle, and the state transitions were restructured until the
+harness found nothing.
+
+**Invariants.** Per alert and per delivery method; the receiver of a method is every endpoint
+it has pointed at.
+
+- **I1 At least once or reported.** Every alert event at or above the method's minimum
+  severity, as of when the method is evaluated for that event, is delivered, or the operator is
+  told through `system.delivery_failed` (expiry, drop, or a held event that cannot be queued).
+  Nothing disappears silently, across restarts and retention pruning included. An event counts
+  as delivered when the receiver later gets a state of the alert at least as new, or when the
+  receiver's last state of the alert in that episode already equals the alert's latest state.
+  An alert the operator deleted (Clear History, retention) owes nothing.
+- **I2 New before updated.** A receiver never gets `alert.updated` for an alert episode it has
+  not got `alert.new` for. If an update arrives when the episode's `alert.new` was never
+  delivered (failed enqueue, cancelled, dropped, expired), what is sent is an `alert.new`
+  carrying the latest state. A reactivated (dismissed or resolved, then reopened) alert is a new
+  episode and is notified again, as `alert.new`.
+- **I3 Eventual latest state.** Once deliveries succeed and no new events arrive, the last thing
+  the receiver got for an episode reflects the latest title and severity the method takes,
+  subject to the five-minute update cooldown.
+- **I4 No stale destination.** After a configuration change is committed (method disabled, URL
+  changed, identifier setting changed, minimum severity raised), no further send uses the old
+  configuration, except a request already on the wire. Slack digests included. The
+  configuration is read immediately before each network call with nothing awaited in between.
+- **I5 No stale cancellation.** Nothing is cancelled, acknowledged, or expired on the strength
+  of a state older than the row's current event. Every row transition is a compare-and-set on
+  the row id and the event sequence it applies to.
+- **I6 Honest timing.** The `delivery` lateness field and the 24-hour age limit are measured
+  from when the event was first raised (`events.created_at`, persisted), so a restart never
+  makes an old event look fresh; lateness is computed when the send starts. An event that ages
+  out while held raises `system.delivery_failed`.
+- **I7 Honest recovery.** A delivery problem alert resolves only on evidence after the problem:
+  a successful send after the last drop or expiry, stored per method in
+  `alert_delivery_methods`, which retention pruning cannot erase.
+- **I8 Bounded work.** One stuck event does not make each later enqueue scan or copy everything
+  since the watermark. Each event is read from the log once; held events are retried on a
+  timer, not per new event.
+
+**State machine.** A row in `alert_deliveries` is `pending`, `sending` (claimed by a send in
+flight), or finished (`delivered`, `expired`, `dropped`, `cancelled`). At most one row per
+alert and method is `pending` and at most one is `sending`. Every transition names the row id
+and the event sequence it expects.
+
+- *Enqueue.* One consumer reads alert events from the log in order; the watermark is its
+  cursor, advanced in the same transaction as each event's effect. Applying an event advances
+  the alert's episode (`alert_delivery_episodes`) and, for each method that takes it, inserts a
+  pending row or folds the event into the existing one. An event whose apply fails is held
+  (`alert_delivery_held`, with when it was raised) past the watermark, and later events of the
+  same alert are held behind it, so an alert's events always apply in order. A held event is
+  retried on the next pass, then with backoff, and at once by a new process; 24 hours after it
+  was raised it is given up as an expired row for each method that takes it, and reported. An
+  event bus callback only wakes the consumer, so a callback that runs late, early, or never
+  changes nothing.
+- *Claim.* A due pending row is claimed for one send. The event type is decided then, from
+  what the method was last told (`alert_delivery_notified`): the first notice of an episode is
+  `alert.new`; an update equal to what the receiver holds is cancelled; an update inside the
+  cooldown waits. A row whose latest event is below a raised minimum goes back to the latest
+  event the method still takes (`alert_delivery_levels` records the latest event per severity);
+  with none, it is cancelled.
+- *Send.* The configuration and the clock are read, then the send starts, with nothing awaited
+  in between. A success acknowledges exactly the claimed event and records it as what the
+  method was told. A failure returns the row to `pending`, merged with any newer pending row
+  (keeping the older raised time), marks what the method was told as uncertain (the request may
+  have arrived, so an update back to it is sent rather than skipped), and backs off the method.
+  A claim stranded by a crash or by a failure to record an outcome is released on the next
+  pass.
+- *Problems.* A drop or expiry records `last_problem_at`, clears `delivered_since_problem`, and
+  sets `report_due` in the same transaction. The `system.delivery_failed` alert, the event
+  announcing it, and clearing `report_due` are one transaction, so a restart between the two
+  still reports it on the next pass. Resolution checks the stored evidence and resolves in the
+  same transaction.
+
+**Schema V23.** Rebuilds `alert_deliveries` with the `sending` state, `episode`, and
+`raised_at`, moving `notified_severity` and `notified_title` to `alert_delivery_notified`; adds
+`alert_delivery_notified`, `alert_delivery_episodes`, `alert_delivery_held`, and
+`alert_delivery_levels`; and adds `last_problem_at`, `delivered_since_problem`, and
+`report_due` to `alert_delivery_methods`. Existing rows and state are carried over.
+
+**Other changes the harness forced.**
+
+- Rows of `system.delivery_failed` alerts neither count toward a method's 500-row bound nor are
+  dropped for it. With two methods failing and both queues full, each drop's report overflowed
+  the other queue, whose drop's report overflowed the first: a loop without end. They are
+  bounded already, one open alert per other method.
+- Retention keeps an alert while a notice is still owed for it (queued, being sent, held, or in
+  an alert event the outbox has not read yet) and keeps those events. Deleting one cancelled the
+  notice silently, and the newest alert's id could be reused by a new alert before the outbox
+  read the old event. An event is applied only if it is still in the log, so one read before a
+  Clear History is never applied to a new alert that took the cleared alert's id.
+- `EventLog` and `AlertRetentionService` take an optional clock, so tests can stamp events and
+  judge age with the clock the dispatcher uses. Production is unchanged.
+
+**Harness.** `sensor/tests/integration/outbox_model.py` runs the real dispatcher, database,
+and event bus under a cooperative scheduler that parks work before every lock region, every
+send and response, every bus callback, and a random share of database statements, and releases
+one piece at a time. It interleaves raising, updating, escalating, dismissing, resolving, and
+reactivating alerts; Clear History; retention; pruning finished rows; transient and persistent
+enqueue failures and transient write failures; endpoints that succeed, refuse, redirect, or lose
+the response after the receiver has the request; every configuration change; delivery passes;
+self-test sends; restarts (every task stops and uncommitted writes are rolled back); and clock
+steps from a second to 25 hours. An oracle that never reads the dispatcher's own decisions as
+truth checks I2, I4, and I6 at each send, I5 and I7 at each step, and I1 and I3 at quiescence
+after healing every endpoint. `test_alert_outbox_invariants.py` replays each review finding as
+a scripted schedule (each failed on 7f09bc9 for the stated reason) and runs fixed and fresh
+random schedules; `OUTBOX_SCHEDULES`, `OUTBOX_SEED`, `OUTBOX_STEPS`, and `OUTBOX_DB_POINTS` run
+longer or replay one.
 

@@ -24,6 +24,7 @@ import hmac
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import time
 from typing import Any, Protocol
@@ -33,15 +34,23 @@ import aiosqlite
 
 from squirrelops_home_sensor.alerts.identifiers import hide_addresses, hide_macs
 from squirrelops_home_sensor.alerts.outbox import (
+    CANCELLED,
     DELIVERY_MAX_AGE,
+    DROPPED,
+    EVENT_BATCH,
+    EXPIRED,
     FAILING_ALERT_AFTER,
     FINISHED_RETENTION,
     MAX_PENDING_PER_METHOD,
+    PENDING,
     PROBLEM_QUIET_AFTER,
+    SENDING,
     SLACK_DIGEST_THRESHOLD,
     UNQUEUED_METHODS,
+    Delivery,
     DeliveryOutbox,
-    DueDelivery,
+    HeldEvent,
+    LoggedEvent,
     MethodHealth,
     iso,
     method_label,
@@ -135,30 +144,42 @@ def _is_lifecycle_update(payload: AlertPayload) -> bool:
 class AlertDispatcher:
     """Queues alerts per delivery method and delivers them at least once.
 
-    ``alert.new`` and ``alert.updated`` events are enqueued in
-    ``alert_deliveries`` for every method whose minimum severity they meet;
-    one worker loop drains each method's due rows, oldest first. A failed
-    send backs off the method (30 s doubling to 900 s), not the row. Rows
-    older than ``max_age`` expire and overflow beyond
-    ``max_pending_per_method`` drops the oldest of the lowest severity; both,
-    and a method failing for ``failing_alert_after``, raise a
-    ``system.delivery_failed`` alert that is never queued for the method it
-    is about. The ``log`` method is synchronous and never queued.
+    Delivery invariants (docs/specs/2026-12-02-durable-alert-outbox.md, "As
+    built"): an event a method takes is delivered or the operator is told
+    (I1); a receiver hears ``alert.new`` before any ``alert.updated`` of an
+    episode (I2) and ends on the alert's latest state (I3); a send uses the
+    configuration current when it starts (I4); every row transition names the
+    event it applies to (I5); lateness and the 24-hour limit count from when
+    the event was first raised (I6); a delivery problem resolves only on a
+    success after it (I7); and the work per event does not grow with the
+    backlog (I8).
 
-    An update is queued only when its severity or title differs from what the
-    method last delivered for that alert, and at most once per
-    ``renotify_cooldown`` after the last delivered update; a held update is
-    sent when the cooldown ends.
+    Enqueue. Alert events are read from the event log in order, once each,
+    by one consumer; the watermark is its cursor. Applying an event updates
+    the alert's episode and, for every method that takes it, queues it or
+    folds it into the alert's pending row, in one transaction with the
+    watermark. An event that fails to apply is held (persisted, with when it
+    was raised), and later events of the same alert are held behind it so an
+    alert's events always apply in order. Held events are retried with
+    backoff and reported through ``system.delivery_failed`` when they age
+    out. An event bus callback only wakes the consumer.
 
-    A send acknowledges only the event it rendered. A change that arrives
-    while it is in flight stays owed and is queued as an update. The method's
-    configuration is read again before every send, so turning a method off,
-    repointing it, or changing what it includes applies to the next row.
+    Send. One worker per method claims due rows (``pending`` to ``sending``),
+    deciding the event type from what the method was last told: the first
+    notice of an episode is ``alert.new``; an update equal to what the
+    receiver holds is cancelled; an update inside the five-minute cooldown
+    waits. The method's configuration is read immediately before each send,
+    with no wait in between, and the send uses that configuration's handler.
+    A success acknowledges exactly the claimed event; a newer event that
+    arrived meanwhile is in its own pending row. A failure returns the row to
+    ``pending``, merged with any newer one, and backs off the method (30 s
+    doubling to 900 s), not the row.
 
-    An event that fails to enqueue is retried on every delivery pass, and the
-    watermark never passes it, so a restart replays it. A delivery problem
-    raised for drops or expiries resolves once the method has delivered since
-    and ``problem_quiet_after`` has passed with none.
+    Bounds. Rows whose first event is 24 hours old expire; overflow beyond
+    ``max_pending_per_method`` drops the oldest of the lowest severity. Both,
+    a held event given up, and a method failing for ``failing_alert_after``
+    raise a ``system.delivery_failed`` alert that is never queued for the
+    method it is about. The ``log`` method is synchronous and never queued.
 
     Parameters
     ----------
@@ -166,10 +187,10 @@ class AlertDispatcher:
         Method config dicts with ``name``, ``handler``, ``min_severity`` and
         optional ``digest_handler``. Ignored when ``methods_provider`` is set.
     db:
-        Open aiosqlite connection with schema V20+.
+        Open aiosqlite connection with schema V23+.
     methods_provider:
-        Returns the current method dicts; called on every enqueue, drain, and
-        send so configuration changes apply without a restart.
+        Returns the current method dicts; called on every enqueue and before
+        every send so configuration changes apply without a restart.
     unconfigured_provider:
         Returns the names of methods the configuration turns on but that lack
         a setting they need. They are never queued; a self-test of one
@@ -215,20 +236,17 @@ class AlertDispatcher:
         self._poll_interval = poll_interval
         self._bus: Any | None = None
         self._fallback_lock = asyncio.Lock()
+        self._consume_lock = asyncio.Lock()
+        self._consume_requested = False
+        self._drain_lock = asyncio.Lock()
         self._method_locks: dict[str, asyncio.Lock] = {}
         self._wake = asyncio.Event()
-        self._replayed_through = 0
-        self._watermark = 0
-        # Alert events above the watermark that are queued, and those whose
-        # enqueue failed (with when it first failed). Both stay small: the
-        # watermark advances over every contiguous queued event.
-        self._queued: set[int] = set()
-        self._unqueued: dict[int, datetime] = {}
-        # Rows being sent now, by row id, to their alert id and the event
-        # sequence sent; and those whose alert was dismissed or resolved
-        # (by a later event) while they were in flight.
-        self._in_flight: dict[int, tuple[int, int]] = {}
-        self._closed_in_flight: set[int] = set()
+        # The log method runs once per event in this process.
+        self._logged_through = 0
+        # A new process retries every held event once, whatever its backoff.
+        self._held_retried = False
+        # Events for a bus that cannot publish inside a transaction.
+        self._deferred: list[tuple[str, AlertPayload, str]] = []
         self._task: asyncio.Task[None] | None = None
         self._last_housekeeping: datetime | None = None
 
@@ -240,23 +258,14 @@ class AlertDispatcher:
         event_bus.subscribe(["alert.new", "alert.updated"], self._on_alert_event)
 
     async def start(self) -> None:
-        """Enqueue alert events the last run did not, then start delivering.
+        """Queue alert events the last run did not, then start delivering.
 
-        Every alert event at or below the watermark is queued. An event
-        published before a crash but never enqueued, or one whose enqueue
-        failed, is after it, so it is enqueued now; one that was queued after
-        it is skipped per method, so nothing is sent twice. Live events at or
-        below the replayed sequence are skipped: they are in the replay.
+        Every alert event after the watermark was neither queued nor held
+        when the process stopped, so it is applied now. A row a send had
+        claimed when the process stopped goes back to ``pending`` on the
+        first delivery pass.
         """
-        async with self._serialized():
-            watermark = await self._outbox.watermark()
-            events = await self._outbox.alert_events_after(watermark)
-        self._watermark = watermark
-        self._replayed_through = events[-1][0] if events else watermark
-        for seq, event_type, payload in events:
-            await self._enqueue_or_hold(seq, event_type, payload)
-        if events:
-            logger.info("Re-read %d alert events after restart", len(events))
+        await self._consume()
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="alert-delivery")
 
@@ -284,7 +293,8 @@ class AlertDispatcher:
         """Hold the event bus's ordering lock, as Clear History does.
 
         A clear cannot then delete an alert between the existence check and
-        the queue insert. Never publish while holding it.
+        the queue insert, and no producer's transaction interleaves with ours
+        on the shared connection. Never publish while holding it.
         """
         serialized = getattr(self._bus, "serialized", None)
         if serialized is not None:
@@ -294,393 +304,677 @@ class AlertDispatcher:
             async with self._fallback_lock:
                 yield
 
+    @contextlib.asynccontextmanager
+    async def _transaction(self):
+        """The ordering lock and one database transaction."""
+        async with self._serialized():
+            try:
+                yield
+                await self._db.commit()
+            except BaseException:
+                await self._db.rollback()
+                raise
+
     # -- Enqueue -----------------------------------------------------------
 
     async def _on_alert_event(self, event: dict[str, Any]) -> None:
-        """Event bus callback for ``alert.new`` and ``alert.updated``."""
-        if not isinstance(event, dict):
-            return
-        seq = event.get("seq")
-        event_type = event.get("event_type")
-        payload = event.get("payload")
-        if (
-            event_type not in ("alert.new", "alert.updated")
-            or not isinstance(payload, dict)
-            or not isinstance(seq, int)
-            or isinstance(seq, bool)
-            or seq <= 0
-        ):
-            logger.warning("Alert dispatcher ignored a malformed %s event", event_type)
-            return
-        if seq <= self._replayed_through or seq <= self._watermark or seq in self._queued:
-            # Already queued: by the replay, or by a retry pass that reached
-            # it before this callback ran.
-            return
-        await self._enqueue_or_hold(seq, event_type, payload)
+        """Event bus callback for ``alert.new`` and ``alert.updated``.
 
-    async def _enqueue_or_hold(
-        self, seq: int, event_type: str, payload: AlertPayload, *, run_log: bool = True
-    ) -> bool:
-        """Enqueue, or keep the event for the next delivery pass to retry."""
-        try:
-            await self.enqueue(seq, event_type, payload, run_log=run_log)
-        except Exception as exc:
-            first = seq not in self._unqueued
-            self._unqueued.setdefault(seq, self._clock())
-            # Type only: a database error can quote the statement's values.
-            logger.error(
-                "Alert event %d could not be queued for delivery (error=%s); %s",
-                seq,
-                type(exc).__name__,
-                "retrying on the next delivery pass" if first else "still retrying",
-            )
-            return False
-        return True
-
-    async def _retry_unqueued(self) -> None:
-        """Enqueue alert events above the watermark that were not queued.
-
-        That is an event whose enqueue failed, or one a later event overtook
-        without its own callback ever queueing it. A held event is given up
-        after the delivery age limit, when it would expire anyway.
+        The event is already in the log; the consumer reads it from there in
+        order, so a callback that runs late or out of order changes nothing.
         """
-        async with self._serialized():
-            watermark = await self._outbox.watermark()
-            events = await self._outbox.alert_events_after(watermark)
-        latest_queued = max(self._queued, default=0)
-        for seq, event_type, payload in events:
-            if seq in self._queued:
-                continue
-            if seq not in self._unqueued and seq > latest_queued:
-                # Most likely its callback has not run yet.
-                continue
-            held_since = self._unqueued.get(seq)
-            if held_since is not None and self._clock() - held_since >= self._max_age:
-                logger.error(
-                    "Alert event %d could not be queued for %s and is not delivered",
-                    seq, self._max_age,
-                )
-                try:
-                    await self._mark_queued_without_sending(seq)
-                except Exception as exc:
-                    logger.error(
-                        "Alert event %d is still held (error=%s)", seq, type(exc).__name__
-                    )
-                    return
-                continue
-            # The log method already ran for an event that failed to queue.
-            if not await self._enqueue_or_hold(
-                seq, event_type, payload, run_log=held_since is None
-            ):
-                return
-            logger.info("Alert event %d queued for delivery on retry", seq)
-
-    async def _mark_queued_without_sending(self, seq: int) -> None:
-        async with self._serialized():
-            try:
-                watermark = await self._advance_watermark(seq)
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-        self._note_queued(seq, watermark)
-
-    async def _advance_watermark(self, seq: int) -> int:
-        """Advance over every contiguous queued alert event, ``seq`` included.
-
-        The caller holds the ordering lock and commits. The watermark never
-        passes an alert event that is not queued yet.
-        """
-        current = await self._outbox.watermark()
-        queued = self._queued | {seq}
-        top = max(queued)
-        if top <= current:
-            return current
-        new = current
-        for event_seq, _, _ in await self._outbox.alert_events_after(current, through=top):
-            if event_seq not in queued:
-                break
-            new = event_seq
-        else:
-            new = top
-        await self._outbox.advance_watermark(new)
-        return new
-
-    def _note_queued(self, seq: int, watermark: int) -> None:
-        """After a commit: remember ``seq`` and forget what the watermark covers."""
-        self._watermark = max(self._watermark, watermark)
-        self._queued.add(seq)
-        self._unqueued.pop(seq, None)
-        self._queued = {queued for queued in self._queued if queued > watermark}
-        for held in [held for held in self._unqueued if held <= watermark]:
-            del self._unqueued[held]
-
-    async def enqueue(
-        self, seq: int, event_type: str, payload: AlertPayload, *, run_log: bool = True
-    ) -> None:
-        """Queue one persisted alert event for every method that takes it.
-
-        Idempotent per method: an event at or below what a method already has
-        queued for the alert is skipped, so a replay or retry never resends
-        and a late, older event never overwrites newer state.
-        """
-        try:
-            severity = Severity(payload["severity"])
-        except (KeyError, ValueError):
-            logger.warning("Alert event %d has no valid severity; not delivered", seq)
-            await self._mark_queued_without_sending(seq)
-            return
-        methods = self._methods()
-        lifecycle = event_type == "alert.updated" and _is_lifecycle_update(payload)
-
-        if not lifecycle and run_log:
-            for method in methods:
-                if method.name in UNQUEUED_METHODS and method.accepts(severity):
-                    try:
-                        await method.handler({**payload, "event_type": event_type})
-                    except Exception as exc:
-                        logger.error(
-                            "Alert log method failed (error=%s)", type(exc).__name__
-                        )
-
-        alert_id = _int_or_none(payload.get("id"))
-        title = str(payload.get("title", ""))
-        dropped: list[str] = []
-        async with self._serialized():
-            try:
-                if alert_id is not None and await self._outbox.alert_exists(alert_id):
-                    if lifecycle:
-                        await self._outbox.forget_notified(alert_id, seq)
-                        # A send of an earlier event of this alert in flight
-                        # belongs to the episode that just closed.
-                        self._closed_in_flight.update(
-                            delivery_id
-                            for delivery_id, (flight_alert, flight_seq)
-                            in self._in_flight.items()
-                            if flight_alert == alert_id and flight_seq < seq
-                        )
-                    else:
-                        now = self._clock()
-                        for method in methods:
-                            if method.name in UNQUEUED_METHODS:
-                                continue
-                            if payload.get("delivery_method") == method.name:
-                                continue
-                            if await self._queue_for_method(
-                                method, alert_id, event_type, seq, severity, title, now
-                            ):
-                                dropped.append(method.name)
-                elif alert_id is None:
-                    logger.warning("Alert event %d has no alert id; not delivered", seq)
-                watermark = await self._advance_watermark(seq)
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-        self._note_queued(seq, watermark)
-
-        for method_name in dropped:
-            await self._report_delivery_problem(method_name)
+        await self._consume()
         self._wake.set()
 
-    async def _queue_for_method(
+    async def _consume(self, *, retry_held: bool = False) -> None:
+        """Apply new alert events from the log. One pass runs at a time; a
+        request during a pass makes that pass look again."""
+        self._consume_requested = True
+        if self._consume_lock.locked() and not retry_held:
+            return
+        async with self._consume_lock:
+            if retry_held:
+                try:
+                    await self._retry_held()
+                except Exception as exc:
+                    logger.error(
+                        "Could not retry held alert events (error=%s)", type(exc).__name__
+                    )
+            while self._consume_requested:
+                self._consume_requested = False
+                try:
+                    await self._consume_new()
+                except Exception as exc:
+                    # Type only: a database error can quote the statement's values.
+                    logger.error(
+                        "Could not read alert events for delivery (error=%s); "
+                        "retrying on the next delivery pass",
+                        type(exc).__name__,
+                    )
+                    return
+
+    async def _consume_new(self) -> None:
+        while True:
+            now = self._clock()
+            async with self._serialized():
+                watermark = await self._outbox.watermark()
+                batch = await self._outbox.events_after(watermark, EVENT_BATCH, now)
+                latest = await self._outbox.latest_event_seq()
+            for event in batch:
+                if not await self._apply_logged(event):
+                    return
+            if len(batch) == EVENT_BATCH:
+                continue
+            # Every alert event up to ``latest`` was in the batch: move the
+            # cursor past the events of other types too.
+            if latest > (batch[-1].seq if batch else watermark):
+                async with self._transaction():
+                    await self._outbox.advance_watermark(latest)
+            return
+
+    async def _apply_logged(self, event: LoggedEvent) -> bool:
+        """Apply one event from the log, or hold it. False stops the pass."""
+        if event.seq > self._logged_through:
+            self._logged_through = event.seq
+            await self._run_log_methods(event)
+        now = self._clock()
+        try:
+            async with self._transaction():
+                problems = await self._apply(event, now)
+                await self._outbox.advance_watermark(event.seq)
+        except Exception as exc:
+            # Held, the pass goes on; not even held, it stops here.
+            return await self._hold(event, now, type(exc).__name__)
+        await self._report_problems(problems)
+        self._wake.set()
+        return True
+
+    async def _hold(self, event: LoggedEvent, now: datetime, error: str) -> bool:
+        """Keep an event whose apply failed, past the watermark. False if
+        even that failed: the event stays after the watermark."""
+        payload = event.payload or {}
+        alert_id = _int_or_none(payload.get("id"))
+        try:
+            async with self._transaction():
+                if alert_id is not None and await self._outbox.alert_exists(alert_id):
+                    await self._outbox.hold(
+                        seq=event.seq, alert_id=alert_id,
+                        severity=_severity_value(payload), raised_at=event.raised_at,
+                        now=now, error=error, retry_base=self._failure_backoff_base,
+                        retry_max=self._failure_backoff_max,
+                    )
+                await self._outbox.advance_watermark(event.seq)
+        except Exception as exc:
+            logger.error(
+                "Alert event %d could not be queued for delivery (error=%s) or held "
+                "(error=%s); retrying on the next delivery pass",
+                event.seq, error, type(exc).__name__,
+            )
+            return False
+        logger.error(
+            "Alert event %d could not be queued for delivery (error=%s); "
+            "retrying on the next delivery pass",
+            event.seq, error,
+        )
+        return True
+
+    async def _run_log_methods(self, event: LoggedEvent) -> None:
+        payload = event.payload
+        if payload is None or _severity_value(payload) is None:
+            return
+        if event.event_type == "alert.updated" and _is_lifecycle_update(payload):
+            return
+        severity = Severity(str(payload["severity"]))
+        for method in self._methods():
+            if method.name in UNQUEUED_METHODS and method.accepts(severity):
+                try:
+                    await method.handler({**payload, "event_type": event.event_type})
+                except Exception as exc:
+                    logger.error("Alert log method failed (error=%s)", type(exc).__name__)
+
+    async def _apply(self, event: LoggedEvent, now: datetime) -> list[str]:
+        """Apply one alert event to the queue. The caller holds the lock and
+        commits. Returns the methods whose queue overflowed."""
+        payload = event.payload
+        if payload is None:
+            logger.warning("Alert event %d is unreadable; not delivered", event.seq)
+            return []
+        alert_id = _int_or_none(payload.get("id"))
+        if alert_id is None:
+            logger.warning("Alert event %d has no alert id; not delivered", event.seq)
+            return []
+        severity_value = _severity_value(payload)
+        if severity_value is None:
+            logger.warning("Alert event %d has no valid severity; not delivered", event.seq)
+            return []
+        if not await self._outbox.event_exists(event.seq) or not await self._outbox.alert_exists(
+            alert_id
+        ):
+            return []  # Cleared before it could be queued.
+        if await self._outbox.has_held_before(alert_id, event.seq):
+            # An alert's events apply in order: this one waits for the
+            # earlier one that could not be queued.
+            await self._outbox.hold(
+                seq=event.seq, alert_id=alert_id, severity=severity_value,
+                raised_at=event.raised_at, now=now, error="HeldBehindEarlierEvent",
+                retry_base=self._failure_backoff_base, retry_max=self._failure_backoff_max,
+            )
+            return []
+        episode = await self._advance_episode(alert_id, event, payload)
+        if episode is None:
+            return []
+        severity = Severity(severity_value)
+        summary = (severity.value, str(payload.get("title", "")))
+        dropped: list[str] = []
+        for method in self._methods():
+            if method.name in UNQUEUED_METHODS or payload.get("delivery_method") == method.name:
+                continue
+            if not method.accepts(severity):
+                continue
+            if await self._queue(method.name, alert_id, event, episode, summary, now):
+                dropped.append(method.name)
+        return dropped
+
+    async def _advance_episode(
+        self, alert_id: int, event: LoggedEvent, payload: AlertPayload
+    ) -> int | None:
+        """Track the alert's episode. Returns the episode a notifiable event
+        belongs to, or ``None`` for a dismissal, action, or resolution."""
+        current = await self._outbox.episode(alert_id)
+        number, is_open = (current.number, current.open) if current else (0, False)
+        if event.event_type == "alert.updated" and _is_lifecycle_update(payload):
+            if is_open:
+                await self._outbox.set_episode(alert_id, number, False)
+            return None
+        if not is_open:
+            number += 1
+            await self._outbox.set_episode(alert_id, number, True)
+        return number
+
+    async def _queue(
         self,
-        method: MethodConfig,
+        method: str,
         alert_id: int,
-        event_type: str,
-        seq: int,
-        severity: Severity,
-        title: str,
+        event: LoggedEvent,
+        episode: int,
+        summary: tuple[str, str],
         now: datetime,
     ) -> bool:
-        """Queue one event for one method. The caller holds the lock and commits.
-
-        Returns True if the queue overflowed and dropped a row.
-        """
-        if not method.accepts(severity):
-            return False
-        if await self._outbox.queued_through(alert_id, method.name) >= seq:
-            return False
+        """Queue one event for one method. The caller holds the lock and
+        commits. Returns True if the queue overflowed and dropped a row."""
         now_iso = iso(now)
-        next_attempt = now
-        if event_type == "alert.updated":
-            last = await self._outbox.last_notified(alert_id, method.name)
-            if last is not None and (last.severity, last.title) == (severity.value, title):
-                await self._outbox.cancel_pending_update(alert_id, method.name, seq, now_iso)
-                return False
-            renotified = await self._outbox.last_renotified_at(alert_id, method.name)
-            if renotified is not None:
-                next_attempt = max(now, parse_iso(renotified) + self._renotify_cooldown)
-        await self._outbox.upsert_pending(
-            alert_id=alert_id,
-            method=method.name,
-            event_type=event_type,
-            event_seq=seq,
-            next_attempt_at=iso(next_attempt),
-            now=now_iso,
+        pending = await self._outbox.open_row(alert_id, method, PENDING)
+        sending = await self._outbox.open_row(alert_id, method, SENDING)
+        notified = await self._outbox.notified(alert_id, method)
+        # With nothing in flight, the receiver holds exactly what was last
+        # acknowledged; an event equal to it needs no send.
+        unchanged = (
+            sending is None
+            and notified is not None
+            and notified.certain
+            and notified.episode == episode
+            and (notified.severity, notified.title) == summary
         )
-        return bool(await self._outbox.enforce_depth(method.name, self._max_pending, now_iso))
+        if pending is not None:
+            await self._outbox.fold(
+                pending, event_seq=event.seq, episode=episode, severity=summary[0],
+                next_attempt_at=now_iso,
+            )
+            if unchanged:
+                moved = await self._outbox.get(pending.id)
+                if moved is not None:
+                    await self._outbox.transition(moved, to=CANCELLED, now=now_iso)
+            return False
+        if unchanged:
+            return False
+        update = notified is not None and notified.episode == episode
+        next_attempt = now
+        if update and notified is not None and notified.renotified_at:
+            next_attempt = max(now, parse_iso(notified.renotified_at) + self._renotify_cooldown)
+        await self._outbox.insert_pending(
+            alert_id=alert_id, method=method,
+            event_type="alert.updated" if update else "alert.new",
+            event_seq=event.seq, episode=episode, severity=summary[0],
+            raised_at=event.raised_at, next_attempt_at=iso(next_attempt), now=now_iso,
+        )
+        dropped = await self._outbox.enforce_depth(method, self._max_pending, now_iso)
+        if dropped:
+            await self._outbox.record_problem(method, now_iso)
+        return bool(dropped)
+
+    # -- Held events -------------------------------------------------------
+
+    async def _retry_held(self) -> None:
+        """Retry held events in order, giving up those 24 hours old.
+
+        Time-driven, once per delivery pass, never per new event: a stuck
+        event costs one retry per backoff interval, whatever arrives after.
+        """
+        now = self._clock()
+        async with self._serialized():
+            held = await self._outbox.held_events()
+        force, self._held_retried = not self._held_retried, True
+        blocked: set[int] = set()
+        released: set[int] = set()
+        for entry in held:
+            if entry.alert_id in blocked:
+                continue
+            if parse_iso(entry.raised_at) < now - self._max_age:
+                if await self._give_up(entry, now, EXPIRED, "NotQueued"):
+                    released.add(entry.alert_id)
+                else:
+                    blocked.add(entry.alert_id)
+                continue
+            if (
+                not force
+                and entry.alert_id not in released
+                and parse_iso(entry.next_retry_at) > now
+            ):
+                blocked.add(entry.alert_id)
+                continue
+            async with self._serialized():
+                event = await self._outbox.event(entry.seq, now)
+            if event is None:
+                if await self._give_up(entry, now, DROPPED, "EventMissing"):
+                    released.add(entry.alert_id)
+                else:
+                    blocked.add(entry.alert_id)
+                continue
+            try:
+                async with self._transaction():
+                    problems = await self._apply(event, now)
+                    await self._outbox.release_held(entry.seq)
+            except Exception as exc:
+                blocked.add(entry.alert_id)
+                with contextlib.suppress(Exception):
+                    async with self._transaction():
+                        await self._outbox.hold(
+                            seq=entry.seq, alert_id=entry.alert_id, severity=entry.severity,
+                            raised_at=entry.raised_at, now=now, error=type(exc).__name__,
+                            retry_base=self._failure_backoff_base,
+                            retry_max=self._failure_backoff_max,
+                        )
+                logger.error(
+                    "Alert event %d is still not queued (error=%s)",
+                    entry.seq, type(exc).__name__,
+                )
+                continue
+            released.add(entry.alert_id)
+            logger.info("Alert event %d queued for delivery on retry", entry.seq)
+            await self._report_problems(problems)
+            self._wake.set()
+
+    async def _give_up(self, entry: HeldEvent, now: datetime, state: str, error: str) -> bool:
+        """Report a held event as not delivered, for every method that takes it.
+
+        Each such method gets a finished row (counted in its delivery problem
+        alert) and a recorded problem. The alert's episode still advances, so
+        its next event is news of the right kind. Returns False if it could
+        not be recorded; the event stays held, ahead of the alert's later ones.
+        """
+        now_iso = iso(now)
+        problems: list[str] = []
+        try:
+            async with self._transaction():
+                event = await self._outbox.event(entry.seq, now)
+                payload = event.payload if event is not None else None
+                episode = 0
+                if event is not None and payload is not None:
+                    episode = await self._advance_episode(entry.alert_id, event, payload) or 0
+                    if episode == 0:
+                        await self._outbox.release_held(entry.seq)
+                        return True
+                severity = _severity_value(payload or {}) or entry.severity
+                for method in self._methods():
+                    if method.name in UNQUEUED_METHODS:
+                        continue
+                    if payload is not None and payload.get("delivery_method") == method.name:
+                        continue
+                    if severity is not None and not method.accepts(Severity(severity)):
+                        continue
+                    notified = await self._outbox.notified(entry.alert_id, method.name)
+                    update = notified is not None and notified.episode == episode
+                    await self._outbox.insert_finished(
+                        alert_id=entry.alert_id, method=method.name,
+                        event_type="alert.updated" if update else "alert.new",
+                        event_seq=entry.seq, episode=episode, raised_at=entry.raised_at,
+                        state=state, error=error, now=now_iso,
+                    )
+                    await self._outbox.record_problem(method.name, now_iso)
+                    problems.append(method.name)
+                await self._outbox.release_held(entry.seq)
+        except Exception as exc:
+            logger.error(
+                "Alert event %d could not be reported as not delivered (error=%s)",
+                entry.seq, type(exc).__name__,
+            )
+            return False
+        logger.error(
+            "Alert event %d could not be queued within %s and is not delivered",
+            entry.seq, self._max_age,
+        )
+        await self._report_problems(problems)
+        return True
 
     # -- Send --------------------------------------------------------------
 
     async def drain_once(self) -> None:
         """Deliver everything due now, every method in parallel."""
-        try:
-            await self._retry_unqueued()
-        except Exception as exc:
-            logger.error("Could not retry unqueued alert events (error=%s)", type(exc).__name__)
-        methods = [m for m in self._methods() if m.name not in UNQUEUED_METHODS]
-        async with self._serialized():
-            await self._outbox.cancel_methods_not_in(
-                {m.name for m in methods}, iso(self._clock())
-            )
-            await self._db.commit()
-        await asyncio.gather(*(self._drain_method(method) for method in methods))
-        await self._housekeeping()
+        async with self._drain_lock:
+            await self._release_stranded_claims()
+            await self._consume(retry_held=True)
+            await self._report_due_problems()
+            methods = [m for m in self._methods() if m.name not in UNQUEUED_METHODS]
+            try:
+                async with self._transaction():
+                    # Judged inside the transaction that cancels.
+                    configured = {m.name for m in self._methods()} - UNQUEUED_METHODS
+                    await self._outbox.cancel_methods_not_in(configured, iso(self._clock()))
+            except Exception as exc:
+                logger.error(
+                    "Could not cancel the queues of methods turned off (error=%s)",
+                    type(exc).__name__,
+                )
+            await asyncio.gather(*(self._drain_method(method.name) for method in methods))
+            try:
+                await self._housekeeping()
+            except Exception as exc:
+                logger.error("Alert delivery housekeeping failed (error=%s)", type(exc).__name__)
 
-    async def _drain_method(self, method: MethodConfig) -> None:
-        lock = self._method_locks.setdefault(method.name, asyncio.Lock())
+    async def _release_stranded_claims(self) -> None:
+        """No send is in flight between passes, so a claimed row now was
+        stranded: by a crash, or by a failure to record a send's outcome. It
+        goes back to ``pending``; the send may have reached the receiver."""
+        try:
+            async with self._transaction():
+                now_iso = iso(self._clock())
+                for row in await self._outbox.claimed():
+                    await self._outbox.mark_uncertain(row.alert_id, row.method)
+                    await self._outbox.release(
+                        row, now=now_iso, error="Interrupted", attempted=True
+                    )
+        except Exception as exc:
+            logger.error("Could not release interrupted sends (error=%s)", type(exc).__name__)
+
+    async def _drain_method(self, name: str) -> None:
+        lock = self._method_locks.setdefault(name, asyncio.Lock())
         async with lock:
             try:
-                await self._drain_method_locked(method)
-                await self._resolve_settled_problem(method.name)
+                await self._drain_method_locked(name)
+                await self._resolve_problem(name, after_failure=False)
             except Exception:
-                logger.exception("Alert delivery for method %s failed", method.name)
+                logger.exception("Alert delivery for method %s failed", name)
 
-    async def _drain_method_locked(self, method: MethodConfig) -> None:
+    async def _drain_method_locked(self, name: str) -> None:
         now = self._clock()
         now_iso = iso(now)
-        async with self._serialized():
-            expired = await self._outbox.expire_old(
-                method.name, iso(now - self._max_age), now_iso
-            )
-            health = await self._outbox.health(method.name)
-            due = await self._outbox.due(method.name, now_iso)
-            await self._db.commit()
+        async with self._transaction():
+            expired = await self._outbox.expire_old(name, iso(now - self._max_age), now_iso)
+            if expired:
+                await self._outbox.record_problem(name, now_iso)
+            health = await self._outbox.health(name)
+            due = await self._outbox.due_ids(name, now_iso)
         if expired:
-            await self._report_delivery_problem(method.name)
+            await self._report_delivery_problem(name)
         if health.retry_after is not None and parse_iso(health.retry_after) > now:
-            await self._check_failing(method.name, health, now)
+            await self._check_failing(name, health, now)
             return
         if not due:
             return
-
-        rendered: list[tuple[DueDelivery, AlertPayload]] = []
-        for delivery in due:
-            payload = await self._render(delivery, now)
-            if payload is None:
-                async with self._serialized():
-                    await self._outbox.mark_dropped(delivery.id, "EventMissing", now_iso)
-                    await self._db.commit()
-                await self._report_delivery_problem(method.name)
-                continue
-            rendered.append((delivery, payload))
-
-        # Rendering awaited: read the configuration again before anything goes.
-        current = await self._takes(method.name, rendered, now)
-        if current is None or not rendered:
+        current = self._current_method(name)
+        if current is None:
+            await self._method_off(name, [], now)
             return
-        if current.digest_handler is not None and len(rendered) > self._digest_threshold:
-            await self._send_digest(current, rendered, now)
+        if current.digest_handler is not None and len(due) > self._digest_threshold:
+            await self._send_batch(name, await self._claim(name, due, now), now)
             return
-
-        for delivery, payload in rendered:
-            # Each send awaits the endpoint, during which the operator can turn
-            # the method off, repoint it, or change what it includes.
-            current = await self._takes(method.name, [(delivery, payload)], now)
-            if current is None:
-                return
-            if not current.accepts_payload(payload):
-                continue
-            if not await self._send(current, [(delivery, payload)], current.handler, payload, now):
+        for delivery_id in due:
+            claims = await self._claim(name, [delivery_id], self._clock())
+            if claims and not await self._send_each(name, claims):
                 return
 
-    async def _takes(
-        self,
-        name: str,
-        rendered: list[tuple[DueDelivery, AlertPayload]],
-        now: datetime,
-    ) -> MethodConfig | None:
-        """The method's current configuration, applied to rows about to go.
+    async def _claim(self, name: str, delivery_ids: list[int], now: datetime) -> list[Claim]:
+        """Claim due rows for one send and render them.
 
-        A method turned off has its queue cancelled and ``None`` is returned.
-        Rows below a raised minimum severity are cancelled and removed from
-        ``rendered``. Neither is a delivery failure.
+        Each row is judged by its current event: expired if its first event
+        is 24 hours old, dropped if the event is gone, cancelled if the
+        receiver already holds it, held back if an update is inside the
+        cooldown. The event type is decided here, from what the method was
+        last told: the first notice of an episode is ``alert.new``.
+        """
+        now_iso = iso(now)
+        claims: list[Claim] = []
+        problem = False
+        async with self._transaction():
+            for delivery_id in delivery_ids:
+                row = await self._outbox.get(delivery_id)
+                if row is None or row.state != PENDING or parse_iso(row.next_attempt_at) > now:
+                    continue
+                if parse_iso(row.raised_at) < now - self._max_age:
+                    if await self._outbox.transition(row, to=EXPIRED, now=now_iso):
+                        await self._outbox.record_problem(name, now_iso)
+                        problem = True
+                    continue
+                row = await self._takeable(name, row, now_iso)
+                if row is None:
+                    continue
+                event = await self._outbox.event(row.event_seq, now)
+                if event is None or event.payload is None:
+                    if await self._outbox.transition(
+                        row, to=DROPPED, now=now_iso, error="EventMissing"
+                    ):
+                        await self._outbox.record_problem(name, now_iso)
+                        problem = True
+                    continue
+                payload = event.payload
+                summary = (str(payload.get("severity", "")), str(payload.get("title", "")))
+                notified = await self._outbox.notified(row.alert_id, name)
+                event_type = "alert.new"
+                if notified is not None and notified.episode > row.episode:
+                    await self._outbox.transition(
+                        row, to=CANCELLED, now=now_iso, error="Superseded"
+                    )
+                    continue
+                if notified is not None and notified.episode == row.episode:
+                    if notified.certain and (notified.severity, notified.title) == summary:
+                        await self._outbox.transition(row, to=CANCELLED, now=now_iso)
+                        continue
+                    if notified.renotified_at:
+                        allowed = parse_iso(notified.renotified_at) + self._renotify_cooldown
+                        if allowed > now:
+                            await self._outbox.reschedule(row, iso(allowed))
+                            continue
+                    event_type = "alert.updated"
+                if await self._outbox.claim(row, event_type=event_type, now=now_iso):
+                    claims.append(Claim(row, event_type, {**payload, "event_type": event_type}))
+        if problem:
+            await self._report_delivery_problem(name)
+        return claims
+
+    async def _takeable(self, name: str, row: Delivery, now_iso: str) -> Delivery | None:
+        """The row as the method takes it under its current minimum severity.
+
+        A row carries, per severity, the latest event it folded in. If its
+        latest event is now below the method's minimum, the row goes back to
+        the latest event the method still takes: an alert the method accepted
+        at a higher severity is still owed to it. With none left, the row is
+        cancelled. The caller holds the lock.
         """
         current = self._current_method(name)
-        now_iso = iso(now)
         if current is None:
-            async with self._serialized():
-                await self._outbox.cancel_method(name, now_iso)
-                await self._db.commit()
-            logger.info("Alert method %s was turned off; its queue is cancelled", name)
+            return row  # The send step cancels a method that is off.
+        severity = await self._outbox.severity_of(row)
+        if severity is None:
+            return row  # Judged by its payload at send time.
+        try:
+            if current.accepts(Severity(severity)):
+                return row
+        except ValueError:
+            return row
+        taken = [s.value for s in Severity if current.accepts(s)]
+        earlier = await self._outbox.latest_at_or_above(row.id, taken)
+        if earlier is None:
+            await self._outbox.transition(row, to=CANCELLED, now=now_iso, error="BelowMinimum")
             return None
-        below = [delivery.id for delivery, payload in rendered
-                 if not current.accepts_payload(payload)]
-        if below:
-            async with self._serialized():
-                await self._outbox.cancel_rows(below, now_iso)
-                await self._db.commit()
-            rendered[:] = [(d, p) for d, p in rendered if d.id not in below]
-        return current
+        event_seq, episode = earlier
+        if not await self._outbox.retarget(row, event_seq=event_seq, episode=episode):
+            return None
+        return await self._outbox.get(row.id)
+
+    def _stale(self, claim: Claim, now: datetime) -> bool:
+        return parse_iso(claim.row.raised_at) < now - self._max_age
+
+    def _render(self, claim: Claim, now: datetime) -> AlertPayload:
+        """The payload as sent now: lateness is measured when the send
+        starts, from when the row's first event was raised."""
+        rendered = dict(claim.payload)
+        attempt = claim.row.attempts + 1
+        delayed = max(0, int((now - parse_iso(claim.row.raised_at)).total_seconds()))
+        if attempt > 1 or delayed >= LATE_DELIVERY_SECONDS:
+            rendered["delivery"] = {"attempt": attempt, "delayed_seconds": delayed}
+        return rendered
+
+    async def _send_batch(self, name: str, claims: list[Claim], now: datetime) -> None:
+        """Send claimed rows as one digest if the method still digests them."""
+        if not claims:
+            return
+        # Read the configuration and the clock, then send with nothing
+        # awaited in between.
+        current = self._current_method(name)
+        now = self._clock()
+        if current is None:
+            await self._method_off(name, claims, now)
+            return
+        stale = [c for c in claims if self._stale(c, now)]
+        refused = [c for c in claims if c not in stale and not current.accepts_payload(c.payload)]
+        taken = [c for c in claims if c not in stale and c not in refused]
+        digest = current.digest_handler
+        if digest is not None and len(taken) > self._digest_threshold:
+            await self._send(name, taken, digest, [self._render(c, now) for c in taken], now)
+            await self._expire_claims(name, stale, now)
+            # The minimum rose since the claim: the next claim judges again.
+            await self._release_claims(refused, now)
+            return
+        await self._expire_claims(name, stale, now)
+        await self._release_claims(refused, now)
+        await self._send_each(name, taken)
+
+    async def _send_each(self, name: str, claims: list[Claim]) -> bool:
+        """Send claimed rows one by one. False once a send fails."""
+        for index, claim in enumerate(claims):
+            # Read the configuration and the clock, then send with nothing
+            # awaited in between.
+            current = self._current_method(name)
+            now = self._clock()
+            if current is None:
+                await self._method_off(name, claims[index:], now)
+                return False
+            if self._stale(claim, now):
+                await self._expire_claims(name, [claim], now)
+                continue
+            if not current.accepts_payload(claim.payload):
+                # The minimum rose since the claim: the next claim judges again.
+                await self._release_claims([claim], now)
+                continue
+            if not await self._send(
+                name, [claim], current.handler, self._render(claim, now), now
+            ):
+                await self._release_claims(claims[index + 1:], now)
+                return False
+        return True
+
+    async def _expire_claims(self, name: str, claims: list[Claim], now: datetime) -> None:
+        """Claimed rows that turned 24 hours old before their send started."""
+        if not claims:
+            return
+        try:
+            async with self._transaction():
+                for claim in claims:
+                    await self._outbox.transition(
+                        claim.row, to=EXPIRED, now=iso(now), expected=SENDING
+                    )
+                await self._outbox.record_problem(name, iso(now))
+        except Exception as exc:
+            # Left claimed; the next pass returns them to pending and expires them.
+            logger.error("Could not expire claimed deliveries (error=%s)", type(exc).__name__)
+            return
+        await self._report_delivery_problem(name)
 
     async def _send(
         self,
-        method: MethodConfig,
-        rows: list[tuple[DueDelivery, AlertPayload]],
+        name: str,
+        claims: list[Claim],
         send: Callable[[Any], Awaitable[None]],
         argument: Any,
         now: datetime,
     ) -> bool:
-        """Send once and record the outcome for every row it carries."""
-        for delivery, _ in rows:
-            self._in_flight[delivery.id] = (delivery.alert_id, delivery.event_seq)
+        """Send once and record the outcome for every row it carries.
+
+        Nothing is awaited before ``send`` starts: the caller read the
+        configuration ``send`` belongs to just before calling this.
+        """
         try:
-            try:
-                await send(argument)
-            except Exception as exc:
-                await self._record_failure(method.name, [d.id for d, _ in rows], exc, now)
-                return False
-            await self._record_success(method.name, rows, now)
-            return True
-        finally:
-            for delivery, _ in rows:
-                self._in_flight.pop(delivery.id, None)
-                self._closed_in_flight.discard(delivery.id)
+            await send(argument)
+        except Exception as exc:
+            await self._record_failure(name, claims, exc, now)
+            return False
+        await self._record_success(name, claims, now)
+        return True
 
-    async def _send_digest(
-        self,
-        method: MethodConfig,
-        rendered: list[tuple[DueDelivery, AlertPayload]],
-        now: datetime,
-    ) -> None:
-        """One message for a backlog instead of a burst after an outage."""
-        digest_handler = method.digest_handler
-        if digest_handler is None:
-            raise RuntimeError(f"Method {method.name} has no digest handler")
-        await self._send(
-            method, rendered, digest_handler, [payload for _, payload in rendered], now
-        )
+    async def _release_claims(self, claims: list[Claim], now: datetime) -> None:
+        """Rows claimed but never sent go back to pending as they were."""
+        if not claims:
+            return
+        try:
+            async with self._transaction():
+                for claim in claims:
+                    await self._outbox.release(
+                        claim.row, now=iso(now), error=None, attempted=False
+                    )
+        except Exception as exc:
+            logger.error("Could not release claimed deliveries (error=%s)", type(exc).__name__)
 
-    async def _render(self, delivery: DueDelivery, now: datetime) -> AlertPayload | None:
-        async with self._serialized():
-            payload = await self._outbox.event_payload(delivery.event_seq)
-        if payload is None:
-            return None
-        payload = {**payload, "event_type": delivery.event_type}
-        attempt = delivery.attempts + 1
-        delayed = max(0, int((now - parse_iso(delivery.enqueued_at)).total_seconds()))
-        if attempt > 1 or delayed >= LATE_DELIVERY_SECONDS:
-            payload["delivery"] = {"attempt": attempt, "delayed_seconds": delayed}
-        return payload
+    async def _method_off(self, name: str, claims: list[Claim], now: datetime) -> None:
+        """Cancel the queue of a method that was turned off, claimed rows
+        included.
+
+        Decided again inside the transaction that cancels: if the method was
+        turned back on meanwhile, nothing is cancelled and the claimed rows go
+        back to pending.
+        """
+        now_iso = iso(now)
+        try:
+            async with self._transaction():
+                if self._current_method(name) is not None:
+                    for claim in claims:
+                        await self._outbox.release(
+                            claim.row, now=now_iso, error=None, attempted=False
+                        )
+                    return
+                for claim in claims:
+                    await self._outbox.transition(
+                        claim.row, to=CANCELLED, now=now_iso, expected=SENDING
+                    )
+                await self._outbox.cancel_method(name, now_iso)
+        except Exception as exc:
+            # Left as they were; the next pass judges again.
+            logger.error("Could not cancel a method's queue (error=%s)", type(exc).__name__)
+            return
+        logger.info("Alert method %s was turned off; its queue is cancelled", name)
 
     async def _record_failure(
-        self, method: str, delivery_ids: list[int], exc: Exception, now: datetime
+        self, method: str, claims: list[Claim], exc: Exception, now: datetime
     ) -> None:
         error = type(exc).__name__
-        async with self._serialized():
-            try:
-                await self._outbox.mark_failed(delivery_ids, error, iso(now))
+        now_iso = iso(now)
+        try:
+            async with self._transaction():
+                for claim in claims:
+                    # The request may have reached the receiver.
+                    await self._outbox.mark_uncertain(claim.row.alert_id, method)
+                    await self._outbox.release(
+                        claim.row, now=now_iso, error=error, attempted=True
+                    )
                 health, delay = await self._outbox.record_failure(
                     method,
                     error,
@@ -688,76 +982,47 @@ class AlertDispatcher:
                     backoff_base=self._failure_backoff_base,
                     backoff_max=self._failure_backoff_max,
                 )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
+        except Exception as record_exc:
+            logger.error(
+                "Could not record a delivery failure for method %s (error=%s)",
+                method, type(record_exc).__name__,
+            )
+            return
         # Do not interpolate exception text or retain a traceback here.
         # HTTP client exceptions commonly embed credential-bearing URLs.
         logger.error(
             "Alert delivery failed for method %s (error=%s); %d queued, retrying after %.0fs",
             method,
             error,
-            len(delivery_ids),
+            len(claims),
             delay,
         )
         await self._check_failing(method, health, now)
 
-    async def _record_success(
-        self,
-        method: str,
-        delivered: list[tuple[DueDelivery, AlertPayload]],
-        now: datetime,
-    ) -> None:
+    async def _record_success(self, method: str, claims: list[Claim], now: datetime) -> None:
         now_iso = iso(now)
-        dropped = False
-        async with self._serialized():
-            try:
-                for delivery, payload in delivered:
-                    closed = delivery.id in self._closed_in_flight
-                    newer = await self._outbox.acknowledge(
-                        delivery.id,
-                        sent_seq=delivery.event_seq,
-                        now=now_iso,
-                        severity=None if closed else str(payload.get("severity", "")),
-                        title=None if closed else str(payload.get("title", "")),
-                    )
-                    if newer is not None:
-                        dropped |= await self._queue_owed_update(
-                            method, delivery.alert_id, newer, now
+        try:
+            async with self._transaction():
+                for claim in claims:
+                    row = claim.row
+                    if await self._outbox.acknowledge(row, now=now_iso):
+                        await self._outbox.record_notified(
+                            alert_id=row.alert_id, method=method, episode=row.episode,
+                            event_seq=row.event_seq,
+                            severity=str(claim.payload.get("severity", "")),
+                            title=str(claim.payload.get("title", "")),
+                            event_type=claim.event_type, now=now_iso,
                         )
                 previous = await self._outbox.record_success(method, now_iso)
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-        if dropped:
-            await self._report_delivery_problem(method)
+        except Exception as exc:
+            # The rows stay claimed and are sent again: at least once.
+            logger.error(
+                "Could not record a delivery for method %s (error=%s)",
+                method, type(exc).__name__,
+            )
+            return
         if previous.failing_since is not None:
-            await self._resolve_delivery_problem(method)
-
-    async def _queue_owed_update(
-        self, method_name: str, alert_id: int, seq: int, now: datetime
-    ) -> bool:
-        """Queue the alert's newer state that arrived while a send was in flight.
-
-        The receiver has the sent state, so the newer one goes as an update,
-        under the same rules as any update: only if it differs from what was
-        just delivered, and not within the update cooldown. The caller holds
-        the lock and commits. Returns True if the queue overflowed.
-        """
-        method = self._current_method(method_name)
-        payload = await self._outbox.event_payload(seq)
-        if method is None or payload is None or _is_lifecycle_update(payload):
-            return False
-        try:
-            severity = Severity(payload["severity"])
-        except (KeyError, ValueError):
-            return False
-        return await self._queue_for_method(
-            method, alert_id, "alert.updated", seq, severity,
-            str(payload.get("title", "")), now,
-        )
+            await self._resolve_problem(method, after_failure=True)
 
     # -- Self-test hooks ---------------------------------------------------
 
@@ -837,11 +1102,10 @@ class AlertDispatcher:
             )
             return False, type(exc).__name__
         if method.name not in UNQUEUED_METHODS:
-            async with self._serialized():
+            async with self._transaction():
                 previous = await self._outbox.record_success(method.name, now_iso)
-                await self._db.commit()
             if previous.failing_since is not None:
-                await self._resolve_delivery_problem(method.name)
+                await self._resolve_problem(method.name, after_failure=True)
             self._wake.set()
         return True, None
 
@@ -882,11 +1146,14 @@ class AlertDispatcher:
         ):
             return
         self._last_housekeeping = now
-        async with self._serialized():
+        async with self._transaction():
             await self._outbox.prune_finished(iso(now - FINISHED_RETENTION))
-            await self._db.commit()
 
     # -- Delivery problems -------------------------------------------------
+
+    async def _report_problems(self, methods: list[str]) -> None:
+        for method in dict.fromkeys(methods):
+            await self._report_delivery_problem(method)
 
     async def _check_failing(self, method: str, health: MethodHealth, now: datetime) -> None:
         if health.failing_since is None:
@@ -895,13 +1162,17 @@ class AlertDispatcher:
             await self._report_delivery_problem(method)
 
     async def _report_delivery_problem(self, method: str) -> None:
-        """Raise or refresh the one open ``system.delivery_failed`` for a method."""
+        """Raise or refresh the one open ``system.delivery_failed`` for a method.
+
+        The alert row, the event announcing it, and clearing the method's
+        ``report_due`` are one transaction: a restart before it leaves the
+        report due, and the next delivery pass makes it.
+        """
         now = self._clock()
         now_iso = iso(now)
         label = method_label(method)
-        pending_event: tuple[str, AlertPayload] | None = None
-        async with self._serialized():
-            try:
+        try:
+            async with self._transaction():
                 counts = await self._outbox.counts(method, iso(now - DELIVERY_MAX_AGE))
                 health = await self._outbox.health(method)
                 detail = {
@@ -914,62 +1185,116 @@ class AlertDispatcher:
                 summary = _delivery_problem_summary(label, detail)
                 title = f"{label} alert delivery failed"
                 existing = await self._open_delivery_alert(method)
+                await self._outbox.report_done(method)
                 if existing is not None:
                     old = _load_detail(existing["detail"])
-                    if {k: old.get(k) for k in detail} == detail:
-                        await self._db.commit()
-                        return
-                    await self._db.execute(
-                        "UPDATE home_alerts SET detail = ? WHERE id = ?",
-                        (json.dumps(detail, sort_keys=True), existing["id"]),
-                    )
-                    pending_event = (
-                        "alert.updated",
-                        _delivery_alert_payload(
-                            existing["id"], title, summary, method,
-                            existing["created_at"], existing["read_at"],
-                        ),
-                    )
+                    if {k: old.get(k) for k in detail} != detail:
+                        await self._db.execute(
+                            "UPDATE home_alerts SET detail = ? WHERE id = ?",
+                            (json.dumps(detail, sort_keys=True), existing["id"]),
+                        )
+                        await self._publish_in_transaction(
+                            "alert.updated",
+                            _delivery_alert_payload(
+                                existing["id"], title, summary, method,
+                                existing["created_at"], existing["read_at"],
+                            ),
+                            method,
+                        )
                 else:
-                    cursor = await self._db.execute(
-                        """INSERT INTO home_alerts
-                           (alert_type, severity, title, detail, issue_key,
-                            device_count, risk_description, remediation, created_at)
-                           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)""",
-                        (
-                            AlertType.SYSTEM_DELIVERY_FAILED.value,
-                            Severity.MEDIUM.value,
-                            title,
-                            json.dumps(detail, sort_keys=True),
-                            _delivery_issue_key(method),
-                            DELIVERY_RISK,
-                            DELIVERY_REMEDIATION,
-                            now_iso,
-                        ),
-                    )
-                    alert_id = cursor.lastrowid
-                    if alert_id is None:
-                        raise RuntimeError("Delivery alert insert did not return an id")
-                    pending_event = (
-                        "alert.new",
-                        _delivery_alert_payload(alert_id, title, summary, method, now_iso, None),
-                    )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                logger.exception("Could not record a delivery problem for %s", method)
-                return
-        if pending_event is not None and self._bus is not None:
-            event_type, payload = pending_event
-            await self._bus.publish(event_type, payload, source_id=f"delivery:{method}")
+                    await self._raise_delivery_alert(method, title, summary, detail, now_iso)
+        except Exception:
+            self._deferred.clear()
+            logger.exception("Could not record a delivery problem for %s", method)
+            return
+        await self._publish_deferred()
 
-    async def _resolve_delivery_problem(self, method: str) -> None:
-        now_iso = iso(self._clock())
-        pending_event: AlertPayload | None = None
-        async with self._serialized():
-            try:
+    async def _raise_delivery_alert(
+        self, method: str, title: str, summary: str, detail: dict[str, Any], now_iso: str
+    ) -> None:
+        """Insert a method's delivery problem alert and its event. The caller
+        holds the lock and owns the transaction."""
+        cursor = await self._db.execute(
+            """INSERT INTO home_alerts
+               (alert_type, severity, title, detail, issue_key,
+                device_count, risk_description, remediation, created_at)
+               VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+            (
+                AlertType.SYSTEM_DELIVERY_FAILED.value,
+                Severity.MEDIUM.value,
+                title,
+                json.dumps(detail, sort_keys=True),
+                _delivery_issue_key(method),
+                DELIVERY_RISK,
+                DELIVERY_REMEDIATION,
+                now_iso,
+            ),
+        )
+        alert_id = cursor.lastrowid
+        if alert_id is None:
+            raise RuntimeError("Delivery alert insert did not return an id")
+        await self._publish_in_transaction(
+            "alert.new",
+            _delivery_alert_payload(alert_id, title, summary, method, now_iso, None),
+            method,
+        )
+
+    async def _publish_in_transaction(
+        self, event_type: str, payload: AlertPayload, method: str
+    ) -> None:
+        """Persist the event with the caller's transaction, then announce it.
+        The caller holds the ordering lock. A bus without that ability gets
+        the event after the transaction commits (``_publish_deferred``)."""
+        publish = getattr(self._bus, "publish_serialized", None)
+        if publish is not None:
+            await publish(event_type, payload, source_id=f"delivery:{method}")
+        elif self._bus is not None:
+            self._deferred.append((event_type, payload, f"delivery:{method}"))
+
+    async def _publish_deferred(self) -> None:
+        deferred, self._deferred = self._deferred, []
+        for event_type, payload, source_id in deferred:
+            await self._bus.publish(event_type, payload, source_id=source_id)
+
+    async def _report_due_problems(self) -> None:
+        """Report drops and expiries whose report a restart interrupted."""
+        try:
+            async with self._serialized():
+                due = await self._outbox.reports_due()
+        except Exception as exc:
+            logger.error("Could not read due delivery reports (error=%s)", type(exc).__name__)
+            return
+        await self._report_problems(due)
+
+    async def _resolve_problem(self, method: str, *, after_failure: bool) -> None:
+        """Resolve the method's delivery problem once the method has shown it
+        works again.
+
+        The evidence is stored per method, where retention cannot erase it:
+        the method is not failing and has delivered since its last drop or
+        expiry. A failing method's problem resolves on that first success
+        (``after_failure``). A problem raised for drops or expiries while the
+        method was otherwise working also waits ``problem_quiet_after`` with
+        no new one, so the operator sees it. The check, the resolution, and its
+        event are one transaction: a drop recorded in between keeps it open.
+        """
+        now = self._clock()
+        now_iso = iso(now)
+        try:
+            async with self._transaction():
                 existing = await self._open_delivery_alert(method)
                 if existing is None:
+                    return
+                health = await self._outbox.health(method)
+                if health.consecutive_failures or health.failing_since is not None:
+                    return
+                if not health.delivered_since_problem:
+                    return
+                if (
+                    not after_failure
+                    and health.last_problem_at is not None
+                    and now - parse_iso(health.last_problem_at) < self._problem_quiet_after
+                ):
                     return
                 detail = _load_detail(existing["detail"])
                 detail["resolved_at"] = now_iso
@@ -980,52 +1305,24 @@ class AlertDispatcher:
                        WHERE id = ?""",
                     (json.dumps(detail, sort_keys=True), now_iso, now_iso, existing["id"]),
                 )
-                await self._db.commit()
-                pending_event = {
-                    **_delivery_alert_payload(
-                        existing["id"], existing["title"],
-                        _delivery_problem_summary(method_label(method), detail),
-                        method, existing["created_at"], existing["read_at"] or now_iso,
-                    ),
-                    "actioned_at": now_iso,
-                    "detail": {"resolved_at": now_iso},
-                }
-            except Exception:
-                await self._db.rollback()
-                logger.exception("Could not resolve the delivery problem for %s", method)
-                return
-        if pending_event is not None and self._bus is not None:
-            await self._bus.publish("alert.updated", pending_event, source_id=f"delivery:{method}")
-
-    async def _resolve_settled_problem(self, method: str) -> None:
-        """Resolve a delivery problem the method has delivered its way past.
-
-        A failing method's problem resolves on its first success. A problem
-        raised for dropped or expired rows while the method was healthy (queue
-        overflow, an event pruned before it was sent) has no recovery to wait
-        for, so it resolves once the method is not failing, has delivered since
-        the last drop or expiry, and ``problem_quiet_after`` has passed with no
-        new one. Until then it stays open so the operator sees it.
-        """
-        now = self._clock()
-        async with self._serialized():
-            existing = await self._open_delivery_alert(method)
-            if existing is None:
-                return
-            health = await self._outbox.health(method)
-            last_problem = await self._outbox.last_problem_at(method)
-            await self._db.commit()
-        if health.consecutive_failures or health.failing_since is not None:
+                await self._publish_in_transaction(
+                    "alert.updated",
+                    {
+                        **_delivery_alert_payload(
+                            existing["id"], existing["title"],
+                            _delivery_problem_summary(method_label(method), detail),
+                            method, existing["created_at"], existing["read_at"] or now_iso,
+                        ),
+                        "actioned_at": now_iso,
+                        "detail": {"resolved_at": now_iso},
+                    },
+                    method,
+                )
+        except Exception:
+            self._deferred.clear()
+            logger.exception("Could not resolve the delivery problem for %s", method)
             return
-        if health.last_delivered_at is None:
-            return
-        if last_problem is not None:
-            problem_at = parse_iso(last_problem)
-            if parse_iso(health.last_delivered_at) < problem_at:
-                return
-            if now - problem_at < self._problem_quiet_after:
-                return
-        await self._resolve_delivery_problem(method)
+        await self._publish_deferred()
 
     async def _open_delivery_alert(self, method: str) -> aiosqlite.Row | None:
         cursor = await self._db.execute(
@@ -1038,7 +1335,23 @@ class AlertDispatcher:
         return await cursor.fetchone()
 
 
-# Delivered more than this long after it was queued, a send says so.
+@dataclass(frozen=True, eq=False)
+class Claim:
+    """A row claimed for one send, with its event and the type it goes as."""
+
+    row: Delivery
+    event_type: str
+    payload: AlertPayload
+
+
+def _severity_value(payload: AlertPayload) -> str | None:
+    try:
+        return Severity(payload["severity"]).value
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+# Delivered more than this long after its first event was raised, a send says so.
 LATE_DELIVERY_SECONDS = 60
 
 DELIVERY_RISK = (

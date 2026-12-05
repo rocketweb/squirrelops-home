@@ -160,6 +160,21 @@ class EventBus:
                             "Error scheduling callback for subscription %s", sub.id
                         )
 
+    async def publish_serialized(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        source_id: str | None = None,
+    ) -> int:
+        """Publish while the caller holds ``serialized()``.
+
+        The append commits the caller's open transaction with the event, so a
+        row and the event announcing it are persisted together or not at all.
+        """
+        if not self._lock.locked():
+            raise RuntimeError("publish_serialized requires serialized()")
+        return await self._publish_serialized(event_type, payload, source_id=source_id)
+
     @asynccontextmanager
     async def serialized(self):
         """Hold event ordering across a related database transaction."""

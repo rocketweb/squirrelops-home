@@ -1,0 +1,1369 @@
+"""Model-based interleaving harness for the durable alert outbox.
+
+The harness runs the real ``AlertDispatcher`` against a real SQLite database
+and a real ``EventBus``, under a cooperative scheduler that decides, step by
+step, which waiting piece of work runs next. An oracle that knows nothing of
+the dispatcher's tables tracks every alert event, every configuration change,
+and everything each receiver got, and checks the delivery invariants after
+every step and at quiescence.
+
+Delivery invariants, per alert and per delivery method (the "receiver" of a
+method is every endpoint the method has pointed at):
+
+I1  At least once or reported. Every alert event at or above the method's
+    minimum severity, while the method stays on and keeps accepting that
+    severity, is delivered, or the operator is told through
+    ``system.delivery_failed`` (expiry, drop, or a held event that cannot be
+    queued). Nothing disappears silently, across restarts and retention
+    pruning included. An event counts as delivered when the receiver later
+    got a state of the alert at least as new, or when the receiver's last
+    state of the alert in that episode already equals the alert's latest
+    state (an update that went back to what was delivered is not resent).
+    An alert the operator deleted (Clear History, retention) owes nothing.
+
+I2  New before updated. A receiver never gets ``alert.updated`` for an alert
+    episode it has not got ``alert.new`` for. An episode is a run of
+    notification-eligible events; a dismissal, action, or resolution closes
+    it, and the next eligible event opens a new one, whose first notice is
+    ``alert.new`` even when the producer published ``alert.updated``.
+
+I3  Eventual latest state. Once deliveries succeed and no new events arrive,
+    the last thing the receiver got for the alert reflects the latest title
+    and severity the method accepted, after the five-minute update cooldown.
+
+I4  No stale destination. A send starts only with the configuration current
+    at that moment: the method on, its current URL and identifier setting,
+    and an event at or above its current minimum severity. A request already
+    on the wire when the configuration changes may finish. Slack digests
+    included.
+
+I5  No stale cancellation. A row is cancelled, acknowledged, or expired only
+    on the strength of its current event: a cancellation needs the method off,
+    the event below the current minimum, or the event equal to what the
+    receiver already holds; an acknowledgement needs the receiver to have the
+    acknowledged event; an expiry needs an unacknowledged event of the alert
+    that is at least 24 hours old.
+
+I6  Honest timing. No event older than 24 hours (measured from when it was
+    first raised, which is persisted) is delivered, and a delivery a minute or
+    more after the event it carries, or after the oldest event its episode
+    still owed, says so in ``delivery.delayed_seconds``.
+
+I7  Honest recovery. A delivery problem alert resolves only after a
+    successful send that is not older than the method's last drop or expiry.
+
+I8  Bounded work. Enqueueing one event reads a bounded number of events,
+    whatever the backlog behind a stuck one (checked by a dedicated test).
+
+``World`` holds one schedule: database, bus, dispatcher, configuration,
+endpoints, faults, scheduler, and oracle. ``run_random`` drives it with a
+seeded random choice of the next step; the scripted tests in
+``test_alert_outbox_invariants.py`` drive it by hand.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import json
+import random
+import sqlite3
+import sys
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher, RedirectRefusedError
+from squirrelops_home_sensor.db.schema import create_all_tables
+from squirrelops_home_sensor.events.bus import EventBus
+from squirrelops_home_sensor.events.log import EventLog
+
+SEVERITIES = ("low", "medium", "high", "critical")
+RANK = {name: index for index, name in enumerate(SEVERITIES)}
+MAX_AGE = timedelta(hours=24)
+LATE = timedelta(seconds=60)
+QUEUED_METHODS = ("webhook", "slack", "home_assistant")
+TITLES = ("Decoy tripped", "Port scan detected", "Credential used", "Write activity")
+ALERT_EVENTS = ("alert.new", "alert.updated")
+START = datetime(2026, 12, 2, 10, 0, tzinfo=UTC)
+
+
+# ---------------------------------------------------------------------------
+# Clock and scheduler
+# ---------------------------------------------------------------------------
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+@dataclass(eq=False)
+class Parked:
+    label: str
+    future: asyncio.Future[None]
+    order: int
+    task: asyncio.Task[Any] | None = None
+
+
+class Scheduler:
+    """Lets exactly one piece of work run between two quiet points.
+
+    Work parks at ``point`` (before a lock region, a database statement, a
+    callback, or a network request) and runs only when released. Between two
+    releases the harness waits until nothing is runnable and no database call
+    is in flight, so a schedule is a sequence of single releases.
+    """
+
+    def __init__(self, rng: random.Random, db_point_rate: float) -> None:
+        self.rng = rng
+        self.db_point_rate = db_point_rate
+        self.parked: list[Parked] = []
+        self.inflight = 0
+        self.free = False
+        self.tasks: set[asyncio.Task[Any]] = set()
+        self._order = 0
+
+    async def point(self, label: str) -> None:
+        if self.free:
+            return
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._order += 1
+        entry = Parked(label, future, self._order, asyncio.current_task())
+        self.parked.append(entry)
+        try:
+            await future
+        finally:
+            if entry in self.parked:
+                self.parked.remove(entry)
+
+    async def maybe_point(self, label: str) -> None:
+        if not self.free and self.rng.random() < self.db_point_rate:
+            await self.point(label)
+
+    def release(self, entry: Parked) -> None:
+        if entry in self.parked:
+            self.parked.remove(entry)
+        if not entry.future.done():
+            entry.future.set_result(None)
+
+    def release_all(self) -> None:
+        for entry in list(self.parked):
+            self.release(entry)
+
+    def spawn(self, coro: Awaitable[Any], name: str) -> asyncio.Task[Any]:
+        # A fresh context: a callback scheduled by a producer is its own work.
+        task = asyncio.get_running_loop().create_task(
+            coro, name=name, context=contextvars.Context()  # type: ignore[arg-type]
+        )
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    async def quiesce(self) -> None:
+        loop = asyncio.get_running_loop()
+        quiet = 0
+        spins = 0
+        while quiet < 3:
+            await asyncio.sleep(0)
+            if self.inflight == 0 and not loop._ready:  # type: ignore[attr-defined]
+                quiet += 1
+                continue
+            quiet = 0
+            spins += 1
+            if spins > 2_000_000:
+                raise RuntimeError("harness did not quiesce")
+
+
+def _caller() -> str:
+    """The dispatcher or outbox function that is about to wait, for labels."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if name.endswith(("alerts/dispatcher.py", "alerts/outbox.py")) and (
+            frame.f_code.co_name not in ("_serialized", "_transaction", "execute", "commit")
+        ):
+            return frame.f_code.co_name
+        frame = frame.f_back  # type: ignore[assignment]
+    return "?"
+
+
+# ---------------------------------------------------------------------------
+# Database wrappers
+# ---------------------------------------------------------------------------
+
+
+def instrument(db: aiosqlite.Connection, sched: Scheduler) -> None:
+    """Count every database call in flight, whoever makes it."""
+    original = db._execute
+
+    async def counted(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        sched.inflight += 1
+        try:
+            return await original(fn, *args, **kwargs)
+        finally:
+            sched.inflight -= 1
+
+    db._execute = counted  # type: ignore[method-assign]
+
+
+class Faults:
+    """Database failures injected into the dispatcher's own statements."""
+
+    def __init__(self) -> None:
+        self.enqueue_once = 0
+        self.poisoned: set[int] = set()
+        self.writes_once = 0
+
+    def check(self, sql: str, params: Any) -> None:
+        text = " ".join(sql.split())
+        if text.startswith("INSERT INTO alert_deliveries") and "'pending'" in text:
+            alert_id = params[0] if params else None
+            if self.enqueue_once > 0:
+                self.enqueue_once -= 1
+                raise sqlite3.OperationalError("database is locked")
+            if alert_id in self.poisoned:
+                raise sqlite3.OperationalError("disk I/O error")
+        verb = text.split(" ", 1)[0].upper()
+        if self.writes_once > 0 and verb in ("INSERT", "UPDATE", "DELETE"):
+            self.writes_once -= 1
+            raise sqlite3.OperationalError("database is locked")
+
+
+class _CountingCursor:
+    def __init__(self, cursor: Any, world: World) -> None:
+        self._cursor = cursor
+        self._world = world
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    async def fetchall(self) -> Any:
+        rows = await self._cursor.fetchall()
+        self._world.event_rows_read += len(rows)
+        return rows
+
+    async def fetchone(self) -> Any:
+        row = await self._cursor.fetchone()
+        if row is not None:
+            self._world.event_rows_read += 1
+        return row
+
+
+class PointDB:
+    """The dispatcher's view of the database: every statement may wait."""
+
+    def __init__(self, db: aiosqlite.Connection, world: World) -> None:
+        self._db = db
+        self._world = world
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._db, name)
+
+    async def execute(self, sql: str, parameters: Any = None) -> Any:
+        await self._world.sched.maybe_point(f"db:{_caller()}")
+        self._world.faults.check(sql, parameters)
+        cursor = await self._db.execute(sql, parameters)
+        if "FROM events" in sql:
+            return _CountingCursor(cursor, self._world)
+        return cursor
+
+    async def commit(self) -> None:
+        await self._world.sched.maybe_point(f"commit:{_caller()}")
+        await self._db.commit()
+
+    async def rollback(self) -> None:
+        await self._db.rollback()
+
+
+class ClockedEventLog(EventLog):
+    """The event log, with ``created_at`` from the harness clock."""
+
+    def __init__(self, db: aiosqlite.Connection, clock: Clock) -> None:
+        super().__init__(db)
+        self._clock = clock
+
+    async def append(
+        self, event_type: str, payload: dict[str, Any], source_id: str | None = None
+    ) -> int:
+        stamp = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        cursor = await self._db.execute(
+            "INSERT INTO events (event_type, payload, source_id, created_at) VALUES (?, ?, ?, ?)",
+            (event_type, json.dumps(payload), source_id, stamp),
+        )
+        await self._db.commit()
+        if cursor.lastrowid is None:
+            raise RuntimeError("no sequence")
+        return int(cursor.lastrowid)
+
+
+class HarnessBus(EventBus):
+    def __init__(self, log: EventLog, world: World) -> None:
+        super().__init__(log)
+        self._world = world
+
+    def _broadcast(
+        self, seq: int, event_type: str, payload: dict[str, Any], source_id: str | None
+    ) -> None:
+        self._world.oracle.on_event(seq, event_type, payload)
+        event = {"seq": seq, "event_type": event_type, "payload": payload,
+                 "source_id": source_id}
+        for sub in list(self._subscriptions):
+            if sub.callback is None:
+                continue
+            if "*" in sub.event_types or event_type in sub.event_types:
+                self._world.sched.spawn(
+                    self._deliver(sub.callback, event), f"callback:{event_type}:{seq}"
+                )
+
+    async def _deliver(self, callback: Any, event: dict[str, Any]) -> None:
+        await self._world.sched.point(f"callback:{event['event_type']}:{event['seq']}")
+        await callback(event)
+
+    @contextlib.asynccontextmanager
+    async def serialized(self):  # type: ignore[override]
+        await self._world.sched.point(f"lock:{_caller()}")
+        async with self._lock:
+            # A decision committed in this region was made within it.
+            started = self._world.oracle.tick
+            try:
+                yield
+            finally:
+                self._world.oracle.region_starts.append(started)
+
+    @contextlib.asynccontextmanager
+    async def producer_lock(self):
+        """The ordering lock without a scheduling point: producers are atomic."""
+        async with self._lock:
+            yield
+
+    async def publish_locked(self, event_type: str, payload: dict[str, Any]) -> int:
+        return await self._publish_serialized(event_type, payload)
+
+
+# ---------------------------------------------------------------------------
+# Configuration, endpoints, handlers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MethodConf:
+    enabled: bool = True
+    version: int = 1
+    identifiers: bool = True
+    min_severity: str = "low"
+
+
+@dataclass
+class Endpoint:
+    mode: str = "ok"  # ok, refuse, lost, redirect
+    fail_next: int = 0
+
+
+class Handler:
+    def __init__(self, world: World, method: str, version: int, identifiers: bool) -> None:
+        self.world = world
+        self.method = method
+        self.version = version
+        self.identifiers = identifiers
+
+    async def __call__(self, payload: dict[str, Any]) -> None:
+        await self._send([payload], digest=False)
+
+    async def _send(self, payloads: list[dict[str, Any]], *, digest: bool) -> None:
+        world = self.world
+        started = world.clock()
+        world.oracle.on_send_start(self.method, self.version, self.identifiers, payloads)
+        await world.sched.point(f"send:{self.method}")
+        endpoint = world.endpoint(self.method, self.version)
+        if endpoint.fail_next > 0:
+            endpoint.fail_next -= 1
+            raise ConnectionRefusedError("refused")
+        if endpoint.mode == "refuse":
+            raise ConnectionRefusedError("refused")
+        if endpoint.mode == "redirect":
+            raise RedirectRefusedError("redirect")
+        lost = endpoint.mode == "lost"
+        for payload in payloads:
+            world.oracle.on_receipt(self.method, payload, digest=digest, started=started)
+        await world.sched.point(f"response:{self.method}")
+        if lost:
+            raise TimeoutError("response lost")
+        world.oracle.on_success(self.method)
+
+
+class DigestHandler(Handler):
+    async def __call__(self, payloads: list[dict[str, Any]]) -> None:  # type: ignore[override]
+        await self._send(list(payloads), digest=True)
+
+
+async def _log_handler(payload: dict[str, Any]) -> None:
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Oracle
+# ---------------------------------------------------------------------------
+
+
+def _summary(payload: dict[str, Any]) -> tuple[str, str]:
+    return (str(payload.get("severity", "")), str(payload.get("title", "")))
+
+
+def _canonical(payload: dict[str, Any]) -> str:
+    stripped = {k: v for k, v in payload.items() if k not in ("event_type", "delivery")}
+    return json.dumps(stripped, sort_keys=True, default=str)
+
+
+def _lifecycle(event_type: str, payload: dict[str, Any]) -> bool:
+    detail = payload.get("detail")
+    return event_type == "alert.updated" and bool(
+        payload.get("read_at")
+        or payload.get("actioned_at")
+        or (isinstance(detail, dict) and detail.get("resolved_at"))
+    )
+
+
+@dataclass
+class Ev:
+    seq: int
+    alert: tuple[int, int]  # (generation, alert id)
+    event_type: str
+    severity: str
+    title: str
+    lifecycle: bool
+    episode: int
+    raised: datetime
+    delivery_method: str | None
+    key: str
+    tick: int
+
+    @property
+    def summary(self) -> tuple[str, str]:
+        return (self.severity, self.title)
+
+
+@dataclass
+class Receipt:
+    event: Ev
+    event_type: str
+    tick: int
+    at: datetime
+
+
+@dataclass
+class Row:
+    alert: tuple[int, int]
+    method: str
+    event_seq: int
+    state: str
+    error: str | None
+    finished_at: str | None
+
+
+class Oracle:
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.tick = 0
+        self.violations: list[str] = []
+        self.generation: dict[int, int] = {}
+        self.events: dict[tuple[int, int], list[Ev]] = {}
+        self.by_seq: dict[int, Ev] = {}
+        self.episodes: dict[tuple[int, int], tuple[int, bool]] = {}
+        self.receipts: dict[tuple[str, tuple[int, int]], list[Receipt]] = {}
+        self.successes: dict[str, list[datetime]] = {m: [] for m in QUEUED_METHODS}
+        self.timeline: dict[str, list[tuple[int, MethodConf]]] = {}
+        # Row ids are reused once Clear History or housekeeping removes the
+        # newest rows; a finished row's event never changes.
+        self.rows_seen: dict[tuple[int, tuple[int, int], str, int], str] = {}
+        self.reported: list[tuple[tuple[int, int], str, int, int]] = []
+        self.problem_times: dict[str, list[datetime]] = {m: [] for m in QUEUED_METHODS}
+        self.problem_told: dict[str, list[int]] = {m: [] for m in QUEUED_METHODS}
+        self.acked: dict[tuple[tuple[int, int], str], int] = {}
+        self.resolutions: list[tuple[str, int]] = []
+        self.last_observed_tick = 0
+        # Where the dispatcher's lock regions since the last observation began.
+        self.region_starts: list[int] = []
+        self.first_receipt_checks: list[tuple[str, Receipt, dict[str, Any]]] = []
+
+    # -- bookkeeping --------------------------------------------------------
+
+    def bump(self) -> int:
+        self.tick += 1
+        return self.tick
+
+    def fail(self, invariant: str, message: str) -> None:
+        self.violations.append(f"{invariant}: {message} (tick {self.tick})")
+
+    def record_config(self, method: str, conf: MethodConf) -> None:
+        self.timeline.setdefault(method, []).append((self.bump(), replace(conf)))
+
+    def conf_at(self, method: str, tick: int) -> MethodConf:
+        current = self.timeline[method][0][1]
+        for at, conf in self.timeline[method]:
+            if at > tick:
+                break
+            current = conf
+        return current
+
+    def alert_key(self, alert_id: int) -> tuple[int, int]:
+        return (self.generation.get(alert_id, 0), alert_id)
+
+    def forget_alerts(self, deleted: set[int]) -> None:
+        """Alerts the operator deleted owe nothing; their ids may be reused."""
+        for alert_id in deleted:
+            self.generation[alert_id] = self.generation.get(alert_id, 0) + 1
+
+    # -- events -------------------------------------------------------------
+
+    def on_event(self, seq: int, event_type: str, payload: dict[str, Any]) -> None:
+        if event_type not in ALERT_EVENTS:
+            return
+        alert_id = payload.get("id")
+        if not isinstance(alert_id, int):
+            return
+        key = self.alert_key(alert_id)
+        lifecycle = _lifecycle(event_type, payload)
+        episode, open_ = self.episodes.get(key, (0, False))
+        if lifecycle:
+            open_ = False
+        elif not open_:
+            episode, open_ = episode + 1, True
+        self.episodes[key] = (episode, open_)
+        event = Ev(
+            seq=seq, alert=key, event_type=event_type,
+            severity=str(payload.get("severity", "")), title=str(payload.get("title", "")),
+            lifecycle=lifecycle, episode=episode, raised=self.world.clock(),
+            delivery_method=payload.get("delivery_method"), key=_canonical(payload),
+            tick=self.bump(),
+        )
+        self.events.setdefault(key, []).append(event)
+        self.by_seq[seq] = event
+        if payload.get("alert_type") == "system.delivery_failed":
+            method = str(payload.get("delivery_method"))
+            if method in self.problem_told:
+                if lifecycle:
+                    self.on_resolution(method)
+                else:
+                    self.problem_told[method].append(self.tick)
+
+    def obligated(self, event: Ev, method: str, until: int | None = None) -> bool:
+        """The method must deliver this event, or report that it did not."""
+        if event.lifecycle or event.delivery_method == method or event.severity not in RANK:
+            return False
+        entries = self.timeline[method]
+        states = [self.conf_at(method, event.tick)]
+        states += [conf for at, conf in entries if at > event.tick and (until is None or at <= until)]
+        return all(c.enabled and RANK[c.min_severity] <= RANK[event.severity] for c in states)
+
+    def match(self, payload: dict[str, Any]) -> Ev | None:
+        alert_id = payload.get("id")
+        if not isinstance(alert_id, int):
+            return None
+        canonical = _canonical(payload)
+        for generation in range(self.generation.get(alert_id, 0), -1, -1):
+            found = [e for e in self.events.get((generation, alert_id), []) if e.key == canonical]
+            if found:
+                return max(found, key=lambda e: e.seq)
+        return None
+
+    # -- sends --------------------------------------------------------------
+
+    def on_send_start(
+        self, method: str, version: int, identifiers: bool, payloads: list[dict[str, Any]]
+    ) -> None:
+        conf = self.world.conf[method]
+        if not conf.enabled:
+            self.fail("I4", f"{method} send started after the method was turned off")
+        elif version != conf.version:
+            self.fail("I4", f"{method} send started to a replaced destination (v{version})")
+        elif identifiers != conf.identifiers:
+            self.fail("I4", f"{method} send started with a stale identifier setting")
+        for payload in payloads:
+            if payload.get("event_type") == "alert.test":
+                continue
+            severity = str(payload.get("severity", ""))
+            if severity in RANK and RANK[severity] < RANK[conf.min_severity]:
+                self.fail(
+                    "I4",
+                    f"{method} send of a {severity} event below the current minimum "
+                    f"{conf.min_severity}",
+                )
+
+    def on_success(self, method: str) -> None:
+        self.successes[method].append(self.world.clock())
+
+    def on_receipt(
+        self, method: str, payload: dict[str, Any], *, digest: bool, started: datetime
+    ) -> None:
+        """A payload reached the receiver. Timing is judged as of when the
+        send started: lateness is rendered then, and the wire is not ours."""
+        event_type = str(payload.get("event_type"))
+        if event_type == "alert.test":
+            return
+        event = self.match(payload)
+        if event is None:
+            self.fail("I1", f"{method} received a payload that matches no published event")
+            return
+        now = started
+        receipt = Receipt(event=event, event_type=event_type, tick=self.bump(), at=now)
+        history = self.receipts.setdefault((method, event.alert), [])
+        if event_type == "alert.updated" and not any(
+            r.event_type == "alert.new" and r.event.episode == event.episode for r in history
+        ):
+            self.fail(
+                "I2",
+                f"{method} got alert.updated for alert {event.alert[1]} episode "
+                f"{event.episode} before any alert.new for that episode",
+            )
+        self._check_timing(method, event, now, payload, "carried event")
+        if not any(r.event.episode >= event.episode for r in history):
+            self.first_receipt_checks.append((method, receipt, payload))
+        history.append(receipt)
+
+    def _check_timing(
+        self, method: str, event: Ev, now: datetime, payload: dict[str, Any], what: str
+    ) -> None:
+        age = now - event.raised
+        if age > MAX_AGE:
+            self.fail(
+                "I6",
+                f"{method} delivered alert {event.alert[1]} ({what} seq {event.seq}) "
+                f"{age} after it was raised",
+            )
+        if age >= LATE:
+            delivery = payload.get("delivery")
+            delayed = delivery.get("delayed_seconds") if isinstance(delivery, dict) else None
+            if not isinstance(delayed, int) or delayed < int(age.total_seconds()):
+                self.fail(
+                    "I6",
+                    f"{method} delivered alert {event.alert[1]} ({what} seq {event.seq}) "
+                    f"{int(age.total_seconds())}s late labelled delayed_seconds={delayed}",
+                )
+
+    # -- observation of the database -----------------------------------------
+
+    async def observe(self, db: aiosqlite.Connection) -> None:
+        """Check the dispatcher's committed decisions (I5, I7 bookkeeping)."""
+        cursor = await db.execute(
+            "SELECT id, alert_id, method, event_seq, state, last_error, finished_at "
+            "FROM alert_deliveries"
+        )
+        rows = await cursor.fetchall()
+        cursor = await db.execute("SELECT seq FROM events")
+        present = {int(r[0]) for r in await cursor.fetchall()}
+        window = (min([self.last_observed_tick, *self.region_starts]), self.tick)
+        self.region_starts.clear()
+        for raw in rows:
+            seen_key = (int(raw[0]), self.alert_key(int(raw[1])), str(raw[2]), int(raw[3]))
+            state = str(raw[4])
+            if state in ("pending", "sending") or self.rows_seen.get(seen_key) == state:
+                continue
+            self.rows_seen[seen_key] = state
+            row = Row(
+                alert=self.alert_key(int(raw[1])), method=str(raw[2]), event_seq=int(raw[3]),
+                state=state, error=raw[5], finished_at=raw[6],
+            )
+            if row.method not in QUEUED_METHODS:
+                continue
+            self._judge(row, present, window)
+        cursor = await db.execute(
+            """SELECT issue_key FROM home_alerts WHERE alert_type = 'system.delivery_failed'
+               AND json_extract(detail, '$.resolved_at') IS NULL"""
+        )
+        for (issue_key,) in await cursor.fetchall():
+            method = str(issue_key).removeprefix("delivery:")
+            if method in self.problem_told:
+                self.problem_told[method].append(self.tick)
+        self._judge_resolutions()
+        self.last_observed_tick = self.tick
+
+    def _judge(self, row: Row, present: set[int], window: tuple[int, int]) -> None:
+        method, event = row.method, self.by_seq.get(row.event_seq)
+        receipts = self.receipts.get((method, row.alert), [])
+        if row.state == "delivered":
+            if not any(r.event.seq == row.event_seq for r in receipts):
+                self.fail(
+                    "I5",
+                    f"{method} row for alert {row.alert[1]} acknowledged as of seq "
+                    f"{row.event_seq}, which the receiver never got",
+                )
+            key = (row.alert, method)
+            self.acked[key] = max(self.acked.get(key, 0), row.event_seq)
+            return
+        if row.state == "cancelled":
+            if event is None:
+                return
+            confs = [self.conf_at(method, window[0])]
+            confs += [c for at, c in self.timeline[method] if window[0] < at <= window[1]]
+            if any(
+                not c.enabled or RANK.get(event.severity, -1) < RANK[c.min_severity]
+                for c in confs
+            ):
+                return
+            if any(
+                r.event.episode == event.episode and r.event.summary == event.summary
+                for r in receipts
+            ) or any(r.event.episode > event.episode for r in receipts):
+                return
+            self.fail(
+                "I5",
+                f"{method} cancelled alert {row.alert[1]} seq {row.event_seq} "
+                f"({event.severity} {event.title!r}), which the method still takes",
+            )
+            return
+        if row.state in ("expired", "dropped"):
+            # The row finished inside this observation window; a report
+            # published anywhere in the window may follow it.
+            self.reported.append((row.alert, method, row.event_seq, window[0]))
+            if row.finished_at:
+                from squirrelops_home_sensor.alerts.outbox import parse_iso
+
+                self.problem_times[method].append(parse_iso(row.finished_at))
+        if row.state == "expired":
+            acked = self.acked.get((row.alert, method), 0)
+            now = self.world.clock()
+            owed = [
+                e for e in self.events.get(row.alert, [])
+                if acked < e.seq <= row.event_seq and not e.lifecycle
+            ]
+            if owed and not any(now - e.raised >= MAX_AGE for e in owed):
+                self.fail(
+                    "I5",
+                    f"{method} expired alert {row.alert[1]} seq {row.event_seq} before "
+                    "any owed event of it was 24 hours old",
+                )
+        if row.state == "dropped" and row.error == "EventMissing" and row.event_seq in present:
+            self.fail("I5", f"{method} dropped seq {row.event_seq} as missing while it exists")
+
+    def on_resolution(self, method: str) -> None:
+        self.resolutions.append((method, self.tick))
+
+    def _judge_resolutions(self) -> None:
+        for method, _ in self.resolutions:
+            if method not in self.successes:
+                continue
+            successes = self.successes[method]
+            problems = self.problem_times[method]
+            if not successes:
+                self.fail("I7", f"{method} delivery problem resolved without any success")
+            elif problems and max(successes) < max(problems):
+                self.fail(
+                    "I7",
+                    f"{method} delivery problem resolved on a success older than its "
+                    "last drop or expiry",
+                )
+        self.resolutions.clear()
+
+    def is_reported(self, alert: tuple[int, int], method: str, low: int, high: int) -> bool:
+        for key, row_method, seq, tick in self.reported:
+            if key == alert and row_method == method and low <= seq <= high and any(
+                told >= tick for told in self.problem_told[method]
+            ):
+                return True
+        return False
+
+    # -- quiescence -----------------------------------------------------------
+
+    def final(self, alive: set[int]) -> None:
+        for method, receipt, payload in self.first_receipt_checks:
+            event = receipt.event
+            candidates = [
+                e for e in self.events.get(event.alert, [])
+                if e.episode == event.episode and e.seq <= event.seq
+                and self.obligated(e, method, until=receipt.tick)
+                and not self.is_reported(event.alert, method, e.seq, event.seq)
+            ]
+            if candidates:
+                first = min(candidates, key=lambda e: e.seq)
+                self._check_timing(method, first, receipt.at, payload, "oldest owed event")
+        for key, events in self.events.items():
+            generation, alert_id = key
+            if alert_id not in alive or self.generation.get(alert_id, 0) != generation:
+                continue
+            for method in QUEUED_METHODS:
+                owed = [e for e in events if self.obligated(e, method)]
+                if not owed:
+                    continue
+                latest = max(owed, key=lambda e: e.seq)
+                history = self.receipts.get((method, key), [])
+                last = history[-1] if history else None
+                if last is not None and last.event.seq >= latest.seq:
+                    continue
+                if (
+                    last is not None
+                    and last.event.episode == latest.episode
+                    and last.event.summary == latest.summary
+                ):
+                    continue
+                if self.is_reported(key, method, latest.seq, 1 << 62):
+                    continue
+                got = (
+                    "nothing" if last is None
+                    else f"seq {last.event.seq} episode {last.event.episode} {last.event.summary}"
+                )
+                self.fail(
+                    "I1/I3",
+                    f"{method} never got alert {alert_id} seq {latest.seq} episode "
+                    f"{latest.episode} {latest.summary} and was not told (last got {got})",
+                )
+
+
+# ---------------------------------------------------------------------------
+# The world
+# ---------------------------------------------------------------------------
+
+
+_TEMPLATE: bytes | None = None
+
+
+async def _template() -> bytes:
+    """The migrated schema, built once and copied into each world."""
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        db = await aiosqlite.connect(":memory:")
+        try:
+            await create_all_tables(db)
+            _TEMPLATE = await db._execute(db._conn.serialize)
+        finally:
+            await db.close()
+    return _TEMPLATE
+
+
+class World:
+    """One schedule: database, bus, dispatcher, configuration, and oracle."""
+
+    def __init__(
+        self,
+        seed: int,
+        *,
+        db_point_rate: float = 0.15,
+        max_pending: int = 6,
+        digest_threshold: int = 3,
+        tmp_path: Path | None = None,
+    ) -> None:
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.clock = Clock()
+        self.sched = Scheduler(random.Random(seed * 7919 + 1), db_point_rate)
+        self.faults = Faults()
+        self.oracle = Oracle(self)
+        self.max_pending = max_pending
+        self.digest_threshold = digest_threshold
+        self.tmp_path = tmp_path
+        self.conf: dict[str, MethodConf] = {m: MethodConf() for m in QUEUED_METHODS}
+        for method, conf in self.conf.items():
+            self.oracle.record_config(method, conf)
+        self.endpoints: dict[tuple[str, int], Endpoint] = {}
+        self.event_rows_read = 0
+        self.token = 0
+        self.drain_task: asyncio.Task[Any] | None = None
+        self.subscriptions: list[Any] = []
+        self.trace: list[str] = []
+
+    async def open(self) -> None:
+        self.db = await aiosqlite.connect(":memory:")
+        self.db.row_factory = aiosqlite.Row
+        template = await _template()
+        await self.db._execute(self.db._conn.deserialize, template)
+        await self.db.execute("PRAGMA foreign_keys = ON")
+        await self.db.commit()
+        instrument(self.db, self.sched)
+        self.bus = HarnessBus(ClockedEventLog(self.db, self.clock), self)
+        self.dispatcher = self._new_dispatcher()
+        await self._run_to_end(self.sched.spawn(self._start(self.dispatcher), "start"))
+
+    async def close(self) -> None:
+        for task in list(self.sched.tasks):
+            task.cancel()
+        await asyncio.gather(*list(self.sched.tasks), return_exceptions=True)
+        await self.db.close()
+
+    def _new_dispatcher(self) -> AlertDispatcher:
+        dispatcher = AlertDispatcher(
+            methods_provider=self.methods,
+            db=PointDB(self.db, self),  # type: ignore[arg-type]
+            clock=self.clock,
+            max_pending_per_method=self.max_pending,
+            digest_threshold=self.digest_threshold,
+        )
+        before = len(self.bus._subscriptions)
+        dispatcher.subscribe_to(self.bus)
+        self.subscriptions = self.bus._subscriptions[before:]
+        return dispatcher
+
+    @staticmethod
+    async def _start(dispatcher: AlertDispatcher) -> None:
+        await dispatcher.start()
+        await dispatcher.stop()
+
+    def methods(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = [
+            {"name": "log", "handler": _log_handler, "min_severity": "low"}
+        ]
+        for name in QUEUED_METHODS:
+            conf = self.conf[name]
+            if not conf.enabled:
+                continue
+            entry: dict[str, Any] = {
+                "name": name,
+                "handler": Handler(self, name, conf.version, conf.identifiers),
+                "min_severity": conf.min_severity,
+            }
+            if name == "slack":
+                entry["digest_handler"] = DigestHandler(
+                    self, name, conf.version, conf.identifiers
+                )
+            out.append(entry)
+        return out
+
+    def endpoint(self, method: str, version: int) -> Endpoint:
+        return self.endpoints.setdefault((method, version), Endpoint())
+
+    def current_endpoint(self, method: str) -> Endpoint:
+        return self.endpoint(method, self.conf[method].version)
+
+    def note(self, text: str) -> None:
+        self.trace.append(f"[{self.oracle.tick}] {text}")
+
+    # -- running ------------------------------------------------------------
+
+    async def quiesce(self) -> None:
+        await self.sched.quiesce()
+
+    async def observe(self) -> None:
+        if self.bus._lock.locked():
+            return
+        await self.oracle.observe(self.db)
+
+    async def _run_to_end(self, task: asyncio.Task[Any]) -> None:
+        """Release work, oldest first, until ``task`` finishes."""
+        while not task.done():
+            await self.quiesce()
+            if task.done():
+                break
+            if not self.sched.parked:
+                await asyncio.sleep(0)
+                continue
+            self.sched.release(min(self.sched.parked, key=lambda p: p.order))
+        await self.quiesce()
+        await self.observe()
+
+    async def run_until(self, predicate: Callable[[Parked], bool], limit: int = 5000) -> Parked:
+        """Release work, oldest first, until something matching parks."""
+        for _ in range(limit):
+            await self.quiesce()
+            await self.observe()
+            match = [p for p in self.sched.parked if predicate(p)]
+            if match:
+                return min(match, key=lambda p: p.order)
+            if not self.sched.parked:
+                raise AssertionError("nothing left to run before the expected point")
+            self.sched.release(min(self.sched.parked, key=lambda p: p.order))
+        raise AssertionError("expected point never reached")
+
+    async def run_only(self, predicate: Callable[[Parked], bool], limit: int = 5000) -> None:
+        """Release only matching work, oldest first, until none of it is parked."""
+        for _ in range(limit):
+            await self.quiesce()
+            await self.observe()
+            match = [p for p in self.sched.parked if predicate(p)]
+            if not match:
+                return
+            self.sched.release(min(match, key=lambda p: p.order))
+        raise AssertionError("work kept parking")
+
+    async def settle(self) -> None:
+        """Run everything outstanding, oldest first, to completion."""
+        for _ in range(100_000):
+            await self.quiesce()
+            await self.observe()
+            if not self.sched.parked:
+                if not [t for t in self.sched.tasks if not t.done()]:
+                    return
+                await asyncio.sleep(0)
+                continue
+            self.sched.release(min(self.sched.parked, key=lambda p: p.order))
+        raise AssertionError("did not settle")
+
+    async def do(self, coro: Awaitable[Any], name: str = "op") -> Any:
+        """Run one operation to completion, letting everything else wait."""
+        task = self.sched.spawn(coro, name)
+        await self._run_to_end(task)
+        return task.result()
+
+    def start(self, coro: Awaitable[Any], name: str) -> asyncio.Task[Any]:
+        return self.sched.spawn(coro, name)
+
+    # -- producers (atomic, as the bus-serialized producers are) ------------
+
+    def _token(self) -> str:
+        self.token += 1
+        return f"ev{self.token}"
+
+    def _payload(self, alert_id: int, row: dict[str, Any], token: str) -> dict[str, Any]:
+        detail = json.loads(row["detail"] or "{}")
+        payload: dict[str, Any] = {
+            "id": alert_id, "alert_type": "decoy.trip", "severity": row["severity"],
+            "title": row["title"], "summary": token, "source_ip": "192.0.2.50",
+            "source_mac": "00:00:5e:00:53:01", "created_at": row["created_at"],
+            "read_at": row["read_at"], "actioned_at": row["actioned_at"],
+        }
+        if detail.get("resolved_at"):
+            payload["detail"] = {"resolved_at": detail["resolved_at"]}
+        return payload
+
+    async def raise_alert(self, severity: str = "high", title: str = "Decoy tripped") -> int:
+        async with self.bus.producer_lock():
+            stamp = self.clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            cursor = await self.db.execute(
+                """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip,
+                       created_at) VALUES ('decoy.trip', ?, ?, '{}', '192.0.2.50', ?)""",
+                (severity, title, stamp),
+            )
+            await self.db.commit()
+            alert_id = int(cursor.lastrowid or 0)
+            self.oracle.generation.setdefault(alert_id, self.oracle.generation.get(alert_id, 0))
+            row = await self._row(alert_id)
+            await self.bus.publish_locked("alert.new", self._payload(alert_id, row, self._token()))
+        self.note(f"raise alert {alert_id} {severity} {title!r}")
+        return alert_id
+
+    async def _row(self, alert_id: int) -> dict[str, Any]:
+        cursor = await self.db.execute("SELECT * FROM home_alerts WHERE id = ?", (alert_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else {}
+
+    async def change(
+        self,
+        alert_id: int,
+        *,
+        severity: str | None = None,
+        title: str | None = None,
+        dismiss: bool = False,
+        resolve: bool = False,
+        reopen: bool = False,
+    ) -> bool:
+        async with self.bus.producer_lock():
+            row = await self._row(alert_id)
+            if not row:
+                return False
+            stamp = self.clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            severity = severity or row["severity"]
+            title = title or row["title"]
+            read_at, actioned_at, detail = row["read_at"], row["actioned_at"], row["detail"]
+            if dismiss:
+                read_at = read_at or stamp
+            if resolve:
+                read_at = read_at or stamp
+                actioned_at = actioned_at or stamp
+                detail = json.dumps({"resolved_at": stamp})
+            if reopen:
+                read_at, actioned_at, detail = None, None, "{}"
+            await self.db.execute(
+                """UPDATE home_alerts SET severity = ?, title = ?, read_at = ?,
+                       actioned_at = ?, detail = ? WHERE id = ?""",
+                (severity, title, read_at, actioned_at, detail, alert_id),
+            )
+            await self.db.commit()
+            row = await self._row(alert_id)
+            await self.bus.publish_locked(
+                "alert.updated", self._payload(alert_id, row, self._token())
+            )
+        self.note(
+            f"change alert {alert_id} -> {severity} {title!r}"
+            f"{' dismiss' if dismiss else ''}{' resolve' if resolve else ''}"
+            f"{' reopen' if reopen else ''}"
+        )
+        return True
+
+    async def alive(self) -> set[int]:
+        cursor = await self.db.execute("SELECT id FROM home_alerts")
+        return {int(r[0]) for r in await cursor.fetchall()}
+
+    async def produced(self) -> set[int]:
+        """Alerts the harness's producers own (not the outbox's own reports)."""
+        cursor = await self.db.execute("SELECT id FROM home_alerts WHERE alert_type = 'decoy.trip'")
+        return {int(r[0]) for r in await cursor.fetchall()}
+
+    async def clear_history(self) -> None:
+        from squirrelops_home_sensor.alerts.history import clear_alert_history
+
+        assert self.tmp_path is not None
+        async with self.bus.producer_lock():
+            # Committed state, under the lock: judge rows before they go.
+            await self.oracle.observe(self.db)
+            before = await self.alive()
+            await clear_alert_history(self.db, backup_dir=self.tmp_path / "backups")
+            self.oracle.forget_alerts(before - await self.alive())
+        self.note("clear history")
+
+    async def retention_purge(self) -> None:
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        async with self.bus.producer_lock():
+            # Committed state, under the lock: judge rows before they go.
+            await self.oracle.observe(self.db)
+            before = await self.alive()
+            service = AlertRetentionService(db=self.db, retention_days=1, clock=self.clock)
+            await service.purge()
+            self.oracle.forget_alerts(before - await self.alive())
+        self.note("retention purge")
+
+    async def prune_finished(self) -> None:
+        """Housekeeping that removes every finished row, as seven days would."""
+        async with self.bus.producer_lock():
+            # Committed state, under the lock: judge rows before they go.
+            await self.oracle.observe(self.db)
+            await self.db.execute(
+                """DELETE FROM alert_deliveries
+                   WHERE state IN ('delivered', 'expired', 'dropped', 'cancelled')"""
+            )
+            await self.db.commit()
+        self.note("prune finished delivery rows")
+
+    async def delete_event(self, seq: int) -> None:
+        async with self.bus.producer_lock():
+            await self.db.execute("DELETE FROM events WHERE seq = ?", (seq,))
+            await self.db.commit()
+
+    # -- configuration ------------------------------------------------------
+
+    def configure(self, method: str, **changes: Any) -> None:
+        conf = self.conf[method]
+        for name, value in changes.items():
+            setattr(conf, name, value)
+        self.oracle.record_config(method, conf)
+        self.note(f"configure {method} {changes}")
+
+    # -- restart ------------------------------------------------------------
+
+    async def restart(self) -> None:
+        """The process dies: every task stops and uncommitted writes vanish."""
+        tasks = list(self.sched.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.sched.parked.clear()
+        await self.quiesce()
+        await self.db.rollback()
+        for sub in self.subscriptions:
+            self.bus.unsubscribe(sub)
+        self.drain_task = None
+        self.dispatcher = self._new_dispatcher()
+        self.start(self._start(self.dispatcher), "start")
+        self.note("restart")
+
+    # -- random schedules ---------------------------------------------------
+
+    async def run_random(self, steps: int) -> None:
+        for _ in range(steps):
+            await self.quiesce()
+            await self.observe()
+            if self.oracle.violations:
+                return
+            if self.sched.parked and self.rng.random() < 0.6:
+                entry = self.rng.choice(self.sched.parked)
+                self.sched.release(entry)
+                continue
+            await self._random_op()
+        await self.quiesce()
+        await self.observe()
+
+    async def _random_op(self) -> None:
+        rng = self.rng
+        alive = sorted(await self.produced())
+        ops: list[tuple[float, Callable[[], Awaitable[None]]]] = []
+
+        def add(weight: float, op: Callable[[], Awaitable[None]]) -> None:
+            ops.append((weight, op))
+
+        if len(alive) < 8:
+            add(10, self._op_raise)
+        if alive:
+            add(18, lambda: self._op_change(rng.choice(alive)))
+        if self.drain_task is None or self.drain_task.done():
+            add(12, self._op_drain)
+        add(10, self._op_configure)
+        add(6, self._op_endpoint)
+        add(3, self._op_fault)
+        add(14, self._op_clock)
+        add(2, self._op_restart)
+        add(1, self._op_prune)
+        add(1, self._op_retention)
+        add(0.3, self._op_clear)
+        add(1, self._op_test_send)
+        total = sum(w for w, _ in ops)
+        pick = rng.random() * total
+        for weight, op in ops:
+            pick -= weight
+            if pick <= 0:
+                await op()
+                return
+        await ops[-1][1]()
+
+    async def _op_raise(self) -> None:
+        self.start(
+            self.raise_alert(self.rng.choice(SEVERITIES), self.rng.choice(TITLES)), "raise"
+        )
+
+    async def _op_change(self, alert_id: int) -> None:
+        rng = self.rng
+        kind = rng.choice(["title", "severity", "escalate", "same", "dismiss", "resolve",
+                           "reopen", "reopen"])
+        if kind == "title":
+            coro = self.change(alert_id, title=rng.choice(TITLES))
+        elif kind == "severity":
+            coro = self.change(alert_id, severity=rng.choice(SEVERITIES))
+        elif kind == "escalate":
+            coro = self.change(alert_id, severity="critical", title=rng.choice(TITLES))
+        elif kind == "same":
+            coro = self.change(alert_id)
+        elif kind == "dismiss":
+            coro = self.change(alert_id, dismiss=True)
+        elif kind == "resolve":
+            coro = self.change(alert_id, resolve=True)
+        else:
+            coro = self.change(alert_id, reopen=True, title=rng.choice(TITLES))
+        self.start(coro, f"change:{kind}")
+
+    async def _op_drain(self) -> None:
+        self.drain_task = self.start(self.dispatcher.drain_once(), "drain")
+        self.note("drain")
+
+    async def _op_configure(self) -> None:
+        rng = self.rng
+        method = rng.choice(QUEUED_METHODS)
+        kind = rng.choice(["enabled", "repoint", "identifiers", "min", "min"])
+        conf = self.conf[method]
+        if kind == "enabled":
+            self.configure(method, enabled=not conf.enabled)
+        elif kind == "repoint":
+            self.configure(method, version=conf.version + 1)
+        elif kind == "identifiers":
+            self.configure(method, identifiers=not conf.identifiers)
+        else:
+            self.configure(method, min_severity=rng.choice(SEVERITIES))
+
+    async def _op_endpoint(self) -> None:
+        rng = self.rng
+        method = rng.choice(QUEUED_METHODS)
+        endpoint = self.current_endpoint(method)
+        if rng.random() < 0.3:
+            endpoint.fail_next += rng.randint(1, 3)
+        else:
+            endpoint.mode = rng.choice(["ok", "ok", "refuse", "lost", "redirect"])
+        self.note(f"endpoint {method} {endpoint}")
+
+    async def _op_fault(self) -> None:
+        rng = self.rng
+        kind = rng.choice(["enqueue_once", "writes_once", "poison"])
+        if kind == "enqueue_once":
+            self.faults.enqueue_once += 1
+        elif kind == "writes_once":
+            self.faults.writes_once += rng.randint(1, 2)
+        else:
+            alive = sorted(await self.produced())
+            if self.faults.poisoned and rng.random() < 0.5:
+                self.faults.poisoned.clear()
+            elif alive:
+                self.faults.poisoned.add(rng.choice(alive))
+        self.note(f"fault {kind}")
+
+    async def _op_clock(self) -> None:
+        seconds = self.rng.choice([1, 5, 30, 61, 301, 301, 901, 3600, 6 * 3600, 25 * 3600])
+        self.clock.advance(seconds)
+        self.oracle.bump()
+        self.note(f"clock +{seconds}s")
+
+    async def _op_restart(self) -> None:
+        await self.restart()
+
+    async def _op_prune(self) -> None:
+        self.start(self.prune_finished(), "prune")
+
+    async def _op_retention(self) -> None:
+        self.start(self.retention_purge(), "retention")
+
+    async def _op_clear(self) -> None:
+        if self.tmp_path is not None:
+            self.start(self.clear_history(), "clear")
+
+    async def _op_test_send(self) -> None:
+        method = self.rng.choice(QUEUED_METHODS)
+        self.start(self.dispatcher.send_test_event(method), f"test:{method}")
+
+    # -- quiescence ---------------------------------------------------------
+
+    async def finish(self, *, keep_poison: bool | None = None) -> None:
+        """Heal what can heal, deliver everything owed, and judge the run."""
+        self.sched.free = True
+        self.sched.release_all()
+        for task in list(self.sched.tasks):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await task
+        for endpoint in self.endpoints.values():
+            endpoint.mode, endpoint.fail_next = "ok", 0
+        self.faults.enqueue_once = self.faults.writes_once = 0
+        if keep_poison is None:
+            keep_poison = self.rng.random() < 0.5
+        if not keep_poison:
+            self.faults.poisoned.clear()
+        for _ in range(12):
+            self.clock.advance(901)
+            await self._free_drain()
+        self.clock.advance(25 * 3600)
+        await self._free_drain()
+        for _ in range(6):
+            self.clock.advance(901)
+            await self._free_drain()
+        self.oracle.final(await self.alive())
+
+    async def _free_drain(self) -> None:
+        await self.dispatcher.drain_once()
+        for _ in range(20):
+            pending = [t for t in self.sched.tasks if not t.done()]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.quiesce()
+        await self.observe()
+
+    def report(self) -> str:
+        lines = [f"seed {self.seed}: {len(self.oracle.violations)} violation(s)"]
+        lines += self.oracle.violations[:10]
+        lines.append("trace (last 60):")
+        lines += self.trace[-60:]
+        return "\n".join(lines)
+
+
+@dataclass
+class RunResult:
+    seed: int
+    violations: list[str] = field(default_factory=list)
+    report: str = ""
+
+
+async def run_schedule(
+    seed: int, steps: int, tmp_path: Path, *, db_point_rate: float = 0.15
+) -> RunResult:
+    world = World(seed, tmp_path=tmp_path, db_point_rate=db_point_rate)
+    await world.open()
+    try:
+        await world.run_random(steps)
+        if not world.oracle.violations:
+            await world.finish()
+    finally:
+        await world.close()
+    return RunResult(seed, list(world.oracle.violations), world.report())
