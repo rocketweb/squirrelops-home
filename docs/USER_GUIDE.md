@@ -1271,6 +1271,14 @@ it forwards from the internet and names the device behind each one.
   devices; both forwards are shown. The sensor recognizes a connection by how
   the router names its forward list, so a router restart does not make known
   forwards look new.
+- **Upgrade note: Expected from a 2.3.0 development build.** Builds before
+  forwards were tracked per connection did not record which connection a
+  forward you marked Expected was on. On the first audit after the upgrade,
+  such a forward stays Expected only if the router has a single internet
+  connection. On a router with more than one, or one whose connections the
+  sensor could not all read, it alerts once more so you can mark it Expected
+  again on the connection where it applies. Upgrades from 2.2.1 are not
+  affected.
 - **Expected stays with the device.** The router forwards to an address, not
   to a device. If that address later belongs to a different device (DHCP gave
   it to another machine, the inventory has just identified the machine there,

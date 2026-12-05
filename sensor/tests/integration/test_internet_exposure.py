@@ -150,10 +150,17 @@ def _m(
     )
 
 
-def _report(*entries: PortMappingEntry, complete: bool = True, natpmp: bool | None = False):
+def _report(
+    *entries: PortMappingEntry,
+    complete: bool = True,
+    natpmp: bool | None = False,
+    wan_services: tuple[str, ...] | None = None,
+):
     return RouterReport(
         igd_found=True,
-        table=PortMappingTable(entries=tuple(entries), complete=complete, answered=True),
+        table=PortMappingTable(
+            entries=tuple(entries), complete=complete, answered=True, wan_services=wan_services
+        ),
         natpmp=natpmp,
     )
 
@@ -1047,6 +1054,26 @@ class TestSeveralWanServices:
         }
 
     @pytest.mark.asyncio
+    async def test_a_legacy_approval_does_not_move_to_the_other_wan_at_the_first_audit(
+        self, seeded, ledger, clock
+    ) -> None:
+        """Upgrading to V24: an approved forward left WAN 1, and the same
+        tuple is on WAN 2 when the first audit runs."""
+        audit, gateway = await self._accepted_nas_forward(seeded, ledger, clock)
+        await seeded.execute("UPDATE port_mappings SET wan_service = NULL")
+        await seeded.commit()
+
+        gateway.set(WAN1)
+        gateway.set(WAN2, _m(8443, 443))
+        await self._run(audit, clock)
+
+        (row,) = await _mappings(seeded)
+        assert (row["wan_service"], row["accepted_at"]) == (WAN2.identity, None)
+        assert [a["issue_key"] for a in await _alerts(seeded)] == [
+            "exposure:review", "exposure:tcp:443",
+        ]
+
+    @pytest.mark.asyncio
     async def test_the_same_forward_on_a_second_wan_is_a_new_exposure(
         self, seeded, ledger, clock
     ) -> None:
@@ -1194,11 +1221,17 @@ class TestSeveralWanServices:
         assert (await ledger.status())["last_run_at"] is None
 
 
+OTHER_WAN_SERVICE = "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn2"
+
+
 class TestMappingsFromBeforeV24:
     """Rows written before the ledger kept WAN services apart have none.
 
-    The next read adopts each one into the service that lists it, so an
-    upgrade raises nothing and keeps every Expected decision.
+    The next read adopts each one into the service that lists it. On a
+    gateway with one WAN service, known to be its only one, the row keeps its
+    Expected decision and the upgrade raises nothing. Otherwise the sensor
+    cannot tell which connection the operator approved, so the adopted row
+    is reported again for the operator to confirm once.
     """
 
     async def _legacy(self, db, ledger, clock, *entries: PortMappingEntry) -> None:
@@ -1206,17 +1239,21 @@ class TestMappingsFromBeforeV24:
         await db.execute("UPDATE port_mappings SET wan_service = NULL")
         await db.commit()
 
+    async def _accepted_legacy(self, db, ledger, clock, published) -> dict:
+        await self._legacy(db, ledger, clock, _m(8443, 443))
+        (mapping,) = await _mappings(db)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+        await _settle()
+        published.clear()
+        return mapping
+
     @pytest.mark.asyncio
     async def test_an_accepted_legacy_row_is_adopted_and_stays_accepted(
         self, seeded, ledger, clock, published
     ) -> None:
-        await self._legacy(seeded, ledger, clock, _m(8443, 443))
-        (mapping,) = await _mappings(seeded)
-        await ledger.accept(mapping["id"], accepted_by="fp")
-        await _settle()
-        published.clear()
+        mapping = await self._accepted_legacy(seeded, ledger, clock, published)
 
-        assert await _read(ledger, clock, _m(8443, 443)) == 0
+        assert await _read(ledger, clock, _m(8443, 443), wan_services=(WAN_SERVICE,)) == 0
 
         (row,) = await _mappings(seeded)
         assert row["id"] == mapping["id"]
@@ -1225,19 +1262,76 @@ class TestMappingsFromBeforeV24:
         assert published == []
 
     @pytest.mark.asyncio
-    async def test_a_second_wan_listing_the_same_forward_is_news(
-        self, seeded, ledger, clock
+    async def test_a_second_wan_listing_the_same_forward_takes_no_approval_across(
+        self, seeded, ledger, clock, published
     ) -> None:
-        await self._legacy(seeded, ledger, clock, _m(8443, 443))
-        (mapping,) = await _mappings(seeded)
-        await ledger.accept(mapping["id"], accepted_by="fp")
+        """Either connection may be the one the operator approved, so neither
+        is; both are reported, in one alert, to be confirmed."""
+        mapping = await self._accepted_legacy(seeded, ledger, clock, published)
 
-        other = "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn2"
-        assert await _read(ledger, clock, _m(8443, 443), _m(8443, 443, wan_service=other)) == 1
+        assert await _read(
+            ledger, clock,
+            _m(8443, 443), _m(8443, 443, wan_service=OTHER_WAN_SERVICE),
+            wan_services=(WAN_SERVICE, OTHER_WAN_SERVICE),
+        ) == 1
 
         first, second = await _mappings(seeded)
-        assert (first["wan_service"], first["accepted_at"] is not None) == (WAN_SERVICE, True)
-        assert (second["wan_service"], second["accepted_at"]) == (other, None)
+        assert first["id"] == mapping["id"]
+        assert (first["wan_service"], first["accepted_at"]) == (WAN_SERVICE, None)
+        assert (second["wan_service"], second["accepted_at"]) == (OTHER_WAN_SERVICE, None)
+        [news] = [a for a in await _alerts(seeded) if a["issue_key"] == "exposure:tcp:443"]
+        assert news["device_count"] == 1
+        assert {first["alert_id"], second["alert_id"]} == {news["id"]}
+
+    @pytest.mark.asyncio
+    async def test_a_forward_left_on_another_wan_takes_no_approval_across(
+        self, seeded, ledger, clock, published
+    ) -> None:
+        """The approved forward is gone from one connection and the same tuple
+        is on the other: only one service lists it, but it is not the
+        gateway's only service."""
+        mapping = await self._accepted_legacy(seeded, ledger, clock, published)
+
+        assert await _read(
+            ledger, clock,
+            _m(8443, 443, wan_service=OTHER_WAN_SERVICE),
+            wan_services=(WAN_SERVICE, OTHER_WAN_SERVICE),
+        ) == 1
+
+        (row,) = await _mappings(seeded)
+        assert row["id"] == mapping["id"]
+        assert (row["wan_service"], row["accepted_at"]) == (OTHER_WAN_SERVICE, None)
+        status = await ledger.status()
+        assert [m["state"] for m in status["mappings"]] == ["active"]
+
+    @pytest.mark.asyncio
+    async def test_a_gateway_whose_services_were_not_all_read_takes_no_approval_across(
+        self, seeded, ledger, clock, published
+    ) -> None:
+        """A description the sensor could not read may hold another service."""
+        await self._accepted_legacy(seeded, ledger, clock, published)
+
+        assert await _read(ledger, clock, _m(8443, 443), wan_services=None) == 1
+
+        (row,) = await _mappings(seeded)
+        assert (row["wan_service"], row["accepted_at"]) == (WAN_SERVICE, None)
+
+    @pytest.mark.asyncio
+    async def test_reconfirming_an_adopted_row_holds_on_later_reads(
+        self, seeded, ledger, clock, published
+    ) -> None:
+        await self._accepted_legacy(seeded, ledger, clock, published)
+        both = (WAN_SERVICE, OTHER_WAN_SERVICE)
+        await _read(ledger, clock, _m(8443, 443, wan_service=OTHER_WAN_SERVICE), wan_services=both)
+        (row,) = await _mappings(seeded)
+        await ledger.accept(row["id"], accepted_by="fp")
+        await _settle()
+
+        assert await _read(
+            ledger, clock, _m(8443, 443, wan_service=OTHER_WAN_SERVICE), wan_services=both
+        ) == 0
+        (row,) = await _mappings(seeded)
+        assert row["accepted_at"] is not None
 
     @pytest.mark.asyncio
     async def test_a_legacy_row_no_service_lists_is_removed_as_usual(

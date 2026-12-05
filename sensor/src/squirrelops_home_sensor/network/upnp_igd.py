@@ -241,12 +241,17 @@ class PortMappingTable:
 
     ``refused`` is true when the audit would not send the request at all,
     because the control URL or service type failed validation.
+
+    ``wan_services`` is set on the audit's merged table: the identity of every
+    WAN connection service the gateway offers, or None when the audit cannot
+    be sure it saw them all (a description it could not read in full).
     """
 
     entries: tuple[PortMappingEntry, ...]
     complete: bool
     answered: bool
     refused: bool = False
+    wan_services: tuple[str, ...] | None = None
 
 
 # -- Device description --------------------------------------------------------
