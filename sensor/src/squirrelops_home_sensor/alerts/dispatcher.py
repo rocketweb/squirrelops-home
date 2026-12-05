@@ -125,7 +125,7 @@ class AlertDispatcher:
         Method config dicts with ``name``, ``handler``, ``min_severity`` and
         optional ``digest_handler``. Ignored when ``methods_provider`` is set.
     db:
-        Open aiosqlite connection with schema V14+.
+        Open aiosqlite connection with schema V20+.
     methods_provider:
         Returns the current method dicts; called on every enqueue and drain
         so configuration changes apply without a restart.
