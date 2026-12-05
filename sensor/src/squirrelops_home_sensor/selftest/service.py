@@ -130,8 +130,8 @@ class SelfTestService:
         self._run_lock = asyncio.Lock()
         self._record_lock = asyncio.Lock()
         self._started_at = self._now()
-        # nonce -> (target, event baseline, issued at, campaign guard, certificate)
-        self._tickets: dict[str, tuple[ProbeTarget, int, datetime, Any, str]] = {}
+        # nonce -> (target, event baseline, issued at, certificate)
+        self._tickets: dict[str, tuple[ProbeTarget, int, datetime, str]] = {}
         self._task: asyncio.Task[None] | None = None
 
     # -- Runs ------------------------------------------------------------
@@ -270,15 +270,10 @@ class SelfTestService:
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.setblocking(False)
         ticket: ProbeTicket | None = None
-        campaign = None
         try:
             sock.bind((source_ip, 0))
             source_port = int(sock.getsockname()[1])
             baseline = await self._latest_seq()
-            if target.campaign_decoy_id is not None:
-                campaign = await _CampaignGuard.snapshot(
-                    self._db, target.campaign_decoy_id, normalize_ip(source_ip)
-                )
             ticket = self._registry.register(
                 source_ip=source_ip,
                 source_port=source_port,
@@ -311,8 +306,6 @@ class SelfTestService:
             sock.close()
             if ticket is not None:
                 self._registry.release(ticket)
-            if campaign is not None:
-                await campaign.restore(self._db)
 
     async def _exchange(self, sock: socket.socket, target: ProbeTarget) -> None:
         """Send what any client might, and read until the decoy is done.
@@ -427,11 +420,6 @@ class SelfTestService:
         )[0]
         source_ip = normalize_ip(client_host)
         baseline = await self._latest_seq()
-        campaign = None
-        if target.campaign_decoy_id is not None:
-            campaign = await _CampaignGuard.snapshot(
-                self._db, target.campaign_decoy_id, source_ip
-            )
         ticket = self._registry.register(
             source_ip=source_ip,
             source_port=int(source_port),
@@ -440,7 +428,7 @@ class SelfTestService:
         )
         issued = self._now()
         self._forget_stale_tickets()
-        self._tickets[ticket.nonce] = (target, baseline, issued, campaign, fingerprint)
+        self._tickets[ticket.nonce] = (target, baseline, issued, fingerprint)
         return TicketGrant(
             nonce=ticket.nonce,
             decoy_id=target.decoy_id,
@@ -481,28 +469,24 @@ class SelfTestService:
         except TicketError as exc:
             # A ticket that expired before its probe arrived still has an
             # answer for the client it was issued to, given once.
-            if exc.code != "expired" or context is None or context[4] != fingerprint:
+            if exc.code != "expired" or context is None or context[3] != fingerprint:
                 raise
             redeemed = None
         context = self._tickets.pop(nonce, None)
         if context is None:
             raise TicketError("unknown", "Unknown self-test ticket")
-        target, baseline, issued, campaign, _issued_to = context
-        try:
-            if redeemed is None:
-                stage = await self._expired_ticket_stage(target.decoy_id, baseline)
-            else:
-                stage = await self._await_evidence(
-                    redeemed,
-                    target.decoy_id,
-                    redeemed.source_port,
-                    baseline,
-                    wait_seconds=0.0,
-                    stage_one_on_no_event=True,
-                )
-        finally:
-            if campaign is not None:
-                await campaign.restore(self._db)
+        target, baseline, issued, _issued_to = context
+        if redeemed is None:
+            stage = await self._expired_ticket_stage(target.decoy_id, baseline)
+        else:
+            stage = await self._await_evidence(
+                redeemed,
+                target.decoy_id,
+                redeemed.source_port,
+                baseline,
+                wait_seconds=0.0,
+                stage_one_on_no_event=True,
+            )
         decoy = DecoyResult(
             decoy_id=target.decoy_id,
             name=target.name,
@@ -763,79 +747,6 @@ def _run_from_row(row: Any) -> RunResult:
         reason=detail.get("reason"),
         run_id=int(row["id"]),
     )
-
-
-class _CampaignGuard:
-    """Put back the campaign row a probe advanced, from the control surface.
-
-    The Studio Build Mac grades each request into a per-source campaign before
-    the alert handler sees it, and the decoy must not branch on the probe
-    registry. The guard snapshots the probe source's row before the probe and,
-    afterwards, restores it only if exactly the probe's observation happened.
-    Anything more means the same source also did something real in that
-    window, and the evidence is left alone.
-    """
-
-    _COLUMNS = (
-        "intent", "stage", "scores_json", "observation_count", "last_seen_at",
-    )
-
-    def __init__(self, decoy_id: int, source_ip: str, before: dict[str, Any] | None) -> None:
-        self._decoy_id = decoy_id
-        self._source_ip = source_ip
-        self._before = before
-
-    @classmethod
-    async def snapshot(cls, db: Any, decoy_id: int, source_ip: str) -> _CampaignGuard:
-        return cls(decoy_id, source_ip, await cls._row(db, decoy_id, source_ip))
-
-    @classmethod
-    async def _row(cls, db: Any, decoy_id: int, source_ip: str) -> dict[str, Any] | None:
-        cursor = await db.execute(
-            """SELECT intent, stage, scores_json, observation_count, last_seen_at
-               FROM deception_campaigns WHERE decoy_id = ? AND source_ip = ?""",
-            (decoy_id, source_ip),
-        )
-        row = await cursor.fetchone()
-        return None if row is None else {column: row[column] for column in cls._COLUMNS}
-
-    async def restore(self, db: Any) -> None:
-        try:
-            if self._before is None:
-                await db.execute(
-                    """DELETE FROM deception_campaigns
-                       WHERE decoy_id = ? AND source_ip = ? AND observation_count = 1""",
-                    (self._decoy_id, self._source_ip),
-                )
-            else:
-                before = self._before
-                cursor = await db.execute(
-                    """UPDATE deception_campaigns
-                       SET intent = ?, stage = ?, scores_json = ?,
-                           observation_count = ?, last_seen_at = ?
-                       WHERE decoy_id = ? AND source_ip = ?
-                         AND observation_count = ?""",
-                    (
-                        before["intent"],
-                        before["stage"],
-                        before["scores_json"],
-                        before["observation_count"],
-                        before["last_seen_at"],
-                        self._decoy_id,
-                        self._source_ip,
-                        int(before["observation_count"]) + 1,
-                    ),
-                )
-                if cursor.rowcount == 0:
-                    after = await self._row(db, self._decoy_id, self._source_ip)
-                    if after != before:
-                        logger.warning(
-                            "Kept a campaign the self-test probe shared with other "
-                            "activity from the same source"
-                        )
-            await db.commit()
-        except Exception:
-            logger.exception("Could not restore a campaign after a self-test probe")
 
 
 def is_same_host(client_host: str | None, server_host: str | None = None) -> bool:

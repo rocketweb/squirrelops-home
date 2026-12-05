@@ -1529,6 +1529,13 @@ async def run_sensor(
         runtime.ip_manager = ip_manager
         runtime.mimic_mdns = mimic_mdns
         runtime.port_fwd = port_fwd
+        # The tripwire self-test registers its probes here before connecting.
+        # The alert handler reads it after a decoy answered, and the Studio
+        # Build Mac's campaign grading asks it, through an injected callable,
+        # to leave a probe's observation unsaved. No decoy imports it.
+        from squirrelops_home_sensor.selftest.registry import ProbeRegistry
+
+        probe_registry = ProbeRegistry()
         deep_orchestrator = None
         if (
             scouts is not None
@@ -1549,6 +1556,7 @@ async def run_sensor(
                 deployment_secret=deployment_secret,
                 state_dir=Path(config["sensor"]["data_dir"]).parent
                 / "run/deception-guest",
+                grading_exclusion=probe_registry.expects,
             )
         runtime.deep_orchestrator = deep_orchestrator
         if mimic_orchestrator is not None:
@@ -1718,12 +1726,6 @@ async def run_sensor(
         # but never queued, then start the per-method delivery loop.
         runtime.alert_dispatcher_start_attempted = True
         await alert_dispatcher.start()
-
-        # The tripwire self-test registers its probes here before connecting.
-        # Only the alert handler reads the registry, after a decoy answered.
-        from squirrelops_home_sensor.selftest.registry import ProbeRegistry
-
-        probe_registry = ProbeRegistry()
 
         decoy_alert_handler = DecoyAlertHandler(
             db=db,

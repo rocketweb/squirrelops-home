@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from squirrelops_home_sensor.decoys.deep.ai_workbench import AIWorkbenchDecoy
-from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
+from squirrelops_home_sensor.decoys.deep.campaign_store import (
+    GradingExclusion,
+    NarrativeStore,
+)
 from squirrelops_home_sensor.decoys.deep.guest_runtime import (
     GuestAuthenticationTelemetry,
     GuestConnectionTelemetry,
@@ -110,6 +113,7 @@ class DeepDecoyOrchestrator:
         trusted_uids: set[int] | None = None,
         guest_factory: Callable[..., Any] = GuestRuntimeController,
         ai_factory: Callable[..., AIWorkbenchDecoy] = AIWorkbenchDecoy,
+        grading_exclusion: GradingExclusion | None = None,
     ) -> None:
         if len(deployment_secret) < 32:
             raise ValueError("Deep-decoy deployment secret must be at least 32 bytes")
@@ -120,6 +124,10 @@ class DeepDecoyOrchestrator:
         self._mdns = mdns_advertiser
         self._backend_bind_address_for = backend_bind_address_for
         self._deployment_secret = deployment_secret
+        # Keeps the sensor's own self-test probes out of campaign grading. It
+        # only decides whether the advanced state is saved, never the state a
+        # response is built from; see NarrativeStore.
+        self._grading_exclusion = grading_exclusion
         self._runtime_path = runtime_path
         self._guest_bundle = guest_bundle
         self._state_dir = state_dir or (
@@ -193,8 +201,8 @@ class DeepDecoyOrchestrator:
         """Where the Studio Build Mac's synthetic API listeners are, for the self-test.
 
         Read-only, and only the AI workbench surfaces: an SSH or SMB login
-        self-test needs its own deception review first. ``campaign_decoy_id``
-        lets the control surface put back the campaign a probe advanced.
+        self-test needs its own deception review first. A probe is kept out
+        of campaign grading by the exclusion this orchestrator was given.
         """
         active = self._active
         if active is None:
@@ -226,7 +234,6 @@ class DeepDecoyOrchestrator:
                     "advertised_port": int(advertised_port),
                     "state": state,
                     "reason": reason,
-                    "campaign_decoy_id": int(active.primary_id),
                 }
             )
         return targets
@@ -477,7 +484,9 @@ class DeepDecoyOrchestrator:
         persona: StudioMiniPersona,
     ) -> _ActiveDeepHost:
         bind_address = self._backend_bind_address_for(virtual_ip)
-        campaigns = NarrativeStore(self._db)
+        campaigns = NarrativeStore(
+            self._db, exclude_from_grading=self._grading_exclusion
+        )
         guest_kwargs: dict[str, Any] = {
             "executable": self._runtime_path,
             "bundle_root": self._guest_bundle,

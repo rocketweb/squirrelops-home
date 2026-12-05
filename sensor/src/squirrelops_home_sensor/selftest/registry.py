@@ -191,6 +191,22 @@ class ProbeRegistry:
         self._by_key.pop(key, None)
         return ticket
 
+    def expects(self, source_ip: str, source_port: int) -> bool:
+        """Whether an unexpired, unclaimed probe is registered for this source.
+
+        Read-only. The Studio Build Mac's campaign grading asks this, through
+        an injected callable, to leave a probe's observation unsaved. It does
+        not claim the ticket: the alert handler still does that, after the
+        decoy has answered.
+        """
+        self._purge_expired()
+        try:
+            key = (normalize_ip(str(source_ip)), int(source_port))
+        except (TypeError, ValueError):
+            return False
+        ticket = self._by_key.get(key)
+        return ticket is not None and not ticket.claimed
+
     def seconds_left(self, ticket: ProbeTicket) -> float:
         return max(0.0, ticket.expires_at - self._monotonic())
 
