@@ -835,7 +835,7 @@ def create_orchestrator(
             virtual_ip_range_end=scouts_cfg.get("virtual_ip_range_end", 250),
             network_publisher=network_publisher,
             deployment_secret=deployment_secret,
-            restart_max_attempts=int(decoy_cfg.get("restart_max_attempts", 3) or 1),
+            restart_max_attempts=int(decoy_cfg.get("restart_max_attempts", 3)),
             restart_window_seconds=int(decoy_cfg.get("restart_window_seconds", 300)),
         ),
         health_check_interval=int(decoy_cfg.get("health_check_interval", 1800)),

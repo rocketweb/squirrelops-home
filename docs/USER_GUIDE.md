@@ -1733,17 +1733,26 @@ been stopped.
 
 **What happened:** The service could not be fully started or published. Causes
 include unavailable networking, helper failure, missing Studio Build Mac artifacts,
-packet-filter checks, or Bonjour registration failure. A Degraded badge does
-not establish that a decoy crashed three times.
+packet-filter checks, or Bonjour registration failure. For a classic listener
+it can also mean the scheduled health check could not restart it (step 3); the
+badge alone does not say which, so check the sensor log.
 
 **What to do:**
 1. Click the **Restart** button on the decoy card
 2. If it degrades again, check the sensor logs for the underlying error
-3. Classic listeners saved as degraded are retried after scans; enabled Studio Build Mac
-   startup failures have their separate scan-driven retry. Classic periodic
-   crash checks and the standalone 30-minute recovery method are not scheduled
-   by this runtime.
-4. For a fake host, the helper log names the failing listener endpoint and
+3. Classic listeners are checked on a schedule. Every
+   `decoys.health_check_interval` seconds (30 minutes by default) the sensor
+   checks each active classic listener and restarts one that stopped
+   answering. After `decoys.restart_max_attempts` failed restarts (3 by
+   default; it must be at least 1, and 0 stops the sensor from loading its
+   configuration) within `decoys.restart_window_seconds` (5 minutes by
+   default), the listener is marked Degraded. A degraded classic listener is
+   retried every 30 minutes, and again after network scans.
+4. This scheduled restart covers classic listeners only. Fake hosts and the
+   Studio Build Mac keep their own retries: a fake host whose restart failed
+   is replaced on a later Squirrel Scouts cycle, and an enabled Studio Build
+   Mac whose startup failed is retried on a later network scan.
+5. For a fake host, the helper log names the failing listener endpoint and
    condition (no listening socket, a foreign owner, a wrong bind, or more than
    one process). A port-forward load that times out is treated as unknown and
    reconciled; a critical log entry follows only after six reconcile attempts
