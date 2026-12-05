@@ -330,6 +330,7 @@ public enum Endpoint: Sendable {
         case .probePorts(let body):
             return try? encoder.encode(body)
         case .acceptNetworkPin(let body):
+            return try? encoder.encode(body)
         case .selfTestTicket(let body):
             return try? encoder.encode(body)
         default:
