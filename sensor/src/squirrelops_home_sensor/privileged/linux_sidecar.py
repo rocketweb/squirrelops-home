@@ -42,6 +42,7 @@ from squirrelops_home_sensor.decoys.name_listener import (
     MAX_WATCHED_NAMES,
     MdnsReceiver,
     NameQuery,
+    NameQueryBatch,
     QueryCollector,
 )
 from squirrelops_home_sensor.netvalidation import is_valid_ipv4
@@ -98,6 +99,8 @@ _INSTANCE_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9 _-]{0,62})$")
 # Names one name listener for its lifetime; a new listener, such as one after a
 # helper restart, gets a new id.
 _NAME_LISTENER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# The SHA-256 digest of a listener's watch list.
+_WATCH_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class SidecarProtocolError(RuntimeError):
@@ -445,12 +448,12 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             answers.append(NameAnswer(item["protocol"], item["source_ip"], item["address"]))
         return answers
 
-    async def start_name_listener(self, names: list[str]) -> tuple[str, int]:
+    async def start_name_listener(self, names: list[str]) -> tuple[str, int, str]:
         """Watch the host network for lookups of ``names``.
 
-        Returns the listener's id and its latest cursor. The helper keeps one
-        listener and replaces its watch list on each call; a new listener's
-        cursor is 0.
+        Returns the listener's id, its latest cursor, and the digest of the
+        watch list it now holds. The helper keeps one listener and replaces its
+        watch list on each call; a new listener's cursor is 0.
         """
         if len(names) > MAX_WATCHED_NAMES or not all(is_honey_name(name) for name in names):
             raise ValueError("invalid honey-name watch list")
@@ -459,18 +462,23 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             raise SidecarProtocolError("invalid name-listener result")
         listener = result.get("listener")
         cursor = result.get("cursor")
+        watch = result.get("watch")
         if not isinstance(listener, str) or not _NAME_LISTENER_ID_RE.fullmatch(listener):
             raise SidecarProtocolError("invalid name-listener id")
         if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
             raise SidecarProtocolError("invalid name-listener cursor")
-        return listener, cursor
+        if not isinstance(watch, str) or not _WATCH_DIGEST_RE.fullmatch(watch):
+            raise SidecarProtocolError("invalid name-listener watch digest")
+        return listener, cursor, watch
 
-    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int, str | None]:
-        """Lookups after ``cursor``, the cursor to use next, and the listener's id.
+    async def get_name_queries(self, cursor: int) -> NameQueryBatch:
+        """Lookups after ``cursor`` and the state of the listener that saw them.
 
-        The id is ``None`` when the helper has no listener, as after it restarts;
-        the caller reinstalls its watch list then. The cursor belongs to the
-        listener named, so it can be lower than ``cursor`` when that is a new one.
+        The listener id and watch digest are ``None`` when the helper has no
+        listener, as after it restarts; the caller reinstalls its watch list
+        then. The cursor belongs to the listener named, so it can be lower than
+        ``cursor`` when that is a new one. ``dropped`` counts lookups after
+        ``cursor`` the helper overwrote before this read.
         """
         result = await self._call("get_name_queries", {"cursor": cursor})
         if not isinstance(result, dict):
@@ -478,6 +486,8 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         queries = result.get("queries")
         next_cursor = result.get("cursor")
         listener = result.get("listener")
+        watch = result.get("watch")
+        dropped = result.get("dropped")
         if (
             not isinstance(queries, list)
             or len(queries) > MAX_BUFFERED_QUERIES
@@ -488,7 +498,19 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                 listener is None
                 or (isinstance(listener, str) and _NAME_LISTENER_ID_RE.fullmatch(listener))
             )
-            or (listener is None and queries)
+            or not (
+                (listener is None and watch is None)
+                or (
+                    listener is not None
+                    and isinstance(watch, str)
+                    and _WATCH_DIGEST_RE.fullmatch(watch)
+                )
+            )
+            or isinstance(dropped, bool)
+            or not isinstance(dropped, int)
+            or dropped < 0
+            or dropped > next_cursor
+            or (listener is None and (queries or dropped))
         ):
             raise SidecarProtocolError("invalid name-listener result")
         parsed: list[NameQuery] = []
@@ -506,7 +528,7 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                     item["name"], item["source_ip"], item["protocol"], item["observed_at"][:64]
                 )
             )
-        return parsed, next_cursor, listener
+        return NameQueryBatch(parsed, next_cursor, listener, watch, dropped)
 
     async def stop_name_listener(self) -> None:
         await self._call("stop_name_listener", {})
@@ -1161,7 +1183,9 @@ class LinuxNetworkHelperServer:
         from this host and its decoy aliases, and from outside the LAN, are
         dropped here. Calling it again replaces the watch list. The listener's
         id lets the sensor tell when it is talking to a new one: the watch list
-        lives only in this process, so a restart loses it.
+        lives only in this process, so a restart loses it. The reply carries
+        the digest of the watch list now held, which every read repeats, so
+        the sensor can confirm the helper holds the list it sent.
         """
         names = params.get("names")
         if (
@@ -1187,8 +1211,8 @@ class LinuxNetworkHelperServer:
             self._name_receiver = receiver
             self._name_listener_id = listener_id
         collector.set_names(names)
-        _queries, cursor = collector.since(0)
-        return {"listener": listener_id, "cursor": cursor}
+        _queries, cursor, _dropped = collector.since(0)
+        return {"listener": listener_id, "cursor": cursor, "watch": collector.watch}
 
     def _get_name_queries(self, params: dict[str, Any]) -> dict[str, Any]:
         cursor = params.get("cursor")
@@ -1200,8 +1224,8 @@ class LinuxNetworkHelperServer:
         ):
             raise ValueError("cursor must be a non-negative integer")
         if self._name_collector is None:
-            return {"queries": [], "cursor": cursor, "listener": None}
-        queries, next_cursor = self._name_collector.since(cursor)
+            return {"queries": [], "cursor": cursor, "listener": None, "watch": None, "dropped": 0}
+        queries, next_cursor, dropped = self._name_collector.since(cursor)
         return {
             "queries": [
                 {
@@ -1214,6 +1238,8 @@ class LinuxNetworkHelperServer:
             ],
             "cursor": next_cursor,
             "listener": self._name_listener_id,
+            "watch": self._name_collector.watch,
+            "dropped": dropped,
         }
 
     async def _stop_name_listener(self) -> None:

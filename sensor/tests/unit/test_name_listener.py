@@ -17,12 +17,15 @@ from squirrelops_home_sensor.decoys.name_listener import (
     EVENT_TYPE,
     MAX_DATAGRAM,
     HoneyNameMonitor,
+    LocalNameQueryListener,
     MdnsReceiver,
     NameQuery,
+    NameQueryBatch,
     QueryCollector,
     SidecarNameQueryListener,
     open_mdns_listen_socket,
     parse_mdns_query_names,
+    watch_digest,
 )
 from squirrelops_home_sensor.security.name_wire import encode_dns_name
 
@@ -137,12 +140,22 @@ class TestCollector:
     def test_buffer_hands_out_each_match_once_by_cursor(self) -> None:
         collector = self.collector([])
         collector.receive(query(HONEY), PEER)
-        first, cursor = collector.since(0)
+        first, cursor, dropped = collector.since(0)
         assert [item.source_ip for item in first] == [PEER]
+        assert dropped == 0
         collector.receive(query(HONEY), OTHER_PEER)
-        second, cursor = collector.since(cursor)
+        second, cursor, _dropped = collector.since(cursor)
         assert [item.source_ip for item in second] == [OTHER_PEER]
         assert collector.since(cursor)[0] == []
+
+    def test_watch_digest_ignores_order_case_duplicates_and_unwatched_forms(self) -> None:
+        collector = QueryCollector()
+        collector.set_names([HONEY, "coredb-old.local"])
+        assert collector.watch == watch_digest(
+            ["CoreDB-Old.local", "0123456789abcdef0123456789abcdef.canary.local", "PG-01.local.",
+             HONEY]
+        )
+        assert collector.watch != watch_digest([HONEY])
 
     def test_watch_list_is_bounded(self) -> None:
         names = [f"pg-{index:02d}x.local" for index in range(300)]
@@ -240,6 +253,37 @@ class TestReceiver:
         assert listening.sends == []
 
 
+class TestLocalListener:
+    def udp_socket(self, _ip: str) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.setblocking(False)
+        return sock
+
+    async def test_confirms_only_the_watch_list_it_holds_while_running(self) -> None:
+        listener = LocalNameQueryListener(interface_ip=SENSOR, socket_factory=self.udp_socket)
+        assert listener.watching() is None
+        with pytest.raises(RuntimeError):
+            await listener.set_names([HONEY])
+        await listener.start(["PG-01.local"], lambda _query: None)
+        assert listener.watching() == {HONEY}
+        await listener.set_names([HONEY, "coredb-old.local"])
+        assert listener.watching() == {HONEY, "coredb-old.local"}
+        await listener.stop()
+        assert listener.watching() is None
+
+    async def test_a_failed_start_leaves_nothing_running(self) -> None:
+        def refuse(_ip: str) -> socket.socket:
+            raise OSError("address in use")
+
+        listener = LocalNameQueryListener(interface_ip=SENSOR, socket_factory=refuse)
+        with pytest.raises(OSError):
+            await listener.start([HONEY], lambda _query: None)
+        assert listener.watching() is None
+        with pytest.raises(RuntimeError):
+            await listener.set_names([HONEY])
+
+
 class _Bus:
     def __init__(self) -> None:
         self.events: list[tuple[str, dict[str, Any]]] = []
@@ -256,16 +300,33 @@ class _Listener:
         self.names: list[str] = []
         self.on_query: Any = None
         self.stopped = False
+        self.running = False
+        self.starts = 0
+        # Calls of each kind still to fail, as a helper that cannot be reached does.
+        self.fail_starts = 0
+        self.fail_updates = 0
 
     async def start(self, names: Any, on_query: Any) -> None:
+        self.starts += 1
+        if self.fail_starts:
+            self.fail_starts -= 1
+            raise OSError("listener unavailable")
         self.names = sorted(names)
         self.on_query = on_query
+        self.running = True
 
     async def set_names(self, names: Any) -> None:
+        if self.fail_updates:
+            self.fail_updates -= 1
+            raise OSError("helper unavailable")
         self.names = sorted(names)
+
+    def watching(self) -> frozenset[str] | None:
+        return frozenset(self.names) if self.running else None
 
     async def stop(self) -> None:
         self.stopped = True
+        self.running = False
 
 
 class _Clock:
@@ -377,6 +438,66 @@ class TestMonitor:
         await monitor.refresh()
         await monitor.stop()
         assert listener.names == ["coredb-old.local", HONEY]
+
+    async def test_a_failed_watch_list_update_is_retried_until_the_listener_has_it(
+        self, honey_rows: list[dict[str, Any]]
+    ) -> None:
+        monitor, bus, listener = await self.started(_Clock())
+        honey_rows.append(
+            {
+                "credential_id": 8,
+                "name": "coredb-old.local",
+                "planted_location": ".env",
+                "decoy_id": 4,
+                "decoy_name": "Dev Server",
+            }
+        )
+        listener.fail_updates = 1
+        with pytest.raises(OSError):
+            await monitor.refresh()
+        assert listener.names == [HONEY]
+        # The monitor's record of what is watched waits for the listener's acknowledgement.
+        assert monitor._watching == {HONEY}
+        # Nothing changed in the database since, but the listener still lacks the new name.
+        await monitor.refresh()
+        assert listener.names == ["coredb-old.local", HONEY]
+        assert monitor._watching == {HONEY, "coredb-old.local"}
+        listener.on_query(NameQuery("coredb-old.local", PEER, "mdns", "t"))
+        await monitor.stop()
+        assert [payload["credential_id"] for _, payload in bus.events] == [8]
+
+    async def test_a_listener_that_lost_its_watch_list_gets_it_back(
+        self, honey_rows: list[dict[str, Any]]
+    ) -> None:
+        monitor, _bus, listener = await self.started(_Clock())
+        listener.names = []  # the listener's own state, not anything the monitor did
+        await monitor.refresh()
+        await monitor.stop()
+        assert listener.names == [HONEY]
+
+    async def test_a_listener_that_failed_to_start_is_started_by_a_retry(
+        self, honey_rows: list[dict[str, Any]]
+    ) -> None:
+        bus = _Bus()
+        listener = _Listener()
+        listener.fail_starts = 2
+        monitor = HoneyNameMonitor(
+            db=None,
+            event_bus=bus,
+            listener=listener,
+            self_addresses=lambda: {SENSOR},
+            arp_mac=lambda ip: None,
+            clock=_Clock(),
+            refresh_seconds=0.01,
+        )
+        await monitor.start()
+        await _until(lambda: listener.running)
+        assert listener.starts == 3
+        assert listener.names == [HONEY]
+        listener.on_query(NameQuery(HONEY, PEER, "mdns", "t"))
+        await monitor.stop()
+        assert len(bus.events) == 1
+        assert listener.stopped
 
     async def test_a_name_an_approved_device_takes_is_no_longer_watched(
         self,
@@ -504,14 +625,19 @@ class _SidecarClient:
         self.stopped = False
         self.listener = LISTENER
 
-    async def start_name_listener(self, names: list[str]) -> tuple[str, int]:
-        self.watch.append(names)
-        return self.listener, 0
+    def holding(self) -> str | None:
+        return watch_digest(self.watch[-1]) if self.watch else None
 
-    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int, str | None]:
+    async def start_name_listener(self, names: list[str]) -> tuple[str, int, str]:
+        self.watch.append(names)
+        return self.listener, 0, watch_digest(names)
+
+    async def get_name_queries(self, cursor: int) -> NameQueryBatch:
         if self.batches:
-            return self.batches.pop(0)
-        return [], cursor, self.listener
+            queries, next_cursor, listener = self.batches.pop(0)
+            watch = self.holding() if listener is not None else None
+            return NameQueryBatch(queries, next_cursor, listener, watch, 0)
+        return NameQueryBatch([], cursor, self.listener, self.holding(), 0)
 
     async def stop_name_listener(self) -> None:
         self.stopped = True
@@ -543,7 +669,7 @@ class TestSidecarListener:
         cursors: list[int] = []
         original = client.get_name_queries
 
-        async def get(cursor: int) -> tuple[list[NameQuery], int, str | None]:
+        async def get(cursor: int) -> NameQueryBatch:
             cursors.append(cursor)
             return await original(cursor)
 
@@ -564,13 +690,13 @@ class TestSidecarListener:
         client.batches = [([NameQuery(HONEY, PEER, "mdns", "t1")], 5, LISTENER), ([], 5, None)]
         listeners = [LISTENER, restarted]
 
-        async def start(names: list[str]) -> tuple[str, int]:
+        async def start(names: list[str]) -> tuple[str, int, str]:
             client.watch.append(names)
             listener_id = client.listener = listeners.pop(0)
             if listener_id == restarted:
                 # The new listener numbers from 1, below the old cursor of 5.
                 client.batches = [([NameQuery(HONEY, OTHER_PEER, "mdns", "t2")], 1, restarted)]
-            return listener_id, 0
+            return listener_id, 0, watch_digest(names)
 
         client.start_name_listener = start  # type: ignore[method-assign]
         seen: list[NameQuery] = []

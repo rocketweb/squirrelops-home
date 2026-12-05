@@ -16,6 +16,7 @@ the host-network sidecar runs the same receiver and the sensor polls it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import logging
 import os
@@ -52,6 +53,9 @@ MAX_QUESTIONS = 16
 MAX_WATCHED_NAMES = 256
 MAX_BUFFERED_QUERIES = 256
 DEFAULT_REFRESH_SECONDS = 60.0
+# The first retry after a failed install or update; each further failure
+# doubles it, up to the refresh interval.
+DEFAULT_RETRY_SECONDS = 5.0
 DEFAULT_POLL_SECONDS = 5.0
 # A resolver asks several times per lookup (retries, A and AAAA). One lookup
 # from one device is one event.
@@ -75,6 +79,39 @@ class NameQuery:
     source_ip: str
     protocol: str
     observed_at: str
+
+
+@dataclass(frozen=True)
+class NameQueryBatch:
+    """One read of the network helper's listener.
+
+    ``listener`` and ``watch`` are ``None`` when the helper has no listener.
+    ``dropped`` counts lookups after the cursor asked for that the helper's
+    buffer overwrote before they were read.
+    """
+
+    queries: list[NameQuery]
+    cursor: int
+    listener: str | None
+    watch: str | None
+    dropped: int
+
+
+class WatchListMismatchError(RuntimeError):
+    """A listener acknowledged a watch list other than the one it was given."""
+
+
+def watched_names(names: Iterable[str]) -> frozenset[str]:
+    """The names a listener given ``names`` watches, in the form it matches them."""
+    return frozenset(normalise(name) for name in names if is_honey_name(name))
+
+
+def watch_digest(names: Iterable[str]) -> str:
+    """A fixed-size fingerprint of a watch list, so a poll can confirm it cheaply.
+
+    Order, case, and duplicates do not change it.
+    """
+    return hashlib.sha256("\n".join(sorted(watched_names(names))).encode("ascii")).hexdigest()
 
 
 def parse_mdns_query_names(data: bytes) -> list[str]:
@@ -164,11 +201,16 @@ class QueryCollector:
     def names(self) -> frozenset[str]:
         return self._names
 
+    @property
+    def watch(self) -> str:
+        """The digest of the watch list this collector holds."""
+        return watch_digest(self._names)
+
     def set_names(self, names: Iterable[str]) -> None:
-        watched = {normalise(name) for name in names if is_honey_name(name)}
+        watched = watched_names(names)
         if len(watched) > MAX_WATCHED_NAMES:
             raise ValueError("too many honey names to watch")
-        self._names = frozenset(watched)
+        self._names = watched
 
     def receive(self, data: bytes, source_ip: str) -> None:
         if not self._names:
@@ -197,10 +239,17 @@ class QueryCollector:
             if self._on_query is not None:
                 self._on_query(query)
 
-    def since(self, cursor: int) -> tuple[list[NameQuery], int]:
-        """Matches after ``cursor``, oldest first, and the cursor to use next."""
+    def since(self, cursor: int) -> tuple[list[NameQuery], int, int]:
+        """Matches after ``cursor``, oldest first, the cursor to use next, and losses.
+
+        The buffer keeps the latest ``MAX_BUFFERED_QUERIES`` matches, so a
+        reader that falls further behind than that misses the oldest of them.
+        The last value counts the matches after ``cursor`` that were
+        overwritten before this read.
+        """
         found = [query for seq, query in self._buffer if seq > cursor]
-        return found, self._seq
+        last_overwritten = self._seq - len(self._buffer)
+        return found, self._seq, max(0, last_overwritten - cursor)
 
 
 class _Receiver(asyncio.DatagramProtocol):
@@ -260,9 +309,19 @@ class MdnsReceiver:
 
 
 class NameQueryListener(Protocol):
+    """Where lookups come from.
+
+    ``start`` and ``set_names`` return only once the listener has the watch
+    list and raise otherwise. ``watching`` is the watch list the listener has
+    confirmed it holds, or ``None`` when it is not running or cannot confirm
+    one; the monitor compares it with the list it wants on every refresh.
+    """
+
     async def start(self, names: Iterable[str], on_query: Callable[[NameQuery], None]) -> None: ...
 
     async def set_names(self, names: Iterable[str]) -> None: ...
+
+    def watching(self) -> frozenset[str] | None: ...
 
     async def stop(self) -> None: ...
 
@@ -282,23 +341,33 @@ class LocalNameQueryListener:
         self._receiver: MdnsReceiver | None = None
 
     async def start(self, names: Iterable[str], on_query: Callable[[NameQuery], None]) -> None:
-        self._collector = QueryCollector(on_query=on_query)
-        self._collector.set_names(names)
-        self._receiver = MdnsReceiver(
-            self._collector,
+        await self.stop()
+        collector = QueryCollector(on_query=on_query)
+        collector.set_names(names)
+        receiver = MdnsReceiver(
+            collector,
             interface_ip=self._interface_ip,
             socket_factory=self._socket_factory,
         )
-        await self._receiver.start()
+        await receiver.start()
+        self._collector = collector
+        self._receiver = receiver
 
     async def set_names(self, names: Iterable[str]) -> None:
-        if self._collector is not None:
-            self._collector.set_names(names)
+        if self._collector is None:
+            raise RuntimeError("the honey-name listener is not running")
+        self._collector.set_names(names)
+
+    def watching(self) -> frozenset[str] | None:
+        if self._collector is None or self._receiver is None or not self._receiver.running:
+            return None
+        return self._collector.names
 
     async def stop(self) -> None:
         if self._receiver is not None:
             await self._receiver.stop()
             self._receiver = None
+        self._collector = None
 
 
 class SidecarNameQueryListener:
@@ -309,26 +378,46 @@ class SidecarNameQueryListener:
     when it is not the one this sensor installed, the watch list goes back in
     and reading continues from the new listener's cursor, which is 0 for a
     listener just created.
+
+    Each poll also carries the digest of the watch list the sidecar holds. When
+    it differs from the list this sensor last asked for, as after an update
+    that failed or whose reply was lost, the list goes back in. The sidecar
+    also reports lookups its buffer overwrote before a poll read them; those
+    are counted in ``dropped`` and logged.
     """
 
     def __init__(self, client: Any, *, poll_seconds: float = DEFAULT_POLL_SECONDS) -> None:
         self._client = client
         self._poll_seconds = poll_seconds
-        self._names: list[str] = []
+        # The watch list this sensor wants the sidecar to hold.
+        self._names: frozenset[str] = frozenset()
         self._listener: str | None = None
         self._cursor = 0
+        # The digest the sidecar last reported for this sensor's listener.
+        self._watch: str | None = None
+        self._install_lock = asyncio.Lock()
+        self._installs = 0
         self._task: asyncio.Task[None] | None = None
         self._on_query: Callable[[NameQuery], None] | None = None
+        # Lookups the sidecar overwrote before this sensor read them.
+        self.dropped = 0
 
     async def start(self, names: Iterable[str], on_query: Callable[[NameQuery], None]) -> None:
         self._on_query = on_query
-        self._names = sorted(set(names))
+        self._names = frozenset(normalise(name) for name in names)
         await self._install()
-        self._task = asyncio.create_task(self._poll(), name="honey-name-sidecar-poll")
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._poll(), name="honey-name-sidecar-poll")
 
     async def set_names(self, names: Iterable[str]) -> None:
-        self._names = sorted(set(names))
+        # Kept even if the install fails, so the next poll puts it in.
+        self._names = frozenset(normalise(name) for name in names)
         await self._install()
+
+    def watching(self) -> frozenset[str] | None:
+        if self._listener is None or self._watch != watch_digest(self._names):
+            return None
+        return self._names
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -344,14 +433,25 @@ class SidecarNameQueryListener:
             logger.debug("Sidecar name listener did not stop cleanly", exc_info=True)
 
     async def _install(self) -> None:
-        listener, cursor = await self._client.start_name_listener(self._names)
-        if listener != self._listener:
-            # Another listener's cursor counts its own lookups, so this one's is
-            # meaningless there. A sidecar that outlived a sensor restart keeps
-            # its listener, and the lookups before ``cursor`` were the previous
-            # sensor process's to read.
-            self._listener = listener
-            self._cursor = cursor
+        # One install at a time, so an older list can never land after a newer one.
+        async with self._install_lock:
+            names = self._names
+            try:
+                listener, cursor, watch = await self._client.start_name_listener(sorted(names))
+                if listener != self._listener:
+                    # Another listener's cursor counts its own lookups, so this one's is
+                    # meaningless there. A sidecar that outlived a sensor restart keeps
+                    # its listener, and the lookups before ``cursor`` were the previous
+                    # sensor process's to read.
+                    self._listener = listener
+                    self._cursor = cursor
+                self._watch = watch
+            finally:
+                self._installs += 1
+            if watch != watch_digest(names):
+                raise WatchListMismatchError(
+                    "the network helper acknowledged a different honey-name watch list"
+                )
 
     async def _poll(self) -> None:
         while True:
@@ -363,23 +463,42 @@ class SidecarNameQueryListener:
 
     async def _read(self) -> None:
         asked = (self._listener, self._cursor)
-        queries, cursor, listener = await self._client.get_name_queries(asked[1])
+        installs = None if self._install_lock.locked() else self._installs
+        batch: NameQueryBatch = await self._client.get_name_queries(asked[1])
         if (self._listener, self._cursor) != asked:
             # The watch list was reinstalled meanwhile; the answer is for the old cursor.
             return
-        if listener != self._listener:
+        if batch.listener != self._listener:
             logger.warning(
                 "The network helper has lost the honey-name watch list, as after a restart; "
                 "reinstalling it"
             )
             await self._install()
             return
-        if cursor < self._cursor:
+        if batch.cursor < self._cursor:
             raise ValueError("the sidecar's honey-name cursor went backwards")
-        self._cursor = cursor
-        for query in queries:
+        self._cursor = batch.cursor
+        if batch.dropped:
+            self.dropped += batch.dropped
+            logger.warning(
+                "The network helper overwrote %d honey-name lookups before the sensor read "
+                "them (%d since start); they raise no alert",
+                batch.dropped,
+                self.dropped,
+            )
+        for query in batch.queries:
             if self._on_query is not None:
                 self._on_query(query)
+        if installs is None or installs != self._installs or self._install_lock.locked():
+            # An install ran during the read, so the digest may predate it.
+            return
+        self._watch = batch.watch
+        if batch.watch != watch_digest(self._names):
+            logger.warning(
+                "The network helper is not watching the honey names this sensor installed; "
+                "reinstalling them"
+            )
+            await self._install()
 
 
 def create_name_query_listener(*, sensor_ip: str) -> NameQueryListener:
@@ -408,6 +527,12 @@ class HoneyNameMonitor:
     from the sensor's own addresses never count. Repeats of one lookup within
     a short window are one event.
 
+    Every refresh compares the watch list the listener confirms it holds with
+    the one the database calls for, and installs the latter when they differ;
+    the monitor's record of what is watched changes only when the listener
+    acknowledges it. A listener that fails to start, or an update that fails,
+    is retried sooner than the regular refresh, backing off to it.
+
     Work is bounded: the repeat memory forgets its oldest entries past
     ``_MAX_RECENT``, and one worker publishes from a queue of at most
     ``_MAX_QUEUED_PUBLISHES`` lookups. A lookup that finds the queue full is
@@ -423,6 +548,7 @@ class HoneyNameMonitor:
         self_addresses: Callable[[], Iterable[str]],
         arp_mac: Callable[[str], str | None],
         refresh_seconds: float = DEFAULT_REFRESH_SECONDS,
+        retry_seconds: float = DEFAULT_RETRY_SECONDS,
         repeat_window_seconds: float = DEFAULT_REPEAT_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -432,9 +558,17 @@ class HoneyNameMonitor:
         self._self_addresses = self_addresses
         self._arp_mac = arp_mac
         self._refresh_seconds = refresh_seconds
+        self._retry_seconds = retry_seconds
         self._repeat_window = repeat_window_seconds
         self._clock = clock
+        # The planted names the database calls for, with what each alert needs.
+        # Matching follows this at once, so a name that stops being bait stops
+        # counting even while the listener's update is still pending.
         self._entries: dict[str, dict[str, Any]] = {}
+        # The watch list the listener last acknowledged; None until it has one.
+        self._watching: frozenset[str] | None = None
+        self._listening = False
+        self._listener_start_attempted = False
         # Oldest first: an entry is only ever added at the end, with the
         # clock's current reading.
         self._recent: dict[tuple[str, str], float] = {}
@@ -452,23 +586,19 @@ class HoneyNameMonitor:
     async def start(self) -> None:
         if self._started:
             return
+        self._started = True
+        self._publisher = asyncio.create_task(self._publish_loop(), name="honey-name-publish")
+        healthy = True
         try:
-            await self._load()
+            await self.refresh()
         except Exception:
             # Never take the sensor down over the watch list; the refresh
-            # loop tries again.
-            logger.exception("Could not read honey names; retrying on the next refresh")
-            self._entries = {}
-        self._publisher = asyncio.create_task(self._publish_loop(), name="honey-name-publish")
-        try:
-            await self._listener.start(list(self._entries), self._on_query)
-        except Exception:
-            logger.exception("Honey-name listener did not start; lookups will not be seen")
-            await self._stop_publisher()
-            return
-        self._started = True
-        self._refresh_task = asyncio.create_task(self._refresh_loop(), name="honey-name-refresh")
-        logger.info("Watching for lookups of %d honey names", len(self._entries))
+            # loop retries soon.
+            logger.exception("Could not install the honey-name watch list; retrying")
+            healthy = False
+        self._refresh_task = asyncio.create_task(
+            self._refresh_loop(failures=0 if healthy else 1), name="honey-name-refresh"
+        )
 
     async def stop(self) -> None:
         if self._refresh_task is not None:
@@ -478,10 +608,14 @@ class HoneyNameMonitor:
             except asyncio.CancelledError:
                 pass
             self._refresh_task = None
-        if self._started:
+        if self._listener_start_attempted:
+            # Also after a failed start, which can leave part of one behind.
             await self._listener.stop()
-            self._started = False
+            self._listener_start_attempted = False
+            self._listening = False
+            self._watching = None
         await self._stop_publisher()
+        self._started = False
 
     async def _stop_publisher(self) -> None:
         """Publish what is queued, then end the worker."""
@@ -497,12 +631,35 @@ class HoneyNameMonitor:
         self._publisher = None
 
     async def refresh(self) -> None:
-        before = set(self._entries)
-        await self._load()
-        if set(self._entries) != before:
-            await self._listener.set_names(list(self._entries))
+        """Read the watch list, then make the listener hold it.
 
-    async def _load(self) -> None:
+        Raises when either step fails. When the database cannot be read, the
+        listener is still made to hold the names already known.
+        """
+        try:
+            entries = await self._load()
+        except Exception:
+            await self._reconcile()
+            raise
+        self._entries = entries
+        await self._reconcile()
+
+    async def _reconcile(self) -> None:
+        names = frozenset(self._entries)
+        if not self._listening:
+            self._listener_start_attempted = True
+            await self._listener.start(sorted(names), self._on_query)
+            self._listening = True
+        elif self._listener.watching() != names:
+            await self._listener.set_names(sorted(names))
+        acknowledged = self._listener.watching()
+        if acknowledged != names:
+            raise WatchListMismatchError("the honey-name listener did not take the watch list")
+        if acknowledged != self._watching:
+            self._watching = acknowledged
+            logger.info("Watching for lookups of %d honey names", len(acknowledged))
+
+    async def _load(self) -> dict[str, dict[str, Any]]:
         # A name an approved device now uses is the LAN's, not bait: its
         # lookups are ordinary. The decoy moves to a new name on next start.
         vouched = await vouched_labels(self._db)
@@ -517,15 +674,32 @@ class HoneyNameMonitor:
                     "device now uses it, so its decoy draws a new one on next start",
                     row["credential_id"],
                 )
-        self._entries = entries
+        return entries
 
-    async def _refresh_loop(self) -> None:
+    async def _refresh_loop(self, *, failures: int) -> None:
         while True:
-            await asyncio.sleep(self._refresh_seconds)
+            await asyncio.sleep(self._retry_delay(failures))
             try:
                 await self.refresh()
             except Exception:
-                logger.warning("Could not refresh the honey-name watch list", exc_info=True)
+                failures += 1
+                logger.warning(
+                    "Could not refresh the honey-name watch list (attempt %d); retrying",
+                    failures,
+                    exc_info=True,
+                )
+            else:
+                if failures:
+                    logger.info(
+                        "Honey-name watch list installed after %d failed attempts", failures
+                    )
+                failures = 0
+
+    def _retry_delay(self, failures: int) -> float:
+        if not failures:
+            return self._refresh_seconds
+        backoff = self._retry_seconds * 2 ** min(failures - 1, 16)
+        return min(self._refresh_seconds, backoff)
 
     def _on_query(self, query: NameQuery) -> None:
         entry = self._entries.get(query.name)

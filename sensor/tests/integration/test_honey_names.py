@@ -613,6 +613,60 @@ class TestAlert:
         assert await (await db.execute("SELECT * FROM decoy_connections")).fetchall() == []
 
 
+class TestBoundedHandling:
+    async def test_lookups_waiting_on_the_alert_handler_are_bounded_and_drops_counted(
+        self,
+        db: Any,
+        event_bus: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.alerts.decoy_handler._MAX_QUEUED_BAIT_EVENTS", 4,
+            raising=False,
+        )
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        handler.subscribe_to(event_bus)
+        release = asyncio.Event()
+        recorded: list[int] = []
+
+        async def slow_record(_payload: dict[str, Any], *, source_event_seq: int) -> None:
+            await release.wait()
+            recorded.append(source_event_seq)
+
+        monkeypatch.setattr(handler._bait_followed, "record", slow_record)
+        tasks_before = len(asyncio.all_tasks())
+        with caplog.at_level("WARNING"):
+            sequences = [
+                await event_bus.publish(
+                    "decoy.bait_followed",
+                    {"source_ip": f"198.51.100.{host}", "honey_name": "pg-01.local",
+                     "credential_id": 1},
+                    source_id=f"198.51.100.{host}",
+                )
+                for host in range(1, 51)
+            ]
+            for _ in range(20):
+                await asyncio.sleep(0)
+            # One worker, not a task per lookup waiting on the handler's lock.
+            assert len(asyncio.all_tasks()) - tasks_before <= 1
+            release.set()
+            for _ in range(50):
+                await asyncio.sleep(0)
+            stop = getattr(handler, "stop", None)
+            if stop is not None:
+                await stop()
+        # The oldest are kept: at most one in hand when the queue filled, then the queue.
+        assert 4 <= len(recorded) <= 5
+        assert recorded == sequences[: len(recorded)]
+        dropped = 50 - len(recorded)
+        assert getattr(handler, "dropped_lookups", 0) == dropped
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            str(dropped) in message and "honey-name lookups" in message for message in messages
+        )
+
+
 def mdns_query(name: str) -> bytes:
     return (
         struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0)
@@ -634,6 +688,9 @@ class _CollectorListener:
     async def set_names(self, names: Any) -> None:
         assert self.collector is not None
         self.collector.set_names(names)
+
+    def watching(self) -> frozenset[str] | None:
+        return None if self.collector is None else self.collector.names
 
     async def stop(self) -> None:
         return None

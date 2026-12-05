@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from squirrelops_home_sensor.decoys.name_listener import NameQueryBatch, watch_digest
 from squirrelops_home_sensor.privileged.helper import LinuxPrivilegedOps
 from squirrelops_home_sensor.privileged.linux_sidecar import (
     CAPABILITIES,
@@ -558,7 +559,8 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
     assert receiver.interface_ip == "192.168.50.10"
     assert receiver.started == 1
     assert started["cursor"] == 0
-    assert again == started
+    assert started["watch"] == watch_digest(["pg-01.local"])
+    assert again == {**started, "watch": watch_digest(["coredb-old.local", "pg-01.local"])}
 
     collector = server._name_collector
     assert collector is not None
@@ -572,8 +574,16 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
         ("coredb-old.local", "192.168.50.66", "mdns")
     ]
     assert result["listener"] == started["listener"]
+    assert result["watch"] == again["watch"]
+    assert result["dropped"] == 0
     later = await server.dispatch("get_name_queries", {"cursor": result["cursor"]})
-    assert later == {"queries": [], "cursor": result["cursor"], "listener": started["listener"]}
+    assert later == {
+        "queries": [],
+        "cursor": result["cursor"],
+        "listener": started["listener"],
+        "watch": again["watch"],
+        "dropped": 0,
+    }
 
     await server.dispatch("stop_name_listener", {})
     assert receiver.stopped == 1
@@ -582,6 +592,8 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
         "queries": [],
         "cursor": 0,
         "listener": None,
+        "watch": None,
+        "dropped": 0,
     }
     with (
         patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
@@ -595,21 +607,26 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
 async def test_client_name_listener_refuses_bad_lists_and_malformed_results() -> None:
     client = LinuxNetworkHelperClient("/tmp/test.sock")
     listener = "0123456789abcdef" * 2
+    watch = watch_digest(["pg-01.local"])
     client._call = AsyncMock(  # type: ignore[method-assign]
-        return_value={"listener": listener, "cursor": 2}
+        return_value={"listener": listener, "cursor": 2, "watch": watch}
     )
     with pytest.raises(ValueError):
         await client.start_name_listener(["db.example.com"])
     client._call.assert_not_awaited()
-    assert await client.start_name_listener(["pg-01.local"]) == (listener, 2)
+    assert await client.start_name_listener(["pg-01.local"]) == (listener, 2, watch)
     for bad_start in (
-        {"cursor": 0},
-        {"listener": None, "cursor": 0},
-        {"listener": "x", "cursor": 0},
-        {"listener": 7, "cursor": 0},
-        {"listener": listener},
-        {"listener": listener, "cursor": -1},
-        {"listener": listener, "cursor": True},
+        {"cursor": 0, "watch": watch},
+        {"listener": None, "cursor": 0, "watch": watch},
+        {"listener": "x", "cursor": 0, "watch": watch},
+        {"listener": 7, "cursor": 0, "watch": watch},
+        {"listener": listener, "watch": watch},
+        {"listener": listener, "cursor": -1, "watch": watch},
+        {"listener": listener, "cursor": True, "watch": watch},
+        {"listener": listener, "cursor": 0},
+        {"listener": listener, "cursor": 0, "watch": None},
+        {"listener": listener, "cursor": 0, "watch": "abc"},
+        {"listener": listener, "cursor": 0, "watch": watch.upper()},
         [],
     ):
         client._call = AsyncMock(return_value=bad_start)  # type: ignore[method-assign]
@@ -618,27 +635,36 @@ async def test_client_name_listener_refuses_bad_lists_and_malformed_results() ->
 
     good = {"name": "pg-01.local", "source_ip": "192.168.50.66", "protocol": "mdns",
             "observed_at": "2026-12-03T10:00:00Z"}
-    client._call = AsyncMock(  # type: ignore[method-assign]
-        return_value={"queries": [good], "cursor": 4, "listener": listener}
-    )
-    queries, cursor, seen = await client.get_name_queries(3)
-    assert (cursor, seen) == (4, listener)
-    assert [(q.name, q.source_ip) for q in queries] == [("pg-01.local", "192.168.50.66")]
+    ok = {"queries": [good], "cursor": 4, "listener": listener, "watch": watch, "dropped": 1}
+    client._call = AsyncMock(return_value=ok)  # type: ignore[method-assign]
+    batch = await client.get_name_queries(3)
+    assert (batch.cursor, batch.listener, batch.watch, batch.dropped) == (4, listener, watch, 1)
+    assert [(q.name, q.source_ip) for q in batch.queries] == [("pg-01.local", "192.168.50.66")]
     # A new listener numbers from the start, so its cursor can be below the one asked for.
     client._call = AsyncMock(  # type: ignore[method-assign]
-        return_value={"queries": [], "cursor": 0, "listener": None}
+        return_value={"queries": [], "cursor": 0, "listener": None, "watch": None, "dropped": 0}
     )
-    assert await client.get_name_queries(3) == ([], 0, None)
+    assert await client.get_name_queries(3) == NameQueryBatch([], 0, None, None, 0)
 
     for bad in (
-        {"queries": [good], "cursor": -1, "listener": listener},
-        {"queries": [good], "cursor": 4, "listener": None},
-        {"queries": [good], "cursor": 4, "listener": "x"},
-        {"queries": [good], "cursor": 4},
-        {"queries": [{**good, "name": "printer.local.example"}], "cursor": 4, "listener": listener},
-        {"queries": [{**good, "protocol": "llmnr"}], "cursor": 4, "listener": listener},
-        {"queries": [{**good, "source_ip": 5}], "cursor": 4, "listener": listener},
-        {"queries": "nope", "cursor": 4, "listener": listener},
+        {**ok, "cursor": -1},
+        {**ok, "listener": None},
+        {**ok, "listener": None, "watch": None},
+        {**ok, "queries": [], "listener": None, "watch": None},
+        {**ok, "listener": "x"},
+        {key: value for key, value in ok.items() if key != "listener"},
+        {key: value for key, value in ok.items() if key != "watch"},
+        {key: value for key, value in ok.items() if key != "dropped"},
+        {**ok, "watch": None},
+        {**ok, "watch": "abc"},
+        {**ok, "dropped": -1},
+        {**ok, "dropped": True},
+        {**ok, "dropped": 5},
+        {**ok, "dropped": "1"},
+        {**ok, "queries": [{**good, "name": "printer.local.example"}]},
+        {**ok, "queries": [{**good, "protocol": "llmnr"}]},
+        {**ok, "queries": [{**good, "source_ip": 5}]},
+        {**ok, "queries": "nope"},
         [],
     ):
         client._call = AsyncMock(return_value=bad)  # type: ignore[method-assign]
@@ -736,3 +762,123 @@ async def test_a_sensor_restart_does_not_replay_lookups_it_already_read() -> Non
         await asyncio.sleep(0.05)
         await second.stop()
     assert [query.source_ip for query in seen] == ["192.168.50.66", "192.168.50.67"]
+
+
+def _helper_shim(server: LinuxNetworkHelperServer) -> tuple[LinuxNetworkHelperClient, dict[str, int]]:
+    """A client whose calls reach ``server`` directly; ``fail`` makes calls fail before they arrive."""
+    client = LinuxNetworkHelperClient("/tmp/test.sock")
+    fail = {"start_name_listener": 0}
+
+    async def call(
+        method: str, params: dict[str, object] | None = None, *, timeout: float | None = None
+    ) -> object:
+        if fail.get(method):
+            fail[method] -= 1
+            raise SidecarProtocolError("helper unavailable")
+        return await server.dispatch(method, params or {})
+
+    client._call = call  # type: ignore[method-assign]
+    return client, fail
+
+
+async def _until(condition: object) -> None:
+    import asyncio
+
+    for _ in range(200):
+        if condition():  # type: ignore[operator]
+            return
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_a_watch_list_the_helper_did_not_take_is_reinstalled_by_polling() -> None:
+    from squirrelops_home_sensor.decoys.name_listener import SidecarNameQueryListener
+
+    server = _server()
+    client, fail = _helper_shim(server)
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(LinuxNetworkHelperServer, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        listener = SidecarNameQueryListener(client, poll_seconds=0.005)
+        await listener.start(["pg-01.local"], lambda _query: None)
+        fail["start_name_listener"] = 1
+        with pytest.raises(SidecarProtocolError):
+            await listener.set_names(["coredb-old.local", "pg-01.local"])
+        assert server._name_collector is not None
+        assert server._name_collector.names == {"pg-01.local"}
+        collector = server._name_collector
+        await _until(lambda: collector.names == {"coredb-old.local", "pg-01.local"})
+        await listener.stop()
+    assert collector.names == {"coredb-old.local", "pg-01.local"}
+
+
+@pytest.mark.asyncio
+async def test_a_helper_watching_another_list_under_the_same_listener_is_corrected() -> None:
+    """An older install applied after a newer one (its reply lost) leaves the helper on the old list."""
+    from squirrelops_home_sensor.decoys.name_listener import SidecarNameQueryListener
+
+    server = _server()
+    client, _fail = _helper_shim(server)
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(LinuxNetworkHelperServer, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        listener = SidecarNameQueryListener(client, poll_seconds=0.005)
+        await listener.start(["pg-01.local"], lambda _query: None)
+        collector = server._name_collector
+        assert collector is not None
+        await server.dispatch("start_name_listener", {"names": ["coredb-old.local"]})
+        assert server._name_collector is collector
+        await _until(lambda: collector.names == {"pg-01.local"})
+        await listener.stop()
+    assert collector.names == {"pg-01.local"}
+
+
+@pytest.mark.asyncio
+async def test_the_helper_reports_lookups_it_overwrote_before_they_were_read() -> None:
+    server = _server()
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        await server.dispatch("start_name_listener", {"names": ["pg-01.local"]})
+    collector = server._name_collector
+    assert collector is not None
+    for _ in range(300):
+        collector.receive(_mdns_query("pg-01.local"), "192.168.50.66")
+    result = await server.dispatch("get_name_queries", {"cursor": 0})
+    assert len(result["queries"]) == 256
+    assert result["cursor"] == 300
+    assert result.get("dropped") == 44
+    assert (await server.dispatch("get_name_queries", {"cursor": 10})).get("dropped") == 34
+    assert (await server.dispatch("get_name_queries", {"cursor": 44})).get("dropped") == 0
+    assert (await server.dispatch("get_name_queries", {"cursor": 300})).get("dropped") == 0
+
+
+@pytest.mark.asyncio
+async def test_the_sensor_counts_and_logs_lookups_the_helper_overwrote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from squirrelops_home_sensor.decoys.name_listener import NameQuery, SidecarNameQueryListener
+
+    server = _server()
+    client, _fail = _helper_shim(server)
+    seen: list[NameQuery] = []
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(LinuxNetworkHelperServer, "_host_lan_ip", return_value="192.168.50.10"),
+        caplog.at_level("WARNING"),
+    ):
+        listener = SidecarNameQueryListener(client, poll_seconds=0.005)
+        await listener.start(["pg-01.local"], seen.append)
+        collector = server._name_collector
+        assert collector is not None
+        for _ in range(300):  # all between two polls
+            collector.receive(_mdns_query("pg-01.local"), "192.168.50.66")
+        await _until(lambda: len(seen) >= 256)
+        await listener.stop()
+    assert len(seen) == 256
+    assert getattr(listener, "dropped", 0) == 44
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("44" in message and "honey-name lookups" in message for message in messages)

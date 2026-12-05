@@ -1225,6 +1225,7 @@ class _RuntimeResources:
         self.name_probe_start_attempted = False
         self.honey_names: Any | None = None
         self.honey_names_start_attempted = False
+        self.decoy_alert_handler: Any | None = None
         self.exposure_scheduler: Any | None = None
         self.exposure_scheduler_start_attempted = False
         self.scout_scheduler: Any | None = None
@@ -1306,6 +1307,11 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
 
     if runtime.honey_names is not None and runtime.honey_names_start_attempted:
         await stop_step("Stopping honey-name listener", runtime.honey_names.stop)
+
+    # After the honey-name listener, so the lookups it published on the way
+    # out are recorded too.
+    if runtime.decoy_alert_handler is not None:
+        await stop_step("Stopping honey-name alert recording", runtime.decoy_alert_handler.stop)
 
     if runtime.exposure_scheduler is not None and runtime.exposure_scheduler_start_attempted:
         await stop_step(
@@ -1780,6 +1786,7 @@ async def run_sensor(
             arp_mac=scan_loop.latest_mac_for,
         )
         decoy_alert_handler.subscribe_to(event_bus)
+        runtime.decoy_alert_handler = decoy_alert_handler
 
         from squirrelops_home_sensor.api.routes_self_test import (
             get_self_test_service as _get_self_test_dep,
