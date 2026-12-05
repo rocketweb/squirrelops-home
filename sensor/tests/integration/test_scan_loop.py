@@ -154,6 +154,28 @@ def scan_loop(
     )
 
 
+@pytest.fixture
+def documentation_scan_loop(
+    device_manager: DeviceManager,
+    event_bus: EventBus,
+    mock_ops: AsyncMock,
+    mock_port_scanner: AsyncMock,
+    mock_mdns_browser: AsyncMock,
+    mock_ssdp_scanner: AsyncMock,
+) -> ScanLoop:
+    """The same scan loop on the 192.0.2.0/24 documentation network."""
+    return ScanLoop(
+        device_manager=device_manager,
+        event_bus=event_bus,
+        privileged_ops=mock_ops,
+        subnet="192.0.2.0/24",
+        scan_interval=1,
+        port_scanner=mock_port_scanner,
+        mdns_browser=mock_mdns_browser,
+        ssdp_scanner=mock_ssdp_scanner,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Basic scan execution
 # ---------------------------------------------------------------------------
@@ -1950,6 +1972,10 @@ class TestScanLoopPhase3Conditional:
 # ---------------------------------------------------------------------------
 
 class TestDriftObservation:
+    @pytest.fixture
+    def scan_loop(self, documentation_scan_loop: ScanLoop) -> ScanLoop:
+        return documentation_scan_loop
+
     async def test_drift_monitor_receives_open_inconclusive_and_scanned_ports(
         self,
         scan_loop: ScanLoop,
@@ -1959,10 +1985,10 @@ class TestDriftObservation:
     ) -> None:
         from squirrelops_home_sensor.security.drift import DevicePortObservation
 
-        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
         mock_port_scanner.scan_with_banners.return_value = PortScanResults(
-            {"192.168.1.1": [PortResult(port=22, service_name="ssh")]},
-            inconclusive_ports={"192.168.1.1": frozenset({80})},
+            {"192.0.2.1": [PortResult(port=22, service_name="ssh")]},
+            inconclusive_ports={"192.0.2.1": frozenset({80})},
         )
         drift = AsyncMock()
         drift.observe.return_value = 0
@@ -2024,6 +2050,10 @@ class TestProbeCooldown:
     probing 3306 every scan locks the sensor host out of a real database.
     """
 
+    @pytest.fixture
+    def scan_loop(self, documentation_scan_loop: ScanLoop) -> ScanLoop:
+        return documentation_scan_loop
+
     async def _scan_once(
         self,
         scan_loop: ScanLoop,
@@ -2031,7 +2061,7 @@ class TestProbeCooldown:
         results: list[PortResult],
     ) -> dict:
         mock_port_scanner.scan_with_banners.return_value = PortScanResults(
-            {"192.168.1.1": results} if results else {}
+            {"192.0.2.1": results} if results else {}
         )
         await scan_loop.run_single_scan()
         return mock_port_scanner.scan_with_banners.await_args.kwargs
@@ -2042,7 +2072,7 @@ class TestProbeCooldown:
         mock_ops: AsyncMock,
         mock_port_scanner: AsyncMock,
     ) -> None:
-        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
         for _ in range(2):
             kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
             assert 3306 in kwargs["ports"]
@@ -2056,7 +2086,7 @@ class TestProbeCooldown:
         device_manager: DeviceManager,
         db: aiosqlite.Connection,
     ) -> None:
-        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
         mysql = PortResult(port=3306, service_name="mysql", banner_identity="mysql 8.4.11")
 
         first = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
@@ -2064,11 +2094,11 @@ class TestProbeCooldown:
 
         # The scanner reports a deferred port as inconclusive; mirror that.
         mock_port_scanner.scan_with_banners.return_value = PortScanResults(
-            {}, inconclusive_ports={"192.168.1.1": frozenset({3306})}
+            {}, inconclusive_ports={"192.0.2.1": frozenset({3306})}
         )
         await scan_loop.run_single_scan()
         second = mock_port_scanner.scan_with_banners.await_args.kwargs
-        assert second["deferred"] == {"192.168.1.1": frozenset({3306})}
+        assert second["deferred"] == {"192.0.2.1": frozenset({3306})}
 
         (device,) = device_manager.get_known_devices()
         assert 3306 in device.open_ports, "a deferred port stays known open"
@@ -2076,11 +2106,11 @@ class TestProbeCooldown:
         # Two days after the last probe: still inside the weekly cooldown.
         await self._age_mysql(db, days=2)
         mock_port_scanner.scan_with_banners.return_value = PortScanResults(
-            {}, inconclusive_ports={"192.168.1.1": frozenset({3306})}
+            {}, inconclusive_ports={"192.0.2.1": frozenset({3306})}
         )
         await scan_loop.run_single_scan()
         third = mock_port_scanner.scan_with_banners.await_args.kwargs
-        assert third["deferred"] == {"192.168.1.1": frozenset({3306})}
+        assert third["deferred"] == {"192.0.2.1": frozenset({3306})}
 
         await self._age_mysql(db, days=8)
         fourth = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
@@ -2103,11 +2133,11 @@ class TestProbeCooldown:
         device_manager: DeviceManager,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
 
         async def broken(*args, **kwargs):
             raise RuntimeError("db unavailable")
 
         monkeypatch.setattr(device_manager, "ports_verified_open_since", broken)
         kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
-        assert kwargs["deferred"] == {"192.168.1.1": frozenset({3306})}
+        assert kwargs["deferred"] == {"192.0.2.1": frozenset({3306})}
