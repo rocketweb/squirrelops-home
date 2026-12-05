@@ -4,9 +4,10 @@ Parsing, errors, connection reuse, and timeouts follow what Node 24 and 26
 (llhttp in strict mode) were captured doing on 2026-12-04. The app decides the
 response; this module frames it, adds ``Date`` and the connection headers, and
 answers the requests Node answers itself: a bare 400 for anything llhttp
-rejects, 431 past its header limits, Node's own 400 for an HTTP/1.1 request
-without ``Host``, 417 for an unknown ``Expect``, a dropped socket for
-``CONNECT``, and 408 when a request does not arrive in time.
+rejects, 431 past its header limits, 413 past its chunk extension limit,
+Node's own 400 for an HTTP/1.1 request without ``Host``, 417 for an unknown
+``Expect``, a dropped socket for ``CONNECT``, and 408 when a request does not
+arrive in time.
 
 Timeouts are Node's defaults. ``headersTimeout`` (60 s) and ``requestTimeout``
 (300 s) are enforced by a check that runs every 30 s from when the server
@@ -84,6 +85,8 @@ NODE_METHODS = frozenset(
 # The URL plus every header name and value must stay under this many bytes.
 NODE_MAX_HEADER_SIZE = 16384
 NODE_MAX_HEADERS = 1000
+# The bytes of one chunk's extension names and values may not pass this.
+NODE_MAX_CHUNK_EXTENSIONS_SIZE = 16384
 NODE_KEEP_ALIVE_ADVERTISED_SECONDS = 5
 # Node 24 and 26 close an idle kept-alive connection about a second after the
 # advertised timeout, and partial data does not extend it.
@@ -103,6 +106,7 @@ _ACCEPTED_VERSIONS = {(0, 9), (1, 0), (1, 1), (2, 0)}
 _BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
 _TOO_LARGE = b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
 _TIMED_OUT = b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"
+_EXTENSIONS_TOO_LARGE = b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n"
 
 _REQUEST_LINE = re.compile(rb"^([A-Z][A-Z-]*) +([\x21-\x7e]+)(?: (?:HTTP/(\d)\.(\d)))?\r\n$")
 _HEADER_LINE = re.compile(
@@ -123,7 +127,21 @@ _BAD_TARGET_BYTE = re.compile(rb"[^\x21-\x7e ]")
 _DIGITS = re.compile(r"\d+")
 _CONTINUE = re.compile(r"(?:^|\W)100-continue(?:$|\W)", re.IGNORECASE)
 _CHUNKED = re.compile(r"(?:^|\W)chunked(?:$|\W)", re.IGNORECASE)
-_CHUNK_SIZE = re.compile(rb"^([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n$")
+_HEX_RUN = re.compile(rb"[0-9A-Fa-f]+")
+_TOKEN_RUN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# A quoted chunk extension value: qdtext, and the byte after a backslash.
+_QDTEXT_RUN = re.compile(rb"[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]+")
+_QUOTED_PAIR_BYTES = frozenset(b"\t" + bytes(range(0x20, 0x7F)) + bytes(range(0x80, 0x100)))
+_OWS_RUN = re.compile(rb"[ \t]+")
+# The runs each chunk extension state consumes in one step.
+_EXTENSION_RUNS = {
+    "name-start": _TOKEN_RUN,
+    "name": _TOKEN_RUN,
+    "value": _TOKEN_RUN,
+    "quoted": _QDTEXT_RUN,
+}
+_FIELD_VALUE_RUN = re.compile(rb"[\t\x20-\x7e\x80-\xff]+")
+_CR, _LF = 0x0D, 0x0A
 # llhttp keeps Content-Length and each chunk size in an unsigned 64-bit field
 # and rejects a value that overflows it. Leading zeros never overflow.
 _LLHTTP_LENGTH_LIMIT = 2**64 - 1
@@ -189,6 +207,20 @@ def _llhttp_length(digits: str, base: int) -> int:
     if value > _LLHTTP_LENGTH_LIMIT:
         raise _ParseError(_BAD_REQUEST)
     return value
+
+
+def _chunk_size(size: int, digits: bytes) -> int:
+    """Add a run of hex digits to a chunk size, as llhttp does, refusing an overflow."""
+    if size == 0:
+        digits = digits.lstrip(b"0")
+    if not digits:
+        return size
+    if len(digits) > _LLHTTP_LENGTH_DIGITS[16]:
+        raise _ParseError(_BAD_REQUEST)
+    size = (size << (4 * len(digits))) | int(digits, 16)
+    if size > _LLHTTP_LENGTH_LIMIT:
+        raise _ParseError(_BAD_REQUEST)
+    return size
 
 
 def _valid_target(method: str, target: bytes) -> bool:
@@ -418,12 +450,29 @@ class NodeHandler(socketserver.BaseRequestHandler):
             return False
         return _BAD_TARGET_BYTE.search(target) is None
 
-    def _take(self, request: _Request, count: int) -> bytes:
-        while len(self._buffer) < count:
+    def _peek(self, request: _Request) -> int:
+        """The next byte, reading more when none is buffered."""
+        while not self._buffer:
             self._fill(request)
-        data = bytes(self._buffer[:count])
-        del self._buffer[:count]
-        return data
+        return self._buffer[0]
+
+    def _next(self, request: _Request) -> int:
+        byte = self._peek(request)
+        del self._buffer[:1]
+        return byte
+
+    def _skip_run(self, request: _Request, pattern: re.Pattern[bytes]) -> None:
+        """Consume the bytes ``pattern`` matches from here on.
+
+        Reads more while the run reaches the end of what arrived, so an
+        unbounded run is consumed without being kept.
+        """
+        while True:
+            self._peek(request)
+            run = pattern.match(self._buffer)
+            if run is None:
+                return
+            del self._buffer[: run.end()]
 
     def _consume_body(self, request: _Request, length: int) -> None:
         """Read ``length`` body bytes, keeping the prefix an alert can carry."""
@@ -516,19 +565,148 @@ class NodeHandler(socketserver.BaseRequestHandler):
         if kind != "chunked":
             return
         while True:
-            size_match = _CHUNK_SIZE.match(self._read_line(request, 1024))
-            if size_match is None:
-                raise _ParseError(_BAD_REQUEST)
-            size = _llhttp_length(size_match.group(1).decode("ascii"), 16)
+            size = self._read_chunk_size(request)
             if size == 0:
-                while True:
-                    trailer = self._read_line(request, NODE_MAX_HEADER_SIZE)
-                    if trailer == b"\r\n":
-                        return
-                    if _HEADER_LINE.match(trailer) is None:
-                        raise _ParseError(_BAD_REQUEST)
+                self._read_trailers(request)
+                return
             self._consume_body(request, size)
-            if self._take(request, 2) != b"\r\n":
+            if self._next(request) != _CR or self._next(request) != _LF:
+                raise _ParseError(_BAD_REQUEST)
+
+    # llhttp reads chunked framing a byte at a time and refuses a byte the
+    # moment it cannot continue the grammar, without waiting for the line to
+    # end. A chunk-size line has no length limit of its own: any number of
+    # leading zeros is fine. What Node bounds is the extensions (413) and the
+    # trailers (431). Captured from Node 26.12.0, llhttp 9.4.3, on 2026-12-05.
+
+    def _read_chunk_size(self, request: _Request) -> int:
+        """One chunk-size line: hex digits, optional extensions, then CRLF."""
+        if _HEX_RUN.match(bytes((self._peek(request),))) is None:
+            raise _ParseError(_BAD_REQUEST)
+        size = 0
+        while True:
+            self._peek(request)
+            run = _HEX_RUN.match(self._buffer)
+            if run is None:
+                break
+            size = _chunk_size(size, bytes(run.group(0)))
+            del self._buffer[: run.end()]
+        byte = self._next(request)
+        if byte == ord(";"):
+            self._read_chunk_extensions(request)
+        elif byte != _CR or self._next(request) != _LF:
+            raise _ParseError(_BAD_REQUEST)
+        return size
+
+    def _read_chunk_extensions(self, request: _Request) -> None:
+        """A chunk's extensions after its first ``;``, through the line's CRLF.
+
+        Each extension is a token name, optionally ``=`` and a token or quoted
+        value, with no whitespace outside the quotes. Node counts every byte of the
+        names and values, quotes and backslashes included, but not the ``;``
+        or ``=`` between them, and answers 413 once one chunk's count passes
+        16 KiB, even if a byte llhttp would refuse comes later. The refused
+        byte itself is not counted.
+        """
+        counted = 0
+
+        def count(length: int) -> None:
+            nonlocal counted
+            counted += length
+            if counted > NODE_MAX_CHUNK_EXTENSIONS_SIZE:
+                raise _ParseError(_EXTENSIONS_TOO_LARGE)
+
+        state = "name-start"
+        while True:
+            self._peek(request)
+            run_pattern = _EXTENSION_RUNS.get(state)
+            run = run_pattern.match(self._buffer) if run_pattern is not None else None
+            if run is not None:
+                del self._buffer[: run.end()]
+                count(run.end())
+                if state == "name-start":
+                    state = "name"
+                continue
+            byte = self._next(request)
+            if state == "quoted":
+                if byte == ord('"'):
+                    state = "quoted-done"
+                elif byte == ord("\\"):
+                    state = "quoted-pair"
+                else:
+                    raise _ParseError(_BAD_REQUEST)
+                count(1)
+            elif state == "quoted-pair":
+                if byte not in _QUOTED_PAIR_BYTES:
+                    raise _ParseError(_BAD_REQUEST)
+                count(1)
+                state = "quoted"
+            elif byte == ord(";"):
+                state = "name-start"
+            elif byte == ord("=") and state in ("name-start", "name"):
+                state = "value"
+            elif byte == ord('"') and state == "value":
+                count(1)
+                state = "quoted"
+            elif byte == _CR and state in ("name", "value", "quoted-done"):
+                if self._next(request) != _LF:
+                    raise _ParseError(_BAD_REQUEST)
+                return
+            else:
+                raise _ParseError(_BAD_REQUEST)
+
+    def _read_trailers(self, request: _Request) -> None:
+        """The trailer section after the last chunk, through its empty line.
+
+        Trailers are header fields with a fresh budget: their names and values
+        may total under 16 KiB, trailing whitespace included and the leading
+        whitespace of a value not, and there may be at most 1000 of them; past
+        either Node answers 431. A value's bytes count as they arrive. A
+        name's count, like the field count, is checked when the name ends or
+        when what has arrived runs out in the middle of it, so a byte llhttp
+        refuses inside a name that arrived with it gets a 400 instead.
+        """
+        counted = 0
+        fields = 0
+
+        def check(total: int) -> None:
+            if total >= NODE_MAX_HEADER_SIZE or fields > NODE_MAX_HEADERS:
+                raise _ParseError(_TOO_LARGE)
+
+        while True:
+            byte = self._next(request)
+            if byte == _CR:
+                if self._next(request) != _LF:
+                    raise _ParseError(_BAD_REQUEST)
+                return
+            if _TOKEN_RUN.match(bytes((byte,))) is None:
+                raise _ParseError(_BAD_REQUEST)
+            fields += 1
+            name = 1
+            while True:
+                if not self._buffer:
+                    check(counted + name)
+                    self._fill(request)
+                    continue
+                run = _TOKEN_RUN.match(self._buffer)
+                if run is None:
+                    break
+                del self._buffer[: run.end()]
+                name += run.end()
+            if self._next(request) != ord(":"):
+                raise _ParseError(_BAD_REQUEST)
+            counted += name
+            check(counted)
+            self._skip_run(request, _OWS_RUN)
+            while True:
+                self._peek(request)
+                run = _FIELD_VALUE_RUN.match(self._buffer)
+                if run is None:
+                    break
+                del self._buffer[: run.end()]
+                counted += run.end()
+                check(counted)
+            if self._next(request) != _CR or self._next(request) != _LF:
                 raise _ParseError(_BAD_REQUEST)
 
     # -- reporting ------------------------------------------------------------
