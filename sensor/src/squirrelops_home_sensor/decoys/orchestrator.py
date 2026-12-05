@@ -364,8 +364,11 @@ class DecoyOrchestrator:
         restart_max_attempts: int = _MAX_FAILURES_BEFORE_DEGRADED,
         restart_window_seconds: int = int(_FAILURE_WINDOW.total_seconds()),
     ) -> None:
-        if restart_max_attempts < 1:
-            raise ValueError("restart_max_attempts must be at least 1")
+        # 0 means the operator wants no automatic restarts: a dead listener
+        # is marked degraded at its first failed check and left for an
+        # operator restart.
+        if restart_max_attempts < 0:
+            raise ValueError("restart_max_attempts must not be negative")
         self._restart_max_attempts = restart_max_attempts
         self._restart_window = timedelta(seconds=restart_window_seconds)
         # Serializes each decoy's lifecycle: an operator enable, disable, or
@@ -1218,6 +1221,17 @@ class DecoyOrchestrator:
     async def _recover_unhealthy(self, record: DecoyRecord) -> None:
         now = datetime.now(UTC)
         decoy = record.decoy
+        if self._restart_max_attempts == 0:
+            logger.warning(
+                "Decoy '%s' (id=%d) health check failed; automatic restarts are "
+                "off (restart_max_attempts is 0)",
+                decoy.name,
+                decoy.decoy_id,
+            )
+            record.failure_count = 1
+            record.last_failure_at = now
+            await self._mark_degraded(record, now)
+            return
         logger.warning(
             "Decoy '%s' (id=%d) health check failed, attempting restart",
             decoy.name,
@@ -1246,28 +1260,7 @@ class DecoyOrchestrator:
             if record.failure_count < self._restart_max_attempts:
                 record.health = DecoyHealth.ACTIVE  # retried at the next check
                 return
-            record.health = DecoyHealth.DEGRADED
-            await self._event_bus.publish(
-                "decoy.health_changed",
-                {
-                    "decoy_id": decoy.decoy_id,
-                    "name": decoy.name,
-                    "health": DecoyHealth.DEGRADED.value,
-                    "failure_count": record.failure_count,
-                },
-            )
-            await self._persist_health(
-                decoy.decoy_id,
-                "degraded",
-                failure_count=record.failure_count,
-                last_failure_at=now,
-            )
-            logger.error(
-                "Decoy '%s' (id=%d) degraded after %d failures",
-                decoy.name,
-                decoy.decoy_id,
-                record.failure_count,
-            )
+            await self._mark_degraded(record, now)
             return
 
         record.health = DecoyHealth.ACTIVE
@@ -1277,8 +1270,39 @@ class DecoyOrchestrator:
             decoy.decoy_id,
         )
 
+    async def _mark_degraded(self, record: DecoyRecord, now: datetime) -> None:
+        decoy = record.decoy
+        record.health = DecoyHealth.DEGRADED
+        await self._event_bus.publish(
+            "decoy.health_changed",
+            {
+                "decoy_id": decoy.decoy_id,
+                "name": decoy.name,
+                "health": DecoyHealth.DEGRADED.value,
+                "failure_count": record.failure_count,
+            },
+        )
+        await self._persist_health(
+            decoy.decoy_id,
+            "degraded",
+            failure_count=record.failure_count,
+            last_failure_at=now,
+        )
+        logger.error(
+            "Decoy '%s' (id=%d) degraded after %d failures",
+            decoy.name,
+            decoy.decoy_id,
+            record.failure_count,
+        )
+
     async def check_degraded(self) -> None:
-        """Retry DEGRADED decoys whose last failure is past the retry interval."""
+        """Retry DEGRADED decoys whose last failure is past the retry interval.
+
+        Not when automatic restarts are off (``restart_max_attempts`` 0): a
+        degraded decoy then waits for an operator restart.
+        """
+        if self._restart_max_attempts == 0:
+            return
         for decoy_id, record in list(self._records.items()):
             if record.health != DecoyHealth.DEGRADED:
                 continue

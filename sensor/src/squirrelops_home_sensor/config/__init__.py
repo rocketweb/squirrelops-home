@@ -13,7 +13,7 @@ import pathlib
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -55,23 +55,13 @@ class NetworkConfig(StrictConfigModel):
 class DecoyConfig(StrictConfigModel):
     max_decoys: int = Field(default=3, ge=0, le=64)
     health_check_interval: int = Field(default=1800, ge=1, le=86400)
-    restart_max_attempts: int = Field(default=3, le=20)
+    # Automatic restarts of a crashed classic listener within the window
+    # before it is marked degraded. 0 turns automatic restarts off: the
+    # listener is marked degraded at its first failed check. 2.2.1 accepted 0
+    # without scheduling checks, so it must keep loading after an upgrade.
+    restart_max_attempts: int = Field(default=3, ge=0, le=20)
     restart_window_seconds: int = Field(default=300, ge=1, le=86400)
     deep_enabled: bool = True
-
-    @field_validator("restart_max_attempts")
-    @classmethod
-    def validate_restart_max_attempts(cls, value: int) -> int:
-        # The scheduled health check restarts a crashed classic listener up
-        # to this many times in the window before marking it degraded. Zero
-        # would mean "never restart", which the health monitor cannot do;
-        # it used to be turned into 1 silently at startup instead.
-        if value < 1:
-            raise ValueError(
-                "restart_max_attempts must be at least 1 (the number of automatic "
-                f"restarts before a crashed decoy is marked degraded); got {value}"
-            )
-        return value
 
 
 class AlertMethodsConfig(StrictConfigModel):

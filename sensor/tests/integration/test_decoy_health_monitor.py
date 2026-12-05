@@ -192,6 +192,35 @@ async def test_configured_attempts_decide_when_a_decoy_degrades(db, event_bus):
     assert orchestrator.get_decoy(1).health == DecoyHealth.DEGRADED
 
 
+async def test_zero_attempts_marks_a_dead_listener_degraded_without_restarting(db, event_bus):
+    """``restart_max_attempts: 0`` means the operator wants no automatic restarts.
+
+    2.2.1 accepted 0 but never scheduled the health check, so an install may
+    carry it. It is honoured, not rejected (which would stop the sensor from
+    starting after an upgrade) and not silently raised to 1.
+    """
+    await _insert_row(db)
+    orchestrator = DecoyOrchestrator(event_bus=event_bus, db=db, restart_max_attempts=0)
+    decoy = LoggedDecoy(1, [])
+    await orchestrator.deploy_decoy(decoy)
+    starts_after_deploy = decoy.start_count
+    decoy.running = False
+
+    await orchestrator.check_health()
+
+    assert orchestrator.get_decoy(1).health == DecoyHealth.DEGRADED
+    assert decoy.start_count == starts_after_deploy
+    row = await (await db.execute("SELECT * FROM decoys WHERE id = 1")).fetchone()
+    assert row["status"] == "degraded"
+    assert [event["status"] for event in await _status_events(db)] == ["degraded"]
+
+    orchestrator.get_decoy(1).last_failure_at = datetime(2020, 1, 1, tzinfo=UTC)
+    await orchestrator.check_degraded()
+
+    assert orchestrator.get_decoy(1).health == DecoyHealth.DEGRADED
+    assert decoy.start_count == starts_after_deploy
+
+
 async def test_a_decoy_being_disabled_is_not_brought_back(db, event_bus):
     """The health check must not 'heal' a listener the operator is stopping."""
     await _insert_row(db)

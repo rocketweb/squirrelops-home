@@ -62,19 +62,19 @@ class TestSettingsModels:
         assert cfg.restart_max_attempts == 3
         assert cfg.restart_window_seconds == 300
 
-    def test_restart_max_attempts_zero_is_rejected_with_a_clear_message(self) -> None:
-        """Zero used to be accepted here and silently turned into one at startup."""
-        with pytest.raises(ValueError) as excinfo:
-            DecoyConfig(restart_max_attempts=0)
-        message = str(excinfo.value)
-        assert "restart_max_attempts must be at least 1" in message
-        assert DecoyConfig(restart_max_attempts=1).restart_max_attempts == 1
+    def test_restart_max_attempts_zero_means_no_automatic_restart(self, tmp_path) -> None:
+        """2.2.1 accepted 0, so an upgraded install may carry it: it must still load.
 
-    def test_restart_max_attempts_zero_in_a_config_file_fails_to_load(self, tmp_path) -> None:
+        Zero is kept as written (no automatic restarts), never raised to 1.
+        """
+        assert DecoyConfig(restart_max_attempts=0).restart_max_attempts == 0
         path = tmp_path / "config.yaml"
         path.write_text("decoys:\n  restart_max_attempts: 0\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="restart_max_attempts must be at least 1"):
-            load_settings(config_path=path)
+        assert load_settings(config_path=path).decoys.restart_max_attempts == 0
+
+    def test_restart_max_attempts_negative_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            DecoyConfig(restart_max_attempts=-1)
 
     def test_nested_models_reject_unknown_fields(self) -> None:
         with pytest.raises(ValueError):

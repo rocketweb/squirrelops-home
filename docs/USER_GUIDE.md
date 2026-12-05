@@ -1796,10 +1796,12 @@ badge alone does not say which, so check the sensor log.
    `decoys.health_check_interval` seconds (30 minutes by default) the sensor
    checks each active classic listener and restarts one that stopped
    answering. After `decoys.restart_max_attempts` failed restarts (3 by
-   default; it must be at least 1, and 0 stops the sensor from loading its
-   configuration) within `decoys.restart_window_seconds` (5 minutes by
-   default), the listener is marked Degraded. A degraded classic listener is
-   retried every 30 minutes, and again after network scans.
+   default) within `decoys.restart_window_seconds` (5 minutes by default),
+   the listener is marked Degraded. A degraded classic listener is retried
+   every 30 minutes, and again after network scans. Setting
+   `decoys.restart_max_attempts` to 0 turns automatic restarts off: a
+   listener that stops answering is marked Degraded at once and stays that
+   way until you click **Restart**.
 4. This scheduled restart covers classic listeners only. Fake hosts and the
    Studio Build Mac keep their own retries: a fake host whose restart failed
    is replaced on a later Squirrel Scouts cycle, and an enabled Studio Build
