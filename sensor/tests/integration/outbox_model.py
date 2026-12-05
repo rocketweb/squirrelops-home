@@ -55,6 +55,12 @@ I7  Honest recovery. A delivery problem alert resolves only after a
 I8  Bounded work. Enqueueing one event reads a bounded number of events,
     whatever the backlog behind a stuck one (checked by a dedicated test).
 
+The operator acts through the production API routes (``PUT
+/alerts/{id}/read``, ``/alerts/{id}/action``, ``/incidents/{id}/read``),
+never through a model of them, and the oracle closes an episode on the
+operation itself rather than on any event it announces: a route that
+changed an alert without telling the outbox is then caught (I1/I3, I2).
+
 ``World`` holds one schedule: database, bus, dispatcher, configuration,
 endpoints, faults, scheduler, and oracle. ``run_random`` drives it with a
 seeded random choice of the next step; the scripted tests in
@@ -242,22 +248,28 @@ class Faults:
 
 
 class _CountingCursor:
-    def __init__(self, cursor: Any, world: World) -> None:
+    """Counts the rows the dispatcher reads from one table (I8)."""
+
+    def __init__(self, cursor: Any, world: World, counter: str) -> None:
         self._cursor = cursor
         self._world = world
+        self._counter = counter
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
 
+    def _count(self, rows: int) -> None:
+        setattr(self._world, self._counter, getattr(self._world, self._counter) + rows)
+
     async def fetchall(self) -> Any:
         rows = await self._cursor.fetchall()
-        self._world.event_rows_read += len(rows)
+        self._count(len(rows))
         return rows
 
     async def fetchone(self) -> Any:
         row = await self._cursor.fetchone()
         if row is not None:
-            self._world.event_rows_read += 1
+            self._count(1)
         return row
 
 
@@ -276,7 +288,9 @@ class PointDB:
         self._world.faults.check(sql, parameters)
         cursor = await self._db.execute(sql, parameters)
         if "FROM events" in sql:
-            return _CountingCursor(cursor, self._world)
+            return _CountingCursor(cursor, self._world, "event_rows_read")
+        if "FROM alert_delivery_held" in sql:
+            return _CountingCursor(cursor, self._world, "held_rows_read")
         return cursor
 
     async def commit(self) -> None:
@@ -288,24 +302,12 @@ class PointDB:
 
 
 class ClockedEventLog(EventLog):
-    """The event log, with ``created_at`` from the harness clock."""
+    """The event log, with ``created_at`` from the harness clock, for events
+    appended directly and for those written in a producer's transaction
+    (``EventBus.transaction``, which the API routes use)."""
 
     def __init__(self, db: aiosqlite.Connection, clock: Clock) -> None:
-        super().__init__(db)
-        self._clock = clock
-
-    async def append(
-        self, event_type: str, payload: dict[str, Any], source_id: str | None = None
-    ) -> int:
-        stamp = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-        cursor = await self._db.execute(
-            "INSERT INTO events (event_type, payload, source_id, created_at) VALUES (?, ?, ?, ?)",
-            (event_type, json.dumps(payload), source_id, stamp),
-        )
-        await self._db.commit()
-        if cursor.lastrowid is None:
-            raise RuntimeError("no sequence")
-        return int(cursor.lastrowid)
+        super().__init__(db, clock=clock)
 
 
 class HarnessBus(EventBus):
@@ -344,8 +346,13 @@ class HarnessBus(EventBus):
 
     @contextlib.asynccontextmanager
     async def producer_lock(self):
-        """The ordering lock without a scheduling point: producers are atomic."""
-        async with self._lock:
+        """The ordering lock without a scheduling point: producers are atomic.
+
+        Producers and the operator's API calls also take one harness mutex,
+        so the oracle records each operator call against exactly the state
+        it changed.
+        """
+        async with self._world.writers, self._lock:
             yield
 
     async def publish_locked(self, event_type: str, payload: dict[str, Any]) -> int:
@@ -491,7 +498,7 @@ class Oracle:
         self.problem_times: dict[str, list[datetime]] = {m: [] for m in QUEUED_METHODS}
         self.problem_told: dict[str, list[int]] = {m: [] for m in QUEUED_METHODS}
         self.acked: dict[tuple[tuple[int, int], str], int] = {}
-        self.resolutions: list[tuple[str, int]] = []
+        self.resolutions: list[tuple[str, datetime]] = []
         self.last_observed_tick = 0
         # Where the dispatcher's lock regions since the last observation began.
         self.region_starts: list[int] = []
@@ -521,9 +528,16 @@ class Oracle:
         return (self.generation.get(alert_id, 0), alert_id)
 
     def forget_alerts(self, deleted: set[int]) -> None:
-        """Alerts the operator deleted owe nothing; their ids may be reused."""
+        """Alerts the operator deleted owe nothing; their ids may be reused.
+
+        A poisoned alert's fault goes with it: the fault models one alert
+        that cannot be queued, not an id. Left on the id, it fell on the
+        outbox's own delivery reports that reused it, each report's give-up
+        raising another a day later, so the run could never quiesce.
+        """
         for alert_id in deleted:
             self.generation[alert_id] = self.generation.get(alert_id, 0) + 1
+        self.world.faults.poisoned -= deleted
 
     # -- events -------------------------------------------------------------
 
@@ -557,6 +571,20 @@ class Oracle:
                     self.on_resolution(method)
                 else:
                     self.problem_told[method].append(self.tick)
+
+    def on_operator_close(self, alert_ids: list[int]) -> None:
+        """The operator dismissed or actioned these alerts through the API.
+
+        Ground truth from the operation itself, not from the event log: a
+        dismissal closes the alert's episode whether or not the sensor
+        announced it, so the next notifiable event is a new episode the
+        receiver must hear as ``alert.new``.
+        """
+        for alert_id in alert_ids:
+            key = self.alert_key(alert_id)
+            episode, _ = self.episodes.get(key, (0, False))
+            self.episodes[key] = (episode, False)
+        self.bump()
 
     def obligated(self, event: Ev, method: str, until: int | None = None) -> bool:
         """The method must deliver this event, or report that it did not."""
@@ -748,14 +776,17 @@ class Oracle:
             self.fail("I5", f"{method} dropped seq {row.event_seq} as missing while it exists")
 
     def on_resolution(self, method: str) -> None:
-        self.resolutions.append((method, self.tick))
+        self.resolutions.append((method, self.world.clock()))
 
     def _judge_resolutions(self) -> None:
-        for method, _ in self.resolutions:
+        """Each resolution against the successes and problems up to the
+        moment it was published. It is judged at the next observation, when
+        a drop or expiry after it may already be recorded."""
+        for method, at in self.resolutions:
             if method not in self.successes:
                 continue
-            successes = self.successes[method]
-            problems = self.problem_times[method]
+            successes = [when for when in self.successes[method] if when <= at]
+            problems = [when for when in self.problem_times[method] if when <= at]
             if not successes:
                 self.fail("I7", f"{method} delivery problem resolved without any success")
             elif problems and max(successes) < max(problems):
@@ -825,6 +856,13 @@ class Oracle:
 # ---------------------------------------------------------------------------
 
 
+def _just(alert_id: int) -> Callable[[], Awaitable[list[int]]]:
+    async def ids() -> list[int]:
+        return [alert_id]
+
+    return ids
+
+
 _TEMPLATE: bytes | None = None
 
 
@@ -867,6 +905,8 @@ class World:
             self.oracle.record_config(method, conf)
         self.endpoints: dict[tuple[str, int], Endpoint] = {}
         self.event_rows_read = 0
+        self.held_rows_read = 0
+        self.writers = asyncio.Lock()
         self.token = 0
         self.drain_task: asyncio.Task[Any] | None = None
         self.subscriptions: list[Any] = []
@@ -1051,10 +1091,13 @@ class World:
         *,
         severity: str | None = None,
         title: str | None = None,
-        dismiss: bool = False,
         resolve: bool = False,
         reopen: bool = False,
     ) -> bool:
+        """A producer's change, announced as ``alert.updated``, as the
+        recorders do: an update, a resolution, or a reactivation (``reopen``
+        clears what the operator set). The operator's own dismissal and
+        action go through the API (``dismiss``, ``action``)."""
         async with self.bus.producer_lock():
             row = await self._row(alert_id)
             if not row:
@@ -1063,8 +1106,6 @@ class World:
             severity = severity or row["severity"]
             title = title or row["title"]
             read_at, actioned_at, detail = row["read_at"], row["actioned_at"], row["detail"]
-            if dismiss:
-                read_at = read_at or stamp
             if resolve:
                 read_at = read_at or stamp
                 actioned_at = actioned_at or stamp
@@ -1083,10 +1124,93 @@ class World:
             )
         self.note(
             f"change alert {alert_id} -> {severity} {title!r}"
-            f"{' dismiss' if dismiss else ''}{' resolve' if resolve else ''}"
+            f"{' resolve' if resolve else ''}"
             f"{' reopen' if reopen else ''}"
         )
         return True
+
+    # -- the operator, through the production API routes --------------------
+
+    async def dismiss(self, alert_id: int) -> bool:
+        """The app's Dismiss: ``PUT /alerts/{id}/read``, the route itself."""
+        from squirrelops_home_sensor.api.routes_alerts import mark_alert_read
+
+        return await self._operator(
+            _just(alert_id), "dismiss",
+            lambda: mark_alert_read(alert_id, db=self.db, event_bus=self.bus, _auth={}),
+        )
+
+    async def action(self, alert_id: int) -> bool:
+        """``PUT /alerts/{id}/action``."""
+        from squirrelops_home_sensor.api.routes_alerts import ActionRequest, mark_alert_actioned
+
+        return await self._operator(
+            _just(alert_id), "action",
+            lambda: mark_alert_actioned(
+                alert_id, ActionRequest(note="handled"), db=self.db, event_bus=self.bus,
+                _auth={},
+            ),
+        )
+
+    async def read_incident(self, incident_id: int) -> bool:
+        """``PUT /incidents/{id}/read``: every alert of the incident."""
+        from squirrelops_home_sensor.api.routes_alerts import mark_incident_read
+
+        async def members() -> list[int]:
+            cursor = await self.db.execute(
+                "SELECT id FROM home_alerts WHERE incident_id = ?", (incident_id,)
+            )
+            return [int(row[0]) for row in await cursor.fetchall()]
+
+        return await self._operator(
+            members, f"read incident {incident_id}",
+            lambda: mark_incident_read(incident_id, db=self.db, event_bus=self.bus, _auth={}),
+        )
+
+    async def _operator(
+        self,
+        alert_ids: Callable[[], Awaitable[list[int]]],
+        text: str,
+        call: Callable[[], Awaitable[Any]],
+    ) -> bool:
+        from fastapi import HTTPException
+
+        async with self.writers:
+            # No producer runs from here to the oracle's note: the route
+            # takes the ordering lock itself, so the harness cannot hold it.
+            closed = await alert_ids()
+            try:
+                await call()
+            except HTTPException:
+                return False  # Cleared or purged meanwhile.
+            self.oracle.on_operator_close(closed)
+        self.note(f"{text} {closed}")
+        return True
+
+    async def group_incident(self, alert_ids: list[int]) -> int:
+        """Group alerts into an incident, as the incident grouper does: the
+        alerts' rows change and no alert event is published."""
+        async with self.bus.producer_lock():
+            stamp = self.clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            cursor = await self.db.execute(
+                """INSERT INTO incidents (source_ip, severity, alert_count, first_alert_at,
+                       last_alert_at) VALUES ('192.0.2.50', 'high', ?, ?, ?)""",
+                (len(alert_ids), stamp, stamp),
+            )
+            incident_id = int(cursor.lastrowid or 0)
+            await self.db.executemany(
+                "UPDATE home_alerts SET incident_id = ? WHERE id = ?",
+                [(incident_id, alert_id) for alert_id in alert_ids],
+            )
+            await self.db.commit()
+        self.note(f"group alerts {alert_ids} into incident {incident_id}")
+        return incident_id
+
+    async def incidents(self) -> list[int]:
+        cursor = await self.db.execute(
+            "SELECT DISTINCT incident_id FROM home_alerts WHERE incident_id IS NOT NULL"
+        )
+        return sorted(int(row[0]) for row in await cursor.fetchall())
 
     async def alive(self) -> set[int]:
         cursor = await self.db.execute("SELECT id FROM home_alerts")
@@ -1193,6 +1317,12 @@ class World:
             add(10, self._op_raise)
         if alive:
             add(18, lambda: self._op_change(rng.choice(alive)))
+            add(5, lambda: self._op_operator(rng.choice(alive)))
+        if len(alive) >= 2:
+            add(1, lambda: self._op_group(alive))
+        incidents = await self.incidents()
+        if incidents:
+            add(1.5, lambda: self._op_read_incident(rng.choice(incidents)))
         if self.drain_task is None or self.drain_task.done():
             add(12, self._op_drain)
         add(10, self._op_configure)
@@ -1220,7 +1350,7 @@ class World:
 
     async def _op_change(self, alert_id: int) -> None:
         rng = self.rng
-        kind = rng.choice(["title", "severity", "escalate", "same", "dismiss", "resolve",
+        kind = rng.choice(["title", "severity", "escalate", "same", "resolve",
                            "reopen", "reopen"])
         if kind == "title":
             coro = self.change(alert_id, title=rng.choice(TITLES))
@@ -1230,13 +1360,24 @@ class World:
             coro = self.change(alert_id, severity="critical", title=rng.choice(TITLES))
         elif kind == "same":
             coro = self.change(alert_id)
-        elif kind == "dismiss":
-            coro = self.change(alert_id, dismiss=True)
         elif kind == "resolve":
             coro = self.change(alert_id, resolve=True)
         else:
             coro = self.change(alert_id, reopen=True, title=rng.choice(TITLES))
         self.start(coro, f"change:{kind}")
+
+    async def _op_operator(self, alert_id: int) -> None:
+        if self.rng.random() < 0.75:
+            self.start(self.dismiss(alert_id), "dismiss")
+        else:
+            self.start(self.action(alert_id), "action")
+
+    async def _op_group(self, alive: list[int]) -> None:
+        members = self.rng.sample(alive, self.rng.randint(2, min(3, len(alive))))
+        self.start(self.group_incident(members), "group")
+
+    async def _op_read_incident(self, incident_id: int) -> None:
+        self.start(self.read_incident(incident_id), "read-incident")
 
     async def _op_drain(self) -> None:
         self.drain_task = self.start(self.dispatcher.drain_once(), "drain")

@@ -24,7 +24,9 @@ can land on a newer one::
 At most one row per alert and method is ``pending`` and at most one is
 ``sending``. A newer event that arrives during a send queues beside the
 claimed row instead of moving it, so a send acknowledges exactly what it
-carried.
+carried. Every outcome of a send first checks that its claim is still there
+as claimed (``still_claimed``): Clear History can delete it mid-send, and a
+new alert can take its alert id and row id.
 
 Other state the queue needs lives in tables that only the alert's own
 deletion removes, never housekeeping:
@@ -36,7 +38,9 @@ deletion removes, never housekeeping:
   is open. A dismissal or resolution closes an episode; the next notifiable
   event opens a new one, whose first notice is ``alert.new``.
 - ``alert_delivery_held``: alert events whose enqueue failed, with when they
-  were raised, retried in order and reported when they age out.
+  were raised, retried in order and reported when they age out. Only each
+  alert's first held event is retried on its own time; the ones behind it
+  follow once it is released.
 - ``alert_delivery_methods``: per method, failures, backoff, last delivery,
   and the last drop or expiry with whether a send has succeeded since.
 
@@ -191,6 +195,31 @@ class MethodHealth:
     delivered_since_problem: bool = False
 
 
+# A claimed row as it was claimed. ``event_seq`` alone already names one
+# event (``events.seq`` is never reused); the rest makes the check explicit.
+_CLAIM_IDENTITY = (
+    "id = ? AND state = 'sending' AND event_seq = ? AND alert_id = ? "
+    "AND method = ? AND episode = ?"
+)
+
+
+def _claim_identity(row: Delivery) -> tuple[Any, ...]:
+    return (row.id, row.event_seq, row.alert_id, row.method, row.episode)
+
+
+_HELD_COLUMNS = (
+    "h.seq, h.alert_id, h.severity, h.raised_at, h.held_since, h.attempts, h.next_retry_at"
+)
+# The first held event of each alert (idx_delivery_held_alert).
+_HELD_HEADS = "SELECT MIN(seq) AS seq FROM alert_delivery_held GROUP BY alert_id"
+
+
+def _held(row: Any) -> HeldEvent:
+    return HeldEvent(
+        int(row[0]), int(row[1]), row[2], str(row[3]), str(row[4]), int(row[5]), str(row[6])
+    )
+
+
 def _delivery(row: Any) -> Delivery:
     return Delivery(
         id=int(row[0]),
@@ -320,15 +349,28 @@ class DeliveryOutbox:
                 (attempts, next_retry, error, seq),
             )
 
-    async def held_events(self) -> list[HeldEvent]:
+    async def held_heads(self) -> list[HeldEvent]:
+        """The first held event of each alert, in order.
+
+        An alert's later held events wait behind its first and are retried
+        only once it is released, so a pass never reads them before then.
+        """
         cursor = await self._db.execute(
-            """SELECT seq, alert_id, severity, raised_at, held_since, attempts, next_retry_at
-               FROM alert_delivery_held ORDER BY seq"""
+            f"""SELECT {_HELD_COLUMNS} FROM alert_delivery_held h
+                JOIN ({_HELD_HEADS}) heads ON heads.seq = h.seq
+                ORDER BY h.seq"""
         )
-        return [
-            HeldEvent(int(r[0]), int(r[1]), r[2], str(r[3]), str(r[4]), int(r[5]), str(r[6]))
-            for r in await cursor.fetchall()
-        ]
+        return [_held(row) for row in await cursor.fetchall()]
+
+    async def held_head(self, alert_id: int) -> HeldEvent | None:
+        """The first held event of one alert, if any."""
+        cursor = await self._db.execute(
+            f"""SELECT {_HELD_COLUMNS} FROM alert_delivery_held h
+                WHERE h.alert_id = ? ORDER BY h.seq LIMIT 1""",
+            (alert_id,),
+        )
+        row = await cursor.fetchone()
+        return _held(row) if row is not None else None
 
     async def has_held_before(self, alert_id: int, seq: int) -> bool:
         cursor = await self._db.execute(
@@ -341,7 +383,13 @@ class DeliveryOutbox:
         await self._db.execute("DELETE FROM alert_delivery_held WHERE seq = ?", (seq,))
 
     async def next_held_retry_at(self) -> str | None:
-        cursor = await self._db.execute("SELECT MIN(next_retry_at) FROM alert_delivery_held")
+        """When the next held retry can happen: the earliest retry among the
+        alerts' first held events. A later held event is retried right after
+        its alert's first one is released, never on its own time."""
+        cursor = await self._db.execute(
+            f"""SELECT MIN(h.next_retry_at) FROM alert_delivery_held h
+                JOIN ({_HELD_HEADS}) heads ON heads.seq = h.seq"""
+        )
         row = await cursor.fetchone()
         return row[0] if row is not None else None
 
@@ -607,26 +655,46 @@ class DeliveryOutbox:
         )
         return cursor.rowcount == 1
 
+    async def still_claimed(self, row: Delivery) -> bool:
+        """Whether this claim is still in the queue as it was claimed: the
+        same row id, alert, method, episode, and event, still ``sending``.
+
+        Clear History or retention can delete the claimed row while its send
+        is in flight, and SQLite then reuses both the alert id and the row id
+        for a new alert. Every outcome of a send checks this first, so a send
+        from before the clear never changes the new alert's rows.
+        """
+        cursor = await self._db.execute(
+            f"SELECT 1 FROM alert_deliveries WHERE {_CLAIM_IDENTITY}", _claim_identity(row)
+        )
+        return await cursor.fetchone() is not None
+
     async def acknowledge(self, row: Delivery, *, now: str) -> bool:
         """``sending`` to ``delivered``: the receiver has this row's event."""
         cursor = await self._db.execute(
-            """UPDATE alert_deliveries
-               SET state = 'delivered', attempts = attempts + 1, delivered_at = ?,
-                   finished_at = ?, last_error = NULL
-               WHERE id = ? AND state = 'sending' AND event_seq = ?""",
-            (now, now, row.id, row.event_seq),
+            f"""UPDATE alert_deliveries
+                SET state = 'delivered', attempts = attempts + 1, delivered_at = ?,
+                    finished_at = ?, last_error = NULL
+                WHERE {_CLAIM_IDENTITY}""",
+            (now, now, *_claim_identity(row)),
         )
         return cursor.rowcount == 1
 
     async def release(
         self, row: Delivery, *, now: str, error: str | None, attempted: bool
-    ) -> None:
+    ) -> bool:
         """``sending`` back to ``pending``, merged with any newer pending row.
 
         A newer event of the alert that arrived during the send is in its own
         pending row. The merged row carries that newer event, the attempt
         count, and the older time the first event was raised.
+
+        Returns False, and changes nothing, if the claim is gone
+        (``still_claimed``): the pending row found then would belong to
+        another alert that took the cleared alert's id.
         """
+        if not await self.still_claimed(row):
+            return False
         attempts = row.attempts + (1 if attempted else 0)
         newer = await self.open_row(row.alert_id, row.method, PENDING)
         if newer is not None:
@@ -650,15 +718,16 @@ class DeliveryOutbox:
                 "DELETE FROM alert_delivery_levels WHERE delivery_id = ?", (row.id,)
             )
             await self._db.execute(
-                "DELETE FROM alert_deliveries WHERE id = ? AND state = 'sending'", (row.id,)
+                f"DELETE FROM alert_deliveries WHERE {_CLAIM_IDENTITY}", _claim_identity(row)
             )
-            return
-        await self._db.execute(
-            """UPDATE alert_deliveries
-               SET state = 'pending', attempts = ?, last_error = COALESCE(?, last_error)
-               WHERE id = ? AND state = 'sending' AND event_seq = ?""",
-            (attempts, error, row.id, row.event_seq),
+            return True
+        cursor = await self._db.execute(
+            f"""UPDATE alert_deliveries
+                SET state = 'pending', attempts = ?, last_error = COALESCE(?, last_error)
+                WHERE {_CLAIM_IDENTITY}""",
+            (attempts, error, *_claim_identity(row)),
         )
+        return cursor.rowcount == 1
 
     async def claimed(self) -> list[Delivery]:
         cursor = await self._db.execute(

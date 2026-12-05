@@ -186,7 +186,8 @@ async def test_a_reactivated_alert_is_notified_again_after_its_first_notice_went
     world = await _world(tmp_path)
     try:
         alert_id = await _raise(world, "high", "Decoy tripped")
-        await _change(world, alert_id, dismiss=True)
+        await world.do(world.dismiss(alert_id))
+        await world.settle()
         await _drain(world)
         await _change(world, alert_id, reopen=True)
         await _drain(world)
@@ -422,6 +423,148 @@ async def test_an_event_read_before_clear_history_is_not_applied_to_a_reused_id(
         await world.close()
 
 
+
+# ---------------------------------------------------------------------------
+# Review 3 (93de279), finding 1: the production dismissal path (I1/I3, I2).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("close", ["dismiss", "action", "incident"])
+async def test_a_reconfirmation_after_the_operator_closes_an_alert_is_new(
+    tmp_path, close
+) -> None:
+    """On 93de279 ``PUT /alerts/{id}/read`` (the app's Dismiss),
+    ``PUT /alerts/{id}/action`` and ``PUT /incidents/{id}/read`` committed
+    ``read_at`` or ``actioned_at`` with no event, so the outbox kept the first
+    episode open. The recorder's reconfirmation, same title and severity, was
+    then judged unchanged and never queued: I1/I3 (episode 2 never notified).
+    The harness had modelled a dismissal as an ``alert.updated`` it
+    published itself, so it could not see this; it now dismisses through the
+    routes, and its oracle closes the episode on the operation, not on an
+    event."""
+    world = await _world(tmp_path)
+    try:
+        alert_id = await _raise(world, "critical", "Credential used")
+        await _drain(world)
+        if close == "dismiss":
+            await world.do(world.dismiss(alert_id))
+        elif close == "action":
+            await world.do(world.action(alert_id))
+        else:
+            other = await _raise(world, "low", "Port scan detected")
+            incident = await world.do(world.group_incident([alert_id, other]))
+            await world.do(world.read_incident(incident))
+        await world.settle()
+        await _change(world, alert_id, reopen=True)
+        await _drain(world)
+        await world.finish(keep_poison=False)
+        _clean(world)
+        sent = world.oracle.receipts[("webhook", world.oracle.alert_key(alert_id))]
+        assert [(r.event_type, r.event.episode) for r in sent] == [
+            ("alert.new", 1), ("alert.new", 2)
+        ]
+    finally:
+        await world.close()
+
+
+# ---------------------------------------------------------------------------
+# Review 3, finding 4: a send in flight across Clear History (I5, I1).
+# ---------------------------------------------------------------------------
+
+
+async def test_a_send_from_before_clear_history_leaves_a_new_alert_with_its_id_alone(
+    tmp_path,
+) -> None:
+    """On 93de279 the old send's failure went to ``release``, which found the
+    new alert's pending row by alert id and method (Clear History had deleted
+    the claimed row, and SQLite reused both the alert id and the delivery id),
+    copied the old row's age onto it and deleted its severity history. A
+    minute later the fresh Critical alert expired undelivered: I5 (expired
+    before any owed event of it was 24 hours old)."""
+    world = await _world(tmp_path)
+    try:
+        old = await _raise(world, "critical", "Write activity")
+        world.clock.advance(24 * 3600 - 60)
+        world.current_endpoint("webhook").fail_next = 1
+        world.start(world.dispatcher.drain_once(), "drain")
+        await world.run_until(lambda p: p.label == "send:webhook")
+        await world.do(world.clear_history())
+        new = await world.do(world.raise_alert("critical", "Credential used"))
+        assert new == old, "the alert id is reused"
+        # The new alert is queued while the old send is still on the wire.
+        await world.run_only(lambda p: not p.label.startswith("send:"))
+        cursor = await world.db.execute(
+            "SELECT id FROM alert_deliveries WHERE alert_id = ? AND state = 'pending'", (new,)
+        )
+        assert await cursor.fetchone() is not None
+        await world.settle()  # The old send fails.
+        world.clock.advance(61)
+        await _drain(world)
+        await world.finish(keep_poison=False)
+        _clean(world)
+        sent = world.oracle.receipts.get(("webhook", world.oracle.alert_key(new)), [])
+        assert [(r.event_type, r.event.title) for r in sent] == [("alert.new", "Credential used")]
+    finally:
+        await world.close()
+
+
+# ---------------------------------------------------------------------------
+# Review 3, finding 10: held successors of one alert (I8).
+# ---------------------------------------------------------------------------
+
+
+async def test_held_successors_of_one_alert_cost_the_same_each_pass(tmp_path) -> None:
+    """On 93de279 every delivery pass loaded every held event, then skipped
+    those queued behind the alert's first one, so with one stuck event and
+    32 updates the passes read about 560 held rows; and the successors, each
+    due at once, kept the next wake at one second while the first event
+    backed off: I8."""
+    world = await _world(tmp_path)
+    try:
+        stuck = await world.do(world.raise_alert("high", "stuck"))
+        world.faults.poisoned.add(stuck)
+        await world.settle()
+        await _drain(world)
+        before = world.held_rows_read
+        passes = 32
+        for index in range(passes):
+            await _change(world, stuck, title=f"update {index}")
+            await _drain(world)
+        reads = world.held_rows_read - before
+        assert reads <= 4 * passes, f"{reads} held rows read by {passes} passes"
+        cursor = await world.db.execute("SELECT COUNT(*) FROM alert_delivery_held")
+        assert (await cursor.fetchone())[0] == passes + 1
+        world.sched.free = True
+        wake = await world.dispatcher._seconds_until_next_due()
+        assert wake > 1.0, "the wake follows the stuck event's backoff"
+    finally:
+        await world.close()
+
+
+async def test_the_poison_fault_goes_with_its_alert_not_its_id(tmp_path) -> None:
+    """Harness fault model. The poison fault (an alert that can never be
+    queued) was keyed by alert id, so after Clear History it fell on
+    whatever reused the id, the outbox's own delivery reports included, and
+    each report's give-up raised another a day later: a 300-step schedule
+    (``OUTBOX_SEED=1605523355 OUTBOX_STEPS=300``) never quiesced. A new alert
+    that reuses a poisoned alert's id is queued and delivered."""
+    world = await _world(tmp_path)
+    try:
+        old = await world.do(world.raise_alert("high", "Decoy tripped"))
+        world.faults.poisoned.add(old)
+        await world.settle()
+        await world.do(world.clear_history())
+        new = await _raise(world, "critical", "Write activity")
+        assert new == old, "the alert id is reused"
+        await _drain(world)
+        sent = world.oracle.receipts.get(("webhook", world.oracle.alert_key(new)), [])
+        assert [(r.event_type, r.event.title) for r in sent] == [("alert.new", "Write activity")]
+        await world.finish(keep_poison=True)
+        _clean(world)
+    finally:
+        await world.close()
+
+
 # ---------------------------------------------------------------------------
 # Randomized schedules
 # ---------------------------------------------------------------------------
@@ -431,6 +574,10 @@ async def test_an_event_read_before_clear_history_is_not_applied_to_a_reused_id(
 _FIXED_SEEDS = list(range(1, 41)) + [
     690661338, 1438899060, 1796558822, 1473031855, 1431974642, 1405835854,
     1854196698, 542814684, 1419706214, 695467578,
+    # Review 3: a dismissal through the API that announced nothing (I2, I6).
+    2061905973, 56566922,
+    # The oracle judged a resolution against an expiry after it (I7).
+    1281128371, 292356306,
 ]
 
 

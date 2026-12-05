@@ -1149,15 +1149,297 @@ class TestMigrationV23:
                 "SELECT delivery_id, severity, event_seq FROM alert_delivery_levels"
             )
             assert [tuple(row) for row in await cursor.fetchall()] == [(2, "critical", 2)]
+            # The expiry has no success after it and no alert reporting it:
+            # the first pass reports it.
             cursor = await db.execute(
                 "SELECT last_problem_at, delivered_since_problem, report_due "
                 "FROM alert_delivery_methods WHERE method = 'webhook'"
             )
-            assert tuple(await cursor.fetchone()) == ("2026-12-04T08:20:00.000000Z", 0, 0)
+            assert tuple(await cursor.fetchone()) == ("2026-12-04T08:20:00.000000Z", 0, 1)
             cursor = await db.execute("PRAGMA foreign_key_check")
             assert await cursor.fetchall() == []
             cursor = await db.execute("PRAGMA integrity_check")
             assert (await cursor.fetchone())[0] == "ok"
+        finally:
+            await db.close()
+
+
+class TestMigrationV23Carryover:
+    """V22 data that V23 must carry over without losing an owed notice or a
+    reported loss (third release review of 2.3.0, at 93de279)."""
+
+    NOW = "2026-12-04T10:00:00.000000Z"
+
+    @staticmethod
+    def _clock():
+        from datetime import UTC, datetime
+
+        return datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+
+    @staticmethod
+    def _dispatcher(db, received, *, min_severity="low"):
+        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+
+        async def webhook(payload):
+            received.append(payload)
+
+        return AlertDispatcher(
+            [{"name": "webhook", "handler": webhook, "min_severity": min_severity}],
+            db=db, clock=TestMigrationV23Carryover._clock,
+        )
+
+    @pytest.mark.asyncio
+    async def test_v23_starts_with_plain_text_alert_detail(self, tmp_path, monkeypatch) -> None:
+        """Finding 5. ``home_alerts.detail`` is free text in V22, and an unread
+        alert with plain-text detail and delivery history made V23's
+        ``json_extract`` raise ``malformed JSON``: the migration stopped at
+        V22 and the sensor could not start."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail, read_at)
+                VALUES (1, 'device.new', 'medium', 'New device', 'Seen on the network', NULL),
+                       (2, 'device.new', 'medium', 'Old device', 'not json {', '2026-12-04T09:00:00Z');
+                INSERT INTO events (seq, event_type, payload) VALUES
+                    (1, 'alert.new', '{"id": 1, "severity": "medium", "title": "New device"}'),
+                    (2, 'alert.new', '{"id": 2, "severity": "medium", "title": "Old device"}');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at)
+                VALUES (1, 1, 'webhook', 'alert.new', 1, 'pending', 0, 'x',
+                        '2026-12-04T09:59:00.000000Z'),
+                       (2, 2, 'webhook', 'alert.new', 2, 'pending', 0, 'x',
+                        '2026-12-04T09:59:00.000000Z');
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+            cursor = await db.execute(
+                "SELECT alert_id, episode, open FROM alert_delivery_episodes ORDER BY alert_id"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [(1, 1, 1), (2, 1, 0)]
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_keeps_a_critical_a_v22_row_folded_before_a_low_update(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Finding 6. A V22 pending row folded a Critical event and then a Low
+        update, both still in the log. V23 recorded the row's severity from
+        its latest event alone, so with the webhook minimum at High the
+        dispatcher found no earlier event it takes and cancelled the row as
+        ``BelowMinimum``: the Critical alert was never sent or reported."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail)
+                VALUES (1, 'decoy.trip', 'low', 'Write activity', '{}'),
+                       (2, 'decoy.trip', 'critical', 'Other alert', '{}');
+                INSERT INTO events (seq, event_type, payload, created_at) VALUES
+                    (1, 'alert.new', '{"id": 2, "severity": "critical", "title": "Other alert"}',
+                     '2026-12-04T09:40:00.000Z'),
+                    (2, 'alert.new', '{"id": 1, "severity": "critical", "title": "Write activity"}',
+                     '2026-12-04T09:50:00.000Z'),
+                    (3, 'alert.updated', '{"id": 1, "severity": "low", "title": "Write activity"}',
+                     '2026-12-04T09:55:00.000Z');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at)
+                VALUES (1, 1, 'webhook', 'alert.new', 3, 'pending', 1,
+                        '2026-12-04T09:51:00.000000Z', '2026-12-04T09:50:00.100000Z');
+                UPDATE alert_delivery_watermark SET last_seq = 3;
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            cursor = await db.execute(
+                "SELECT severity, event_seq FROM alert_delivery_levels "
+                "WHERE delivery_id = 1 ORDER BY event_seq"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                ("critical", 2), ("low", 3)
+            ]
+            received: list[dict] = []
+            await self._dispatcher(db, received, min_severity="high").drain_once()
+            cursor = await db.execute("SELECT state, last_error FROM alert_deliveries WHERE id = 1")
+            assert tuple(await cursor.fetchone()) == ("delivered", None)
+            assert [(p["id"], p["severity"], p["event_type"]) for p in received] == [
+                (1, "critical", "alert.new")
+            ]
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_takes_a_rows_age_from_its_event(self, tmp_path, monkeypatch) -> None:
+        """Finding 7. A V22 row queued a minute before the upgrade for an
+        event raised 25 hours earlier. V23 copied ``enqueued_at`` into
+        ``raised_at``, so the event was sent as fresh, with no late marker,
+        after the 24-hour limit."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail)
+                VALUES (1, 'decoy.trip', 'high', 'Decoy tripped', '{}');
+                INSERT INTO events (seq, event_type, payload, created_at) VALUES
+                    (1, 'alert.new', '{"id": 1, "severity": "high", "title": "Decoy tripped"}',
+                     '2026-12-03T08:59:00.000Z');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at)
+                VALUES (1, 1, 'webhook', 'alert.new', 1, 'pending', 0,
+                        '2026-12-04T09:59:00.000000Z', '2026-12-04T09:59:00.000000Z');
+                UPDATE alert_delivery_watermark SET last_seq = 1;
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            cursor = await db.execute("SELECT raised_at FROM alert_deliveries WHERE id = 1")
+            assert (await cursor.fetchone())[0] == "2026-12-03T08:59:00.000000Z"
+            received: list[dict] = []
+            await self._dispatcher(db, received).drain_once()
+            assert received == []
+            cursor = await db.execute("SELECT state FROM alert_deliveries WHERE id = 1")
+            assert (await cursor.fetchone())[0] == "expired"
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM home_alerts WHERE alert_type = 'system.delivery_failed'"
+            )
+            assert (await cursor.fetchone())[0] == 1
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_does_not_fold_an_event_an_earlier_pruned_row_carried(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The row before this one was delivered and pruned, so nothing
+        bounds the folded events from below but the row's own queue time: the
+        Critical event three days before it belonged to that earlier row and
+        must neither age this row nor be owed by it again."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail)
+                VALUES (1, 'decoy.trip', 'low', 'Decoy tripped', '{}');
+                INSERT INTO events (seq, event_type, payload, created_at) VALUES
+                    (1, 'alert.new', '{"id": 1, "severity": "critical", "title": "Decoy tripped"}',
+                     '2026-12-01T09:00:00.000Z'),
+                    (2, 'alert.updated', '{"id": 1, "severity": "low", "title": "Decoy tripped"}',
+                     '2026-12-04T09:50:00.000Z');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at)
+                VALUES (2, 1, 'webhook', 'alert.updated', 2, 'pending', 0,
+                        '2026-12-04T09:50:00.200000Z', '2026-12-04T09:50:00.200000Z');
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            cursor = await db.execute("SELECT raised_at FROM alert_deliveries WHERE id = 2")
+            assert (await cursor.fetchone())[0] == "2026-12-04T09:50:00.000000Z"
+            cursor = await db.execute(
+                "SELECT severity, event_seq FROM alert_delivery_levels WHERE delivery_id = 2"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [("low", 2)]
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_reports_a_v22_loss_from_before_any_method_state(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Finding 8, first case. V22 dropped a row before the method had a
+        row in ``alert_delivery_methods``; V23 only updated existing method
+        rows, so the loss produced no report after the upgrade."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail)
+                VALUES (1, 'decoy.trip', 'high', 'Decoy tripped', '{}');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at, finished_at, last_error)
+                VALUES (1, 1, 'webhook', 'alert.new', 9, 'dropped', 0, 'x',
+                        '2026-12-04T09:00:00.000000Z', '2026-12-04T09:30:00.000000Z',
+                        'QueueFull');
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            cursor = await db.execute(
+                "SELECT last_problem_at, delivered_since_problem, report_due "
+                "FROM alert_delivery_methods WHERE method = 'webhook'"
+            )
+            assert tuple(await cursor.fetchone()) == ("2026-12-04T09:30:00.000000Z", 0, 1)
+            received: list[dict] = []
+            dispatcher = self._dispatcher(db, received)
+            await dispatcher.drain_once()
+            await dispatcher.drain_once()
+            cursor = await db.execute(
+                "SELECT title FROM home_alerts WHERE alert_type = 'system.delivery_failed'"
+            )
+            assert [row[0] for row in await cursor.fetchall()] == [
+                "Automation Webhook alert delivery failed"
+            ]
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_keeps_an_open_delivery_problem_open_until_a_new_success(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Finding 8, second case. V22 had pruned the dropped row, its open
+        ``system.delivery_failed`` alert remained, and the method's only
+        success was older than the loss. V23 inferred the problem state from
+        rows alone, found none, and the first pass resolved the alert as
+        "Delivery recovered" with no send since."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts
+                    (id, alert_type, severity, title, detail, issue_key, created_at)
+                VALUES (1, 'system.delivery_failed', 'medium',
+                        'Automation Webhook alert delivery failed',
+                        '{"method": "webhook", "dropped_24h": 1}', 'delivery:webhook',
+                        '2026-12-04T07:00:00.000000Z');
+                INSERT INTO alert_delivery_methods
+                    (method, consecutive_failures, last_delivered_at)
+                VALUES ('webhook', 0, '2026-12-04T06:00:00.000000Z');
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            cursor = await db.execute(
+                "SELECT last_problem_at, delivered_since_problem "
+                "FROM alert_delivery_methods WHERE method = 'webhook'"
+            )
+            assert tuple(await cursor.fetchone()) == ("2026-12-04T07:00:00.000000Z", 0)
+            received: list[dict] = []
+            await self._dispatcher(db, received).drain_once()
+            cursor = await db.execute(
+                "SELECT actioned_at, action_note FROM home_alerts WHERE id = 1"
+            )
+            assert tuple(await cursor.fetchone()) == (None, None)
         finally:
             await db.close()
 
