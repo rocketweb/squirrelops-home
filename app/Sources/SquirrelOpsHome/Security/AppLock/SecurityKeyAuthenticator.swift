@@ -172,10 +172,16 @@ struct SecurityKeyAuthenticator: Sendable {
                 signCount: created.authenticatorData.signCount,
                 requiresUserVerification: requiresUV
             )
+            let confirming: UserVerification?
+            do {
+                confirming = try await verification?.renewed()
+            } catch {
+                throw Self.map(error, excluded: false)
+            }
             let verified = try await assert(
                 session: session,
                 credentials: [credential],
-                verification: verification,
+                verification: confirming,
                 status: status,
                 touchStatus: .touchAgainToConfirm
             )
@@ -269,6 +275,16 @@ struct SecurityKeyAuthenticator: Sendable {
     struct UserVerification: Sendable {
         let pinProtocol: (any PinUvAuthProtocol)?
         let token: Data?
+        /// Obtains a fresh token for getAssertion. CTAP 2.1 clears a token's
+        /// permissions once makeCredential or getAssertion has collected user
+        /// presence (sections 6.1.2 step 14.4 and 6.2.2 step 9.4), so the
+        /// confirming assertion after enrolment needs a new one.
+        var renew: (@Sendable () async throws -> Data)?
+
+        func renewed() async throws -> UserVerification {
+            guard let renew else { return self }
+            return UserVerification(pinProtocol: pinProtocol, token: try await renew(), renew: self.renew)
+        }
 
         var usesBuiltInOption: Bool { token == nil }
         var protocolVersion: Int? { token == nil ? nil : pinProtocol?.version }
@@ -322,7 +338,20 @@ struct SecurityKeyAuthenticator: Sendable {
                         rpId: rpId,
                         useScopedToken: info.supportsPinUvAuthToken
                     )
-                    return UserVerification(pinProtocol: pinProtocol, token: token)
+                    // The PIN stays in memory only for this operation, to
+                    // renew the token without asking again.
+                    let client = session.client
+                    let rpId = self.rpId
+                    let scoped = info.supportsPinUvAuthToken
+                    return UserVerification(pinProtocol: pinProtocol, token: token, renew: {
+                        try await client.pinUvAuthToken(
+                            normalizedPIN: pin,
+                            pinProtocol: pinProtocol,
+                            permissions: [.getAssertion],
+                            rpId: rpId,
+                            useScopedToken: scoped
+                        )
+                    })
                 } catch CTAP2Error.status(.pinInvalid) {
                     previousWrong = true
                 } catch {
@@ -343,7 +372,16 @@ struct SecurityKeyAuthenticator: Sendable {
                         rpId: rpId,
                         onKeepalive: status.keepaliveHandler(.touchKey)
                     )
-                    return UserVerification(pinProtocol: pinProtocol, token: token)
+                    let client = session.client
+                    let rpId = self.rpId
+                    return UserVerification(pinProtocol: pinProtocol, token: token, renew: {
+                        try await client.uvAuthToken(
+                            pinProtocol: pinProtocol,
+                            permissions: [.getAssertion],
+                            rpId: rpId,
+                            onKeepalive: status.keepaliveHandler(.touchAgainToConfirm)
+                        )
+                    })
                 } catch {
                     throw Self.map(error, excluded: false)
                 }

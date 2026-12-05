@@ -341,6 +341,38 @@ public struct KeychainStore {
         }
     }
 
+    /// Store bytes in an item this app creates now: any existing item under
+    /// the account is deleted first and the add must not collide.
+    ///
+    /// Updating in place would keep the existing item's access control list.
+    /// In the login keychain any process in the session can create an item
+    /// in advance with a list that lets it read what is written later, so
+    /// security records are always re-created instead.
+    static func replaceData(_ data: Data, account: String) throws {
+        operationLock.lock()
+        defer { operationLock.unlock() }
+
+        let searchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let deleteStatus = SecItemDelete(searchQuery as CFDictionary)
+        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
+            throw KeychainError.unexpectedStatus(deleteStatus)
+        }
+
+        var addQuery = searchQuery
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        addQuery[kSecValueData as String] = data
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            // errSecDuplicateItem here means something re-created the item
+            // between the delete and the add. Fail closed.
+            throw KeychainError.unexpectedStatus(addStatus)
+        }
+    }
+
     /// Load a generic password item's bytes and its Keychain modification
     /// date. Returns nil when the item does not exist.
     static func loadRecord(account: String) throws -> StoredKeychainRecord? {

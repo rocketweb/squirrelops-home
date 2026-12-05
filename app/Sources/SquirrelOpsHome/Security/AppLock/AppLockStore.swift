@@ -42,6 +42,16 @@ import Security
 // certificate with a recent notBefore also substitutes an identity the
 // sensor will not accept.
 //
+// REPLAY
+// The seal also carries `lockGeneration`, the generation of the newest lock
+// record. A lock record older than that is refused, so an earlier copy (for
+// example one from before the lock was turned on) cannot be put back. Both
+// items are always written by deleting and re-adding them, never by
+// updating in place: an item planted in advance by another process, with an
+// access list that lets it read what this app writes, is replaced by one
+// this app created, so earlier versions of either record are never readable
+// outside this app in the first place.
+//
 // LIMITS (see docs/specs/2026-12-05-app-lock.md)
 // This rests on the login keychain's access control. Someone with the macOS
 // login password or an administrator account is outside what it protects.
@@ -195,7 +205,10 @@ struct AppLockStore: Sendable {
         }
         guard identity.isValidSignature(
             seal.signature,
-            for: Self.sealMessage(sensor: sensor, identity: identity, lockEverEnabled: seal.lockEverEnabled)
+            for: Self.sealMessage(
+                sensor: sensor, identity: identity,
+                lockEverEnabled: seal.lockEverEnabled, lockGeneration: seal.lockGeneration ?? 0
+            )
         ) else {
             return .tampered(.pairingSealInvalid, sensor)
         }
@@ -212,6 +225,10 @@ struct AppLockStore: Sendable {
             // reused the credential identifier.
             try? keychain.deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
             return .open(sensor)
+        }
+        // A lock record older than the one the seal last saw is a replay.
+        guard configuration.generation >= (seal.lockGeneration ?? 0) else {
+            return .tampered(.lockRecordInvalid, sensor)
         }
         return configuration.enabled ? .locked(sensor, configuration) : .open(sensor)
     }
@@ -232,7 +249,7 @@ struct AppLockStore: Sendable {
         }
         // Migrate. If the write fails, the record stays unsealed and the
         // same check runs again next launch.
-        try? writePairingRecord(sensor: sensor, identity: identity, lockEverEnabled: false)
+        try? writePairingRecord(sensor: sensor, identity: identity, lockEverEnabled: false, lockGeneration: 0)
         return .open(sensor)
     }
 
@@ -243,12 +260,16 @@ struct AppLockStore: Sendable {
     func sealNewPairing(_ sensor: PairingManager.PairedSensor) throws {
         let identity = try identityProvider(sensor)
         try keychain.deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
-        try writePairingRecord(sensor: sensor, identity: identity, lockEverEnabled: false)
+        try writePairingRecord(sensor: sensor, identity: identity, lockEverEnabled: false, lockGeneration: 0)
     }
 
-    /// Persist a configuration. The marker in the pairing record is set
-    /// first, so a crash between the two writes errs towards tampering, not
-    /// towards opening unlocked.
+    /// Persist a configuration.
+    ///
+    /// Order: the marker first (so a crash can only err towards tampering),
+    /// then the lock record with the next generation, then the seal again
+    /// with that generation. A crash before the last write leaves a record
+    /// newer than the seal, which is accepted; nothing leaves a record older
+    /// than the seal except a replay.
     @discardableResult
     func save(_ configuration: AppLockConfiguration, for sensor: PairingManager.PairedSensor) throws -> AppLockConfiguration {
         if configuration.enabled && !configuration.hasEnrolledMethod {
@@ -260,11 +281,14 @@ struct AppLockStore: Sendable {
               record.sensor == sensor else {
             throw AppLockStoreError.notPaired
         }
+        let sealedGeneration = record.seal?.lockGeneration ?? 0
         if record.seal?.lockEverEnabled != true {
-            try writePairingRecord(sensor: sensor, identity: identity, lockEverEnabled: true)
+            try writePairingRecord(
+                sensor: sensor, identity: identity, lockEverEnabled: true, lockGeneration: sealedGeneration
+            )
         }
         var next = configuration
-        next.generation = configuration.generation &+ 1
+        next.generation = max(configuration.generation, sealedGeneration) &+ 1
         let payload = CBOREncoder.encode(Self.encode(next, sensor: sensor, identity: identity))
         let signature = try identity.sign(Self.recordDomain + payload)
         let envelope = CBOREncoder.encode(.map([
@@ -273,6 +297,7 @@ struct AppLockStore: Sendable {
             .text("sig"): .bytes(signature),
         ]))
         try keychain.saveLockRecord(envelope, credentialIdentifier: sensor.credentialIdentifier)
+        try writePairingRecord(sensor: sensor, identity: identity, lockEverEnabled: true, lockGeneration: next.generation)
         return next
     }
 
@@ -299,14 +324,21 @@ struct AppLockStore: Sendable {
     private func writePairingRecord(
         sensor: PairingManager.PairedSensor,
         identity: any AppLockIdentity,
-        lockEverEnabled: Bool
+        lockEverEnabled: Bool,
+        lockGeneration: UInt64
     ) throws {
         let signature = try identity.sign(
-            Self.sealMessage(sensor: sensor, identity: identity, lockEverEnabled: lockEverEnabled)
+            Self.sealMessage(
+                sensor: sensor, identity: identity,
+                lockEverEnabled: lockEverEnabled, lockGeneration: lockGeneration
+            )
         )
         let record = PairingRecord(
             sensor: sensor,
-            seal: PairingRecord.Seal(version: 1, lockEverEnabled: lockEverEnabled, signature: signature)
+            seal: PairingRecord.Seal(
+                version: 1, lockEverEnabled: lockEverEnabled,
+                lockGeneration: lockGeneration, signature: signature
+            )
         )
         try keychain.savePairingRecord(try JSONEncoder().encode(record))
     }
@@ -316,7 +348,8 @@ struct AppLockStore: Sendable {
     static func sealMessage(
         sensor: PairingManager.PairedSensor,
         identity: any AppLockIdentity,
-        lockEverEnabled: Bool
+        lockEverEnabled: Bool,
+        lockGeneration: UInt64
     ) -> Data {
         sealDomain + CBOREncoder.encode(.map([
             .text("id"): .int(sensor.id),
@@ -327,6 +360,7 @@ struct AppLockStore: Sendable {
             .text("caSHA256"): .bytes(identity.caCertificateSHA256),
             .text("clientCertSHA256"): .bytes(identity.certificateSHA256),
             .text("lockEverEnabled"): .bool(lockEverEnabled),
+            .text("lockGeneration"): .unsigned(lockGeneration),
         ]))
     }
 
@@ -432,6 +466,7 @@ private struct PairingRecord: Codable {
     struct Seal: Codable {
         let version: Int
         let lockEverEnabled: Bool
+        let lockGeneration: UInt64?
         let signature: Data
     }
 

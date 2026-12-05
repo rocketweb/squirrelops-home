@@ -20,7 +20,7 @@ struct KeychainAppLockKeychain: AppLockKeychain {
     }
 
     func savePairingRecord(_ data: Data) throws {
-        try KeychainStore.storeData(data, account: pairingAccount)
+        try KeychainStore.replaceData(data, account: pairingAccount)
     }
 
     func loadLockRecord(credentialIdentifier: String) throws -> Data? {
@@ -28,7 +28,7 @@ struct KeychainAppLockKeychain: AppLockKeychain {
     }
 
     func saveLockRecord(_ data: Data, credentialIdentifier: String) throws {
-        try KeychainStore.storeData(data, account: Self.lockRecordAccount(credentialIdentifier))
+        try KeychainStore.replaceData(data, account: Self.lockRecordAccount(credentialIdentifier))
     }
 
     func deleteLockRecord(credentialIdentifier: String) throws {

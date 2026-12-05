@@ -229,11 +229,43 @@ struct AppLockStoreTests {
     func roundTrip() throws {
         let store = try pairedAndSealed()
         let first = try store.save(enabledConfiguration(), for: sensor)
+        #expect(first.generation == 1)
         var updated = first
         updated.securityKeys[0].signCount = 99
         let second = try store.save(updated, for: sensor)
         #expect(second.generation == 2)
         #expect(try store.loadConfiguration(for: sensor) == second)
+    }
+
+    @Test("Putting back an earlier lock record is a replay")
+    func replayedLockRecord() throws {
+        let store = try pairedAndSealed()
+        var configuration = enabledConfiguration()
+        configuration.enabled = false
+        let off = try store.save(configuration, for: sensor)
+        let earlier = try #require(keychain.lockRecord(sensor.credentialIdentifier))
+        var on = off
+        on.enabled = true
+        _ = try store.save(on, for: sensor)
+        keychain.setLockRecord(earlier, for: sensor.credentialIdentifier)
+        #expect(store.evaluate() == .tampered(.lockRecordInvalid, sensor))
+    }
+
+    @Test("A crash between the lock record and the seal still opens locked")
+    func crashAfterRecord() throws {
+        let store = try pairedAndSealed()
+        let first = try store.save(enabledConfiguration(), for: sensor)
+        let sealAfterFirst = try #require(keychain.pairingRecord)
+        var next = first
+        next.securityKeys[0].signCount = 50
+        _ = try store.save(next, for: sensor)
+        // Simulate the seal rewrite never happening.
+        keychain.pairingRecord = sealAfterFirst
+        guard case .locked(_, let loaded) = store.evaluate() else {
+            Issue.record("expected locked")
+            return
+        }
+        #expect(loaded.securityKeys[0].signCount == 50)
     }
 
     @Test("An enabled configuration without a method is refused")

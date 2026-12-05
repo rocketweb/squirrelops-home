@@ -754,7 +754,9 @@ public final class PairingManager: @unchecked Sendable {
         do {
             try AppLockStore.production().sealNewPairing(sensor)
         } catch {
-            try? savePairedSensor(sensor)
+            if let data = try? JSONEncoder().encode(sensor) {
+                try? KeychainStore.replaceData(data, account: pairedSensorAccount)
+            }
         }
     }
 

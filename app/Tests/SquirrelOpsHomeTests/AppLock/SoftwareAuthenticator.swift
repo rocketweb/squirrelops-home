@@ -197,6 +197,14 @@ final class SoftwareAuthenticator: @unchecked Sendable {
         return proto.authenticate(key: token, message: message) == param
     }
 
+    /// CTAP 2.1 sections 6.1.2 step 14.4 and 6.2.2 step 9.4: once user
+    /// presence is collected the token keeps only its lbw permission.
+    /// CTAP 2.0 tokens have no permissions to clear.
+    private func consumeTokenPermissions() {
+        guard configuration.ctap21 else { return }
+        tokenPermissions &= 0x10
+    }
+
     // MARK: makeCredential / getAssertion
 
     private func makeCredential(_ parameters: CBOR, _ device: FakeFIDODevice) -> [Data] {
@@ -223,6 +231,7 @@ final class SoftwareAuthenticator: @unchecked Sendable {
         if configuration.declinesUserPresence {
             return touch(device) + device.cborResponse(status: 0x27)
         }
+        if verified { consumeTokenPermissions() }
         let key = P256.Signing.PrivateKey()
         let credentialId = Data((0..<48).map { _ in UInt8.random(in: 0...255) })
         credentials[credentialId] = (rpIdHash, key)
@@ -271,6 +280,7 @@ final class SoftwareAuthenticator: @unchecked Sendable {
         if configuration.declinesUserPresence {
             return touch(device) + device.cborResponse(status: 0x27)
         }
+        if verified { consumeTokenPermissions() }
         if configuration.countsSignatures { counter += 1 }
         var authData = rpIdHash
         authData.append(0x01 | (verified ? 0x04 : 0))

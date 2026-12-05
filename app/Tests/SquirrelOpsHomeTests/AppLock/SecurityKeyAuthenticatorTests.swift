@@ -49,7 +49,8 @@ struct SecurityKeyAuthenticatorTests {
         #expect(enrollment.requiresUserVerification)
         #expect(interaction.pinRequests.count == 1)
         #expect(interaction.pinRequests.first?.attemptsRemaining == 8)
-        #expect(key.pinSubcommands.contains(0x09))
+        // One PIN entry, two scoped tokens: the first is spent by makeCredential.
+        #expect(key.pinSubcommands.filter { $0 == 0x09 }.count == 2)
         #expect(!key.pinSubcommands.contains(0x05))
 
         let unlock = ScriptedInteraction(pins: ["0000", "4321"])
@@ -214,6 +215,6 @@ struct SecurityKeyAuthenticatorTests {
         let enrollment = try await authenticator(FakeDeviceSource([key])).enroll(excluding: [], interaction: interaction)
         #expect(enrollment.requiresUserVerification)
         #expect(interaction.pinRequests.isEmpty)
-        #expect(key.pinSubcommands.contains(0x06))
+        #expect(key.pinSubcommands.filter { $0 == 0x06 }.count == 2)
     }
 }
