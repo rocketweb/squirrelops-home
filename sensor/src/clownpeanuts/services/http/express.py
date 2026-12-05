@@ -145,7 +145,14 @@ _ERROR_PAGE = (
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _UP_PATH = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _BYTES_RANGE = re.compile(r"^ *bytes=")
-_JS_INT = re.compile(r"^\s*([+-]?)(\d+)")
+_ASCII_DIGITS = re.compile(r"[0-9]+")
+# JavaScript's WhiteSpace and LineTerminator characters: what String#trim and
+# parseInt skip. Python's str.strip and regex \s also skip U+0085 and U+001C to
+# U+001F, which JavaScript keeps; a latin-1 header value can carry U+0085.
+_JS_WHITESPACE = (
+    "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 def _http_date(value: str | None) -> float | None:
@@ -166,22 +173,33 @@ def _http_date(value: str | None) -> float | None:
 _RANGE_DIGITS = 20
 
 
+def _digits_value(digits: str) -> int:
+    significant = digits.lstrip("0") or "0"
+    return int(significant) if len(significant) <= _RANGE_DIGITS else 10**_RANGE_DIGITS
+
+
 def _js_parse_int(text: str) -> int | None:
-    match = _JS_INT.match(text)
+    """parseInt(text, 10): None where JavaScript gives NaN."""
+    text = text.lstrip(_JS_WHITESPACE)
+    negative = text[:1] == "-"
+    if text[:1] in ("+", "-"):
+        text = text[1:]
+    match = _ASCII_DIGITS.match(text)
     if match is None:
         return None
-    sign, digits = match.group(1), match.group(2).lstrip("0") or "0"
-    value = int(digits) if len(digits) <= _RANGE_DIGITS else 10**_RANGE_DIGITS
-    return -value if sign == "-" else value
+    value = _digits_value(match.group(0))
+    return -value if negative else value
 
 
-def parse_range(size: int, header: str) -> list[tuple[int, int]] | int:
-    """range-parser with ``combine``: ranges, -1 when unsatisfiable, -2 when malformed."""
-    index = header.find("=")
-    if index == -1:
-        return -2
-    ranges: list[tuple[int, int, int]] = []
-    for order, part in enumerate(header[index + 1 :].split(",")):
+def _range_position(text: str) -> int | None:
+    """range-parser 1.3.0's parsePos: digits only, else None (NaN)."""
+    return _digits_value(text) if _ASCII_DIGITS.fullmatch(text) else None
+
+
+def _ranges_1_2_1(size: int, spec: str) -> list[tuple[int, int]]:
+    """range-parser 1.2.1 (Express 4): each bound read with parseInt."""
+    ranges: list[tuple[int, int]] = []
+    for part in spec.split(","):
         bounds = part.split("-")
         start = _js_parse_int(bounds[0])
         end = _js_parse_int(bounds[1]) if len(bounds) > 1 else None
@@ -194,17 +212,76 @@ def parse_range(size: int, header: str) -> list[tuple[int, int]] | int:
         end = min(end, size - 1)
         if start > end or start < 0:
             continue
-        ranges.append((start, end, order))
+        ranges.append((start, end))
+    return ranges
+
+
+def _ranges_1_3_0(size: int, spec: str) -> list[tuple[int, int]] | int:
+    """range-parser 1.3.0 (Express 5): one malformed range refuses the header."""
+    ranges: list[tuple[int, int]] = []
+    for part in spec.split(","):
+        dash = part.find("-")
+        if dash == -1:
+            return -2
+        start_text = part[:dash].strip(_JS_WHITESPACE)
+        end_text = part[dash + 1 :].strip(_JS_WHITESPACE)
+        start = _range_position(start_text)
+        end = _range_position(end_text)
+        if not start_text:
+            # size - NaN is NaN.
+            start = None if end is None else size - end
+            end = size - 1
+        elif not end_text:
+            end = size - 1
+        if end is not None:
+            end = min(end, size - 1)
+        if start is None or end is None:
+            return -2
+        if start > end or start < 0:
+            continue
+        ranges.append((start, end))
+    return ranges
+
+
+def _combine(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """range-parser's combineRanges: merge overlapping and adjacent ranges.
+
+    Array#sort is stable, and a merged range keeps the lower request index only
+    when it grows, as the JavaScript does.
+    """
+    ordered = sorted(
+        ([start, end, index] for index, (start, end) in enumerate(ranges)),
+        key=lambda item: item[0],
+    )
+    merged = ordered[:1]
+    for current in ordered[1:]:
+        last = merged[-1]
+        if current[0] > last[1] + 1:
+            merged.append(current)
+        elif current[1] > last[1]:
+            last[1] = current[1]
+            last[2] = min(last[2], current[2])
+    return [(start, end) for start, end, _ in sorted(merged, key=lambda item: item[2])]
+
+
+def parse_range(size: int, header: str, *, major: int) -> list[tuple[int, int]] | int:
+    """range-parser with ``combine``: ranges, -1 when unsatisfiable, -2 when malformed.
+
+    Express 4 bundles range-parser 1.2.1 and Express 5 bundles 1.3.0, which
+    read the same header differently: ``bytes=x-3`` is a suffix range to 1.2.1
+    and malformed to 1.3.0, and ``bytes=-<huge>-1`` is unsatisfiable to 1.2.1
+    and malformed to 1.3.0.
+    """
+    index = header.find("=")
+    if index == -1:
+        return -2
+    spec = header[index + 1 :]
+    ranges = _ranges_1_3_0(size, spec) if major >= 5 else _ranges_1_2_1(size, spec)
+    if isinstance(ranges, int):
+        return ranges
     if not ranges:
         return -1
-    merged: list[list[int]] = []
-    for start, end, order in sorted(ranges):
-        if merged and start <= merged[-1][1] + 1:
-            merged[-1][1] = max(merged[-1][1], end)
-            merged[-1][2] = min(merged[-1][2], order)
-        else:
-            merged.append([start, end, order])
-    return [(start, end) for start, end, _ in sorted(merged, key=lambda item: item[2])]
+    return _combine(ranges)
 
 
 @dataclass(frozen=True)
@@ -278,7 +355,7 @@ class StaticFile:
         body = self.body
         range_header = headers.get("range", "")
         if _BYTES_RANGE.match(range_header):
-            ranges = parse_range(size, range_header)
+            ranges = parse_range(size, range_header, major=major)
             if not self._range_fresh(headers):
                 ranges = -2
             if ranges == -1:
