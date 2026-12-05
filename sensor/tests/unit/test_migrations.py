@@ -1057,7 +1057,9 @@ class TestMigrationV23:
         columns = {row["name"] for row in await cursor.fetchall()}
         assert {"last_problem_at", "delivered_since_problem", "report_due"} <= columns
         cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-        assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 23
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        cursor = await db.execute("SELECT 1 FROM schema_version WHERE version = 23")
+        assert await cursor.fetchone() is not None
         await db.close()
 
     @pytest.mark.asyncio

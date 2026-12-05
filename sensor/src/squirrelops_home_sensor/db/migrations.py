@@ -2495,6 +2495,27 @@ async def _apply_v22(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+_V23_DELIVERIES = """CREATE TABLE alert_deliveries (
+    id                INTEGER PRIMARY KEY,
+    alert_id          INTEGER NOT NULL REFERENCES home_alerts(id) ON DELETE CASCADE,
+    method            TEXT NOT NULL,
+    event_type        TEXT NOT NULL CHECK(event_type IN ('alert.new', 'alert.updated')),
+    event_seq         INTEGER NOT NULL,
+    episode           INTEGER NOT NULL DEFAULT 1 CHECK(episode >= 1),
+    state             TEXT NOT NULL CHECK(state IN (
+        'pending', 'sending', 'delivered', 'expired', 'dropped', 'cancelled'
+    )),
+    attempts          INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    next_attempt_at   TEXT NOT NULL,
+    last_error        TEXT,
+    last_attempt_at   TEXT,
+    raised_at         TEXT NOT NULL,
+    enqueued_at       TEXT NOT NULL,
+    delivered_at      TEXT,
+    finished_at       TEXT
+)"""
+
+
 async def _apply_v23(db: aiosqlite.Connection) -> None:
     """V23: delivery state machine for the durable alert outbox.
 
