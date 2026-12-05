@@ -64,7 +64,7 @@ struct SquirrelOpsHomeApp: App {
                         await notificationService.deliver(
                             alerts,
                             isSilenced: appState.isSilenced,
-                            isLocked: !lockController.contentVisible
+                            isLocked: { !lockController.contentVisible }
                         )
                     }
                 }
@@ -79,6 +79,14 @@ struct SquirrelOpsHomeApp: App {
                 // at launch. Locked apps still connect so monitoring and alert
                 // delivery continue; tampered or unreadable states do not.
                 if appState.pairedSensor == nil, let sensor = lockController.sensorToConnect {
+                    connectToSensor(sensor)
+                }
+            }
+            .onChange(of: lockController.sensorToConnect) { _, sensor in
+                // A later evaluation (Try Again after an unreadable Keychain)
+                // can produce a pairing to connect to. Connecting an already
+                // connected pairing is a no-op in the connection owner.
+                if let sensor, appState.pairedSensor == nil {
                     connectToSensor(sensor)
                 }
             }

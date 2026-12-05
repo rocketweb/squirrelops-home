@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct AlertFeedView: View {
     let appState: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppLockController.self) private var lockController: AppLockController?
 
     @State private var searchText: String = ""
     @State private var severityFilter: String? = nil
@@ -508,12 +509,15 @@ struct AlertFeedView: View {
                 let data = try encoder.encode(response)
 
                 await MainActor.run {
+                    // The request is async: the app may have locked since.
+                    guard lockController?.contentVisible ?? true else { return }
                     let panel = NSSavePanel()
                     let dateStr = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
                     panel.nameFieldStringValue = "squirrelops-alerts-\(dateStr).json"
                     panel.allowedContentTypes = [.json]
 
-                    if panel.runModal() == .OK, let url = panel.url {
+                    if panel.runModal() == .OK, let url = panel.url,
+                       lockController?.contentVisible ?? true {
                         try? data.write(to: url)
                     }
                 }

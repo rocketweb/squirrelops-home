@@ -91,3 +91,42 @@ struct AppLockRedactionTests {
         #expect(state.selectedDashboardSection == .dashboard)
     }
 }
+
+@Suite("Security key prompt model")
+@MainActor
+struct SecurityKeyPromptModelTests {
+    @Test("A cancelled run that unwinds late does not reset the next run")
+    func lateUnwind() async throws {
+        let model = SecurityKeyPromptModel()
+        model.run { _ in
+            // Ignores cancellation for a while, like a CTAPHID cancel drain.
+            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        model.cancel()
+        model.run { model in
+            _ = try? await model.requestPIN(.init(attemptsRemaining: 8, minimumLength: 4, previousAttemptWasWrong: false))
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(model.isActive)
+        #expect(model.pinRequest != nil)
+        model.pinEntry = "2468"
+        model.submitPIN()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!model.isActive)
+    }
+
+    @Test("A PIN that breaks the composition rules cannot be submitted")
+    func pinValidation() async throws {
+        let model = SecurityKeyPromptModel()
+        model.run { model in
+            _ = try? await model.requestPIN(.init(attemptsRemaining: 8, minimumLength: 6, previousAttemptWasWrong: false))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        model.pinEntry = "12345"
+        #expect(!model.canSubmitPIN)
+        model.pinEntry = "123456"
+        #expect(model.canSubmitPIN)
+        model.cancel()
+    }
+}

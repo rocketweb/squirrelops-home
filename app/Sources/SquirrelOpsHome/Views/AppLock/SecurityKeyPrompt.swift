@@ -12,8 +12,12 @@ final class SecurityKeyPromptModel: SecurityKeyInteraction {
 
     @ObservationIgnored private var pinContinuation: CheckedContinuation<String, any Error>?
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// Identifies the current run, so a cancelled run that finishes
+    /// unwinding later cannot reset a newer one.
+    @ObservationIgnored private var runID = 0
 
     func update(_ status: SecurityKeyStatus) {
+        guard isActive else { return }
         self.status = status
     }
 
@@ -44,18 +48,23 @@ final class SecurityKeyPromptModel: SecurityKeyInteraction {
     /// CTAPHID_CANCEL to the key.
     func run(_ operation: @escaping @MainActor (SecurityKeyPromptModel) async -> Void) {
         cancel()
+        runID &+= 1
+        let id = runID
         isActive = true
         status = nil
         task = Task { [weak self] in
             guard let self else { return }
             await operation(self)
-            self.finish()
+            if self.runID == id {
+                self.finish()
+            }
         }
     }
 
     func cancel() {
         task?.cancel()
         task = nil
+        runID &+= 1
         pinContinuation?.resume(throwing: CancellationError())
         finish()
     }

@@ -11,27 +11,29 @@ import IOKit.hid
 // AuthenticationServices security-key API is not used because it binds
 // credentials to an associated web domain, which this local app has none of.
 
-/// Enumerates FIDO HID interfaces on demand. Enumeration is a fresh
-/// IOHIDManagerCopyDevices call each time, so arrival and removal need no
-/// callbacks; callers poll while they wait for a key.
+/// Enumerates FIDO HID interfaces on demand. Each enumeration uses a new
+/// IOHIDManager, as libfido2 does: a manager that is never scheduled on a run
+/// loop does not service device arrival and removal, so a long-lived one
+/// would miss a key inserted after launch. Callers poll while they wait.
 final class IOKitFIDODeviceSource: FIDODeviceSource, @unchecked Sendable {
     static let shared = IOKitFIDODeviceSource()
 
     private let lock = NSLock()
-    private let manager: IOHIDManager
     private var known: [UInt64: IOHIDDevice] = [:]
 
-    init() {
-        manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    private static func makeManager() -> IOHIDManager {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matching: [String: Any] = [
             kIOHIDPrimaryUsagePageKey: CTAPHID.usagePage,
             kIOHIDPrimaryUsageKey: CTAPHID.usage,
         ]
         IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
+        return manager
     }
 
     func devices() -> [FIDODeviceDescriptor] {
-        lock.withLock {
+        let manager = Self.makeManager()
+        return lock.withLock {
             guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
                 known = [:]
                 return []

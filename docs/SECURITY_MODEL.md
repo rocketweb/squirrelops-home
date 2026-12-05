@@ -485,6 +485,11 @@ certificate's notBefore; an unsealed record written later is refused. That
 rule relies on the Keychain modification date, which is the residual risk
 recorded in the spec.
 
+Both records are written by deleting and re-adding the Keychain item, never by
+updating it, so an item planted in advance with an open access list cannot
+collect copies of what the app writes. The seal also records the newest lock
+record generation, and an older lock record is refused as a replay.
+
 Reset This Mac deletes the lock record, the pairing identity, and the pairing
 record. It does not revoke the pairing on the sensor.
 

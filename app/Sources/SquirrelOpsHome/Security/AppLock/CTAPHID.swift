@@ -411,6 +411,9 @@ actor CTAPHIDChannel {
         let connection = self.connection
 
         return try await withTaskCancellationHandler {
+            // Already cancelled: do not start a request the key would then
+            // wait on for a touch.
+            if cancellation.instant != nil { throw CancellationError() }
             for report in try CTAPHID.fragment(channel: channel, command: command.rawValue, payload: payload) {
                 try connection.write(report)
             }

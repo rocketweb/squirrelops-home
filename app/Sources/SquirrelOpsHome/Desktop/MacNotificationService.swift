@@ -98,14 +98,19 @@ final class MacNotificationService {
     /// every notification carries only the fixed notice (see
     /// `MacNotificationContent`), and they share one identifier so a burst of
     /// alerts leaves a single notice rather than a count.
-    func deliver(_ alerts: [AlertSummary], isSilenced: Bool, isLocked: Bool) async {
+    ///
+    /// `isLocked` is read for each alert, right before it is posted, and
+    /// again afterwards: if the app locked while a detailed notification was
+    /// being posted, the detailed ones are withdrawn.
+    func deliver(_ alerts: [AlertSummary], isSilenced: Bool, isLocked: @MainActor () -> Bool) async {
         for alert in alerts where MacNotificationPolicy.shouldNotify(
             alert,
             enabled: isEnabled,
             minimumSeverity: minimumSeverity,
             isSilenced: isSilenced
         ) {
-            let built = MacNotificationContent.make(for: alert, locked: isLocked)
+            let lockedNow = isLocked()
+            let built = MacNotificationContent.make(for: alert, locked: lockedNow)
             let content = UNMutableNotificationContent()
             content.title = built.title
             content.subtitle = built.subtitle
@@ -119,6 +124,9 @@ final class MacNotificationService {
                 trigger: nil
             )
             try? await center.add(request)
+            if !lockedNow && isLocked() {
+                removeDetailedAlertNotifications()
+            }
         }
     }
 
