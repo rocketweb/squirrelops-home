@@ -138,7 +138,8 @@ async def test_new_untrusted_device_raises_a_medium_alert(handler, bus, db):
     assert announced[0]["issue_key"] == "device:new:7"
     # Outbound handlers render a string; a dict here would reach Slack as a repr.
     assert "detail" not in announced[0]
-    assert announced[0]["summary"] == "Google smartphone, MAC aa:bb:cc:dd:ee:01, trust unknown"
+    # The MAC is source_mac, sent only where device identifiers are on (#113).
+    assert announced[0]["summary"] == "Google smartphone, trust unknown"
 
 
 @pytest.mark.asyncio

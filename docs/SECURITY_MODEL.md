@@ -310,6 +310,20 @@ as plain text in the app. It never enters an alert title or summary, and
 exposure alert payloads carry no source address, MAC, or device id, so outbound
 channels receive services and counts only (#113).
 
+### Device identifiers in outbound alerts
+
+Every outbound method has an Include Device Identifiers setting except push,
+which never carries identifiers. With it off, the dispatcher leaves out
+`source.mac` and `source.device_id` (Slack's MAC and device id fields), and it
+also applies a rule to the free text, whatever produced the alert: no MAC
+address in the title, and neither a MAC nor an IP address in the summary.
+Each is replaced by `[hidden]` (`alerts/identifiers.py`). The rule sits in
+the dispatcher rather than in each producer, so device alerts, Router Guard
+claimants, ARP conflicts, and any later alert type are covered, and so are
+rows written by an earlier version and sent again. Titles keep IP addresses
+because the source IP is a documented field of every channel that has one.
+The stored alert and the app are unchanged.
+
 ## Deep-decoy guest boundary
 
 ### macOS virtual-IP forwarding

@@ -141,7 +141,11 @@ Field notes:
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;
   turn it off if the endpoint is outside your network. Home Assistant Events
-  always includes them, since the event stays on your LAN.
+  always includes them, since the event stays on your LAN. With identifiers
+  off, the free text follows the same rule: `title` carries no MAC address, and
+  `summary` carries neither a MAC nor an IP address. Each one is replaced by
+  `[hidden]`, so never parse an address out of `title` or `summary`; use
+  `source`. `source.ip` is unchanged.
 - For a Studio Build Mac login the runtime could not attribute to a LAN peer,
   `source.ip` is the string `unknown` and `source.mac` is absent. Never pass it
   to a block action.

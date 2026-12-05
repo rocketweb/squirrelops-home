@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 
 import aiosqlite
 
+from squirrelops_home_sensor.alerts.identifiers import hide_addresses, hide_macs
 from squirrelops_home_sensor.alerts.outbox import (
     DELIVERY_MAX_AGE,
     FAILING_ALERT_AFTER,
@@ -808,7 +809,10 @@ def build_methods_from_config(
                     webhook_url,
                     include_device_info=bool(slack_cfg.get("include_device_info", False)),
                 ),
-                "digest_handler": create_slack_digest_handler(webhook_url),
+                "digest_handler": create_slack_digest_handler(
+                    webhook_url,
+                    include_device_info=bool(slack_cfg.get("include_device_info", False)),
+                ),
                 "min_severity": slack_cfg.get("min_severity", "low"),
             })
         else:
@@ -991,8 +995,12 @@ def format_response_event(
             "id": _int_or_none(alert_payload.get("id")),
             "type": _bounded_str(alert_payload.get("alert_type"), 64),
             "severity": _bounded_str(alert_payload.get("severity"), 16),
-            "title": _bounded_str(alert_payload.get("title"), _TITLE_LIMIT),
-            "summary": _bounded_str(_outbound_detail(alert_payload), _SUMMARY_LIMIT),
+            "title": _bounded_str(
+                _outbound_title(alert_payload, include_device_info), _TITLE_LIMIT
+            ),
+            "summary": _bounded_str(
+                _outbound_detail(alert_payload, include_device_info), _SUMMARY_LIMIT
+            ),
             "created_at": _bounded_str(alert_payload.get("created_at"), 64),
         },
         "source": source,
@@ -1144,20 +1152,36 @@ _STAGE_LABELS = {
 }
 
 
-def _outbound_detail(alert_payload: AlertPayload) -> str:
+def _outbound_title(alert_payload: AlertPayload, include_device_info: bool) -> str:
+    """The title as a method may receive it.
+
+    With device identifiers off no MAC address leaves, whichever producer
+    put one in the title (#113). IP addresses stay: the source IP is a
+    documented field of every channel that has one.
+    """
+    title = alert_payload.get("title")
+    if not isinstance(title, str):
+        return ""
+    return title if include_device_info else hide_macs(title)
+
+
+def _outbound_detail(alert_payload: AlertPayload, include_device_info: bool) -> str:
     """The one line an outbound channel shows under the title.
 
     Producers that carry structured detail send a ``summary`` string
     alongside it. The dict is for the row and the app; rendered here it would
     reach an operator as a Python repr, so it is never used as text.
+
+    With device identifiers off the line carries no MAC and no IP address,
+    whatever the producer wrote (#113).
     """
     summary = alert_payload.get("summary")
     if isinstance(summary, str) and summary:
-        return summary[:512]
-    detail = alert_payload.get("detail")
-    if isinstance(detail, str):
-        return detail[:512]
-    return ""
+        text = summary[:512]
+    else:
+        detail = alert_payload.get("detail")
+        text = detail[:512] if isinstance(detail, str) else ""
+    return text if include_device_info else hide_addresses(text)
 
 
 def format_slack_payload(
@@ -1172,8 +1196,8 @@ def format_slack_payload(
     severity_str = alert_payload["severity"]
     severity = Severity(severity_str)
     emoji = severity_emoji(severity)
-    title = alert_payload["title"]
-    detail = _outbound_detail(alert_payload)
+    title = _outbound_title(alert_payload, include_device_info)
+    detail = _outbound_detail(alert_payload, include_device_info)
     source_ip = alert_payload.get("source_ip")
     created_at = alert_payload.get("created_at", "")
     alert_type = alert_payload.get("alert_type", "")
@@ -1317,12 +1341,17 @@ def create_slack_handler(
 def create_slack_digest_handler(
     webhook_url: str,
     *,
+    include_device_info: bool = False,
     session_factory: Callable | None = None,
 ) -> Callable[[list[AlertPayload]], Awaitable[None]]:
     """One Slack message for a backlog of alerts held during an outage."""
 
     async def _handler(alert_payloads: list[AlertPayload]) -> None:
-        await _post_slack(webhook_url, format_slack_digest(alert_payloads), session_factory)
+        await _post_slack(
+            webhook_url,
+            format_slack_digest(alert_payloads, include_device_info=include_device_info),
+            session_factory,
+        )
 
     return _handler
 
@@ -1330,8 +1359,12 @@ def create_slack_digest_handler(
 _DIGEST_LINES = 20
 
 
-def format_slack_digest(alert_payloads: list[AlertPayload]) -> dict[str, Any]:
-    """List held alerts by severity and title. No identifiers, no detail."""
+def format_slack_digest(
+    alert_payloads: list[AlertPayload],
+    *,
+    include_device_info: bool = False,
+) -> dict[str, Any]:
+    """List held alerts by severity and title. No detail, and no MAC unless opted in."""
     count = len(alert_payloads)
     text = f"{count} SquirrelOps alerts were held while Slack was unreachable"
     lines = []
@@ -1340,7 +1373,7 @@ def format_slack_digest(alert_payloads: list[AlertPayload]) -> dict[str, Any]:
             emoji = severity_emoji(Severity(payload.get("severity", "low")))
         except ValueError:
             emoji = ""
-        title = _bounded_str(payload.get("title"), _TITLE_LIMIT) or "Alert"
+        title = _bounded_str(_outbound_title(payload, include_device_info), _TITLE_LIMIT) or "Alert"
         created = _bounded_str(payload.get("created_at"), 64) or ""
         lines.append(f"{emoji} *{title}* {created}".strip())
     if count > _DIGEST_LINES:
@@ -1437,10 +1470,12 @@ def create_apns_handler(
             logger.debug("APNs handler: missing relay_url or device_token, skipping")
             return
 
+        # Push has no Include Device Identifiers setting and never carries
+        # them: the text goes through a relay and Apple (#113).
         push_body = {
             "device_token": device_token,
-            "title": alert_payload.get("title", "SquirrelOps Alert"),
-            "body": _outbound_detail(alert_payload),
+            "title": _outbound_title(alert_payload, False) or "SquirrelOps Alert",
+            "body": _outbound_detail(alert_payload, False),
             "category": alert_payload.get("alert_type", "ALERT"),
             "severity": alert_payload.get("severity", "low"),
         }
