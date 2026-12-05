@@ -1006,6 +1006,28 @@ class TestTrustedScannerIdentity:
         assert [c["source_mac"] for c in connections] == [self.NEWCOMER_MAC]
 
     @pytest.mark.asyncio
+    async def test_a_different_device_at_the_same_address_gets_its_own_trip_alert(
+        self, db, bus
+    ):
+        """An open trip alert folds repeat hits from one device, not one address.
+
+        When the address passes to another device, its trips must not fold
+        into the earlier device's unread alert, which names that device.
+        """
+        arp = {"192.0.2.30": "00:00:5e:00:53:31"}
+        self._handler(db, bus, arp)
+        await self._trip(bus, "192.0.2.30")
+        arp["192.0.2.30"] = "00:00:5e:00:53:32"
+        await self._trip(bus, "192.0.2.30")
+        await self._trip(bus, "192.0.2.30")
+
+        async with db.execute(
+            "SELECT source_mac FROM home_alerts ORDER BY id"
+        ) as cur:
+            macs = [row["source_mac"] for row in await cur.fetchall()]
+        assert [m.lower() for m in macs] == ["00:00:5e:00:53:31", "00:00:5e:00:53:32"]
+
+    @pytest.mark.asyncio
     async def test_the_scanner_at_its_own_address_is_still_exempt(self, db, bus):
         await self._seed_scanner(db, "192.0.2.20")
         self._handler(db, bus, {"192.0.2.20": self.SCANNER_MAC.lower()})

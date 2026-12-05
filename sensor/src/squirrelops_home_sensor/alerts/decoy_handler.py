@@ -393,12 +393,22 @@ class DecoyAlertHandler:
         of indistinguishable high-severity rows.
         """
         source_ip = str(payload.get("source_ip") or "unknown")
+        # Fold repeat hits from one device, not one address: when the ARP
+        # sweep names a hardware address, an alert recorded for a different
+        # one belongs to the device that held the address before. An alert
+        # recorded before any hardware address was known can still fold.
+        _, source_mac = await self._source_device(payload.get("source_ip"))
         cursor = await self._db.execute(
             """SELECT alert.*, incident.status AS incident_status
                FROM home_alerts alert
                LEFT JOIN incidents incident ON incident.id = alert.incident_id
                WHERE alert.alert_type = ?
                  AND alert.source_ip = ?
+                 AND (
+                     ? IS NULL
+                     OR alert.source_mac IS NULL
+                     OR lower(alert.source_mac) = lower(?)
+                 )
                  AND alert.read_at IS NULL
                  AND alert.actioned_at IS NULL
                  AND (
@@ -407,7 +417,7 @@ class DecoyAlertHandler:
                  )
                ORDER BY alert.id DESC
                LIMIT 1""",
-            (AlertType.DECOY_TRIP.value, source_ip),
+            (AlertType.DECOY_TRIP.value, source_ip, source_mac, source_mac),
         )
         existing = await cursor.fetchone()
         if existing is None:
@@ -440,7 +450,8 @@ class DecoyAlertHandler:
 
         update_cursor = await self._db.execute(
             """UPDATE home_alerts
-               SET title = ?, detail = ?, severity = ?
+               SET title = ?, detail = ?, severity = ?,
+                   source_mac = COALESCE(source_mac, ?)
                WHERE id = ?
                  AND read_at IS NULL
                  AND actioned_at IS NULL
@@ -454,6 +465,7 @@ class DecoyAlertHandler:
                 title,
                 detail_json,
                 severity.value,
+                source_mac,
                 int(existing["id"]),
                 source_event_seq,
             ),
