@@ -8,6 +8,8 @@ reads from this log to catch clients up after reconnection.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 import aiosqlite
@@ -20,10 +22,17 @@ class EventLog:
     ----------
     db:
         An open ``aiosqlite.Connection`` with the schema already applied.
+    clock:
+        Returns the current UTC time for ``created_at``. By default SQLite
+        stamps the row. Injected by tests whose clock is not the wall clock:
+        the alert outbox measures delivery age from ``created_at``.
     """
 
-    def __init__(self, db: aiosqlite.Connection) -> None:
+    def __init__(
+        self, db: aiosqlite.Connection, *, clock: Callable[[], datetime] | None = None
+    ) -> None:
         self._db = db
+        self._clock = clock
 
     async def append(
         self,
@@ -33,10 +42,19 @@ class EventLog:
     ) -> int:
         """Append an event and return its sequence number."""
         payload_json = json.dumps(payload)
-        cursor = await self._db.execute(
-            "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
-            (event_type, payload_json, source_id),
-        )
+        if self._clock is None:
+            cursor = await self._db.execute(
+                "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
+                (event_type, payload_json, source_id),
+            )
+        else:
+            # The same text SQLite's default writes: milliseconds and a Z.
+            stamp = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            cursor = await self._db.execute(
+                "INSERT INTO events (event_type, payload, source_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (event_type, payload_json, source_id, stamp),
+            )
         await self._db.commit()
         sequence = cursor.lastrowid
         if sequence is None:

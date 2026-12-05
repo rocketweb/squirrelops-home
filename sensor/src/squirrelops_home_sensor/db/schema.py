@@ -8,7 +8,7 @@ observations, and event logging.
 from __future__ import annotations
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
@@ -21,6 +21,10 @@ _TABLE_NAMES: list[str] = [
     "alert_deliveries",
     "alert_delivery_methods",
     "alert_delivery_watermark",
+    "alert_delivery_notified",
+    "alert_delivery_episodes",
+    "alert_delivery_held",
+    "alert_delivery_levels",
     "decoy_hosts",
     "decoys",
     "planted_credentials",

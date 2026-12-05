@@ -21,6 +21,26 @@ import pytest_asyncio
 # -- Schema ----------------------------------------------------------
 
 SCHEMA_SQL = """
+-- The alert outbox tables retention consults: it keeps an alert, and its
+-- events, while a delivery notice for it is still owed.
+CREATE TABLE alert_deliveries (
+    id INTEGER PRIMARY KEY,
+    alert_id INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    state TEXT NOT NULL
+);
+
+CREATE TABLE alert_delivery_held (
+    seq INTEGER PRIMARY KEY,
+    alert_id INTEGER NOT NULL
+);
+
+CREATE TABLE alert_delivery_watermark (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    last_seq INTEGER NOT NULL
+);
+
 CREATE TABLE incidents (
     id INTEGER PRIMARY KEY,
     source_ip TEXT NOT NULL,

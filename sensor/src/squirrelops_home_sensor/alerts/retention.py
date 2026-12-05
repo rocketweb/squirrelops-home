@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -69,6 +70,8 @@ class AlertRetentionService:
         An open aiosqlite connection.
     retention_days:
         Number of days to retain records (default 90).
+    clock:
+        Returns the current UTC time. Injected by tests.
     """
 
     def __init__(
@@ -76,11 +79,13 @@ class AlertRetentionService:
         *,
         db: aiosqlite.Connection,
         retention_days: int = 90,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not 1 <= retention_days <= 3650:
             raise ValueError("retention_days must be between 1 and 3650")
         self._db = db
         self._retention_days = retention_days
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
 
     async def purge(self) -> PurgeResult:
         """Execute the retention purge. Returns a summary of purged counts.
@@ -88,7 +93,7 @@ class AlertRetentionService:
         Order of operations matters -- alerts are purged before incidents
         to respect foreign key relationships.
         """
-        now = datetime.now(UTC)
+        now = self._clock()
         cutoff = now - timedelta(days=self._retention_days)
         cutoff_str = _format_iso(cutoff)
         self_test_cutoff_str = _format_iso(
@@ -149,7 +154,12 @@ class AlertRetentionService:
 
     async def _purge_alerts(self, cutoff_str: str) -> int:
         """Purge alerts older than cutoff, preserving those linked to
-        active incidents."""
+        active incidents and those with a notice still owed to a delivery
+        method (queued, being sent, held, or in an alert event the outbox has
+        not read yet): deleting one would cancel the notice without telling
+        anyone, and its id could be reused by a new alert before the outbox
+        reads the old event. A notice is delivered, or reported and finished,
+        within 24 hours, and the next purge removes the alert."""
         await self._db.execute(
             """UPDATE security_insight_state
                SET alert_id = NULL
@@ -163,6 +173,14 @@ class AlertRetentionService:
                              SELECT id FROM incidents WHERE status = 'active'
                          )
                      )
+                     AND id NOT IN (SELECT alert_id FROM alert_deliveries
+                                    WHERE state IN ('pending', 'sending'))
+                     AND id NOT IN (SELECT alert_id FROM alert_delivery_held)
+                     AND id NOT IN (SELECT json_extract(payload, '$.id') FROM events
+                                    WHERE event_type IN ('alert.new', 'alert.updated')
+                                      AND seq > (SELECT COALESCE(MAX(last_seq), 0)
+                                                 FROM alert_delivery_watermark)
+                                      AND json_valid(payload))
                )""",
             (cutoff_str,),
         )
@@ -174,7 +192,15 @@ class AlertRetentionService:
                      OR incident_id NOT IN (
                          SELECT id FROM incidents WHERE status = 'active'
                      )
-                 )""",
+                 )
+                 AND id NOT IN (SELECT alert_id FROM alert_deliveries
+                                WHERE state IN ('pending', 'sending'))
+                 AND id NOT IN (SELECT alert_id FROM alert_delivery_held)
+                 AND id NOT IN (SELECT json_extract(payload, '$.id') FROM events
+                                WHERE event_type IN ('alert.new', 'alert.updated')
+                                  AND seq > (SELECT COALESCE(MAX(last_seq), 0)
+                                             FROM alert_delivery_watermark)
+                                  AND json_valid(payload))""",
             (cutoff_str,),
         )
         return cursor.rowcount
@@ -197,10 +223,19 @@ class AlertRetentionService:
         """Purge events older than cutoff.
 
         Referencing child history is purged or detached first. Sequence
-        numbers are never reused (AUTOINCREMENT).
+        numbers are never reused (AUTOINCREMENT). The delivery outbox reads
+        alert events from this log: one it has not read yet (after its
+        watermark), one a queued delivery still has to render, or a held one
+        still to be queued is kept until the outbox is done with it.
         """
         cursor = await self._db.execute(
-            "DELETE FROM events WHERE created_at < ?",
+            """DELETE FROM events WHERE created_at < ?
+                 AND (event_type NOT IN ('alert.new', 'alert.updated')
+                      OR seq <= (SELECT COALESCE(MAX(last_seq), 0)
+                                 FROM alert_delivery_watermark))
+                 AND seq NOT IN (SELECT event_seq FROM alert_deliveries
+                                 WHERE state IN ('pending', 'sending'))
+                 AND seq NOT IN (SELECT seq FROM alert_delivery_held)""",
             (cutoff_str,),
         )
         return cursor.rowcount

@@ -18,17 +18,18 @@ async def _seed(db) -> int:
     await db.execute(
         """INSERT INTO alert_deliveries
            (alert_id, method, event_type, event_seq, state, attempts, next_attempt_at,
-            last_error, enqueued_at)
+            last_error, raised_at, enqueued_at)
            VALUES (?, 'slack', 'alert.new', 1, 'pending', 2, '2026-12-02T10:00:00Z',
-                   'AlertDeliveryError', '2026-12-02T10:00:00Z')""",
+                   'AlertDeliveryError', '2026-12-02T10:00:00Z', '2026-12-02T10:00:00Z')""",
         (alert_id,),
     )
     await db.execute(
         """INSERT INTO alert_deliveries
            (alert_id, method, event_type, event_seq, state, attempts, next_attempt_at,
-            enqueued_at, delivered_at, finished_at)
+            raised_at, enqueued_at, delivered_at, finished_at)
            VALUES (?, 'webhook', 'alert.new', 1, 'delivered', 1, '2026-12-02T10:00:00Z',
-                   '2026-12-02T10:00:00Z', '2026-12-02T10:00:01Z', '2026-12-02T10:00:01Z')""",
+                   '2026-12-02T10:00:00Z', '2026-12-02T10:00:00Z', '2026-12-02T10:00:01Z',
+                   '2026-12-02T10:00:01Z')""",
         (alert_id,),
     )
     await db.execute(

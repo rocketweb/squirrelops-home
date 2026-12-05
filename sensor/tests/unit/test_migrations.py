@@ -1010,13 +1010,154 @@ class TestMigrationV20:
         )
         insert = (
             "INSERT INTO alert_deliveries (alert_id, method, event_type, event_seq, state, "
-            "next_attempt_at, enqueued_at) VALUES (1, 'slack', 'alert.new', 1, ?, 'x', 'x')"
+            "next_attempt_at, raised_at, enqueued_at) "
+            "VALUES (1, 'slack', 'alert.new', 1, ?, 'x', 'x', 'x')"
         )
         await db.execute(insert, ("pending",))
         await db.execute(insert, ("delivered",))
         with pytest.raises(aiosqlite.IntegrityError):
             await db.execute(insert, ("pending",))
         await db.close()
+
+
+class TestMigrationV23:
+    """V23: the delivery state machine for the durable alert outbox."""
+
+    @staticmethod
+    async def _v22_database(path, monkeypatch) -> aiosqlite.Connection:
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] <= 22])
+        db = await aiosqlite.connect(str(path))
+        db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys = ON")
+        await apply_migrations(db)
+        monkeypatch.setattr(migrations, "_MIGRATIONS", real)
+        return db
+
+    @pytest.mark.asyncio
+    async def test_v23_creates_the_state_machine_tables(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        for table in (
+            "alert_delivery_notified", "alert_delivery_episodes",
+            "alert_delivery_held", "alert_delivery_levels",
+        ):
+            cursor = await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            )
+            assert await cursor.fetchone() is not None, table
+        cursor = await db.execute("PRAGMA table_info(alert_deliveries)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        assert {"episode", "raised_at"} <= columns
+        assert not {"notified_severity", "notified_title"} & columns
+        cursor = await db.execute("PRAGMA table_info(alert_delivery_methods)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        assert {"last_problem_at", "delivered_since_problem", "report_due"} <= columns
+        cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 23
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_allows_one_pending_and_one_sending_row_per_alert_and_method(
+        self, tmp_path
+    ) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+        await db.execute(
+            "INSERT INTO home_alerts (id, alert_type, severity, title, detail) "
+            "VALUES (1, 'decoy.trip', 'high', 't', '{}')"
+        )
+        insert = (
+            "INSERT INTO alert_deliveries (alert_id, method, event_type, event_seq, state, "
+            "next_attempt_at, raised_at, enqueued_at) "
+            "VALUES (1, 'slack', 'alert.new', 1, ?, 'x', 'x', 'x')"
+        )
+        await db.execute(insert, ("pending",))
+        await db.execute(insert, ("sending",))
+        with pytest.raises(aiosqlite.IntegrityError):
+            await db.execute(insert, ("sending",))
+        with pytest.raises(aiosqlite.IntegrityError):
+            await db.execute(insert, ("pending",))
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_carries_v22_delivery_state_over(self, tmp_path, monkeypatch) -> None:
+        """Rows keep their ids and states; what each method was told, the
+        alert's episode, the open rows' severities, and each method's last
+        problem move to where retention cannot erase them."""
+        db = await self._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == 22
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail, read_at)
+                VALUES (1, 'decoy.trip', 'high', 'open', '{}', NULL),
+                       (2, 'decoy.trip', 'low', 'dismissed', '{}', '2026-12-04T09:00:00Z');
+                INSERT INTO events (seq, event_type, payload) VALUES
+                    (1, 'alert.new', '{"id": 1, "severity": "high", "title": "open"}'),
+                    (2, 'alert.updated', '{"id": 1, "severity": "critical", "title": "open"}'),
+                    (3, 'alert.new', '{"id": 2, "severity": "low", "title": "dismissed"}');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at, delivered_at, finished_at,
+                     notified_severity, notified_title)
+                VALUES
+                    (1, 1, 'webhook', 'alert.new', 1, 'delivered', 1, 'x',
+                     '2026-12-04T08:00:00.000000Z', '2026-12-04T08:00:01.000000Z',
+                     '2026-12-04T08:00:01.000000Z', 'high', 'open'),
+                    (2, 1, 'webhook', 'alert.updated', 2, 'pending', 2, 'x',
+                     '2026-12-04T08:10:00.000000Z', NULL, NULL, NULL, NULL),
+                    (3, 2, 'webhook', 'alert.new', 3, 'expired', 0, 'x',
+                     '2026-12-03T08:00:00.000000Z', NULL, '2026-12-04T08:20:00.000000Z',
+                     NULL, NULL);
+                INSERT INTO alert_delivery_methods
+                    (method, consecutive_failures, last_delivered_at)
+                VALUES ('webhook', 0, '2026-12-04T08:00:01.000000Z');
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+            await apply_migrations(db)
+
+            cursor = await db.execute(
+                "SELECT id, state, episode, raised_at, attempts FROM alert_deliveries ORDER BY id"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                (1, "delivered", 1, "2026-12-04T08:00:00.000000Z", 1),
+                (2, "pending", 1, "2026-12-04T08:10:00.000000Z", 2),
+                (3, "expired", 1, "2026-12-03T08:00:00.000000Z", 0),
+            ]
+            cursor = await db.execute(
+                "SELECT alert_id, method, episode, event_seq, severity, title, certain "
+                "FROM alert_delivery_notified"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                (1, "webhook", 1, 1, "high", "open", 1)
+            ]
+            cursor = await db.execute(
+                "SELECT alert_id, episode, open FROM alert_delivery_episodes ORDER BY alert_id"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [(1, 1, 1), (2, 1, 0)]
+            cursor = await db.execute(
+                "SELECT delivery_id, severity, event_seq FROM alert_delivery_levels"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [(2, "critical", 2)]
+            cursor = await db.execute(
+                "SELECT last_problem_at, delivered_since_problem, report_due "
+                "FROM alert_delivery_methods WHERE method = 'webhook'"
+            )
+            assert tuple(await cursor.fetchone()) == ("2026-12-04T08:20:00.000000Z", 0, 0)
+            cursor = await db.execute("PRAGMA foreign_key_check")
+            assert await cursor.fetchall() == []
+            cursor = await db.execute("PRAGMA integrity_check")
+            assert (await cursor.fetchone())[0] == "ok"
+        finally:
+            await db.close()
 
 
 class TestMigrationV18:
