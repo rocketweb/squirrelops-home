@@ -1,4 +1,4 @@
-# SquirrelOps Home — Development Guide
+# SquirrelOps Home Development Guide
 
 Local development setup for working on the sensor, macOS app, and privileged helper.
 
@@ -8,13 +8,13 @@ Local development setup for working on the sensor, macOS app, and privileged hel
 
 | Tool | Version | Install |
 |------|---------|---------|
-| macOS | 14 (Sonoma)+ | — |
+| macOS | 14 (Sonoma)+ | Apple Silicon Mac |
 | Xcode | 16+ | Mac App Store or `xcode-select --install` |
 | Python | 3.11+ | `brew install python@3.11` |
 | uv | 0.10.2 (required) | `curl -LsSf https://astral.sh/uv/0.10.2/install.sh \| sh` |
 
 The supported macOS app and native sensor require Apple Silicon (ARM64).
-Intel Macs are not supported. This includes the Home 2.2 releases; the source
+Intel Macs are not supported. This includes the Home 2.3 releases; the source
 builders' architecture options are not a broader hardware-support commitment.
 
 Sensor CI, release builds, and the macOS installer require uv 0.10.2 exactly.
@@ -164,6 +164,20 @@ test seed; a changed hash is a deception review, not a value to update.
 ```bash
 uv run pytest tests/unit/test_decoy_profile.py tests/unit/test_decoy_entropy_properties.py -q
 ```
+
+Golden files under `sensor/tests/golden/` pin what the dev server decoy and the
+name-poisoning tripwire put on the wire. A failing golden test is a deception
+or detection review, not a value to update. After that review, regenerate the
+dev server's `.env` snapshot and the tripwire's wire goldens:
+
+```bash
+cd sensor
+SQUIRRELOPS_UPDATE_GOLDEN=1 uv run pytest tests/unit/test_dev_server_env_snapshot.py -q
+SQUIRRELOPS_UPDATE_WIRE_GOLDEN=1 uv run pytest tests/unit/test_name_wire_golden.py tests/unit/test_name_connect_golden.py -q
+```
+
+The dev server decoy's response templates and their test vectors are generated
+from captures of the real software. Changing them is a deception review.
 
 App lock security-key tests use in-memory CTAPHID devices and software
 authenticators, so they need no hardware. To check a real FIDO2 key, attach it
@@ -459,7 +473,7 @@ disabled. `packages.lock` checks the complete installed inventory;
 `packages.world` preserves the original top-level package requests. There is
 no fallback to live package repositories. Missing unpublished archives stop
 the build; use `SQUIRRELOPS_GUEST_PACKAGE_ARCHIVE` for an explicit local archive
-subject to the same checks. The current lock, used from Home 2.1.1 through 2.2.1, uses the immutable
+subject to the same checks. The current lock, used from Home 2.1.1 through 2.3.0, uses the immutable
 [guest-inputs-20261003-v1 prerelease](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 That separate build-input publication includes both APK archives, a source
 companion, notices, an inventory, and a checksum manifest bound by its signed
@@ -476,7 +490,7 @@ into the macOS job, selects the package architecture, and validates the copied
 app resource before signing.
 
 The x86_64 guest build is build coverage, not Intel Mac release support.
-The supported Home 2.2 macOS package contains the ARM64 app, native runtime,
+The supported Home 2.3 macOS package contains the ARM64 app, native runtime,
 and guest. Perform macOS runtime and installed-package acceptance on Apple
 Silicon; Intel execution is not a release gate for this ARM64-only release.
 

@@ -12,7 +12,8 @@ for unexpected activity, recognized credential use, and scan-derived security fi
 2. The sensor selects **classic HTTP decoys** from discovered ports: file-directory, dev-server, and Home Assistant-style presentations
 3. **Squirrel Scouts** probe real devices to build fake hosts with one service decoy per observed port, a shared virtual IP, and an editable hostname. Their HTTP samples and banners provide partial service emulation.
 4. Unexpected decoy activity raises a High alert and is retained as forensic evidence. Write activity or ransomware intent on the Studio Build Mac raises a Critical alert. Protocol-defined automatic printer discovery is logged without an intrusion alert. Operator tests can also trip a decoy; activity from a device you mark as a trusted scanner is kept as evidence without an alert.
-5. Scans refresh the device inventory and flag risky services and ARP identity conflicts. New, unverified, and re-addressed devices raise device alerts. Passive DHCP collection and automatic connection-baseline learning are not active in this runtime.
+5. Scans refresh the device inventory and flag risky services and ARP identity conflicts. New, unverified, and re-addressed devices raise device alerts, and an approved device that starts offering a new service raises a New Service alert. Passive DHCP fingerprinting of devices and automatic connection-baseline learning are not active in this runtime.
+6. **Router Guard** watches the network's router, DHCP server, DNS resolvers, and IPv6 routers, and the sensor reads which ports your router forwards from the internet. Neither blocks anything.
 
 **What stays local:** Inventory, alerts, and decoy evidence use local SQLite.
 Configuration uses local YAML and an encrypted secret store; the app keeps
@@ -21,7 +22,7 @@ Cloud AI, Slack, the Automation Webhook, Home Assistant Events, and manually
 configured APNs relay delivery are optional;
 update checks contact GitHub when requested.
 
-This guide describes the Home 2.2 feature set. Home, app, and sensor versions
+This guide describes the Home 2.3 feature set. Home, app, and sensor versions
 are independent. Use the attested release document from the selected
 [Home release](https://github.com/rocketweb/squirrelops-home/releases) for exact
 component versions, package verification, and installation. The
@@ -318,7 +319,7 @@ The macOS app uses a sidebar navigation with six sections: **Dashboard**, **Devi
 
 The home view shows three things at a glance:
 
-**System Health** — Connection status, resource profile, and key metrics:
+**System Health**: Connection status, resource profile, and key metrics:
 - Connection indicator: green (live), yellow (syncing), blue (connecting), gray (disconnected)
 - Counts for discovered devices, active decoy deployments, and unread alerts
 - A deployment breakdown that keeps fake hosts, their nested service decoys, and host listeners separate
@@ -337,7 +338,11 @@ the sensor has not read the router yet, could not verify its address, or found
 no UPnP on it, the card says so instead. See
 [Internet Exposure](#internet-exposure) for what this covers and what it cannot.
 
-**Network Map** — A categorized grid of all discovered devices, grouped by type:
+**Alert delivery**: when Slack, the Automation Webhook, Home Assistant Events,
+or push has been failing for ten minutes, a banner names the method. See
+[delivery retries](#high-and-critical-alert-prompt) under Alerts.
+
+**Network Map**: A categorized grid of all discovered devices, grouped by type:
 - Infrastructure (routers, switches)
 - Computers
 - Servers
@@ -380,7 +385,7 @@ Every device has a trust status:
 
 | Status | Meaning |
 |--------|---------|
-| **Approved** | Recorded as a recognized device. New-device and verification alerts stop for it; MAC changes, decoy activity, and security findings still alert |
+| **Approved** | Recorded as a recognized device. New-device and verification alerts stop for it; MAC changes, decoy activity, and security findings still alert, and the sensor learns its services and alerts when a new one appears (see [New Services on Known Devices](#new-services-on-known-devices)) |
 | **Rejected** | Recorded as unauthorized for operator review. New-device and verification alerts still fire for it; there is no separate reappearance alert |
 | **Unknown** | No explicit trust decision has been recorded; this differs from an unknown device classification |
 
@@ -388,24 +393,24 @@ Every device has a trust status:
 
 Click any device to open its detail sheet, which shows:
 
-- **Network Info** — IP address, MAC address, hostname, vendor, device type, model, area, first seen, last seen
-- **Open Ports** — List of discovered open ports with service names and risk levels
+- **Network Info**: IP address, MAC address, hostname, vendor, device type, model, area, first seen, last seen
+- **Open Ports**: List of discovered open ports with service names and risk levels
 - **Port History**: The most recent recorded changes to the device's ports, such as a port that opened, a port that closed, or a service banner that changed. Changes are recorded whether or not they raised an alert, follow the alert retention period, and the card is hidden until the sensor has recorded one
-- **Fingerprint History** — Composite fingerprint records showing MAC addresses, mDNS hostnames, confidence scores, and signal counts. This is how the sensor tracks devices across MAC address changes (e.g., iPhone Private Wi-Fi Address)
+- **Fingerprint History**: Composite fingerprint records showing MAC addresses, mDNS hostnames, confidence scores, and signal counts. This is how the sensor tracks devices across MAC address changes (e.g., iPhone Private Wi-Fi Address)
 - **Actions:**
-  - **Approve Device** — Add to known devices list
-  - **Reject Device** — Flag as unauthorized
-  - **Reset to Unknown** — Remove approval or rejection
+  - **Approve Device**: Add to known devices list
+  - **Reject Device**: Flag as unauthorized
+  - **Reset to Unknown**: Remove approval or rejection
   - **Request Verification**: Record that you asked for re-verification. The next scan's fingerprint match decides the result
   - **Mark as Trusted Scanner**: Declare this device your own scanner (a media server, a monitoring box, your laptop running a port scan). Decoy connections from it are still recorded in the decoy's forensic log and still count toward its connection total, but they no longer raise or feed Decoy Trip alerts. Credential use from a trusted scanner is still a Critical alert. The flag is independent of trust status, takes effect on the next connection, and changes nothing about how the decoy answers that device. A **Trusted Scanner** badge appears in the header while it is set; the same button unmarks it.
 
 ### Editing a Device
 
 Click **Edit** in the device detail view to change:
-- **Name** — Set a friendly name (e.g., "Sarah's iPhone")
-- **Type** — Override the auto-classified device type (computer, phone, tablet, router, smart_home, media, printer, camera, other)
-- **Model** — Set a model name (e.g., "iPhone 15 Pro")
-- **Area** — Set a location (e.g., "Living Room", "Office")
+- **Name**: Set a friendly name (e.g., "Sarah's iPhone")
+- **Type**: Override the auto-classified device type (computer, phone, tablet, router, smart_home, media, printer, camera, other)
+- **Model**: Set a model name (e.g., "iPhone 15 Pro")
+- **Area**: Set a location (e.g., "Living Room", "Office")
 
 ---
 
@@ -463,7 +468,33 @@ appear alongside classic listeners in the Decoys grid.
 Classic decoy server versions, directory listings, login page details, and
 application versions are drawn per install from the encrypted deployment
 secret, within realistic ranges. They stay the same across restarts and are
-drawn independently on each install.
+drawn independently on each install. The Dev Server's reported uptime is the
+exception: it counts from the decoy's own start, as a running server's does, so
+it starts again after a restart.
+
+### Honey names
+
+The Dev Server decoy's bait `.env` file names a host that does not exist
+anywhere on your network. This honey name is a `.local` name drawn per install
+and checked against every name your devices, decoys, and other bait use, so
+nothing legitimate has a reason to look it up. A device that does was handed
+the name by the bait, so whoever fetched the file is now acting on it, and the
+sensor raises a High **Bait Followed** alert.
+
+- The sensor only listens. It joins the multicast DNS group that Macs and most
+  Linux hosts already join, reads the question in each lookup, and never
+  answers or sends anything.
+- It sees lookups made over multicast DNS on the sensor's own subnet. A lookup
+  sent to a DNS server, made over another protocol, or made from another
+  subnet or VLAN is not seen.
+- Honey names exist only while a Dev Server decoy is deployed. Without one,
+  nothing is planted and nothing is watched.
+- Repeated lookups of the same name from one address within 30 seconds count
+  as one, because a resolver asks several times for one lookup.
+- If a device you approved starts using a honey name, the sensor stops
+  watching that name, and the decoy gets a new one the next time it loads.
+- There is no setting. Honey names replace the older DNS canaries (see
+  [DNS Canary Status](#dns-canary-status)).
 
 ### Studio Build Mac
 
@@ -862,8 +893,8 @@ failing.
   *Self-test failed at stage N*.
 - A failed run raises one High alert, **Detection Self-Test**, naming each
   failing decoy and stage. It resolves itself on the next passing run. If no
-  run has passed for 48 hours, the same alert opens with the reason
-  *not verified*.
+  run has passed for 48 hours (counted from the sensor's start when none ever
+  has), the same alert opens with the reason *not verified*.
 
 A decoy that is restarting during a run is reported as skipped, not as a
 failure. A decoy skipped in two runs in a row fails the second at stage 1 with
@@ -898,9 +929,9 @@ for each source address, so a self-test never shows up there.
 
 Click a decoy card to open its detail sheet:
 
-- **Decoy Info** — Type, address, connection count, credential trip count, failure count, creation date
+- **Decoy Info**: Type, address, connection count, credential trip count, failure count, creation date
 - **Configuration:** View and edit ordinary decoy-specific configuration values. The Studio Build Mac persona is read-only.
-- **Connection Log** — Chronological list of all connections to this decoy, showing source IP, request path, timestamp, and whether a credential was used (highlighted with a "CREDENTIAL" label)
+- **Connection Log**: Chronological list of all connections to this decoy, showing source IP, request path, timestamp, and whether a credential was used (highlighted with a "CREDENTIAL" label)
 
 ---
 
@@ -952,12 +983,12 @@ The **Squirrel Scouts** tab in the sidebar has three sections:
 
 Shows the status of the reconnaissance engine:
 
-- **Profiles** — Total service profiles collected across all devices
-- **Fake Hosts** — Currently deployed fake hosts out of the profile ceiling
-- **Service Decoys** — Individual per-port decoy records across those hosts
-- **Interval** — Time between automated scout cycles
-- **Status** — Whether a scout cycle is currently running or idle
-- **Last Scout** — Local timestamp of the most recent scout cycle, shown as `YYYY-MM-DD HH:MM:SS`
+- **Profiles**: Total service profiles collected across all devices
+- **Fake Hosts**: Currently deployed fake hosts out of the profile ceiling
+- **Service Decoys**: Individual per-port decoy records across those hosts
+- **Interval**: Time between automated scout cycles
+- **Status**: Whether a scout cycle is currently running or idle
+- **Last Scout**: Local timestamp of the most recent scout cycle, shown as `YYYY-MM-DD HH:MM:SS`
 
 The **Run Scout** button triggers an immediate scout cycle (useful after adding new devices to your network).
 
@@ -966,12 +997,12 @@ The **Run Scout** button triggers an immediate scout cycle (useful after adding 
 Shows all deployed fake hosts in a card grid. Each card displays:
 
 - **Name:** An ordinary generated hostname, such as `automation.local`, with optional validated AI naming for some new hosts
-- **Status badge** — Active, Stopped, or Degraded
-- **Virtual IP** — The allocated IP address on your subnet
-- **Services** — Every observed port and protocol advertised by the fake host
-- **Hits** — Connection count (highlighted in yellow when > 0, meaning something probed the mimic)
-- **Category** — Device type being mimicked (Smart Home, Camera, NAS, Media, Printer, Router, Dev Server)
-- **Hostname** — The persistent, editable hostname used by all services in the group
+- **Status badge**: Active, Stopped, or Degraded
+- **Virtual IP**: The allocated IP address on your subnet
+- **Services**: Every observed port and protocol advertised by the fake host
+- **Hits**: Connection count (highlighted in yellow when > 0, meaning something probed the mimic)
+- **Category**: Device type being mimicked (Smart Home, Camera, NAS, Media, Printer, Router, Dev Server)
+- **Hostname**: The persistent, editable hostname used by all services in the group
 
 Each card has host-level **Remove** and, for stopped or degraded hosts,
 **Restart** buttons. A scheduled restart can fail partway, for example when a
@@ -1059,19 +1090,20 @@ Every individual connection is still retained in the decoy's forensic log.
 |------|----------|---------|
 | Credential Trip | Critical | A supported HTTP decoy recognized submitted planted credentials, or the Studio Build Mac guest's `sshd`/`smbd` accepted a login with the planted password |
 | Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity or ransomware intent is reached and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
-| Bait Followed | High | A device tried to reach a host that exists only in a decoy's planted files, so whoever took the bait is now acting on it. One alert per device and bait; later attempts update it and bring it back if you had read it. Opening the alert shows which planted file the host came from, which decoy served it, and how long after fetching the file the device used it. Devices marked as trusted scanners are recorded in the decoy's evidence without an alert |
-| Security Insight | Medium–High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
+| Bait Followed | High | A device looked up a host name that exists only in a decoy's bait (see [Honey names](#honey-names)), so whoever took the bait is now acting on it. One alert per device and bait; later lookups update it and bring it back if you had read it. Opening the alert shows the name, the planted file and decoy it came from, how many lookups were seen, and, when the same address fetched that file from the decoy earlier, how long after the fetch the lookup came. Lookups from devices marked as trusted scanners are recorded on the sensor without an alert |
+| Security Insight | Medium or High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
 | ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing. A conflict that involves the default gateway's address is raised as Router Impersonation instead |
 | Router Impersonation | Critical | The default gateway answered from a MAC address other than the router you accepted, several devices answered for the gateway address at once, or the default gateway moved to a different address. See [Router Guard](#router-guard) |
 | Rogue DHCP Server | High, Critical when correlated | A DHCP server you have not accepted is handing out leases |
 | DNS Changed | High, Critical when correlated | The sensor host is told to use a DNS resolver you have not accepted. The title calls out an IPv6 link-local resolver appearing when none was accepted |
 | Rogue IPv6 Router | High, Critical when correlated | A device you have not accepted is advertising itself as an IPv6 router. The title calls out a router appearing on a network that had none |
-| Name Poisoning | Critical | A device answered name lookups for names that no device on the network owns, a common first step for an attacker capturing credentials on a home network. Raised only when **Detect name poisoning** is on (see Tripwires in Settings). One alert per answering device; later confirmations update it and bring it back if you had read it. Devices marked as trusted scanners still raise it. Opening the alert shows which lookup protocols the device answered over (mDNS, LLMNR, NetBIOS), the addresses it gave, and how many times it has been confirmed |
+| Name Poisoning | Critical | A device answered name lookups for names that no device on the network owns, a common first step for an attacker capturing credentials on a home network. Raised only when **Detect name poisoning** is on (see [Tripwires](#tripwires)). One alert per answering device; later confirmations update it and bring it back if you had read it. Devices marked as trusted scanners still raise it. Opening the alert shows which lookup protocols the device answered over, the addresses it gave, how many times it has been confirmed, and when it was first and last confirmed. It never shows the names the sensor looked up |
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
-| Internet Exposure | Low, Medium, or High | Your router forwards a port from the internet to a device on your network (see [Internet Exposure](#internet-exposure)). High for remote shell, remote desktop, file, database, and camera stream services, for a device that is not approved or not in inventory, and for any forward that reaches the sensor or a decoy; Medium for anything else. Low for router-wide findings: the router lets devices open ports through UPnP, or it answers NAT-PMP or PCP |
+| Internet Exposure | Low, Medium, or High | Your router forwards a port from the internet to a device on your network (see [Internet Exposure](#internet-exposure)). High for a TCP forward to a remote shell, remote desktop, file, database, or camera stream service, for a device that is not approved or not in inventory, and for any forward that reaches the sensor or a decoy; Medium for anything else. Low for router-wide findings: the router lets devices open ports through UPnP, or it answers NAT-PMP or PCP |
 | New Service on Known Device | Medium or High | An approved device started offering a service it did not offer while the sensor learned it (see below). High for remote shell or desktop services (SSH, Telnet, RDP, VNC, Android Debug Bridge) and for file or database services (FTP, SMB, AFP, MySQL, PostgreSQL); Medium for web admin pages and any other scanned port. One alert per device |
+| Detection Self-Test | High | A self-test found a decoy that no longer turns a connection into an alert, or no self-test has passed for 48 hours. It names each failing decoy and stage and resolves on the next passing run (see [Detection self-test](#detection-self-test)) |
 | Alert Delivery Failed | Medium | The sensor could not deliver alerts to Slack, the Automation Webhook, Home Assistant Events, or push: the method has been failing for 30 minutes, or alerts were given up after 24 hours or dropped from a full queue. One alert per method, sent through your other methods and never through the failing one; it resolves when the method delivers again |
 | Sensor Disconnected | Medium or High | The Mac app has not reached the sensor for five minutes. High when the sensor was connected earlier in this app session, Medium when it never was. Raised by the app, not the sensor, and delivered by the app to Notification Center and to your Slack webhook (see Alert Methods) |
 
@@ -1082,11 +1114,13 @@ Connection-count changes alone are not redelivered.
 
 **Delivery to Slack, the Automation Webhook, Home Assistant Events, and push is
 retried.** Each alert waits in a queue on the sensor until its method accepts it,
-including across a sensor restart. A method that fails backs off (30 seconds,
+including across a sensor restart. This covers upgrades: alerts raised before
+the upgrade to 2.3.0 are not sent again. A method that fails backs off (30 seconds,
 doubling to 15 minutes) and then sends everything that waited, oldest first.
 When more than five alerts are due for Slack at once, whether after an outage
 or in a sudden burst, they arrive as one summary message; the webhook and Home
-Assistant always get each event, because automations need each one. A message sent late says so.
+Assistant always get each event, because automations need each one. A Slack
+message or webhook event sent late says so; a push notification does not.
 An alert that cannot be delivered within 24 hours is given up, and each method
 holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
 first, Critical last). When that happens, or a method has been failing for 30
@@ -1114,8 +1148,9 @@ device was taken over or reflashed.
 
 - **Learning.** After a device is approved, the sensor watches it for at least
   three scans spread over at least 24 hours. Every port seen open in that time
-  is part of its normal set. Nothing alerts while it learns. A device that
-  stops being approved starts learning again when you approve it again.
+  is part of its normal set. Nothing alerts while it learns. If a scan sees
+  the device while it is not approved, what it learned is discarded, and it
+  learns again once you approve it.
 - **Confirming.** A new port must be open in two scans in a row before it
   alerts, so a flaky probe or a brief restart does not page you. A scan that
   cannot reach the port neither confirms nor cancels it. At the Lite profile's
@@ -1126,8 +1161,8 @@ device was taken over or reflashed.
   and the service, for example "Living Room Camera started offering SSH".
 - **Expected.** If a firmware update or a setting you changed explains the new
   service, open the alert and click **Expected**. The device's current ports
-  become its normal set and the alert is resolved. The app records which paired
-  Mac accepted it. A service that appears later raises a new alert.
+  become its normal set and the alert is resolved. The sensor records which
+  paired Mac accepted it. A service that appears later raises a new alert.
 - **Not alerted:** ports that close and banners that change. Both are recorded
   in the device's Port History. A banner counts as changed only when the
   service or version it names changes: the web server name, the MySQL version,
@@ -1150,8 +1185,9 @@ Android Debug Bridge are not copied.
 Once MySQL (port 3306) is found open on a device, the sensor checks that port
 again only once a week, not on every scan. MariaDB blocks a computer after 100
 connections in a row that never log in, and a port check counts as one, so
-checking every scan would lock the sensor's computer out of your database
-within a couple of hours. The count goes back to zero only when that computer
+checking every scan would lock the sensor's computer out of your database:
+in under two hours at the Full profile's one-minute scan interval, and in
+about a day at Lite's 15 minutes. The count goes back to zero only when that computer
 logs in successfully, when the database restarts, or when an administrator runs
 FLUSH HOSTS, so even a daily check would reach 100 in about three months. A
 weekly check takes about two years. A device where 3306 is not open is still
@@ -1168,12 +1204,14 @@ or a NAS asks the router for a port forward through UPnP, the router grants it,
 and nobody is told. Every 30 minutes, the sensor asks your router which ports
 it forwards from the internet and names the device behind each one.
 
-- **Read only.** The sensor sends the router one kind of UPnP request,
-  "list port forward number N", and nothing else. It never adds, removes, or
-  changes a forward, and it never asks the router for your public IP address.
-  It talks only to the router address the privileged helper verified, refuses
-  any other address the router's description points at, and does not follow
-  redirects.
+- **Read only.** The only UPnP action the sensor sends the router is "list
+  port forward number N". It never adds, removes, or changes a forward, and it
+  never asks the router for your public IP address. To find the router's UPnP
+  service it sends one UPnP search on the LAN and reads the router's
+  description, and to learn whether the router answers NAT-PMP or PCP it sends
+  one PCP announcement, which creates nothing. It talks only to the router
+  address the privileged helper verified, refuses any other address the
+  router's description points at, and does not follow redirects.
 - **Only a router Router Guard vouches for.** Before each read the sensor
   checks [Router Guard](#router-guard). It asks the router nothing while Router
   Guard has not pinned the router yet, has pinned a different router address,
@@ -1189,10 +1227,10 @@ it forwards from the internet and names the device behind each one.
   at a time, grouped by service, for example "SSH open to the internet on 1
   device". A new forward joins an open alert for the same service and brings it
   back if you had dismissed it.
-- **Severity.** High for remote shell, remote desktop, file, database, and
-  camera stream services (SSH, Telnet, RDP, VNC, Android Debug Bridge, FTP, SMB,
-  AFP, MySQL, PostgreSQL, RTSP), the same classes New Service on Known Device
-  uses. High for a device that is not approved or not in inventory. Medium for
+- **Severity.** High for a TCP forward to a remote shell, remote desktop,
+  file, database, or camera stream service (SSH, Telnet, RDP, VNC, Android
+  Debug Bridge, FTP, SMB, AFP, MySQL, PostgreSQL, RTSP), the same classes New
+  Service on Known Device uses. High for a device that is not approved or not in inventory. Medium for
   anything else.
 - **A forward to the sensor or a decoy** is its own High alert. Decoys are
   meant to be found from inside your network; open to the internet they draw
@@ -1201,7 +1239,7 @@ it forwards from the internet and names the device behind each one.
   **Expected** next to it. Expected covers that device, protocol, and internal
   port, so a renewed lease or a new external port does not alert again. A
   different internal port, or the same port on another device, still alerts.
-  The app records which paired Mac accepted it. The alert resolves when every
+  The sensor records which paired Mac accepted it. The alert resolves when every
   forward in it is Expected or gone.
 - **Forwards that go away.** A forward must be missing from two complete reads
   in a row before the sensor treats it as gone, so a lease renewal does not
@@ -1250,9 +1288,9 @@ in them whatever the Include Device Identifiers setting.
 
 Security insight alerts are **grouped by issue type** rather than per-device. For example, if four devices on your network have SSH open, you'll see a single alert titled "SSH open on 4 devices" instead of four separate alerts. Each grouped alert includes:
 
-- **Risk description** — an explanation of why this is a security concern
-- **Remediation steps** — actionable guidance on how to fix the issue
-- **Affected devices list** — every device with the issue, showing name, IP address, port, and MAC address
+- **Risk description**: an explanation of why this is a security concern
+- **Remediation steps**: actionable guidance on how to fix the issue
+- **Affected devices list**: every device with the issue, showing name, IP address, port, and MAC address
 
 Grouped alerts update automatically: if a new device appears with the same issue, the existing alert's device count increases and the alert becomes active again (even if previously dismissed). If a device resolves the issue (port closed), it is removed from the group.
 
@@ -1370,7 +1408,7 @@ connection comes up.
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, New Service, Security (port risks, internet exposure, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected, Alert Delivery Failed)
+- **Type menu**: All Types, Decoy Trip (including credential trips and Bait Followed), New Device (including verification alerts), MAC Changed, New Service, Security (port risks, internet exposure, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected, Alert Delivery Failed, Detection Self-Test)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1408,6 +1446,15 @@ it records, and a card with nothing recorded is hidden:
 - **Router Guard alerts:** **Network Identity**, showing what you accepted,
   when and how it was pinned, what the sensor sees now, and each device
   answering, with the **This was me** button while the alert is open
+- **Name poisoning:** **Source** and **Details** (the protocols the device
+  answered over, the addresses it gave, the confirmation count, and the first
+  and last confirmation)
+- **Bait Followed:** **Source**, **Details** (the name looked up, where it was
+  planted, the lookup protocol and count, when the bait was fetched and how long
+  before the lookup, and first and last seen), and **Decoy**
+- **Other alerts**, such as Detection Self-Test and Alert Delivery Failed:
+  **Source** when there is one, and **Details** with every field the sensor
+  recorded
 - **Delivery:** each alert method the alert was queued for (Slack, Automation
   Webhook, Home Assistant Events, push) and whether it was delivered, is being
   retried, or was given up
@@ -1423,7 +1470,7 @@ Related alerts from the same source are grouped into **incidents**. Click any in
 - Source IP and MAC address
 - Time span (first alert to last alert)
 - Summary description
-- **Child alerts** — Expandable list of all alerts in the incident
+- **Child alerts**: Expandable list of all alerts in the incident
 
 Use **Dismiss All** to acknowledge all alerts in an incident at once.
 
@@ -1442,13 +1489,13 @@ This is useful for preserving alert history beyond the 90-day retention window.
 There are several ways to dismiss alerts:
 
 - **Dismiss button**: Each active alert has a dismiss button (×) on its right side, available without hovering
-- **Context menu** — Right-click any alert and select **Dismiss**
-- **Detail view** — Open a grouped alert's detail view and click the **Dismiss** button
+- **Context menu**: Right-click any alert and select **Dismiss**
+- **Detail view**: Open a grouped alert's detail view and click the **Dismiss** button
 - **Bulk dismiss**: Choose **Actions → Dismiss All** to acknowledge all active alerts, including ones hidden by the current filters
 
 Dismissed alerts are hidden from the default feed view but remain accessible via **Actions → Show History**. The unread count badge on the Alerts sidebar item updates automatically.
 
-Dismissing a grouped security alert is like saying "I've seen this, I know about it." If the situation changes — for example, a new device appears with the same risky port — the alert automatically becomes active again so you don't miss the change.
+Dismissing a grouped security alert is like saying "I've seen this, I know about it." If the situation changes, for example a new device appears with the same risky port, the alert automatically becomes active again so you don't miss the change.
 
 ---
 
@@ -1470,10 +1517,18 @@ sleeps or the screen locks.
 **Set it up.** In Settings, under **App Lock**:
 
 1. Click **Set Up** next to Touch ID and touch the sensor, or click **Add
-   Security Key**, give the key a name, and touch it twice when asked (once to
-   create its credential, once to prove it unlocks). If the key has a PIN, you
-   enter it first. Any FIDO2 key works, for example a YubiKey 5.
-2. Turn on **Require Touch ID or a security key to open SquirrelOps Home**.
+   Security Key…**, give the key a name, and touch it when asked: once to
+   create its credential and once to prove it unlocks. If the key has a PIN,
+   you enter it first. If several keys are plugged in, you first touch the one
+   to add. A key with its own fingerprint reader and no PIN uses that reader.
+2. Turn on **Require Touch ID or a security key to open SquirrelOps Home**. If
+   more than a minute has passed since you last confirmed with Touch ID or a
+   key, confirm once more.
+
+Any FIDO2 (CTAP2) security key connected by USB works, for example a YubiKey 5.
+NFC and Bluetooth connections and older U2F-only keys are not supported. Set a
+PIN on the key: a key with no PIN and no fingerprint reader unlocks the app
+with a touch alone, so anyone holding it can unlock.
 
 Enrol more than one method if you can, for example Touch ID and a key, or two
 keys. There is no password fallback. Touch ID needs a Mac or Magic Keyboard with
@@ -1484,14 +1539,16 @@ key** for the methods you set up. With a key: insert it, enter its PIN if it has
 one, and touch it. If several keys are plugged in, touch the one you want. The
 menu bar's **Unlock** brings the lock screen forward.
 
-**When it locks.** At every launch, when the Mac sleeps, when the screen locks,
-and when you switch to another user or the login window.
+**When it locks.** At every launch, when the Mac goes to sleep, when the screen
+locks, and when you switch to another user or the login window. A display that
+sleeps without locking the screen does not lock the app, and there is no idle
+timer.
 
 **What is hidden while locked.**
 
 - The window shows only the lock screen: no devices, alerts, decoys, or settings.
-- The menu bar shows a lock icon and "SquirrelOps Home is locked", nothing about
-  alerts.
+- The menu bar shows a lock icon, and its menu says "SquirrelOps Home is
+  locked", nothing about alerts.
 - Notifications say only "SquirrelOps Home: alert received. Unlock to view.",
   with no title, device, address, or severity. Detailed notifications already in
   Notification Center are withdrawn when the app locks.
@@ -1503,23 +1560,30 @@ stays connected to the sensor and alerts keep arriving. Slack, the Automation
 Webhook, Home Assistant, and other paired Macs receive exactly what they did
 before; the lock only covers this app on this Mac.
 
-**Changing it.** Turning the lock off, and adding or removing Touch ID or a key,
-asks you to confirm with Touch ID or a key first. You cannot remove the last
-method while the lock is on. If the fingerprints on the Mac change, Touch ID
-stops unlocking SquirrelOps Home until you unlock with a key and set Touch ID up
-again; this stops someone who knows the login password from adding their own
-finger.
+**Changing it.** Adding the first method needs no confirmation. After that,
+turning the lock on or off and adding or removing Touch ID or a key asks you to
+confirm with Touch ID or a key first. One confirmation covers further changes
+for a minute; unlocking the app does not count as one. You cannot remove the
+last method while the lock is on. If the fingerprints on the Mac change, Touch
+ID stops unlocking SquirrelOps Home and its button reads **Set Up Again**:
+unlock with a key, then set Touch ID up again. If Touch ID was your only method,
+use **Reset This Mac**. This stops someone who knows the login password from
+adding their own finger.
 
 **If you lose your key or Touch ID stops working.** Choose **Reset This Mac** on
 the lock screen. It deletes this Mac's pairing with the sensor and its lock
 settings, and the app returns to pairing. Pairing with a sensor on another
 machine needs its setup key (see [Finding Your Setup Key](#finding-your-setup-key));
-pairing with a sensor on this Mac is automatic. Nothing on the sensor is lost.
+pairing with a sensor on this Mac is automatic. Nothing on the sensor is lost,
+and the old pairing stays recorded there.
 
 **If the app says it cannot verify its lock.** The lock settings are signed by
-this Mac's pairing key and the pairing remembers that the lock was set up. If the
-lock settings were deleted or changed, the app does not open unlocked and does not
-connect to the sensor. Reset this Mac and pair again, then set the lock up again.
+this Mac's pairing key, and from the first method you add, even with the lock
+off, the pairing remembers that the lock was set up. If the lock settings were
+then deleted or changed, the app does not open unlocked and does not connect to
+the sensor. Reset this Mac and pair again, then set the lock up again. If the
+app cannot read its Keychain at all, it says it cannot read its settings and
+offers **Try Again**; it does not connect then either.
 
 **Limits.** The lock is a privacy screen against someone using the Mac while you
 are away from it. It does not protect against someone who knows this Mac's login
@@ -1549,9 +1613,9 @@ an enabled delivery method, relay URL, relay credentials, and device token.
 The app does not register an APNs token, and this repository contains no iPhone
 app. APNs delivery is not a ready-to-enable iPhone/Mac feature in Settings.
 
-**Menu Bar Alerts** — The menu bar icon changes color to indicate alert status.
+**Menu Bar Alerts**: The menu bar icon changes color to indicate alert status.
 
-**Slack Webhook** — Posts alert summaries to a Slack channel via an incoming webhook URL.
+**Slack Webhook**: Posts alert summaries to a Slack channel via an incoming webhook URL.
 
 **Automation Webhook:** Posts one JSON event per alert, schema
 `squirrelops.alert/1`, to an endpoint you run. The event names the source IP
@@ -1582,8 +1646,8 @@ configured APNs relay is not used by the app: the app never holds the relay
 credentials.
 
 When Slack is enabled, additional options appear:
-- **Webhook URL** — Your Slack incoming webhook URL
-- **Minimum Severity** — Which alerts trigger a Slack message
+- **Webhook URL**: Your Slack incoming webhook URL
+- **Minimum Severity**: Which alerts trigger a Slack message
 - **Include Device Identifiers**: When enabled, MAC addresses and device IDs are included in Slack messages. A warning reminds you that this data will leave your local network. When it is off, no MAC address appears anywhere in a Slack message, the title included, and the summary line under the title carries no IP address either: each one reads `[hidden]`. This covers every alert type, for example the MAC Address Changed summary and Router Guard titles that name a MAC. The alert in the app still shows everything. The source IP field stays, as before.
 
 ### Router Guard
@@ -1604,7 +1668,7 @@ Controls how strictly devices must match their composite fingerprint to be auto-
 | Setting | Threshold | Behavior |
 |---------|-----------|----------|
 | **Relaxed** | 0.60 | More permissive, with fewer verification-needed events and a higher chance of misidentification |
-| **Standard** | 0.75 | Default — balanced between convenience and security |
+| **Standard** | 0.75 | Default, balanced between convenience and security |
 | **Strict** | 0.90 | More restrictive, requiring a closer fingerprint match for auto-approval |
 
 When a returning device's fingerprint confidence falls between 0.50 and the
@@ -1614,12 +1678,25 @@ device is approved; review device identity and trust in Devices.
 
 ### Tripwires
 
-**Detect name poisoning** watches for a device that answers name lookups meant
-for other devices, a common first step for an attacker on a home network. It is
-off by default because it adds a small amount of network traffic from the
-sensor. When it is on, a device caught doing this raises a Critical **Name
-Poisoning** alert naming the device. The change takes effect without a sensor
-restart.
+**Detect name poisoning** watches for a device that answers name lookups for
+names no device on your network owns, a common first step for an attacker
+capturing credentials on a home network. It is off by default because it adds a
+small amount of network traffic from the sensor: a few name lookups a day,
+fewer at night. When it is on, a device caught answering raises a Critical
+**Name Poisoning** alert naming the device, or its address when it is not in
+your inventory.
+
+The change takes effect without a sensor restart, but the first lookups go out
+at the next scheduled time, which can be hours later. The sensor also confirms
+a finding before it alerts, so an alert can take a day or more to appear after
+a device starts answering.
+
+On the macOS sensor the lookups use multicast DNS and, when the sensor knows
+its subnet, NetBIOS. A Linux sensor uses only the protocols its host's resolver
+uses, which can be none. It cannot catch a device that only listens, a device
+that answers only particular names or particular devices, answers over a
+protocol the sensor does not use, devices on another subnet or VLAN, or a DNS
+server that gives false answers.
 
 ### Credential Decoys
 
@@ -1640,9 +1717,11 @@ Critical alert.
 
 ### DNS Canary Status
 
-DNS canaries are not available in this release. The sensor does not plant or
-monitor DNS canary hostnames. Legacy `decoys.dns_canaries` settings are ignored
-at startup with a warning, and runtime attempts to configure them are rejected.
+The older DNS canaries are not available. Legacy `decoys.dns_canaries` settings
+are ignored at startup with a warning, and runtime attempts to configure them
+are rejected. Honey names replace them and need no setting: the Dev Server
+decoy's bait names a `.local` host that does not exist, and the sensor raises a
+Bait Followed alert when a device looks it up. See [Honey names](#honey-names).
 
 ### Home Assistant
 
@@ -1759,9 +1838,9 @@ Shows the installed Home distribution and sensor versions with a **Check for Upd
 **Symptoms:** The macOS app doesn't find the sensor on the network.
 
 **Possible causes:**
-- The sensor hasn't finished starting — wait 30 seconds after running the install script, then check logs
-- The Mac and sensor are on different subnets/VLANs — they must be on the same Layer 2 network for mDNS discovery
-- mDNS traffic is being blocked — check your router's firewall settings for multicast DNS (port 5353)
+- The sensor hasn't finished starting: wait 30 seconds after running the install script, then check logs
+- The Mac and sensor are on different subnets/VLANs: they must be on the same Layer 2 network for mDNS discovery
+- mDNS traffic is being blocked: check your router's firewall settings for multicast DNS (port 5353)
 
 **Docker sensor:**
 ```bash
@@ -1864,7 +1943,7 @@ been stopped.
 **Possible causes:**
 - **Filtered by design:** Device alerts do not fire for approved devices, and decoy activity from trusted scanners is kept as evidence without an alert. Behavioral and rejected-device-reappearance alerts are not connected to the runtime.
 - **Minimum severity:** Check each alert method's minimum severity in Settings > Alert Methods. The app sets new methods to High.
-- **Decoys haven't been deployed** — Check the Decoys tab. If no decoys are deployed, the sensor may not have found suitable ports or addresses.
+- **Decoys haven't been deployed**: Check the Decoys tab. If no decoys are deployed, the sensor may not have found suitable ports or addresses.
 
 ### Decoy Shows "Degraded"
 
@@ -1886,9 +1965,13 @@ badge alone does not say which, so check the sensor log.
    default) within `decoys.restart_window_seconds` (5 minutes by default),
    the listener is marked Degraded. A degraded classic listener is retried
    every 30 minutes, and again after network scans. Setting
-   `decoys.restart_max_attempts` to 0 turns automatic restarts off: a
-   listener that stops answering is marked Degraded at once and stays that
-   way until you click **Restart**.
+   `decoys.restart_max_attempts` to 0 turns off the health check's restarts:
+   a listener that stops answering is marked Degraded at its first failed
+   check, and the 30-minute retry leaves it alone. The after-scan retry still
+   starts degraded classic listeners in this release, so with 0 a degraded
+   listener can come back after the next network scan without a click on
+   **Restart**. The sensor reads these settings at startup, so a change takes
+   effect after a sensor restart.
 4. This scheduled restart covers classic listeners only. Fake hosts and the
    Studio Build Mac keep their own retries: a fake host whose restart failed
    is replaced on a later Squirrel Scouts cycle, and an enabled Studio Build
@@ -1917,10 +2000,10 @@ badge alone does not say which, so check the sensor log.
 
 **Possible causes:**
 - **Helper not running (macOS):** Fill Capacity returns a "Privileged helper is not running" error. The helper is required for creating isolated virtual IPs. Reinstall the signed package, or see the [helper documentation](#privileged-helper-required-for-macos) above.
-- **Scouts haven't run yet** — Click **Run Scout** to refresh service profiles and fill available mimic capacity
-- **Profile is Lite** — Mimic decoys require Standard or Full profile. Switch profiles in Settings.
-- **No suitable candidates** — The scout engine needs eligible real devices with observed service ports. It creates one fake host per source, so a Full profile can legitimately have fewer than 10 fake hosts.
-- **Virtual IPs exhausted** — On macOS, the privileged helper always enforces offsets 200 through 250 from the observed network base. Every address is checked on the physical LAN before use; real devices are skipped, so fewer slots may be available.
+- **Scouts haven't run yet**: Click **Run Scout** to refresh service profiles and fill available mimic capacity
+- **Profile is Lite**: Mimic decoys require Standard or Full profile. Switch profiles in Settings.
+- **No suitable candidates**: The scout engine needs eligible real devices with observed service ports. It creates one fake host per source, so a Full profile can legitimately have fewer than 10 fake hosts.
+- **Virtual IPs exhausted**: On macOS, the privileged helper always enforces offsets 200 through 250 from the observed network base. Every address is checked on the physical LAN before use; real devices are skipped, so fewer slots may be available.
 
 **macOS 27 recovery testing:** If a mimic briefly appears and then disappears,
 logs reporting the Mac's own Ethernet MAC as an IP conflict can indicate the
@@ -1938,7 +2021,7 @@ for the candidate's exact verification status and remaining acceptance steps.
 **Symptoms:** Error messages appear when changing settings.
 
 **Possible causes:**
-- The sensor is disconnected — changes are sent to the sensor via the API and require an active connection
+- The sensor is disconnected: changes are sent to the sensor via the API and require an active connection
 - Check the sensor logs for API errors
 
 ### Cloud AI Classification or Decoy Naming Not Working
@@ -1946,10 +2029,10 @@ for the candidate's exact verification status and remaining acceptance steps.
 **Symptoms:** Devices show as "Unknown Device" even in Standard mode.
 
 **Possible causes:**
-- No API key configured — go to Settings > Optional AI Device Classification and Decoy Naming and enter your API key
-- Invalid API key — the sensor falls back silently to the local signature database
-- No model configured — enter the provider's exact model identifier
-- The cloud AI endpoint is unreachable — check your internet connection
+- No API key configured: go to Settings > Optional AI Device Classification and Decoy Naming and enter your API key
+- Invalid API key: the sensor falls back silently to the local signature database
+- No model configured: enter the provider's exact model identifier
+- The cloud AI endpoint is unreachable: check your internet connection
 
 The sensor always falls back to local classification and deterministic decoy names if AI is unavailable. No alert is generated for provider failures.
 
@@ -2039,7 +2122,7 @@ After pairing, app management traffic uses mutual TLS over your local network.
 | **Cloud AI Classification and Decoy Naming** | Classification: OUI prefix, sanitized DNS and mDNS names, open port numbers, detected services, mDNS service types, and available UPnP metadata. DHCP option codes are supported if supplied, but are not collected by the current scanner. Naming: a bounded, sanitized hostname sample. No fingerprint hashes, connection destinations, device IPs, full MAC addresses, packet contents, alerts, or credentials. | Your selected cloud or custom AI provider, using your own API key | Choose **None** or switch to Lite |
 | **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alert Methods |
 | **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alert Methods |
-| **Home Assistant Events** | The same `squirrelops.alert/1` event, always including source MAC and device id (this method has no toggle) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alert Methods |
+| **Home Assistant Events** | The same `squirrelops.alert/1` event, including source MAC and device id (the app has no toggle for this method) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alert Methods |
 | **Update Checks** | Standard request metadata, such as your public IP address and HTTP headers | GitHub Releases API | Don't click "Check for Updates" |
 
 With LM Studio or Ollama on the local network, classification and naming data
@@ -2059,15 +2142,15 @@ also requires each peer to prove possession of its corresponding private key.
 
 ### What the Sensor Does NOT Do
 
-- **No passive packet inspection:** The sensor does not capture unrelated devices' traffic. Scout probes read bounded service samples; decoys inspect HTTP requests sent to them. Studio Build Mac SSH/SMB relays observe connection metadata without parsing those protocols, and the runtime reads the guest daemons' login log lines.
+- **No inspection of unrelated traffic:** The sensor does not capture other devices' traffic. It reads only messages that reach its host anyway: the honey-name listener reads the question in multicast DNS lookups, and on Linux, Router Guard's network helper reads DHCP server answers and IPv6 router advertisements. Neither stores packets. Scout probes read bounded service samples; decoys inspect HTTP requests sent to them. Studio Build Mac SSH/SMB relays observe connection metadata without parsing those protocols, and the runtime reads the guest daemons' login log lines.
 - **Decoy forwarding:** Packet-filter rules publish and isolate owned virtual
   decoy addresses. The product does not implement a general device-blocking
   policy. Reserve its address pool and investigate reported IP conflicts.
-- **No scanning beyond your network** — The sensor only monitors subnets it has direct Layer 2 adjacency to.
-- **No router changes:** The internet exposure audit only reads the router's UPnP port forward list. It never adds or removes a forward and never asks the router for your public IP address.
+- **No scanning beyond your network**: The sensor only monitors subnets it has direct Layer 2 adjacency to.
+- **No router changes:** The internet exposure audit only reads the router's UPnP port forward list, and its PCP announcement creates nothing. It never adds or removes a forward and never asks the router for your public IP address.
 - **No product analytics:** There is no usage-analytics sender. Optional cloud
   classification and alert delivery send the specific data listed above.
-- **No auto-updates** — The sensor never updates itself without your explicit confirmation.
+- **No auto-updates**: The sensor never updates itself without your explicit confirmation.
 
 ### Virtual IP Safety
 

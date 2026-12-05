@@ -34,6 +34,26 @@ protocol error. Replay cursors must be nonnegative signed-64-bit integers, not
 booleans or coerced strings. These checks apply to the management API, not to
 decoy protocols.
 
+Routes added in 2.3.0 follow the same rule. Each requires a paired client
+certificate. There is no separate read-only role, so any paired client can
+read these and accept a change. An acceptance records the accepting
+certificate's fingerprint with the pin, forward, or learned port set it
+changed:
+
+- `GET /network/pins` and `POST /network/pins/accept` (Router Guard, below).
+- `GET /exposure` and `POST /exposure/mappings/{id}/expected` (internet
+  exposure audit, below). A forward to the sensor or a decoy cannot be marked
+  Expected.
+- `GET /devices/{id}/port-events` and `POST /devices/{id}/ports/accept`
+  (known-device drift: accepting makes the device's current ports its learned
+  set).
+- `GET /system/self-test`, `POST /system/self-test`,
+  `POST /system/self-test/ticket`, and
+  `POST /system/self-test/ticket/{nonce}/result` (detection self-test, below).
+  An on-demand run sends one labelled test event to each enabled alert method.
+- `GET /alerts/{id}` gains `deliveries`, `GET /system/status` gains
+  `alert_delivery` and `tripwire`, and `PUT /config` accepts `tripwires`.
+
 Remote pairing and local enrollment use the same nonempty, trimmed client name
 with a 128-character maximum and no ASCII control characters. The app aborts
 remote pairing if secure nonce generation fails, before sending a proof or
@@ -107,8 +127,10 @@ user, and the server refuses to replace a non-socket path.
 ## Untrusted LAN device probes
 
 The running sensor performs ARP and selected TCP port scans, with mDNS/SSDP or
-Home Assistant enrichment. It does not currently collect passive DHCP or
-connection destinations. The baseline collector and anomaly detector have
+Home Assistant enrichment. It does not collect client DHCP fingerprints or
+connection destinations. The passive listeners it does run are bounded and
+described below: the honey-name listener, and Router Guard's DHCP and router
+advertisement listener in the Linux network helper. The baseline collector and anomaly detector have
 standalone tests but are not wired into sensor startup. A learning status in
 the API or app therefore does not establish automatic behavioral monitoring.
 
@@ -125,13 +147,15 @@ printer-discovery requests are retained without an intrusion alert.
 The source of the classic decoys is public, so what a decoy presents must not
 be learnable from it. Every attacker-visible value a classic decoy serves (its
 claimed server version, the names, dates and sizes in a directory listing, the
-hostname and version on a login page, an application's version and uptime) is
+hostname and version on a login page, an application's version) is
 compiled per decoy from the install's deployment secret with HKDF, drawing from
 version-frequency and naming corpora shipped as data. Each value is drawn
 independently per install and per decoy, so reading the source tells an
 attacker the possible values but not which ones a given install presents. Any
 single value can coincide with another install's, as it would between real
-devices, and a restart reproduces the same presentation. Two tests enforce this in CI: one compiles the decoys under
+devices, and a restart reproduces the same presentation. The Dev Server's
+reported uptime is not drawn: it counts from the decoy's own start, offset by a
+few seconds drawn per start, as a restarted server's would. Two tests enforce this in CI: one compiles the decoys under
 many seeds and fails if any observable is constant that the imitated software
 does not itself hold constant, and one scans the decoy modules for version,
 server, or date-shaped string literals. Draws stay inside their corpora; a
@@ -144,6 +168,24 @@ digests, the ticket and branch labels, and the password's word are drawn per
 install from the persona corpus. The hostname, username, organization, and
 share names are baked into the guest image and stay fixed until the guest is
 built per install.
+
+### Honey-name listener
+
+Honey names are `.local` hosts that exist only inside a planted bait file (the
+Dev Server decoy's `.env`). Each is drawn per install and checked against
+every name the network, the decoys, the other bait, and the tripwire use. The
+listener that watches for them is passive: it joins the IPv4 mDNS group on the
+sensor's LAN interface, parses only the question section of each query, with a
+bounded datagram size and at most 16 questions, and never sends. It watches at
+most 256 names and ignores queries from the sensor's own addresses. A match
+publishes `decoy.bait_followed`. The alert names the device and the planted
+file; its outbound summary never carries the looked-up name.
+
+In the constrained Linux deployment the network helper runs the same receiver
+on the host network, through two methods: one sets the watch list and accepts
+only honey-name-shaped names, the other returns matching queries. The helper
+drops queries from the host, its decoy aliases, and outside the configured
+LAN.
 
 ### Trusted scanners
 
@@ -260,32 +302,27 @@ would otherwise be pinned as absent and later reported as new.
 ### Name-poisoning tripwire
 
 When the operator turns on **Detect name poisoning**, the sensor looks up names
-that no device on the network owns, over the name protocols its host resolves
-with (mDNS, LLMNR, NetBIOS). A device that answers is the evidence. The setting
-is off by default, and changing it is a paired-client action behind mutual TLS.
+that no device on the network owns, over the name protocols its host uses:
+mDNS and NetBIOS on macOS, and on Linux whichever of mDNS and LLMNR the host's
+resolver uses. A device that answers is the evidence. The setting is off by
+default, and changing it is a paired-client action behind mutual TLS
+(`PUT /config`).
 
 On macOS, and on a Linux sensor that runs on the host network, the sensor
 process sends the lookups itself. In the constrained Linux deployment the
-network helper sends them, through two new methods, reported together as the
-optional `name_probe` capability:
-
-- `name_probe_protocols` takes no parameters and returns the protocols the
-  host's resolver uses.
-- `name_probe` takes one name and a list of protocols. The helper accepts only
-  a single DNS label of at most 24 characters, and only protocols from its own
-  `name_probe_protocols` answer. It sends from its own interface, which the
-  sensor cannot choose.
-
-LLMNR lookups on Linux are built on a raw UDP socket, with the `CAP_NET_RAW`
-the helper already holds for ARP. The helper adds no capability for this.
+network helper sends them, through methods reported together as the optional
+`name_probe` capability: one reports the protocols the host's resolver uses,
+the other performs a lookup. The helper validates every request against its
+own limits, uses only protocols it reported, and sends from its own interface,
+which the sensor cannot choose. It adds no Linux capability for this.
 
 Every answer is untrusted input. The helper drops answers from its own
-addresses and from outside the configured LAN, and returns at most 64. The
-alert names the answering device and the addresses it gave, never the name the
-sensor asked for, and neither does any webhook, Home Assistant or Slack
-delivery. Probe names come from a per-install vocabulary keyed by the
-deployment secret, so the public source does not reveal which names an install
-asks for.
+addresses and from outside the configured LAN, and returns a bounded number.
+The alert names the answering device and the addresses it gave, never the name
+the sensor asked for, and neither does any webhook, Home Assistant or Slack
+delivery. Probe names are drawn per install and checked against every name the
+network, the decoys, and the bait use, so the public source does not reveal
+which names an install asks for and no real device owns one.
 
 ### Internet exposure audit
 
@@ -338,6 +375,21 @@ claimants, ARP conflicts, and any later alert type are covered, and so are
 rows written by an earlier version and sent again. Titles keep IP addresses
 because the source IP is a documented field of every channel that has one.
 The stored alert and the app are unchanged.
+
+### Alert delivery queue
+
+Outbound delivery to Slack, the Automation Webhook, Home Assistant Events, and
+push goes through a queue in the sensor's database (`alert_deliveries`,
+schema V20), so an outage, or anyone who can make an endpoint fail at the
+right moment, cannot silently drop an alert. A queue row holds the alert, the
+method, the event it renders, its state and attempt count, and the title and
+severity last delivered. It holds no rendered message, endpoint URL, or
+secret: each send is built from the alert at send time, under the identifier
+rules in force then. A failure is recorded as an exception class name only, so
+an endpoint's error text never reaches the database or the app. What cannot
+be delivered within 24 hours, or is dropped from the 500-entry bound per
+method, raises `system.delivery_failed` through the other methods.
+`ALERT_WEBHOOK.md` has the delivery semantics.
 
 ## Deep-decoy guest boundary
 
@@ -456,13 +508,25 @@ that detects tampering, or cannot read the Keychain, does not connect at all.
 Touch ID uses the biometrics-only policy with no password fallback and is bound
 to the biometry domain state captured at enrolment, so a fingerprint added later
 does not unlock the app. Security keys speak CTAP2 over CTAPHID directly through
-IOKit, with no AuthenticationServices or associated domain. Credentials are
-non-discoverable ES256 credentials for the fixed, never-resolved RP ID
-`squirrelops-home.local`. A key with a PIN always requires it, through PIN/UV
-auth protocol two where the key supports it. Each unlock checks the RP ID hash,
-user presence, user verification where required, the ES256 signature over
-freshly random client data, and that a reported sign counter advanced; the new
-counter is stored before the app unlocks.
+IOKit, USB HID only, with no AuthenticationServices or associated domain, no
+NFC or Bluetooth transport, and no U2F fallback. The app is not sandboxed and
+needs no added entitlement for this. Credentials are non-discoverable ES256
+credentials for the fixed, never-resolved RP ID `squirrelops-home.local`, with
+no extensions. Attestation is not verified: any authenticator that produces
+valid ES256 assertions for the enrolled credential is accepted. A key with a
+PIN always requires it, through PIN/UV auth protocol two where the key
+supports it; a key with built-in user verification and no PIN uses that; a key
+with neither unlocks on user presence alone, so possession of that key is
+enough. Once a key enrolled with user verification, every unlock requires it.
+Each unlock checks the RP ID hash, user presence, user verification where
+required, the ES256 signature over freshly random client data, and that a
+reported sign counter advanced; the new counter is stored before the app
+unlocks, and a failed store fails the unlock.
+
+Changing the lock (turning it on or off, adding or removing a method) requires
+a confirmation by an enrolled method within the last 60 seconds, except adding
+the first method. Unlocking is not a confirmation, and any lock trigger clears
+one.
 
 ### Storage binding
 
