@@ -86,6 +86,7 @@ class MethodHealth:
     failing_since: str | None = None
     last_error: str | None = None
     last_delivered_at: str | None = None
+    last_attempt_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -372,7 +373,7 @@ class DeliveryOutbox:
     async def health(self, method: str) -> MethodHealth:
         cursor = await self._db.execute(
             """SELECT consecutive_failures, retry_after, failing_since, last_error,
-                      last_delivered_at
+                      last_delivered_at, last_attempt_at
                FROM alert_delivery_methods WHERE method = ?""",
             (method,),
         )
@@ -386,6 +387,7 @@ class DeliveryOutbox:
             failing_since=row[2],
             last_error=row[3],
             last_delivered_at=row[4],
+            last_attempt_at=row[5],
         )
 
     async def record_failure(

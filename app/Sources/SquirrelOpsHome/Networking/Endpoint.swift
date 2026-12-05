@@ -71,6 +71,10 @@ public enum Endpoint: Sendable {
     case profile
     case learning
     case updateProfile(profile: String)
+    case selfTest
+    case runSelfTest
+    case selfTestTicket(body: SelfTestTicketRequest)
+    case selfTestTicketResult(nonce: String)
 
     // Devices
     case devices(limit: Int = 50, offset: Int = 0)
@@ -154,6 +158,12 @@ public enum Endpoint: Sendable {
             return "/system/status"
         case .profile, .updateProfile:
             return "/system/profile"
+        case .selfTest, .runSelfTest:
+            return "/system/self-test"
+        case .selfTestTicket:
+            return "/system/self-test/ticket"
+        case .selfTestTicketResult(let nonce):
+            return "/system/self-test/ticket/\(nonce)/result"
         case .learning:
             return "/system/learning"
         case .devices:
@@ -263,7 +273,7 @@ public enum Endpoint: Sendable {
 
     public var method: String {
         switch self {
-        case .health, .status, .profile, .learning,
+        case .health, .status, .profile, .learning, .selfTest,
              .devices, .device, .deviceFingerprints, .devicePorts, .devicePortEvents,
              .internetExposure,
              .alerts, .alert, .incident,
@@ -279,7 +289,8 @@ public enum Endpoint: Sendable {
              .restartDecoy, .enableDecoy, .disableDecoy,
              .probePorts, .acceptNetworkPin,
              .pairingVerify, .pairingComplete, .confirmLocalEnrollment,
-             .runScout, .deployMimics, .restartMimic, .aiModels, .aiTest:
+             .runScout, .deployMimics, .restartMimic, .aiModels, .aiTest,
+             .runSelfTest, .selfTestTicket, .selfTestTicketResult:
             return "POST"
         case .updateProfile, .updateDevice, .readAlert, .actionAlert,
              .readIncident,
@@ -319,6 +330,7 @@ public enum Endpoint: Sendable {
         case .probePorts(let body):
             return try? encoder.encode(body)
         case .acceptNetworkPin(let body):
+        case .selfTestTicket(let body):
             return try? encoder.encode(body)
         default:
             return nil
@@ -367,6 +379,9 @@ public enum Endpoint: Sendable {
         case .runScout, .deployMimics:
             return 600
         case .clearAlertHistory:
+            return 300
+        case .runSelfTest:
+            // Every decoy is probed in turn, each bounded by a few seconds.
             return 300
         default:
             return 60

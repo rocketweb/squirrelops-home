@@ -8,7 +8,7 @@ observations, and event logging.
 from __future__ import annotations
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
@@ -43,6 +43,7 @@ _TABLE_NAMES: list[str] = [
     "name_probe_recurring",
     "name_probe_activity",
     "network_identity_pins",
+    "self_test_runs",
     "schema_version",
 ]
 

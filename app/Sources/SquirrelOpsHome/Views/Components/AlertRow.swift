@@ -38,6 +38,7 @@ struct AlertRow: View {
         case "system.sensor_offline": return "Sensor offline"
         case "system.learning_complete": return "Learning complete"
         case "system.delivery_failed": return "Delivery failed"
+        case "system.tripwire_failed": return "Detection self-test"
         default: return alert.alertType
         }
     }

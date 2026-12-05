@@ -913,6 +913,11 @@ class MimicDecoy(BaseDecoy):
         """Port remappings: ``{advertised_port: actual_bind_port}``."""
         return dict(self._port_remaps)
 
+    @property
+    def backend_bind_address(self) -> str:
+        """Address the listeners actually bind (the advertised IP off Linux)."""
+        return self._backend_bind_address
+
     def replace_tls_identity(
         self,
         cert_pem: str,

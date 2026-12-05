@@ -560,14 +560,16 @@ async def get_decoy_connections(
     """Get paginated connection log for a decoy, ordered by timestamp descending."""
     await _get_decoy_or_404(db, decoy_id)
 
+    # Tripwire self-test evidence proves the alert path; it is not a visitor.
     cursor = await db.execute(
-        "SELECT COUNT(*) FROM decoy_connections WHERE decoy_id = ?", (decoy_id,)
+        "SELECT COUNT(*) FROM decoy_connections WHERE decoy_id = ? AND self_test = 0",
+        (decoy_id,),
     )
     total = (await cursor.fetchone())[0]
 
     cursor = await db.execute(
         """SELECT * FROM decoy_connections
-           WHERE decoy_id = ?
+           WHERE decoy_id = ? AND self_test = 0
            ORDER BY timestamp DESC
            LIMIT ? OFFSET ?""",
         (decoy_id, limit, offset),

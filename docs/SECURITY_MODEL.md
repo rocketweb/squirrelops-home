@@ -155,6 +155,34 @@ alerts. Credential trips always alert. A host that takes over a trusted
 scanner's IP address is suppressed the same way, so mark only devices with
 stable addresses. The mark never changes a decoy's responses.
 
+### Detection self-test probes
+
+The tripwire self-test connects to each decoy from the sensor host and must not
+become an alert. Before connecting, a run binds its source port and registers
+`(source address, source port, decoy)` in an in-memory table with a ten-second
+expiry. Only the decoy alert handler reads that table, and only after the decoy
+has answered and the event is recorded. No decoy listener, emulator, guest, or
+Scout imports it; a test enforces that. A match is marked as self-test evidence
+and stops before an alert row exists. Each entry matches one connection.
+
+The table has no API. The one way in is a probe ticket for **Test from this
+Mac**: `POST /system/self-test/ticket` requires a verified client certificate,
+refuses callers on the sensor host, and binds the entry to the address the
+certificate called from and to a port of 1024 or above that the caller names.
+A paired client can hold at most four tickets, and a nonce is redeemable once,
+by the certificate it was issued to, within ten seconds. A LAN client without a
+paired certificate cannot mark its own connection as a test.
+
+Even a matched connection never hides credential use: only a plain
+`decoy.trip` can match, so a `decoy.credential_trip` always raises its Critical
+alert.
+
+On the Studio Build Mac, the AI listeners grade each request into a per-source
+campaign before the alert handler sees it. The self-test snapshots the probe
+source's campaign and puts it back afterwards, only when exactly the probe's
+observation was added, so a test leaves no narrative behind and real activity
+from the same address in that window is kept.
+
 SSDP and Scout probes may connect to self-signed HTTPS services. Certificate
 verification is intentionally disabled only for these credential-free
 fingerprinting requests. Targets are restricted to private LAN addresses,

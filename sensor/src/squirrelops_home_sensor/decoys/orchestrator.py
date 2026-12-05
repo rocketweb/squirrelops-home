@@ -1045,6 +1045,36 @@ class DecoyOrchestrator:
         """Return the DecoyRecord for a given decoy ID, or None."""
         return self._records.get(decoy_id)
 
+    async def self_test_targets(self) -> list[dict]:
+        """Where each deployed classic decoy listens, for the tripwire self-test.
+
+        Read-only. The self-test connects to these like any client would;
+        this changes nothing a client of the decoy can see.
+        """
+        targets: list[dict] = []
+        for decoy_id, record in list(self._records.items()):
+            decoy = record.decoy
+            if record.health == DecoyHealth.RESTARTING:
+                state, reason = "restarting", "decoy restarting"
+            elif record.health != DecoyHealth.ACTIVE or not decoy.is_running:
+                state, reason = "unavailable", f"decoy is {record.health.value}"
+            else:
+                state, reason = "ready", None
+            targets.append(
+                {
+                    "decoy_id": int(decoy_id),
+                    "name": decoy.name,
+                    "decoy_type": decoy.decoy_type,
+                    "connect_host": decoy.bind_address,
+                    "connect_port": int(decoy.port),
+                    "advertised_host": decoy.bind_address,
+                    "advertised_port": int(decoy.port),
+                    "state": state,
+                    "reason": reason,
+                }
+            )
+        return targets
+
     async def stop_all(self) -> None:
         """Stop all deployed decoys."""
         for record in self._records.values():

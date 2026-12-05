@@ -42,6 +42,10 @@ public final class AppState {
     public var resourceProfile: ResourceProfileResponse?
     public var learningStatus: LearningStatusResponse?
     public var pairedSensor: PairingManager.PairedSensor?
+    /// Per-decoy verification from `GET /system/self-test`.
+    public var selfTestDetail: SelfTestDetail?
+    /// How "Test from this Mac" binds its probe socket; replaced in tests.
+    public var selfTestProbeSockets: any SelfTestProbeSocketFactory = BSDSelfTestProbeSocketFactory()
     public var selectedDashboardSection: DashboardSection? = .dashboard
 
     /// The active sensor client, set after connection. Views use this for actions.
@@ -334,6 +338,65 @@ public final class AppState {
         }
     }
 
+    // MARK: - Tripwire self-test
+
+    public func refreshSelfTest() async throws {
+        let client = try requireSensorClient()
+        let detail: SelfTestDetail = try await client.request(.selfTest)
+        selfTestDetail = detail
+    }
+
+    /// Probe every decoy now and send one labelled test event per alert method.
+    public func runSelfTest() async throws -> SelfTestRunResult {
+        let client = try requireSensorClient()
+        let result: SelfTestRunResult = try await client.request(.runSelfTest)
+        try? await refreshSystemStatus()
+        try? await refreshSelfTest()
+        return result
+    }
+
+    /// Prove the LAN path: connect to each fake host from this Mac, through
+    /// proxy ARP and port forwarding, as a device on the network would.
+    ///
+    /// One service per fake host address is enough to prove the path to that
+    /// address. Without fake hosts, the first decoy is tested.
+    public func testFromThisMac() async throws -> [SelfTestRunResult] {
+        let client = try requireSensorClient()
+        if selfTestDetail == nil {
+            try await refreshSelfTest()
+        }
+        guard let detail = selfTestDetail, detail.lanTestAvailable else {
+            throw SensorClientError.connectionFailed(
+                "Test from this Mac needs the app on a different machine than the sensor."
+            )
+        }
+        var seen = Set<String>()
+        var targets = detail.decoys.filter { $0.isFakeHost && seen.insert($0.address).inserted }
+        if targets.isEmpty, let first = detail.decoys.first {
+            targets = [first]
+        }
+        var results: [SelfTestRunResult] = []
+        for target in targets {
+            let socket = try selfTestProbeSockets.makeSocket()
+            defer { socket.close() }
+            let ticket: SelfTestTicket = try await client.request(
+                .selfTestTicket(body: SelfTestTicketRequest(
+                    sourcePort: socket.localPort,
+                    decoyId: target.decoyId
+                ))
+            )
+            // A failed connection is the finding, reported by the sensor as
+            // stage 1; it is not an error of the test itself.
+            try? await socket.exchange(host: ticket.address, port: ticket.port)
+            let result: SelfTestRunResult = try await client.request(
+                .selfTestTicketResult(nonce: ticket.nonce)
+            )
+            results.append(result)
+        }
+        try? await refreshSelfTest()
+        return results
+    }
+
     public func refreshSystemStatus() async throws {
         guard let client = sensorClient else {
             throw SensorClientError.connectionFailed("Sensor is not connected")
@@ -397,36 +460,14 @@ public final class AppState {
         incidents.removeAll()
         reviewedCriticalAlertRevisions.removeAll()
         if let status = systemStatus {
-            systemStatus = StatusResponse(
-                profile: status.profile,
-                learningMode: status.learningMode,
-                deviceCount: status.deviceCount,
-                decoyCount: status.decoyCount,
-                alertCount: 0,
-                version: status.version,
-                apiProtocolVersion: status.apiProtocolVersion,
-                eventSeq: status.eventSeq,
-                deepDecoy: status.deepDecoy,
-                alertDelivery: status.alertDelivery
-            )
+            systemStatus = status.replacing(alertCount: 0)
         }
     }
 
     public func applyResourceProfile(_ profile: ResourceProfileResponse) {
         resourceProfile = profile
         if let status = systemStatus {
-            systemStatus = StatusResponse(
-                profile: profile.profile,
-                learningMode: status.learningMode,
-                deviceCount: status.deviceCount,
-                decoyCount: status.decoyCount,
-                alertCount: status.alertCount,
-                version: status.version,
-                apiProtocolVersion: status.apiProtocolVersion,
-                eventSeq: status.eventSeq,
-                deepDecoy: status.deepDecoy,
-                alertDelivery: status.alertDelivery
-            )
+            systemStatus = status.replacing(profile: profile.profile)
         }
     }
 

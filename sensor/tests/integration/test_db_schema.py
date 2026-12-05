@@ -124,7 +124,7 @@ class TestFreshDatabase:
         assert "exposure_audit_state" in names
         for table in ("alert_deliveries", "alert_delivery_methods", "alert_delivery_watermark"):
             assert table in names
-        assert len(names) == 32
+        assert len(names) == 33
 
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:
@@ -1165,3 +1165,54 @@ class TestV9MimicMigration:
                 "Prefix": service_ids[(80, "tcp")],
                 "Exact": service_ids[(443, "tcp")],
             }
+
+
+# ---------------------------------------------------------------------------
+# Tests: V14 tripwire self-test
+# ---------------------------------------------------------------------------
+
+
+class TestV14TripwireSelfTest:
+    @pytest.mark.asyncio
+    async def test_upgrade_adds_runs_table_and_marks_existing_rows_real(self) -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA foreign_keys = ON")
+            for version, migration in db_migrations._MIGRATIONS:
+                if version > 13:
+                    break
+                await migration(db)
+            await db.execute(
+                """INSERT INTO decoys
+                   (id, name, decoy_type, bind_address, port, created_at, updated_at)
+                   VALUES (1, 'Dev Server', 'dev_server', '192.0.2.5', 8080,
+                           '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"""
+            )
+            await db.execute(
+                """INSERT INTO decoy_connections
+                   (decoy_id, source_ip, port, timestamp)
+                   VALUES (1, '192.0.2.10', 8080, '2026-12-01T00:00:00Z')"""
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+
+            assert await _get_schema_version(db) == SCHEMA_VERSION
+            assert "self_test_runs" in await _get_tables(db)
+            row = await (
+                await db.execute("SELECT self_test FROM decoy_connections")
+            ).fetchone()
+            assert row["self_test"] == 0
+
+    @pytest.mark.asyncio
+    async def test_runs_table_rejects_unknown_mode_and_result(self) -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            await apply_migrations(db)
+            for mode, result in (("nightly", "passed"), ("scheduled", "ok")):
+                with pytest.raises(aiosqlite.IntegrityError):
+                    await db.execute(
+                        """INSERT INTO self_test_runs
+                           (started_at, mode, result, detail)
+                           VALUES ('2026-12-02T04:12:00+00:00', ?, ?, '{}')""",
+                        (mode, result),
+                    )

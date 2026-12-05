@@ -81,6 +81,15 @@ class MethodConfig:
         return severity >= self.min_severity
 
 
+# The labelled event a tripwire self-test sends to each delivery method on
+# demand. It names no source, device, or decoy, and its envelope event is
+# ``alert.test``, so a receiver that automates a response on ``alert.new``
+# (block a MAC, page someone) never acts on it.
+TRIPWIRE_TEST_ALERT_TYPE = "system.tripwire_test"
+TRIPWIRE_TEST_TITLE = "SquirrelOps test message: alert delivery check"
+TEST_EVENT_TYPE = "alert.test"
+
+
 class AlertDeliveryError(RuntimeError):
     """A credential-safe notification delivery failure."""
 
@@ -464,6 +473,88 @@ class AlertDispatcher:
             await self._db.commit()
         if previous.failing_since is not None:
             await self._resolve_delivery_problem(method)
+
+    # -- Self-test hooks ---------------------------------------------------
+
+    def method_names(self) -> list[str]:
+        """The delivery methods enabled now."""
+        return [method.name for method in self._methods()]
+
+    async def delivery_health(self) -> list[dict[str, Any]]:
+        """Stored delivery state per enabled method. Sends nothing.
+
+        Read from ``alert_delivery_methods``, so it survives a restart: a
+        method that was failing before the sensor restarted still reads as
+        failing. A method that has never been tried has no timestamps and is
+        not reported as failing.
+        """
+        names = self.method_names()
+        async with self._serialized():
+            healths = [await self._outbox.health(name) for name in names]
+        return [
+            {
+                "method": health.method,
+                "last_success_at": health.last_delivered_at,
+                "last_failure_at": (
+                    health.last_attempt_at if health.consecutive_failures > 0 else None
+                ),
+                "last_error": health.last_error,
+                "consecutive_failures": health.consecutive_failures,
+                "failing": health.consecutive_failures > 0,
+            }
+            for health in healths
+        ]
+
+    async def send_test_event(self, method_name: str) -> tuple[bool, str | None]:
+        """Send one labelled test event straight to a single method.
+
+        Returns ``(accepted, error type)``. The test is not queued: it reports
+        whether the endpoint accepts an event now. A success clears the
+        method's backoff and wakes the queue, since the endpoint is evidently
+        back. A failure changes nothing, so an on-demand test never delays
+        real alerts.
+        """
+        method = next((m for m in self._methods() if m.name == method_name), None)
+        if method is None:
+            return False, "MethodNotEnabled"
+        now = self._clock()
+        now_iso = iso(now)
+        payload: AlertPayload = {
+            "id": None,
+            "alert_type": TRIPWIRE_TEST_ALERT_TYPE,
+            "severity": Severity.LOW.value,
+            "title": TRIPWIRE_TEST_TITLE,
+            "summary": (
+                "This is a test from the SquirrelOps tripwire self-test. "
+                "No action is needed."
+            ),
+            "source_ip": None,
+            "source_mac": None,
+            "created_at": now_iso,
+            "incident_id": None,
+            "read_at": None,
+            "actioned_at": None,
+            "alert_count": None,
+            "event_type": TEST_EVENT_TYPE,
+        }
+        try:
+            await method.handler(payload)
+        except Exception as exc:
+            # Exception text can carry credential-bearing URLs; log the type.
+            logger.error(
+                "Self-test delivery check failed for method %s (error=%s)",
+                method.name,
+                type(exc).__name__,
+            )
+            return False, type(exc).__name__
+        if method.name not in UNQUEUED_METHODS:
+            async with self._serialized():
+                previous = await self._outbox.record_success(method.name, now_iso)
+                await self._db.commit()
+            if previous.failing_since is not None:
+                await self._resolve_delivery_problem(method.name)
+            self._wake.set()
+        return True, None
 
     # -- Loop and housekeeping ---------------------------------------------
 
@@ -883,7 +974,11 @@ def format_response_event(
     event_type = alert_payload.get("event_type")
     event: dict[str, Any] = {
         "schema": RESPONSE_EVENT_SCHEMA,
-        "event": event_type if event_type in ("alert.new", "alert.updated") else "alert.new",
+        "event": (
+            event_type
+            if event_type in ("alert.new", "alert.updated", TEST_EVENT_TYPE)
+            else "alert.new"
+        ),
         "sent_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sensor": {"id": sensor_id, "version": sensor_version},
         "alert": {

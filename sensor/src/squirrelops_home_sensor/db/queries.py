@@ -458,17 +458,22 @@ async def insert_decoy_connection(
     intruder_intent: str | None = None,
     narrative_stage: int | None = None,
     interaction_type: str | None = None,
+    self_test: bool = False,
 ) -> int:
-    """Insert a decoy connection record and return its id."""
+    """Insert a decoy connection record and return its id.
+
+    ``self_test`` marks evidence a tripwire self-test probe produced. Those
+    rows prove the alert path and are excluded from every count and listing.
+    """
     cursor = await db.execute(
         """INSERT INTO decoy_connections
            (decoy_id, source_ip, source_mac, port, protocol, request_path,
             credential_used, credential_id, event_seq, timestamp,
-            intruder_intent, narrative_stage, interaction_type)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            intruder_intent, narrative_stage, interaction_type, self_test)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (decoy_id, source_ip, source_mac, port, protocol, request_path,
          credential_used, credential_id, event_seq, timestamp,
-         intruder_intent, narrative_stage, interaction_type),
+         intruder_intent, narrative_stage, interaction_type, int(self_test)),
     )
     await db.commit()
     return _lastrowid(cursor, "Decoy connection insert")
@@ -482,8 +487,11 @@ async def list_decoy_connections(
     limit: int = 100,
     offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """List decoy connections with optional filters."""
-    conditions: list[str] = []
+    """List real decoy connections with optional filters.
+
+    Tripwire self-test evidence is never listed.
+    """
+    conditions: list[str] = ["self_test = 0"]
     params: list[Any] = []
     if decoy_id is not None:
         conditions.append("decoy_id = ?")

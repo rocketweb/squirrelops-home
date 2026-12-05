@@ -59,6 +59,16 @@ The method's state is shown in the app (a banner when a method has been failing
 for more than ten minutes, and a Delivery card on each alert) and in
 `GET /system/status` under `alert_delivery`.
 
+**Test messages.** When the operator clicks **Run self-test**, every enabled
+method receives one event with `alert.type` set to `system.tripwire_test`,
+severity `low`, `alert.id` set to `null`, and a title that says it is a test.
+It carries no source address, MAC, device, or decoy, so an automation that acts
+on those fields has nothing to act on. The envelope `event` is `alert.new`. Drop
+or log `system.tripwire_test` if your receiver should not page anyone for it.
+
+A failing detection self-test raises an ordinary `system.tripwire_failed` alert
+(severity `high`) through the same path.
+
 ## Event shape, `squirrelops.alert/1`
 
 ```json

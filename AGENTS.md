@@ -79,6 +79,9 @@ Sensor (Python):
   there; the app needs authoritative mimic state from the API.
 - Stale WebSocket events that reference deleted rows replay as phantom decoys or alerts.
   `EventLog.prune_orphaned_events()` runs at startup and on entity deletion to prevent it.
+- `decoy_connections.self_test = 1` marks tripwire self-test evidence. Any new count, listing,
+  grading, or export over `decoy_connections` must filter `self_test = 0`, and nothing under
+  `decoys/` or `scouts/` may import `selftest/` (a test enforces it).
 - Grouped security alerts deduplicate on the `issue_key` column (for example `port_risk:ssh:22`):
   one alert per issue with an `affected_devices` JSON array. The alert reactivates (clears
   `read_at`) when new devices appear.

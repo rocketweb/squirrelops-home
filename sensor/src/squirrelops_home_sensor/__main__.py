@@ -1172,6 +1172,8 @@ class _RuntimeResources:
         self.retention_start_attempted = False
         self.alert_dispatcher: Any | None = None
         self.alert_dispatcher_start_attempted = False
+        self.self_test: Any | None = None
+        self.self_test_start_attempted = False
         self.orchestrator: Any | None = None
         self.orchestrator_start_attempted = False
         self.scan_loop: Any | None = None
@@ -1229,6 +1231,10 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
             runtime.retention_scheduler.stop,
         )
 
+    # Stop probing before any decoy is torn down, so shutdown is never
+    # reported as a detection failure.
+    if runtime.self_test is not None and runtime.self_test_start_attempted:
+        await stop_step("Stopping tripwire self-test", runtime.self_test.stop)
     if runtime.alert_dispatcher is not None and runtime.alert_dispatcher_start_attempted:
         await stop_step(
             "Stopping alert delivery",
@@ -1713,12 +1719,44 @@ async def run_sensor(
         runtime.alert_dispatcher_start_attempted = True
         await alert_dispatcher.start()
 
+        # The tripwire self-test registers its probes here before connecting.
+        # Only the alert handler reads the registry, after a decoy answered.
+        from squirrelops_home_sensor.selftest.registry import ProbeRegistry
+
+        probe_registry = ProbeRegistry()
+
         decoy_alert_handler = DecoyAlertHandler(
             db=db,
             event_bus=event_bus,
             incident_grouper=incident_grouper,
+            probe_registry=probe_registry,
         )
         decoy_alert_handler.subscribe_to(event_bus)
+
+        from squirrelops_home_sensor.api.routes_self_test import (
+            get_self_test_service as _get_self_test_dep,
+        )
+        from squirrelops_home_sensor.selftest.service import SelfTestService
+        from squirrelops_home_sensor.selftest.targets import OrchestratorTargetSource
+
+        self_test = SelfTestService(
+            db=db,
+            event_bus=event_bus,
+            registry=probe_registry,
+            targets=OrchestratorTargetSource(
+                classic=orchestrator.inner,
+                mimic=mimic_orchestrator,
+                deep=deep_orchestrator,
+            ),
+            dispatcher=alert_dispatcher,
+            sensor_id=str(config.get("sensor", {}).get("id") or "squirrelops"),
+        )
+        runtime.self_test = self_test
+
+        async def _prod_get_self_test_service():
+            return self_test
+
+        app.dependency_overrides[_get_self_test_dep] = _prod_get_self_test_service
 
         # Device lifecycle events already existed; this is the subscriber that
         # turns an unknown device joining, a device needing verification, or a
@@ -1823,6 +1861,10 @@ async def run_sensor(
         if honey_names is not None:
             runtime.honey_names_start_attempted = True
             await honey_names.start()
+        # First run waits for resumed decoys to settle, then daily at a
+        # per-install minute, with a staleness check between runs.
+        runtime.self_test_start_attempted = True
+        await self_test.start()
 
         # 9. Configure and start uvicorn
         uvicorn_kwargs: dict[str, Any] = {}

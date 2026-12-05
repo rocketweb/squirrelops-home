@@ -91,7 +91,17 @@ CREATE TABLE decoy_connections (
     credential_used TEXT,
     credential_id INTEGER,
     event_seq INTEGER REFERENCES events(seq),
-    timestamp TEXT NOT NULL
+    timestamp TEXT NOT NULL,
+    self_test INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE self_test_runs (
+    id INTEGER PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    mode TEXT NOT NULL,
+    result TEXT NOT NULL,
+    detail TEXT NOT NULL
 );
 
 CREATE TABLE planted_credentials (
@@ -504,6 +514,62 @@ class TestDecoyConnectionPurge:
 
         assert result.decoy_connections_purged == 1
         assert await _count(db, "decoy_connections") == 1
+
+
+class TestSelfTestPurge:
+    """Tripwire self-test evidence is kept for seven days, not ninety."""
+
+    @pytest.mark.asyncio
+    async def test_purges_self_test_rows_after_seven_days_only(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        service = AlertRetentionService(db=db, retention_days=90)
+        decoy_id = await _insert_decoy(db)
+        eight_days = NOW - timedelta(days=8)
+        six_days = NOW - timedelta(days=6)
+        for timestamp, self_test in (
+            (eight_days, 1),
+            (six_days, 1),
+            (eight_days, 0),
+        ):
+            await db.execute(
+                """INSERT INTO decoy_connections
+                   (decoy_id, source_ip, port, timestamp, self_test)
+                   VALUES (?, '192.0.2.10', 8080, ?, ?)""",
+                (decoy_id, _iso_at(timestamp), self_test),
+            )
+        await db.commit()
+
+        result = await service.purge()
+
+        assert result.self_test_connections_purged == 1
+        rows = await (
+            await db.execute(
+                "SELECT self_test, timestamp FROM decoy_connections ORDER BY id"
+            )
+        ).fetchall()
+        assert [(row["self_test"], row["timestamp"]) for row in rows] == [
+            (1, _iso_at(six_days)),
+            (0, _iso_at(eight_days)),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_purges_self_test_runs_beyond_retention(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        service = AlertRetentionService(db=db, retention_days=90)
+        for started in (OLD, RECENT):
+            await db.execute(
+                """INSERT INTO self_test_runs (started_at, mode, result, detail)
+                   VALUES (?, 'scheduled', 'passed', '{}')""",
+                (_iso_at(started),),
+            )
+        await db.commit()
+
+        result = await service.purge()
+
+        assert result.self_test_runs_purged == 1
+        assert await _count(db, "self_test_runs") == 1
 
 
 class TestCanaryObservationPurge:

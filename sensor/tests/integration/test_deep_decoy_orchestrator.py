@@ -771,3 +771,38 @@ async def test_login_as_an_unplanted_account_is_not_a_credential_trip(tmp_path) 
         assert [p["interaction_type"] for kind, p in events.items if kind == "decoy.trip"] == ["ssh.auth_accepted"]
         assert not [kind for kind, _ in events.items if kind == "decoy.credential_trip"]
         await orchestrator.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_self_test_targets_cover_only_the_synthetic_api_listeners(tmp_path) -> None:
+    calls: list[str] = []
+    async with aiosqlite.connect(tmp_path / "targets.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        orchestrator, _ = await _orchestrator(db, calls)
+        assert await orchestrator.start() is True
+
+        targets = await orchestrator.self_test_targets()
+
+        rows = {
+            row["port"]: row
+            for row in await (
+                await db.execute("SELECT id, port, is_primary FROM decoys WHERE decoy_type = 'deep'")
+            ).fetchall()
+        }
+        primary_id = next(row["id"] for row in rows.values() if row["is_primary"])
+        # SSH and SMB logins are phase 2 and need their own deception review.
+        assert sorted(t["advertised_port"] for t in targets) == [1234, 8765, 11434]
+        for target in targets:
+            assert target["decoy_id"] == rows[target["advertised_port"]]["id"]
+            assert target["advertised_host"] == "192.0.2.240"
+            assert target["connect_host"] == "192.0.2.240"
+            assert target["connect_port"] > 0
+            assert target["campaign_decoy_id"] == primary_id
+            assert target["state"] == "ready"
+
+        async with orchestrator._lifecycle_lock:
+            busy = await orchestrator.self_test_targets()
+        assert {t["state"] for t in busy} == {"restarting"}
+        await orchestrator.stop_all()
+        assert await orchestrator.self_test_targets() == []
