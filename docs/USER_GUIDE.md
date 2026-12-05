@@ -1564,6 +1564,10 @@ Enrol more than one method if you can, for example Touch ID and a key, or two
 keys. There is no password fallback. Touch ID needs a Mac or Magic Keyboard with
 Touch ID; if you only use a keyboard without it, use a security key.
 
+Adding a key that is already added is refused, before any PIN is asked for,
+however many keys you have. Removing Touch ID or a key only stops it unlocking
+SquirrelOps Home on this Mac; to use it again, set it up or add it again.
+
 **Unlock.** The lock screen shows **Unlock with Touch ID** and **Use security
 key** for the methods you set up. With a key: insert it, enter its PIN if it has
 one, and touch it. If several keys are plugged in, touch the one you want. The

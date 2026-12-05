@@ -118,7 +118,7 @@ struct SecurityKeyAuthenticatorTests {
         }
     }
 
-    @Test("Enrolling the same key twice is caught by the exclude list")
+    @Test("Enrolling the same key twice is caught")
     func alreadyEnrolled() async throws {
         let key = SoftwareAuthenticator()
         let source = FakeDeviceSource([key])
@@ -127,6 +127,56 @@ struct SecurityKeyAuthenticatorTests {
             _ = try await authenticator(source).enroll(excluding: [first.credentialId], interaction: ScriptedInteraction())
         }
         #expect(key.credentialCount == 1)
+    }
+
+    @Test("A key already enrolled is recognised when its credential is past the first list the key accepts")
+    func alreadyEnrolledPastTheListLimit() async throws {
+        let key = SoftwareAuthenticator(.init(maxCredentialCountInList: 1))
+        let source = FakeDeviceSource([key])
+        let elsewhere = Data(repeating: 1, count: 48)
+        let first = try await authenticator(source).enroll(excluding: [elsewhere], interaction: ScriptedInteraction())
+        #expect(key.credentialCount == 1)
+
+        await #expect(throws: SecurityKeyError.alreadyEnrolled) {
+            _ = try await authenticator(source).enroll(
+                excluding: [elsewhere, first.credentialId], interaction: ScriptedInteraction()
+            )
+        }
+        #expect(key.credentialCount == 1)
+    }
+
+    @Test("With a PIN set, a key enrolled among many others is recognised without asking for the PIN")
+    func alreadyEnrolledAmongManyWithPIN() async throws {
+        let key = SoftwareAuthenticator(.init(pin: "4321", maxCredentialCountInList: 2))
+        let source = FakeDeviceSource([key])
+        let first = try await authenticator(source).enroll(excluding: [], interaction: ScriptedInteraction(pins: ["4321"]))
+        let others = (2...6).map { Data(repeating: UInt8($0), count: 48) }
+        let interaction = ScriptedInteraction(pins: ["4321"])
+
+        await #expect(throws: SecurityKeyError.alreadyEnrolled) {
+            _ = try await authenticator(source).enroll(
+                excluding: Array(others.prefix(3)) + [first.credentialId] + others.suffix(2),
+                interaction: interaction
+            )
+        }
+        #expect(key.credentialCount == 1)
+        #expect(interaction.pinRequests.isEmpty)
+        #expect(key.commands.filter { $0 == 0x01 }.count == 1) // only the first enrolment's
+    }
+
+    @Test("Every enrolled credential is checked, in lists the key accepts, before a new one is made")
+    func everyCredentialIsCheckedInBatches() async throws {
+        let key = SoftwareAuthenticator(.init(maxCredentialCountInList: 2))
+        let elsewhere = (1...5).map { Data(repeating: UInt8($0), count: 48) }
+        let interaction = ScriptedInteraction()
+        let enrollment = try await authenticator(FakeDeviceSource([key])).enroll(
+            excluding: elsewhere, interaction: interaction
+        )
+        #expect(key.credentialCount == 1)
+        #expect(enrollment.signCount == 2) // makeCredential, then the confirming assertion
+        // Pre-flights need no touch: the user touches twice, as always.
+        #expect(key.preflights == [Array(elsewhere[0..<2]), Array(elsewhere[2..<4]), [elsewhere[4]]])
+        #expect(key.excludeLists.allSatisfy { $0.count <= 2 })
     }
 
     @Test(

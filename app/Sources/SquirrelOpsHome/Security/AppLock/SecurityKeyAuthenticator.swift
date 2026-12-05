@@ -119,6 +119,8 @@ struct SecurityKeyAuthenticator: Sendable {
 
     /// Create a credential on the key the user chooses, then prove it works
     /// with a getAssertion that must verify before anything is stored.
+    /// `existing` is every credential already enrolled on this Mac; a key
+    /// that holds any of them is refused as already enrolled.
     func enroll(
         excluding existing: [Data],
         interaction: any SecurityKeyInteraction
@@ -128,6 +130,7 @@ struct SecurityKeyAuthenticator: Sendable {
             guard info.supportsES256 else {
                 throw SecurityKeyError.unsupportedKey("it does not support ES256 credentials")
             }
+            let excludeList = try await preflightExcludeList(existing, session: session)
             let verification = try await userVerification(
                 session: session, permissions: [.makeCredential, .getAssertion], interaction: interaction
             )
@@ -140,7 +143,7 @@ struct SecurityKeyAuthenticator: Sendable {
                 userId: try Self.random(32),
                 userName: "app-lock",
                 userDisplayName: "SquirrelOps Home app lock",
-                excludeCredentialIds: Array(existing.prefix(info.maxCredentialCountInList ?? existing.count)),
+                excludeCredentialIds: excludeList,
                 pinUvAuthParam: verification?.authenticate(clientDataHash),
                 pinUvAuthProtocol: verification?.protocolVersion
             )
@@ -217,6 +220,46 @@ struct SecurityKeyAuthenticator: Sendable {
         }
     }
 
+    // MARK: - Exclude list
+
+    /// Check every enrolled credential against the key before creating one.
+    ///
+    /// makeCredential's excludeList is no help past the key's
+    /// maxCredentialCountInList (6.4, key 0x07): sent in batches, a batch
+    /// without a match creates the credential, because only a match stops it
+    /// (6.1.2 step 12). CTAP 2.1 instead lets the platform "pre-flight" an
+    /// exclude list with getAssertion (6.1.1 step 1.1.1): "up" false, which
+    /// needs no touch and returns an assertion only if the key holds one of
+    /// the allowList's credentials, otherwise CTAP2_ERR_NO_CREDENTIALS
+    /// (section 5, "pre-flight"; 6.2.2 steps 7.6 and 9). This app's
+    /// credentials are made without credProtect, so they have the default
+    /// userVerificationOptional policy (6.1.3) and are found without a PIN.
+    ///
+    /// Throws `alreadyEnrolled` when the key holds one. Otherwise returns the
+    /// excludeList for makeCredential: every credential if they fit in one
+    /// list, as a second check by the key itself, else none.
+    private func preflightExcludeList(_ existing: [Data], session: KeySession) async throws -> [Data] {
+        guard !existing.isEmpty else { return [] }
+        let limit = max(1, session.info.maxCredentialCountInList ?? existing.count)
+        for batch in Self.batches(existing, size: limit) {
+            var request = GetAssertionRequest(
+                rpId: rpId,
+                clientDataHash: try Self.random(32),
+                allowCredentialIds: batch
+            )
+            request.userPresence = false
+            do {
+                _ = try await session.client.getAssertion(request, onKeepalive: { _ in })
+            } catch CTAP2Error.status(.noCredentials) {
+                continue
+            } catch {
+                throw Self.map(error, excluded: false)
+            }
+            throw SecurityKeyError.alreadyEnrolled
+        }
+        return existing.count <= limit ? existing : []
+    }
+
     // MARK: - Assertion
 
     private func assert(
@@ -228,14 +271,7 @@ struct SecurityKeyAuthenticator: Sendable {
     ) async throws -> VerifiedAssertion {
         guard !credentials.isEmpty else { throw SecurityKeyError.notEnrolledOnThisKey }
         let batchSize = max(1, session.info.maxCredentialCountInList ?? credentials.count)
-        var batches: [[EnrolledCredential]] = []
-        var index = 0
-        while index < credentials.count {
-            batches.append(Array(credentials[index..<min(index + batchSize, credentials.count)]))
-            index += batchSize
-        }
-
-        for batch in batches {
+        for batch in Self.batches(credentials, size: batchSize) {
             let clientDataHash = try Self.random(32)
             var request = GetAssertionRequest(
                 rpId: rpId,
@@ -505,6 +541,13 @@ struct SecurityKeyAuthenticator: Sendable {
         case 2: return PinUvAuthProtocolTwo()
         case 1: return PinUvAuthProtocolOne()
         default: return nil
+        }
+    }
+
+    /// Consecutive slices of at most `size` elements, in order.
+    static func batches<Element>(_ elements: [Element], size: Int) -> [[Element]] {
+        stride(from: 0, to: elements.count, by: size).map {
+            Array(elements[$0..<min($0 + size, elements.count)])
         }
     }
 

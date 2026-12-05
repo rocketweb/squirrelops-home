@@ -18,6 +18,21 @@ struct AppLockSettingsSection: View {
         var isToggle: Bool { self == .enable || self == .disable }
     }
 
+    /// The removal confirmation's message. It says only what the app does:
+    /// it deletes this Mac's record of the method. It cannot see what a
+    /// security key keeps, so it makes no claim about the key's storage.
+    static func removalMessage(for change: Change) -> String {
+        switch change {
+        case .removeTouchID:
+            return "Touch ID will no longer unlock SquirrelOps Home on this Mac. You can set it up again later."
+        case .removeSecurityKey:
+            return "This key will no longer unlock SquirrelOps Home on this Mac. To use it again, add it again."
+        case .enable, .disable, .setUpTouchID, .addSecurityKey:
+            // Not removals; this dialog is never shown for them.
+            return ""
+        }
+    }
+
     @State private var pendingConfirmation: Change?
     @State private var confirmPrompt = SecurityKeyPromptModel()
     @State private var enrolPrompt = SecurityKeyPromptModel()
@@ -100,8 +115,8 @@ struct AppLockSettingsSection: View {
         ) { change in
             Button("Remove", role: .destructive) { request(change) }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("It will no longer unlock SquirrelOps Home on this Mac. Nothing is stored on the key itself, so there is nothing to delete from it.")
+        } message: { change in
+            Text(Self.removalMessage(for: change))
         }
     }
 

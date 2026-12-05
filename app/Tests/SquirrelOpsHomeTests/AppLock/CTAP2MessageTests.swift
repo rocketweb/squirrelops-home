@@ -285,6 +285,13 @@ struct CTAP2MessageTests {
         ).cbor
         #expect(builtInUV[0x05] == .map([.text("up"): .bool(true), .text("uv"): .bool(true)]))
         #expect(builtInUV[0x06] == nil)
+
+        var preflight = GetAssertionRequest(
+            rpId: Self.rpId, clientDataHash: Self.clientDataHash, allowCredentialIds: [Data([1])]
+        )
+        preflight.userPresence = false
+        #expect(preflight.cbor[0x05] == .map([.text("up"): .bool(false)]))
+        #expect(preflight.cbor[0x06] == nil)
     }
 
     @Test("getAssertion response members are parsed")
