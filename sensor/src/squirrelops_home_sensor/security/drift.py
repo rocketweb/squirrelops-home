@@ -136,7 +136,7 @@ class PortDriftMonitor:
     Parameters
     ----------
     db:
-        Open aiosqlite connection with schema V14+ and ``aiosqlite.Row`` rows.
+        Open aiosqlite connection with schema V18+ and ``aiosqlite.Row`` rows.
     event_bus:
         Event bus for ``alert.new`` and ``alert.updated``. Its ordering lock
         serializes the monitor with Clear History and with the API's

@@ -959,11 +959,11 @@ class TestMigrationV13:
         await db.close()
 
 
-class TestMigrationV14:
-    """V14: drift tables and device_open_ports.banner_identity for known-device drift."""
+class TestMigrationV18:
+    """V18: drift tables and device_open_ports.banner_identity for known-device drift."""
 
     @pytest.mark.asyncio
-    async def test_v14_creates_drift_tables(self, tmp_path) -> None:
+    async def test_v18_creates_drift_tables(self, tmp_path) -> None:
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
@@ -982,7 +982,7 @@ class TestMigrationV14:
         await db.close()
 
     @pytest.mark.asyncio
-    async def test_v14_applies_to_a_populated_v13_database_and_is_idempotent(
+    async def test_v18_applies_to_a_populated_earlier_database_and_is_idempotent(
         self, tmp_path
     ) -> None:
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
@@ -996,8 +996,8 @@ class TestMigrationV14:
             "INSERT INTO device_open_ports (device_id, port, protocol, first_seen, last_seen) "
             "VALUES (1, 22, 'tcp', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
         )
-        # Roll back to a 2.2.x (V13) database.
-        await db.execute("DELETE FROM schema_version WHERE version >= 14")
+        # Roll back to the schema before V18.
+        await db.execute("DELETE FROM schema_version WHERE version >= 18")
         await db.execute("DROP TABLE device_port_events")
         await db.execute("DROP TABLE device_port_baselines")
         await db.execute("ALTER TABLE device_open_ports DROP COLUMN banner_identity")
@@ -1018,7 +1018,7 @@ class TestMigrationV14:
         await db.close()
 
     @pytest.mark.asyncio
-    async def test_v14_rejects_an_unknown_change_kind(self, tmp_path) -> None:
+    async def test_v18_rejects_an_unknown_change_kind(self, tmp_path) -> None:
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
         await apply_migrations(db)
         await db.execute(

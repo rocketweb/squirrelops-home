@@ -2078,8 +2078,8 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
-async def _apply_v14(db: aiosqlite.Connection) -> None:
-    """V14: device_port_events and device_port_baselines (known-device drift).
+async def _apply_v18(db: aiosqlite.Connection) -> None:
+    """V18: device_port_events and device_port_baselines (known-device drift).
 
     ``device_port_events`` records every conclusive change to a device's open
     ports, whether or not it alerts. ``device_port_baselines`` holds what each
@@ -2097,6 +2097,10 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     Both tables are created with IF NOT EXISTS, and the column is added only
     when missing, so the migration can be renumbered when another feature
     lands a schema version first.
+
+    V18 follows the name-probe tripwire (V14 to V16) and Router Guard (V17).
+    It must not ship before them: ``apply_migrations`` records the highest
+    version applied, so a database already at V18 would never run V14 to V17.
     """
     if not await _column_exists(db, "device_open_ports", "banner_identity"):
         await db.execute(
@@ -2139,7 +2143,7 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     now = datetime.now(UTC).isoformat()
     await db.execute(
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-        (14, now),
+        (18, now),
     )
     await db.commit()
 
@@ -2159,7 +2163,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _apply_v11),
     (12, _apply_v12),
     (13, _apply_v13),
-    (14, _apply_v14),
+    (18, _apply_v18),
 ]
 
 
