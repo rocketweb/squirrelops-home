@@ -25,19 +25,39 @@ class EventLog:
     def __init__(self, db: aiosqlite.Connection) -> None:
         self._db = db
 
+    @property
+    def db(self) -> aiosqlite.Connection:
+        """The connection events are appended on."""
+        return self._db
+
     async def append(
         self,
         event_type: str,
         payload: dict[str, Any],
         source_id: str | None = None,
     ) -> int:
-        """Append an event and return its sequence number."""
-        payload_json = json.dumps(payload)
-        cursor = await self._db.execute(
-            "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
-            (event_type, payload_json, source_id),
-        )
+        """Append an event, commit, and return its sequence number."""
+        sequence = await self.insert(event_type, payload, source_id)
         await self._db.commit()
+        return sequence
+
+    async def insert(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        source_id: str | None = None,
+        *,
+        db: aiosqlite.Connection | None = None,
+    ) -> int:
+        """Write an event into the caller's open transaction, without committing.
+
+        ``db`` is the connection holding that transaction; by default the
+        log's own. The event is stored if and only if the transaction commits.
+        """
+        cursor = await (db or self._db).execute(
+            "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
+            (event_type, json.dumps(payload), source_id),
+        )
         sequence = cursor.lastrowid
         if sequence is None:
             raise RuntimeError("Event append did not return a sequence number")
@@ -47,13 +67,17 @@ class EventLog:
         self,
         event_type: str,
         payload: dict[str, Any],
+        *,
+        db: aiosqlite.Connection | None = None,
     ) -> bool:
         """Return false for an alert/incident event whose row was cleared.
 
-        Alert producers persist their row before publishing. A history clear
-        may validly delete that row in between those awaits; suppressing the
-        now-orphaned event prevents phantom alerts from reaching clients.
+        A producer that publishes after its own commit can lose its row to a
+        history clear in between; suppressing the now-orphaned event prevents
+        phantom alerts from reaching clients. ``db`` is the connection whose
+        view to check, so an event staged in a transaction sees its own row.
         """
+        db = db or self._db
         if event_type in {"alert.new", "alert.updated"}:
             table = "home_alerts"
             entity_id = payload.get("id")
@@ -73,7 +97,7 @@ class EventLog:
             and not isinstance(source_event_seq, bool)
             and source_event_seq > 0
         ):
-            cursor = await self._db.execute(
+            cursor = await db.execute(
                 """SELECT 1
                    FROM events
                    WHERE event_type = 'alerts.history_cleared'
@@ -87,7 +111,7 @@ class EventLog:
         if not isinstance(entity_id, int):
             return True
 
-        cursor = await self._db.execute(
+        cursor = await db.execute(
             f"SELECT 1 FROM {table} WHERE id = ? LIMIT 1",
             (entity_id,),
         )

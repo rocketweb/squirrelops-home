@@ -13,9 +13,13 @@ mark so the app can say so.
 The alert carries what was observed (who answered, over which protocols, with
 which addresses) and never the names that were looked up.
 
-The alert row is written in the same transaction as the caller's ``consume``
-step, which marks the evidence the finding used. Either both are stored or
-neither is, so a failed write leaves the evidence free to confirm again.
+The alert row, its ``alert.new`` or ``alert.updated`` event, and the caller's
+``consume`` step, which marks the evidence the finding used, are one
+transaction. Either all are stored or none is, so a failed or interrupted
+write leaves the evidence free to confirm again, and a stored alert always
+has the event outbound delivery replays. The transaction runs on its own
+connection holding the database's write lock (``EventBus.isolated_transaction``):
+other work on the sensor's shared connection cannot commit part of it.
 """
 
 from __future__ import annotations
@@ -48,12 +52,13 @@ _REMEDIATION = (
 )
 _PROTOCOL_LABELS = {"mdns": "mDNS", "llmnr": "LLMNR", "nbns": "NetBIOS"}
 _MAX_ADDRESSES = 16
-_SAVEPOINT = "name_poisoning_alert"
+
+Consume = Callable[[aiosqlite.Connection], Awaitable[None]]
 
 
 @dataclass(frozen=True)
 class _Pending:
-    """An alert event to publish once its row is committed."""
+    """An alert event, written in the same transaction as its row."""
 
     event_type: str
     payload: dict[str, Any]
@@ -72,27 +77,27 @@ class NamePoisoningAlertRecorder:
         self._bus = event_bus
         self._lock = asyncio.Lock()
 
-    async def record(
-        self,
-        finding: Any,
-        *,
-        consume: Callable[[], Awaitable[None]] | None = None,
-    ) -> None:
+    async def record(self, finding: Any, *, consume: Consume | None = None) -> None:
         """Store the alert for ``finding`` and run ``consume`` atomically.
 
-        ``consume`` runs inside the transaction that writes the alert row and
-        must not commit. If either fails, or the task is interrupted, both
-        roll back. The alert event is published only after the commit.
+        ``consume`` receives the transaction's connection, does its writes on
+        it, and must not commit. If either fails, or the task is interrupted,
+        everything rolls back. Subscribers hear of the alert after the commit.
         """
         async with self._lock:
             try:
-                pending = await self._write(finding, consume)
+                async with self._bus.isolated_transaction(self._db) as transaction:
+                    if consume is not None:
+                        await consume(transaction.db)
+                    pending = await self._stage(finding, transaction.db)
+                    await transaction.publish(
+                        pending.event_type,
+                        pending.payload,
+                        source_id=f"issue:{pending.issue_key}",
+                    )
             except Exception:
                 logger.exception("Failed to record a name-poisoning alert")
                 raise
-            await self._bus.publish(
-                pending.event_type, pending.payload, source_id=f"issue:{pending.issue_key}"
-            )
             if pending.event_type == "alert.new":
                 logger.warning(
                     "Raised name-poisoning alert %d for %s",
@@ -100,33 +105,19 @@ class NamePoisoningAlertRecorder:
                     pending.payload["source_ip"],
                 )
 
-    async def _write(self, finding: Any, consume: Callable[[], Awaitable[None]] | None) -> _Pending:
-        await self._db.execute(f"SAVEPOINT {_SAVEPOINT}")
-        try:
-            if consume is not None:
-                await consume()
-            pending = await self._stage(finding)
-        except BaseException:
-            await self._db.execute(f"ROLLBACK TO SAVEPOINT {_SAVEPOINT}")
-            await self._db.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
-            raise
-        await self._db.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
-        await self._db.commit()
-        return pending
-
-    async def _stage(self, finding: Any) -> _Pending:
-        """Write the alert row without committing; return its event."""
+    async def _stage(self, finding: Any, db: aiosqlite.Connection) -> _Pending:
+        """Write the alert row on ``db`` without committing; return its event."""
         source_ip: str = finding.source_ip
         source_mac: str | None = finding.source_mac
         issue_key = issue_key_for(source_ip, source_mac)
-        device = await self._device(source_ip, source_mac)
+        device = await self._device(db, source_ip, source_mac)
         now = _now()
 
-        existing = await self._open_alert(issue_key)
+        existing = await self._open_alert(db, issue_key)
         if existing is None and source_mac:
             # The first confirmation may have been keyed by address before
             # the device's hardware address was known.
-            existing = await self._open_alert(issue_key_for(source_ip, None))
+            existing = await self._open_alert(db, issue_key_for(source_ip, None))
 
         protocols = sorted(set(finding.protocols))
         addresses = sorted(set(finding.addresses))[:_MAX_ADDRESSES]
@@ -140,7 +131,7 @@ class NamePoisoningAlertRecorder:
                 "last_confirmed": finding.confirmed_at or now,
             }
             detail.update(_device_detail(device))
-            return await self._insert(issue_key, detail, source_ip, source_mac, device, now)
+            return await self._insert(db, issue_key, detail, source_ip, source_mac, device, now)
 
         detail = _load(existing["detail"])
         detail["issue_key"] = issue_key
@@ -151,21 +142,25 @@ class NamePoisoningAlertRecorder:
         detail["confirmation_count"] = int(detail.get("confirmation_count") or 0) + 1
         detail["last_confirmed"] = finding.confirmed_at or now
         detail.update(_device_detail(device))
-        return await self._reactivate(existing, issue_key, detail, source_ip, source_mac, device)
+        return await self._reactivate(
+            db, existing, issue_key, detail, source_ip, source_mac, device
+        )
 
     # -- Queries ---------------------------------------------------------------
 
-    async def _open_alert(self, issue_key: str) -> aiosqlite.Row | None:
-        async with self._db.execute(
+    async def _open_alert(self, db: aiosqlite.Connection, issue_key: str) -> aiosqlite.Row | None:
+        async with db.execute(
             "SELECT * FROM home_alerts WHERE alert_type = ? AND issue_key = ? "
             "AND actioned_at IS NULL ORDER BY id DESC LIMIT 1",
             (AlertType.SECURITY_NAME_POISONING.value, issue_key),
         ) as cursor:
             return await cursor.fetchone()
 
-    async def _device(self, source_ip: str, source_mac: str | None) -> aiosqlite.Row | None:
+    async def _device(
+        self, db: aiosqlite.Connection, source_ip: str, source_mac: str | None
+    ) -> aiosqlite.Row | None:
         if source_mac:
-            async with self._db.execute(
+            async with db.execute(
                 "SELECT * FROM devices WHERE lower(mac_address) = ? "
                 "ORDER BY last_seen DESC LIMIT 1",
                 (source_mac.lower(),),
@@ -173,7 +168,7 @@ class NamePoisoningAlertRecorder:
                 row = await cursor.fetchone()
             if row is not None:
                 return row
-        async with self._db.execute(
+        async with db.execute(
             "SELECT * FROM devices WHERE ip_address = ? ORDER BY last_seen DESC LIMIT 1",
             (source_ip,),
         ) as cursor:
@@ -183,6 +178,7 @@ class NamePoisoningAlertRecorder:
 
     async def _insert(
         self,
+        db: aiosqlite.Connection,
         issue_key: str,
         detail: dict[str, Any],
         source_ip: str,
@@ -192,7 +188,7 @@ class NamePoisoningAlertRecorder:
     ) -> _Pending:
         severity = severity_for_alert_type(AlertType.SECURITY_NAME_POISONING)
         device_id = device["id"] if device is not None else None
-        cursor = await self._db.execute(
+        cursor = await db.execute(
             """INSERT INTO home_alerts
                (alert_type, severity, title, detail, source_ip, source_mac,
                 device_id, issue_key, device_count, risk_description,
@@ -240,6 +236,7 @@ class NamePoisoningAlertRecorder:
 
     async def _reactivate(
         self,
+        db: aiosqlite.Connection,
         existing: aiosqlite.Row,
         issue_key: str,
         detail: dict[str, Any],
@@ -248,7 +245,7 @@ class NamePoisoningAlertRecorder:
         device: aiosqlite.Row | None,
     ) -> _Pending:
         device_id = device["id"] if device is not None else existing["device_id"]
-        await self._db.execute(
+        await db.execute(
             """UPDATE home_alerts
                SET detail = ?, issue_key = ?, source_ip = ?,
                    source_mac = COALESCE(?, source_mac),

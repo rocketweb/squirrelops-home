@@ -503,7 +503,7 @@ async def test_evidence_stays_held_when_the_confirmation_is_interrupted(
     probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP), rng=random.Random(4))
     original = NamePoisoningAlertRecorder._device
 
-    async def interrupted(self, source_ip, source_mac):
+    async def interrupted(self, *args, **kwargs):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(NamePoisoningAlertRecorder, "_device", interrupted)
@@ -516,6 +516,115 @@ async def test_evidence_stays_held_when_the_confirmation_is_interrupted(
     monkeypatch.setattr(NamePoisoningAlertRecorder, "_device", original)
     assert len(await probe.run_round(follow_up=False)) == 1
     assert len(await _alerts(db)) == 1
+
+
+class _Crash(BaseException):
+    """The sensor process dying at this point."""
+
+
+async def _file_db(tmp_path) -> aiosqlite.Connection:
+    """The sensor's shared connection on a database file, as in production."""
+    conn = await aiosqlite.connect(str(tmp_path / "squirrelops.db"))
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA foreign_keys = ON")
+    await create_all_tables(conn)
+    return conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writers", [("publish",), ("write",), ("publish", "write")])
+async def test_other_writers_cannot_commit_evidence_without_its_alert(
+    tmp_path, monkeypatch, writers
+) -> None:
+    """Sensor work on the shared connection commits while the alert is being written.
+
+    An event publish, an ordinary table write that never touches the event
+    bus, or both, land between using up the evidence and storing its alert,
+    and then the alert write fails. The evidence must stay free to confirm
+    again, no alert may exist, and the other writers' work must be kept.
+    """
+    db = await _file_db(tmp_path)
+    try:
+        bus = EventBus(EventLog(db))
+        await _device(db, POISONER_IP, POISONER_MAC)
+        probe = _probe(db, bus, StubNetwork(poison_all=POISONER_IP), rng=random.Random(4))
+        others: list[asyncio.Task[Any]] = []
+
+        async def ordinary_write() -> None:
+            await db.execute("UPDATE devices SET vendor = 'Example Vendor B' WHERE ip_address = ?", (POISONER_IP,))
+            await db.commit()
+
+        async def interrupted_insert(self, *args, **kwargs):
+            if "publish" in writers:
+                others.append(
+                    asyncio.create_task(bus.publish("system.scan_complete", {"device_count": 1}))
+                )
+            if "write" in writers:
+                others.append(asyncio.create_task(ordinary_write()))
+            await asyncio.sleep(0.2)
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(NamePoisoningAlertRecorder, "_insert", interrupted_insert)
+        with pytest.raises(sqlite3.OperationalError):
+            await probe.run_round(follow_up=True)
+        await asyncio.gather(*others)
+
+        assert await _alerts(db) == []
+        observations = await _observations(db)
+        assert observations and all(row["confirmed"] == 0 for row in observations)
+        # The other writers' work is kept.
+        cursor = await db.execute("SELECT vendor FROM devices WHERE ip_address = ?", (POISONER_IP,))
+        vendor = (await cursor.fetchone())["vendor"]
+        assert vendor == ("Example Vendor B" if "write" in writers else "Example Vendor")
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'system.scan_complete'"
+        )
+        assert (await cursor.fetchone())[0] == (1 if "publish" in writers else 0)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_crash_before_fan_out_still_delivers_the_poisoning_alert(
+    tmp_path, monkeypatch
+) -> None:
+    """The process dies after the alert is stored and before anyone hears of it."""
+    from tests.integration.outbox_harness import delivered_after_restart
+
+    db = await _file_db(tmp_path)
+    try:
+        bus = EventBus(EventLog(db))
+        await _device(db, POISONER_IP, POISONER_MAC)
+        probe = _probe(db, bus, StubNetwork(poison_all=POISONER_IP), rng=random.Random(4))
+        _crash_before_alert_fan_out(monkeypatch)
+
+        with pytest.raises(_Crash):
+            await probe.run_round(follow_up=True)
+
+        [alert] = await _alerts(db)
+        sent = await delivered_after_restart(db)
+        assert [(item["event_type"], item["id"]) for item in sent] == [("alert.new", alert["id"])]
+    finally:
+        await db.close()
+
+
+def _crash_before_alert_fan_out(monkeypatch) -> None:
+    """Kill the process wherever an alert event leaves the recorder."""
+    append = EventLog.append
+    broadcast = EventBus._broadcast
+
+    async def crashing_append(self, event_type, payload, source_id=None):
+        if event_type.startswith("alert."):
+            raise _Crash
+        return await append(self, event_type, payload, source_id=source_id)
+
+    def crashing_broadcast(self, seq, event_type, payload, source_id):
+        if event_type.startswith("alert."):
+            raise _Crash
+        return broadcast(self, seq, event_type, payload, source_id)
+
+    monkeypatch.setattr(EventLog, "append", crashing_append)
+    monkeypatch.setattr(EventBus, "_broadcast", crashing_broadcast)
 
 
 @pytest.mark.asyncio

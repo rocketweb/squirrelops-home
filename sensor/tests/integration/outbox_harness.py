@@ -144,3 +144,22 @@ async def recover(dispatcher: AlertDispatcher, clock: Clock, seconds: float = 90
     await settle()
 
 
+
+
+async def delivered_after_restart(db) -> list[dict[str, Any]]:
+    """Start a fresh dispatcher on ``db``, as the sensor does after a crash.
+
+    Returns what one webhook method receives from the startup replay.
+    """
+    from squirrelops_home_sensor.events.bus import EventBus
+    from squirrelops_home_sensor.events.log import EventLog
+
+    endpoint = Endpoint()
+    dispatcher = make_dispatcher(db, EventBus(EventLog(db)), Clock(), [("webhook", endpoint)])
+    await dispatcher.start()
+    try:
+        await asyncio.sleep(0)
+        await dispatcher.drain_once()
+    finally:
+        await dispatcher.stop()
+    return endpoint.sent
