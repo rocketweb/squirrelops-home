@@ -129,6 +129,38 @@ struct SecurityKeyAuthenticatorTests {
         #expect(key.credentialCount == 1)
     }
 
+    @Test(
+        "A key reporting an invalid credential list size still enrols and excludes every credential",
+        arguments: [CBOR.int(-1), .int(Int.min), .unsigned(0)]
+    )
+    func invalidListSize(reported: CBOR) async throws {
+        let key = SoftwareAuthenticator(.init(reportedMaxCredentialCountInList: reported))
+        let source = FakeDeviceSource([key])
+        let elsewhere = Data(repeating: 1, count: 48)
+        let first = try await authenticator(source).enroll(excluding: [elsewhere], interaction: ScriptedInteraction())
+        await #expect(throws: SecurityKeyError.alreadyEnrolled) {
+            _ = try await authenticator(source).enroll(
+                excluding: [elsewhere, first.credentialId], interaction: ScriptedInteraction()
+            )
+        }
+        #expect(key.credentialCount == 1)
+        let result = try await authenticator(source).authenticate(
+            enrolled: [enrolled(first)], interaction: ScriptedInteraction()
+        )
+        #expect(result.credentialId == first.credentialId)
+    }
+
+    @Test("A PIN retry count outside its range is refused before the PIN is asked for", arguments: [-1, 256])
+    func invalidPINRetries(retries: Int) async throws {
+        let key = SoftwareAuthenticator(.init(pin: "4321", pinRetries: retries))
+        let interaction = ScriptedInteraction(pins: ["4321"])
+        await #expect(throws: SecurityKeyError.deviceError("unexpected response")) {
+            _ = try await authenticator(FakeDeviceSource([key])).enroll(excluding: [], interaction: interaction)
+        }
+        #expect(interaction.pinRequests.isEmpty)
+        #expect(key.credentialCount == 0)
+    }
+
     @Test("With two keys attached, the one the user touches is used and the other is cancelled")
     func multipleKeys() async throws {
         let idle = SoftwareAuthenticator(.init(touchedForSelection: false), channel: 0x0A0A_0A0A)

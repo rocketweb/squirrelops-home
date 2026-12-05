@@ -81,6 +81,62 @@ struct CTAP2MessageTests {
         #expect(info.supportsES256) // algorithms absent means ES256 per section 6.4
     }
 
+    /// A getInfo with the required members and the given extra members.
+    private static func getInfo(_ extra: [CBOR: CBOR]) throws -> CTAP2GetInfo {
+        var map: [CBOR: CBOR] = [
+            .unsigned(0x01): .array([.text("FIDO_2_1")]),
+            .unsigned(0x03): .bytes(aaguid),
+        ]
+        map.merge(extra) { _, new in new }
+        return try CTAP2GetInfo(cbor: .map(map))
+    }
+
+    @Test(
+        "getInfo counts, lengths and sizes outside their range are treated as absent",
+        arguments: [CBOR.int(-1), .int(-9_000), .unsigned(0), .unsigned(70_000), .unsigned(UInt64.max), .text("8")]
+    )
+    func ignoresOutOfRangeCounts(value: CBOR) throws {
+        let info = try Self.getInfo([
+            .unsigned(0x05): value,
+            .unsigned(0x07): value,
+            .unsigned(0x08): value,
+            .unsigned(0x0D): value,
+        ])
+        #expect(info.maxMessageSize == nil)
+        #expect(info.maxCredentialCountInList == nil)
+        #expect(info.maxCredentialIdLength == nil)
+        #expect(info.minPINLength == nil)
+    }
+
+    @Test("getInfo counts at the edges of their range are kept")
+    func keepsCountsAtTheirBounds() throws {
+        let low = try Self.getInfo([
+            .unsigned(0x05): .unsigned(1),
+            .unsigned(0x07): .unsigned(1),
+            .unsigned(0x08): .unsigned(1),
+            .unsigned(0x0D): .unsigned(4),
+        ])
+        #expect(low.maxMessageSize == 1)
+        #expect(low.maxCredentialCountInList == 1)
+        #expect(low.maxCredentialIdLength == 1)
+        #expect(low.minPINLength == 4)
+        let high = try Self.getInfo([
+            .unsigned(0x05): .unsigned(65_535),
+            .unsigned(0x07): .unsigned(65_535),
+            .unsigned(0x08): .unsigned(65_535),
+            .unsigned(0x0D): .unsigned(63),
+        ])
+        #expect(high.maxMessageSize == 65_535)
+        #expect(high.maxCredentialCountInList == 65_535)
+        #expect(high.maxCredentialIdLength == 65_535)
+        #expect(high.minPINLength == 63)
+    }
+
+    @Test("A minimum PIN length no PIN can meet is treated as absent", arguments: [UInt64(0), 3, 64, 1_000])
+    func ignoresUnmeetableMinimumPINLength(value: UInt64) throws {
+        #expect(try Self.getInfo([.unsigned(0x0D): .unsigned(value)]).minPINLength == nil)
+    }
+
     @Test("getInfo without the required members is rejected")
     func rejectsIncompleteGetInfo() {
         #expect(throws: CTAP2Error.self) {
@@ -245,6 +301,16 @@ struct CTAP2MessageTests {
         #expect(parsed.authenticatorData.signCount == 7)
         #expect(parsed.signature == Self.assertionSignature)
         #expect(parsed.numberOfCredentials == 1)
+    }
+
+    @Test("A getAssertion credential count outside its range is treated as absent", arguments: [CBOR.int(-1), .unsigned(0), .unsigned(70_000)])
+    func ignoresOutOfRangeNumberOfCredentials(value: CBOR) throws {
+        let parsed = try GetAssertionResponse(cbor: .map([
+            .unsigned(0x02): .bytes(Self.assertionAuthData),
+            .unsigned(0x03): .bytes(Self.assertionSignature),
+            .unsigned(0x05): value,
+        ]))
+        #expect(parsed.numberOfCredentials == nil)
     }
 
     // MARK: Status codes
