@@ -1,6 +1,7 @@
 # Spec: Known-device drift
 
-Status: draft for review, 2026-12-02. Not scheduled. Control surface.
+Status: built for SquirrelOps Home 2.3.0 (schema V18), 2026-12-05. Control surface. The draft
+below is kept as written; [As built](#as-built) records what changed and the owner's decisions.
 
 ## Problem
 
@@ -145,3 +146,50 @@ Fail first, then pass.
 2. Should UDP services (SNMP 161, TFTP 69) be in scope? The scanner is TCP connect only today.
 3. Should a banner change on a remote shell port alert, since it can mean the service was
    replaced?
+
+## As built
+
+What 2.3.0 ships, where it differs from the draft above.
+
+### Changes from the draft
+
+- **Schema V18.** Besides `device_port_events`, V18 adds `device_port_baselines`, one row per
+  device: the ports it offered while the sensor learned it, the ports seen since, the ports waiting
+  for a second confirming scan, the ports already reported, the count of conclusive scans, when
+  learning started and ended, the open alert, and who accepted the current baseline. It also adds
+  `device_open_ports.banner_identity`.
+- **Banner changes compare a stable identity**, not the raw banner. The identity keeps the part of
+  a response that names the service and its version and drops values that change on every
+  connection (an HTTP `Date` header, a MySQL scramble, clock times), so an unchanged service is
+  never recorded as `banner_changed`. Rows from before V18 start with no identity, and the next
+  scan fills it in without recording a change.
+- **A port the baseline never probed is learned quietly.** Ports added to the scan list in this
+  release do not alert on devices that already offered them.
+- **The scan list** is the union of the discovery ports, every `port_risks.py` rule port, and the
+  drift-only ports, with a test that keeps it so. It adds FTP (21), Telnet (23 and 2323), Android
+  Debug Bridge (5555), MySQL (3306), and PostgreSQL (5432), which also lets the FTP, Telnet, MySQL,
+  and PostgreSQL security insights fire (issue #120). Of these, Squirrel Scouts copies only FTP
+  onto mimic decoys, after a deception review.
+- **MySQL is probed weekly once known open.** MariaDB blocks a client host after
+  `max_connect_errors` (default 100) connections in a row that never log in, and a connect-only
+  probe counts. The count resets only on a successful login from that host, a server restart, or
+  FLUSH HOSTS, none of which the sensor causes. The first build probed a known-open 3306 once a
+  day, which still reaches the limit in about 100 days. On 2026-12-05 the owner set it to once a
+  week, about two years to the limit. A port not known open is still probed every scan. As a
+  result, a new MySQL service on an approved device can take up to a week to confirm, and a
+  stopped one up to a week to clear.
+- **The two-scan debounce applies at every profile** (open question 1 is still open). At the Lite
+  profile's 15-minute interval a new service alerts about 30 minutes after it appears; no fast
+  confirm rescan was built.
+- **Operator actions.** Expected is `POST /devices/{id}/ports/accept`, and the device's port
+  history is `GET /devices/{id}/port-events`.
+- **Identifiers in outbound text.** The drift summary names services and ports and never a MAC or
+  IP address. Issue #113 was fixed in the dispatcher for every alert type, so with Include Device
+  Identifiers off no title carries a MAC and no summary carries a MAC or IP address.
+
+### Owner decisions
+
+- **UDP services are deferred** (open question 2). The scanner stays TCP connect only.
+- **Alerting on a banner change on a remote shell port is deferred** (open question 3). Banner
+  changes are recorded as `banner_changed` events and shown in Port History, and do not alert.
+
