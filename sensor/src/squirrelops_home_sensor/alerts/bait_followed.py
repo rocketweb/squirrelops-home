@@ -189,15 +189,21 @@ class BaitFollowedRecorder:
         }
 
     async def _device(self, source_ip: str, source_mac: str | None) -> aiosqlite.Row | None:
+        """The inventory device that made the lookup, if it can be told.
+
+        A hardware address names the device. With one in hand and no device
+        that has it, the source is a device the inventory does not know yet;
+        the row last seen at the address belongs to another device and must
+        not lend it a name or a trusted-scanner exemption. Only a lookup with
+        no hardware address falls back to the address.
+        """
         if source_mac:
             async with self._db.execute(
                 "SELECT * FROM devices WHERE lower(mac_address) = ? "
                 "ORDER BY last_seen DESC LIMIT 1",
                 (source_mac,),
             ) as cursor:
-                row = await cursor.fetchone()
-            if row is not None:
-                return row
+                return await cursor.fetchone()
         async with self._db.execute(
             "SELECT * FROM devices WHERE ip_address = ? ORDER BY last_seen DESC LIMIT 1",
             (source_ip,),
