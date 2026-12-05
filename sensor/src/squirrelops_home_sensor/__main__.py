@@ -835,7 +835,10 @@ def create_orchestrator(
             virtual_ip_range_end=scouts_cfg.get("virtual_ip_range_end", 250),
             network_publisher=network_publisher,
             deployment_secret=deployment_secret,
-        )
+            restart_max_attempts=int(decoy_cfg.get("restart_max_attempts", 3) or 1),
+            restart_window_seconds=int(decoy_cfg.get("restart_window_seconds", 300)),
+        ),
+        health_check_interval=int(decoy_cfg.get("health_check_interval", 1800)),
     )
 
 
@@ -1005,10 +1008,15 @@ def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> An
 
 
 class _OrchestratorWrapper:
-    """Wraps DecoyOrchestrator to provide simple start()/stop()."""
+    """Wraps DecoyOrchestrator: resume at start, then health checks on a schedule."""
 
-    def __init__(self, orchestrator: Any) -> None:
+    def __init__(self, orchestrator: Any, *, health_check_interval: int = 1800) -> None:
+        from squirrelops_home_sensor.decoys.orchestrator import DecoyHealthMonitor
+
         self._orchestrator = orchestrator
+        self.health_monitor = DecoyHealthMonitor(
+            orchestrator, interval=health_check_interval
+        )
 
     @property
     def inner(self) -> Any:
@@ -1022,8 +1030,11 @@ class _OrchestratorWrapper:
                 logger.info("Resumed %d decoys at startup", resumed)
         except Exception:
             logger.exception("Failed to resume decoys at startup")
+        await self.health_monitor.start()
 
     async def stop(self) -> None:
+        # Stop checking first, or shutdown looks like every listener died.
+        await self.health_monitor.stop()
         await self._orchestrator.stop_all()
 
 
