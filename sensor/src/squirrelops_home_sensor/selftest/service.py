@@ -32,6 +32,7 @@ from typing import Any
 
 from squirrelops_home_sensor.selftest.alerting import TripwireAlert
 from squirrelops_home_sensor.selftest.model import (
+    SKIPPED_TWICE_REASON,
     DecoyResult,
     DeliveryCheck,
     RunMode,
@@ -152,6 +153,7 @@ class SelfTestService:
             decoys: list[DecoyResult] = []
             for target in targets:
                 decoys.append(await self._probe_local(target))
+            await self._fail_repeated_skips(decoys)
             delivery = await self._delivery(mode, delivery_methods)
             result = RunResult(
                 mode=mode,
@@ -164,6 +166,36 @@ class SelfTestService:
             )
             await self._record(result)
             return result
+
+    async def _fail_repeated_skips(self, decoys: list[DecoyResult]) -> None:
+        """Fail a decoy at stage 1 when the previous local run also skipped it.
+
+        A restart in progress is a skip, not a failure, but a decoy that is
+        restarting on every run would otherwise never be proven and never
+        raise the run-level alert. App probes cover one decoy and are not
+        local runs, so they neither break nor extend a run of skips.
+        """
+        if not any(decoy.status == "skipped" for decoy in decoys):
+            return
+        cursor = await self._db.execute(
+            """SELECT id, started_at, finished_at, mode, result, detail
+               FROM self_test_runs WHERE mode != 'from_app'
+               ORDER BY id DESC LIMIT 1"""
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return
+        skipped_before = {
+            decoy.decoy_id
+            for decoy in _run_from_row(row).decoys
+            if decoy.skipped_as_restarting
+        }
+        for decoy in decoys:
+            if decoy.status == "skipped" and decoy.decoy_id in skipped_before:
+                decoy.status = "failed"
+                decoy.last_stage_passed = 0
+                decoy.failed_stage = 1
+                decoy.reason = SKIPPED_TWICE_REASON
 
     async def _delivery(
         self, mode: RunMode, methods: list[str] | None

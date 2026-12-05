@@ -538,6 +538,81 @@ async def test_restarting_decoy_is_skipped_not_failed(handler, event_bus, servic
     assert result.decoys[0].reason == "decoy restarting"
 
 
+async def test_decoy_skipped_in_two_consecutive_runs_fails_the_second(
+    db, handler, event_bus, service, classic,
+):
+    """A decoy that is always restarting must not pass forever by being skipped."""
+    handler.subscribe_to(event_bus)
+    orchestrator, _decoy = classic
+    orchestrator.get_decoy(DECOY_ID).health = DecoyHealth.RESTARTING
+
+    first = await service.run(mode="scheduled")
+    assert first.result == "skipped"
+    assert await _rows(db, "SELECT * FROM home_alerts") == []
+
+    second = await service.run(mode="on_demand", delivery_methods=[])
+    assert second.result == "failed"
+    [decoy] = second.decoys
+    assert decoy.status == "failed"
+    assert decoy.failed_stage == 1
+    assert decoy.last_stage_passed == 0
+    assert decoy.reason == "skipped twice: decoy restarting"
+    [alert] = await _rows(
+        db, "SELECT * FROM home_alerts WHERE alert_type = 'system.tripwire_failed'"
+    )
+    detail = json.loads(alert["detail"])
+    assert detail["failing"][0]["decoy_id"] == DECOY_ID
+    assert detail["failing"][0]["stage"] == 1
+    assert detail["failing"][0]["reason"] == "skipped twice: decoy restarting"
+
+    # Still restarting on the third run: still failed, the same one alert.
+    third = await service.run(mode="scheduled")
+    assert third.result == "failed"
+    assert third.decoys[0].reason == "skipped twice: decoy restarting"
+    alerts = await _rows(
+        db, "SELECT * FROM home_alerts WHERE alert_type = 'system.tripwire_failed'"
+    )
+    assert len(alerts) == 1
+
+    orchestrator.get_decoy(DECOY_ID).health = DecoyHealth.ACTIVE
+    recovered = await service.run(mode="scheduled")
+    assert recovered.result == "passed"
+    [alert] = await _rows(
+        db, "SELECT * FROM home_alerts WHERE alert_type = 'system.tripwire_failed'"
+    )
+    assert alert["device_count"] == 0
+
+
+async def test_skips_separated_by_a_pass_or_an_app_probe_are_not_consecutive(
+    db, handler, event_bus, service, classic,
+):
+    handler.subscribe_to(event_bus)
+    orchestrator, decoy = classic
+    record = orchestrator.get_decoy(DECOY_ID)
+
+    record.health = DecoyHealth.RESTARTING
+    assert (await service.run(mode="scheduled")).result == "skipped"
+    record.health = DecoyHealth.ACTIVE
+    assert (await service.run(mode="scheduled")).result == "passed"
+    record.health = DecoyHealth.RESTARTING
+    assert (await service.run(mode="scheduled")).result == "skipped"
+
+    # An app probe covers one decoy over the LAN; it is not a local run and
+    # does not break or extend a run of skips.
+    record.health = DecoyHealth.ACTIVE
+    source_port = _free_port(decoy.bind_address)
+    grant = await service.issue_ticket(
+        client_host=decoy.bind_address, fingerprint="sha256:a", source_port=source_port,
+    )
+    await asyncio.to_thread(_raw_request, grant.address, grant.port, source_port)
+    assert (await service.complete_ticket(grant.nonce, fingerprint="sha256:a")).result == "passed"
+
+    record.health = DecoyHealth.RESTARTING
+    result = await service.run(mode="scheduled")
+    assert result.result == "failed"
+    assert result.decoys[0].reason == "skipped twice: decoy restarting"
+
+
 async def test_stopped_listener_fails_at_stage_one(db, handler, event_bus, service, classic):
     handler.subscribe_to(event_bus)
     _orchestrator, decoy = classic

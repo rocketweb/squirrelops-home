@@ -15,6 +15,11 @@ STAGE_NAMES = {
     4: "delivery",
 }
 
+# A decoy skipped as restarting in two consecutive local runs fails the
+# second at stage 1 with this reason. Without it, a decoy stuck restarting
+# would be skipped on every run and never raise the run-level alert.
+SKIPPED_TWICE_REASON = "skipped twice: decoy restarting"
+
 
 @dataclass
 class DecoyResult:
@@ -32,6 +37,13 @@ class DecoyResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def skipped_as_restarting(self) -> bool:
+        """Skipped this run, or failed only because it was skipped again."""
+        return self.status == "skipped" or (
+            self.status == "failed" and self.reason == SKIPPED_TWICE_REASON
+        )
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> DecoyResult:
@@ -131,7 +143,8 @@ def overall_result(
 ) -> RunResultValue:
     """Fold per-decoy and per-method outcomes into one run result.
 
-    ``failed``: any decoy failed stages 1 to 3, or a test event was refused.
+    ``failed``: any decoy failed stages 1 to 3 (a decoy skipped in two
+    consecutive runs counts as failed at stage 1), or a test event was refused.
     ``skipped``: nothing was proven (no decoys, or every decoy was restarting).
     ``partial``: something was proven and nothing failed, but a decoy was
     skipped or a delivery method is currently failing real deliveries.
