@@ -72,7 +72,8 @@ class MethodConfig:
         self.name: str = config["name"]
         self.handler: AlertHandler = config["handler"]
         self.min_severity: Severity = Severity(config.get("min_severity", "low"))
-        # Optional: one message for a backlog (Slack after an outage).
+        # Optional: one message when more than the digest threshold of rows
+        # are due at once, after an outage or in a burst (Slack).
         self.digest_handler: DigestHandler | None = config.get("digest_handler")
 
     def accepts(self, severity: Severity) -> bool:

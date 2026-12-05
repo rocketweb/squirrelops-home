@@ -840,7 +840,11 @@ minute chosen per install, and whenever you click **Run self-test** on the
 Dashboard. The daily run does not send test messages, because a daily test in
 Slack trains people to ignore the channel; it reads each method's last real
 delivery instead. **Run self-test** sends one message per enabled method,
-clearly labelled as a test, with no device, address, or decoy in it.
+clearly labelled as a test, with no device, address, or decoy in it. On the
+Automation Webhook and Home Assistant Events its event type is `alert.test`, so
+an automation that acts on `alert.new` never acts on it. A test message is sent
+once and not retried; if the method refuses it, the run reports that method as
+failing.
 
 **What you see.**
 
@@ -856,19 +860,33 @@ clearly labelled as a test, with no device, address, or decoy in it.
   *not verified*.
 
 A decoy that is restarting during a run is reported as skipped, not as a
-failure.
+failure. A decoy skipped in two runs in a row fails the second at stage 1 with
+the reason *skipped twice: decoy restarting*, which raises the Detection
+Self-Test alert, so a decoy stuck restarting cannot pass unnoticed.
 
 **Test from this Mac.** A test from the sensor itself reaches each fake host
 directly, without crossing the proxy ARP and port forwarding a device on your
 network goes through. When the app runs on a different Mac than the sensor,
-**Test from this Mac** connects to each fake host across the network and
-reports the same stages, proving the path an intruder would take. The button is
-not shown when the app runs on the sensor's own Mac; there, the honest display
-is that the local path is verified and the network path is not.
+**Test from this Mac** connects across the network to one fake host (a Squirrel
+Scouts host or the Studio Build Mac) and reports the same stages, proving the
+path an intruder would take. The sensor picks the host at random for each
+click, because connecting to every fake host in turn would show anyone watching
+your network which hosts are decoys. Only one run is in flight at a time, and
+it runs only when you click; nothing schedules it.
+
+The Detection card lists each fake host with *Network path verified today
+04:12* or *Network path not verified yet*, so coverage builds up over several
+clicks. On an install without fake hosts the classic decoys stand in. The
+button is not shown when the app runs on the sensor's own Mac; there the card
+says *Local path verified; network path not verified* (or *Network path not
+verified* while the local self-test has not passed), because a test from that
+Mac cannot cross the network path.
 
 **Not covered yet.** On the Studio Build Mac the self-test covers the AI API
 listeners (ports 11434, 1234, and 8765). An SSH or SMB login test needs a
-real login with the planted password and is planned separately.
+real login with the planted password and is planned separately. A test
+connection to the Studio Build Mac is left out of the intent and stage it tracks
+for each source address, so a self-test never shows up there.
 
 ### Decoy Detail Sheet
 
@@ -1060,9 +1078,9 @@ Connection-count changes alone are not redelivered.
 retried.** Each alert waits in a queue on the sensor until its method accepts it,
 including across a sensor restart. A method that fails backs off (30 seconds,
 doubling to 15 minutes) and then sends everything that waited, oldest first.
-When Slack comes back with more than five alerts waiting, they arrive as one
-summary message instead of a burst; the webhook and Home Assistant always get
-each event, because automations need each one. A message sent late says so.
+When more than five alerts are due for Slack at once, whether after an outage
+or in a sudden burst, they arrive as one summary message; the webhook and Home
+Assistant always get each event, because automations need each one. A message sent late says so.
 An alert that cannot be delivered within 24 hours is given up, and each method
 holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
 first, Critical last). When that happens, or a method has been failing for 30

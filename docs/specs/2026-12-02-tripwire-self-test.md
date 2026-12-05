@@ -1,7 +1,8 @@
 # Spec: Tripwire self-test
 
-Status: draft for review, 2026-12-02. Not scheduled. Control surface, with one decoy-surface
-constraint called out below.
+Status: built for 2.3.0 (schema V21). Drafted 2026-12-02; owner decisions recorded 2026-12-05
+under "As built" at the end. Control surface, with one decoy-surface constraint called out
+below. Where the design text below and "As built" differ, "As built" is what shipped.
 
 ## Problem
 
@@ -45,7 +46,7 @@ A run walks four stages and records the first one that fails.
 | 1. Listener | The decoy accepts a connection on its advertised address and port | The sensor connects from its own host |
 | 2. Evidence | The connection produced a `decoy_connections` row and a `decoy.trip` event | Read back by the run's probe id |
 | 3. Alert path | The decoy handler would have raised an alert for it | The handler reaches the alert-creation call with the probe marked as a self-test |
-| 4. Delivery | Each enabled method accepts an event | On demand only: one clearly labelled test event per method |
+| 4. Delivery | Each enabled method accepts an event | On demand only: one clearly labelled test event per method, envelope event `alert.test` |
 
 Stage 4 does not run on the schedule. A daily test message in Slack trains people to ignore the
 channel. On the schedule, stage 4 is replaced by a read of delivery health (last successful
@@ -80,15 +81,21 @@ nonce, valid ten seconds), connects to the decoy itself, and the sensor matches 
 app's source address and port. Result: the same four stages, with stage 1 crossing the real
 network path.
 
+Each run probes exactly one fake host, which the sensor draws with a CSPRNG; the ticket request
+names only the app's source port. A run that connected to every fake host in turn would show
+anyone watching the LAN which hosts are decoys. The mode runs only on demand.
+
 ### Schedule
 
 Once per day at a per-install random minute, plus once after startup when decoys have settled,
 plus on demand from the app (`POST /system/self-test`). Runs are serialized with decoy lifecycle
 operations so a restart in progress is reported as "skipped, decoy restarting", not as a failure.
+A decoy skipped in two consecutive local runs fails the second at stage 1 with the reason
+"skipped twice: decoy restarting", which raises `system.tripwire_failed`.
 
 ### Results
 
-New table, next schema version:
+New table, schema V21:
 
 ```sql
 CREATE TABLE self_test_runs (
@@ -120,7 +127,13 @@ days.
 
 ## Studio Build Mac
 
-Phase 1 covers its synthetic API listeners like any other decoy. An SSH or SMB login self-test
+Phase 1 covers its synthetic API listeners like any other decoy. Those listeners grade each
+request into a per-source campaign before the alert handler sees it, so grading leaves the probe
+out: the composition root gives the campaign store a callable backed by the registry's read-only
+`expects` lookup, and the store skips saving an observation the callable claims after computing
+the same advanced state any client gets. No decoy module imports the registry.
+
+An SSH or SMB login self-test
 would exercise the guest log channel and peer attribution, which is the most valuable path to
 prove and the most sensitive: it means a real login with the planted password and a self-test
 exemption on a credential trip. That is phase 2 and needs a deception review of its own before
@@ -144,7 +157,44 @@ Fail first, then pass.
 ## Open questions
 
 1. Should on-demand stage 4 send to every enabled method at once, or let the operator pick one?
+   Built: every enabled method at once from the app; the route also accepts a list of method
+   names.
 2. For a single-Mac install, is there an acceptable way to prove the LAN path, or is "local path
-   verified, LAN path not verified" the honest display?
+   verified, LAN path not verified" the honest display? Built: the honest display, "Local path
+   verified; network path not verified".
 3. Does the Linux sensor container reach its own published decoy ports in a way that exercises
-   the sidecar's `publish_listener` path, or does it also need the from-app mode?
+   the sidecar's `publish_listener` path, or does it also need the from-app mode? Deferred while
+   the Linux release is paused.
+
+## As built for 2.3.0
+
+Owner decisions of 2026-12-05 are final.
+
+- **Schema.** V21 adds `self_test_runs` and `decoy_connections.self_test`. The durable alert
+  outbox is V20.
+- **Test events.** Stage 4 sends each enabled method one labelled event straight to the method,
+  outside the delivery queue, under the envelope event `alert.test` with alert type
+  `system.tripwire_test`. Receivers keyed on `alert.new` never see one. The scheduled run reads
+  stored delivery health from the outbox instead (`AlertDispatcher.delivery_health`).
+- **Test from this Mac probes one random fake host per run.** The ticket route takes no decoy
+  id. The sensor draws a ready fake host (a Scouts host or the Studio Build Mac) with
+  `secrets.SystemRandom`, host first so a host with many services is not favoured, then one of
+  its services; an install without fake hosts draws a classic listener. A client certificate
+  holds at most one outstanding ticket (a second is refused with 409), and the app refuses a
+  second run while one is in flight. Each run records `lan_verified_at` for the decoy it proved,
+  and the app lists every fake host with when its network path was last proven, so coverage
+  builds up over several runs. Nothing schedules this mode.
+- **Network path not verified.** When the app runs on the sensor's own Mac and no network path
+  has been proven, the detection card says "Local path verified; network path not verified" (or
+  "Network path not verified" while the local path has not passed) instead of staying silent.
+- **Skipped twice counts as failed.** A decoy skipped as restarting in two consecutive local
+  runs fails the second at stage 1, reason "skipped twice: decoy restarting", raising
+  `system.tripwire_failed`. App probes do not break or extend a run of skips.
+- **Studio campaign grading.** Self-test observations are left out of grading rather than
+  advanced and restored; the control-surface campaign guard was removed. A real observation that
+  lands during a probe is graded normally.
+- **Snapshot coverage.** The byte-for-byte snapshot covers every classic decoy type, a Scouts
+  fake host's HTTP and banner listeners, and the Studio Build Mac API listener, masking only the
+  Date header and the dev server's per-request id.
+- **Linux sidecar publish path** (open question 3) is deferred while the Linux release is
+  paused.
