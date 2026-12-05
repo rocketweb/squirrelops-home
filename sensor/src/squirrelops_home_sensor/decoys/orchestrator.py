@@ -23,6 +23,7 @@ import secrets
 import socket
 import subprocess
 import sys
+from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
@@ -141,9 +142,17 @@ class DecoyRecord:
 # Protocols
 # ---------------------------------------------------------------------------
 
+class EventTransactionProtocol(Protocol):
+    async def publish(self, event_type: str, payload: dict) -> int: ...
+
+
 @runtime_checkable
 class EventBusProtocol(Protocol):
     async def publish(self, event_type: str, payload: dict) -> int: ...
+
+    def transaction(
+        self, db: Any = None
+    ) -> AbstractAsyncContextManager[EventTransactionProtocol]: ...
 
 
 @runtime_checkable
