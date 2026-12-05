@@ -57,7 +57,7 @@ struct AlertFeedView: View {
                 "security.name_poisoning",
             ]
         ),
-        ("System", ["system.sensor_offline", "system.learning_complete"]),
+        ("System", ["system.sensor_offline", "system.learning_complete", "system.delivery_failed"]),
     ]
 
     private static let isoFormatter = ISO8601DateFormatter()

@@ -954,6 +954,8 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
     public let deviceCount: Int?
     public let riskDescription: String?
     public let remediation: String?
+    /// Each delivery method's latest state for this alert (GET /alerts/{id} only).
+    public let deliveries: [AlertDeliveryEntry]?
 
     public init(
         id: Int,
@@ -974,7 +976,8 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
         affectedDevices: [AffectedDevice]? = nil,
         deviceCount: Int? = nil,
         riskDescription: String? = nil,
-        remediation: String? = nil
+        remediation: String? = nil,
+        deliveries: [AlertDeliveryEntry]? = nil
     ) {
         self.id = id
         self.incidentId = incidentId
@@ -995,6 +998,7 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
         self.deviceCount = deviceCount
         self.riskDescription = riskDescription
         self.remediation = remediation
+        self.deliveries = deliveries
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -1021,6 +1025,48 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
         case deviceCount = "device_count"
         case riskDescription = "risk_description"
         case remediation
+        case deliveries
+    }
+}
+
+/// One delivery method's latest state for an alert. ``lastError`` is an
+/// exception class name; the sensor never sends message text or a URL.
+public struct AlertDeliveryEntry: Codable, Sendable, Equatable, Hashable {
+    public let method: String
+    public let label: String
+    public let state: String
+    public let attempts: Int
+    public let lastError: String?
+    public let enqueuedAt: String
+    public let deliveredAt: String?
+    public let finishedAt: String?
+
+    public init(
+        method: String,
+        label: String,
+        state: String,
+        attempts: Int,
+        lastError: String? = nil,
+        enqueuedAt: String,
+        deliveredAt: String? = nil,
+        finishedAt: String? = nil
+    ) {
+        self.method = method
+        self.label = label
+        self.state = state
+        self.attempts = attempts
+        self.lastError = lastError
+        self.enqueuedAt = enqueuedAt
+        self.deliveredAt = deliveredAt
+        self.finishedAt = finishedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case method, label, state, attempts
+        case lastError = "last_error"
+        case enqueuedAt = "enqueued_at"
+        case deliveredAt = "delivered_at"
+        case finishedAt = "finished_at"
     }
 }
 
@@ -1658,6 +1704,8 @@ public struct StatusResponse: Codable, Sendable {
     public let alertCount: Int
     public let eventSeq: Int?
     public let deepDecoy: DeepDecoyStatus?
+    /// Queued delivery methods' health. Absent from sensors before durable delivery.
+    public let alertDelivery: [AlertDeliveryStatus]?
 
     public init(
         profile: String,
@@ -1668,7 +1716,8 @@ public struct StatusResponse: Codable, Sendable {
         version: String? = nil,
         apiProtocolVersion: Int? = nil,
         eventSeq: Int? = nil,
-        deepDecoy: DeepDecoyStatus? = nil
+        deepDecoy: DeepDecoyStatus? = nil,
+        alertDelivery: [AlertDeliveryStatus]? = nil
     ) {
         self.version = version
         self.apiProtocolVersion = apiProtocolVersion
@@ -1679,6 +1728,7 @@ public struct StatusResponse: Codable, Sendable {
         self.alertCount = alertCount
         self.eventSeq = eventSeq
         self.deepDecoy = deepDecoy
+        self.alertDelivery = alertDelivery
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1691,6 +1741,44 @@ public struct StatusResponse: Codable, Sendable {
         case alertCount = "alert_count"
         case eventSeq = "event_seq"
         case deepDecoy = "deep_decoy"
+        case alertDelivery = "alert_delivery"
+    }
+}
+
+/// One queued alert delivery method's health, from GET /system/status.
+public struct AlertDeliveryStatus: Codable, Sendable, Equatable {
+    public let method: String
+    public let label: String
+    public let pending: Int
+    public let failingSince: String?
+    public let lastDeliveredAt: String?
+    public let expired24h: Int
+    public let dropped24h: Int
+
+    public init(
+        method: String,
+        label: String,
+        pending: Int,
+        failingSince: String? = nil,
+        lastDeliveredAt: String? = nil,
+        expired24h: Int = 0,
+        dropped24h: Int = 0
+    ) {
+        self.method = method
+        self.label = label
+        self.pending = pending
+        self.failingSince = failingSince
+        self.lastDeliveredAt = lastDeliveredAt
+        self.expired24h = expired24h
+        self.dropped24h = dropped24h
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case method, label, pending
+        case failingSince = "failing_since"
+        case lastDeliveredAt = "last_delivered_at"
+        case expired24h = "expired_24h"
+        case dropped24h = "dropped_24h"
     }
 }
 

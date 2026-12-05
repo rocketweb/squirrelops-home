@@ -963,6 +963,62 @@ class TestMigrationV13:
         await db.close()
 
 
+class TestMigrationV20:
+    """V20: durable alert delivery."""
+
+    @pytest.mark.asyncio
+    async def test_v20_creates_the_delivery_tables(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+        for table in ("alert_deliveries", "alert_delivery_methods", "alert_delivery_watermark"):
+            cursor = await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            )
+            assert await cursor.fetchone() is not None, table
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v20_starts_the_watermark_at_existing_events(self, tmp_path) -> None:
+        """Upgrading must not resend every historical alert."""
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+        for _ in range(3):
+            await db.execute(
+                "INSERT INTO events (event_type, payload) VALUES ('alert.new', '{}')"
+            )
+        await db.execute("DELETE FROM schema_version WHERE version >= 20")
+        for table in ("alert_deliveries", "alert_delivery_methods", "alert_delivery_watermark"):
+            await db.execute(f"DROP TABLE {table}")
+        await db.commit()
+
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        cursor = await db.execute("SELECT last_seq FROM alert_delivery_watermark")
+        assert (await cursor.fetchone())[0] == 3
+        cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v20_allows_one_pending_row_per_alert_and_method(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+        await db.execute(
+            "INSERT INTO home_alerts (id, alert_type, severity, title, detail) "
+            "VALUES (1, 'decoy.trip', 'high', 't', '{}')"
+        )
+        insert = (
+            "INSERT INTO alert_deliveries (alert_id, method, event_type, event_seq, state, "
+            "next_attempt_at, enqueued_at) VALUES (1, 'slack', 'alert.new', 1, ?, 'x', 'x')"
+        )
+        await db.execute(insert, ("pending",))
+        await db.execute(insert, ("delivered",))
+        with pytest.raises(aiosqlite.IntegrityError):
+            await db.execute(insert, ("pending",))
+        await db.close()
+
+
 class TestMigrationV18:
     """V18: drift tables and device_open_ports.banner_identity for known-device drift."""
 

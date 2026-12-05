@@ -1,8 +1,12 @@
-"""Alert dispatcher -- fans out alerts to configured delivery methods.
+"""Alert dispatcher -- delivers alerts to configured delivery methods.
 
 Each method is an async callable that receives an alert payload dict.
 Methods can have a minimum severity threshold so that low-priority
 alerts only go to the log, while critical alerts go everywhere.
+
+Delivery is durable: alerts are queued per method in ``alert_deliveries``
+(see ``alerts/outbox.py``) and delivered at least once within 24 hours, or
+the operator is told they were not.
 
 Built-in method factories:
   - ``create_slack_handler(webhook_url)`` -- POST to Slack webhook
@@ -11,19 +15,37 @@ Built-in method factories:
   - ``create_apns_stub_handler()`` -- no-op placeholder (kept for compat)
 """
 
+from __future__ import annotations
+
+import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from time import monotonic, time
+from datetime import UTC, datetime, timedelta
+from time import time
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from squirrelops_home_sensor.alerts.types import Severity, severity_emoji
+import aiosqlite
+
+from squirrelops_home_sensor.alerts.outbox import (
+    DELIVERY_MAX_AGE,
+    FAILING_ALERT_AFTER,
+    FINISHED_RETENTION,
+    MAX_PENDING_PER_METHOD,
+    SLACK_DIGEST_THRESHOLD,
+    UNQUEUED_METHODS,
+    DeliveryOutbox,
+    DueDelivery,
+    MethodHealth,
+    iso,
+    method_label,
+    parse_iso,
+)
+from squirrelops_home_sensor.alerts.types import AlertType, Severity, severity_emoji
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +62,9 @@ class EventBusProtocol(Protocol):
 
 # -- Method configuration --------------------------------------------
 
+DigestHandler = Callable[[list[AlertPayload]], Awaitable[None]]
+
+
 class MethodConfig:
     """Wraps a method configuration dict for convenience."""
 
@@ -47,6 +72,8 @@ class MethodConfig:
         self.name: str = config["name"]
         self.handler: AlertHandler = config["handler"]
         self.min_severity: Severity = Severity(config.get("min_severity", "low"))
+        # Optional: one message for a backlog (Slack after an outage).
+        self.digest_handler: DigestHandler | None = config.get("digest_handler")
 
     def accepts(self, severity: Severity) -> bool:
         """Return True if this method should receive alerts at the given
@@ -54,243 +81,610 @@ class MethodConfig:
         return severity >= self.min_severity
 
 
-@dataclass
-class _DeliveryFailureState:
-    consecutive_failures: int = 0
-    retry_after: float = 0.0
-
-
 class AlertDeliveryError(RuntimeError):
     """A credential-safe notification delivery failure."""
+
+
+def _is_lifecycle_update(payload: AlertPayload) -> bool:
+    """A dismissed, actioned, or resolved alert is not notification eligible.
+
+    ``alert.updated`` also carries lifecycle bookkeeping. Delivering it would
+    turn closure into a page.
+    """
+    detail = payload.get("detail")
+    return bool(
+        payload.get("read_at")
+        or payload.get("actioned_at")
+        or (isinstance(detail, dict) and detail.get("resolved_at"))
+    )
 
 
 # -- Alert Dispatcher ------------------------------------------------
 
 class AlertDispatcher:
-    """Fans out alert payloads to all configured delivery methods.
+    """Queues alerts per delivery method and delivers them at least once.
+
+    ``alert.new`` and ``alert.updated`` events are enqueued in
+    ``alert_deliveries`` for every method whose minimum severity they meet;
+    one worker loop drains each method's due rows, oldest first. A failed
+    send backs off the method (30 s doubling to 900 s), not the row. Rows
+    older than ``max_age`` expire and overflow beyond
+    ``max_pending_per_method`` drops the oldest of the lowest severity; both,
+    and a method failing for ``failing_alert_after``, raise a
+    ``system.delivery_failed`` alert that is never queued for the method it
+    is about. The ``log`` method is synchronous and never queued.
+
+    An update is queued only when its severity or title differs from what the
+    method last delivered for that alert, and at most once per
+    ``renotify_cooldown`` after the last delivered update; a held update is
+    sent when the cooldown ends.
 
     Parameters
     ----------
     methods:
-        List of method config dicts, each with keys:
-        - ``name``: human label (e.g. "slack", "log")
-        - ``handler``: async callable(alert_payload)
-        - ``min_severity``: minimum severity string (default "low")
+        Method config dicts with ``name``, ``handler``, ``min_severity`` and
+        optional ``digest_handler``. Ignored when ``methods_provider`` is set.
+    db:
+        Open aiosqlite connection with schema V14+.
+    methods_provider:
+        Returns the current method dicts; called on every enqueue and drain
+        so configuration changes apply without a restart.
+    clock:
+        Returns the current UTC time. Injected by tests.
     """
 
     def __init__(
         self,
-        methods: list[dict[str, Any]],
+        methods: list[dict[str, Any]] | None = None,
         *,
+        db: aiosqlite.Connection,
+        methods_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        clock: Callable[[], datetime] | None = None,
         failure_backoff_base: float = 30.0,
         failure_backoff_max: float = 900.0,
         renotify_cooldown: float = 300.0,
-        max_tracked_alerts: int = 4096,
+        max_age: timedelta = DELIVERY_MAX_AGE,
+        max_pending_per_method: int = MAX_PENDING_PER_METHOD,
+        digest_threshold: int = SLACK_DIGEST_THRESHOLD,
+        failing_alert_after: timedelta = FAILING_ALERT_AFTER,
+        poll_interval: float = 30.0,
     ) -> None:
-        self._methods = [MethodConfig(m) for m in methods]
-        self._failure_states: dict[str, _DeliveryFailureState] = {}
+        if max_pending_per_method < 1:
+            raise ValueError("max_pending_per_method must be positive")
+        self._static_methods = list(methods or [])
+        self._methods_provider = methods_provider
+        self._db = db
+        self._outbox = DeliveryOutbox(db)
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._failure_backoff_base = failure_backoff_base
         self._failure_backoff_max = failure_backoff_max
-        self._clock: Callable[[], float] = monotonic
-        # alert id -> ((severity, title), time of last re-notification or None)
-        if max_tracked_alerts < 1:
-            raise ValueError("max_tracked_alerts must be positive")
-        self._notified_summaries: OrderedDict[
-            Any, tuple[tuple[str, str], float | None]
-        ] = OrderedDict()
-        self._renotify_cooldown = renotify_cooldown
-        self._max_tracked_alerts = max_tracked_alerts
+        self._renotify_cooldown = timedelta(seconds=renotify_cooldown)
+        self._max_age = max_age
+        self._max_pending = max_pending_per_method
+        self._digest_threshold = digest_threshold
+        self._failing_alert_after = failing_alert_after
+        self._poll_interval = poll_interval
+        self._bus: Any | None = None
+        self._fallback_lock = asyncio.Lock()
+        self._method_locks: dict[str, asyncio.Lock] = {}
+        self._wake = asyncio.Event()
+        self._replayed_through = 0
+        self._task: asyncio.Task[None] | None = None
+        self._last_housekeeping: datetime | None = None
+
+    # -- Wiring ------------------------------------------------------------
 
     def subscribe_to(self, event_bus: EventBusProtocol) -> None:
-        """Subscribe to new alerts and to material changes to open ones."""
-        event_bus.subscribe(["alert.new"], self._on_alert_event)
-        event_bus.subscribe(["alert.updated"], self._on_alert_updated)
+        """Subscribe to new alerts and to changes to open ones."""
+        self._bus = event_bus
+        event_bus.subscribe(["alert.new", "alert.updated"], self._on_alert_event)
 
-    async def _on_alert_updated(
-        self,
-        event: dict[str, Any] | str,
-        payload: AlertPayload | None = None,
-        *args: Any,
-    ) -> None:
-        """Deliver an updated alert only when what the user would read changed.
+    async def start(self) -> None:
+        """Enqueue alert events the last run did not, then start delivering.
 
-        A decoy-trip alert folds every repeat connection from one source into a
-        single open row, so a scan burst can update the same alert hundreds of
-        times. Delivering each update would be worse than the silence it
-        replaces, so an update is only notified when its visible summary
-        changes, meaning severity or title, and at most once per cooldown.
-
-        Severity and title are the right signal because they are what the alert
-        row shows: the title promotes to "Port scan detected from X" the moment
-        a second endpoint is touched, which is the moment the character of the
-        event actually changed.
+        The watermark is the last event sequence enqueued. An event published
+        before a crash but never enqueued is after it, so it is enqueued now.
+        Live events at or below the replayed sequence are skipped: they are
+        in the replay.
         """
-        payload = self._payload_of(event, payload)
-        if payload is None:
-            return
+        async with self._serialized():
+            watermark = await self._outbox.watermark()
+            events = await self._outbox.alert_events_after(watermark)
+        self._replayed_through = events[-1][0] if events else watermark
+        for seq, event_type, payload in events:
+            await self.enqueue(seq, event_type, payload)
+        if events:
+            logger.info("Re-queued %d alert events after restart", len(events))
+        if self._task is None:
+            self._task = asyncio.create_task(self._run(), name="alert-delivery")
 
-        # ``alert.updated`` is also used for lifecycle bookkeeping. A resolved,
-        # dismissed, or otherwise actioned alert is no longer notification
-        # eligible even if its retained severity and title happen to change.
-        # Producers include these timestamps in the event snapshot, so filter
-        # before the summary/cooldown logic can turn closure into a new page.
-        detail = payload.get("detail")
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    def _methods(self) -> list[MethodConfig]:
+        raw = self._methods_provider() if self._methods_provider else self._static_methods
+        return [MethodConfig(method) for method in raw]
+
+    @contextlib.asynccontextmanager
+    async def _serialized(self):
+        """Hold the event bus's ordering lock, as Clear History does.
+
+        A clear cannot then delete an alert between the existence check and
+        the queue insert. Never publish while holding it.
+        """
+        serialized = getattr(self._bus, "serialized", None)
+        if serialized is not None:
+            async with serialized():
+                yield
+        else:
+            async with self._fallback_lock:
+                yield
+
+    # -- Enqueue -----------------------------------------------------------
+
+    async def _on_alert_event(self, event: dict[str, Any]) -> None:
+        """Event bus callback for ``alert.new`` and ``alert.updated``."""
+        if not isinstance(event, dict):
+            return
+        seq = event.get("seq")
+        event_type = event.get("event_type")
+        payload = event.get("payload")
         if (
-            payload.get("read_at")
-            or payload.get("actioned_at")
-            or (isinstance(detail, dict) and detail.get("resolved_at"))
+            event_type not in ("alert.new", "alert.updated")
+            or not isinstance(payload, dict)
+            or not isinstance(seq, int)
+            or isinstance(seq, bool)
+            or seq <= 0
         ):
-            alert_id = payload.get("id")
-            if alert_id is not None:
-                # A lifecycle timestamp ends this notification episode. If the
-                # same row is later reactivated, its unchanged summary is fresh
-                # signal and must be eligible for delivery again.
-                self._notified_summaries.pop(alert_id, None)
+            logger.warning("Alert dispatcher ignored a malformed %s event", event_type)
             return
-
-        alert_id = payload.get("id")
-        summary = (str(payload.get("severity", "")), str(payload.get("title", "")))
-        now = self._clock()
-
-        if alert_id is not None:
-            previous = self._notified_summaries.get(alert_id)
-            if previous is not None:
-                last_summary, last_renotified_at = previous
-                if summary == last_summary:
-                    return
-                # The cooldown governs the gap between re-notifications, not
-                # the gap from the original alert. last_renotified_at is None
-                # until this alert has been re-notified once, so the first
-                # material change (usually the title promoting to a port scan)
-                # is never held back.
-                if (
-                    last_renotified_at is not None
-                    and now - last_renotified_at < self._renotify_cooldown
-                ):
-                    # Too soon. Leave the baseline alone so this change is still
-                    # pending and gets delivered once the cooldown expires.
-                    return
-
-        await self.dispatch(payload, event_type="alert.updated")
-
-        # After dispatch, not before: dispatch records the delivered summary
-        # with no re-notification time, and this is the write that starts the
-        # cooldown for the next material change.
-        if alert_id is not None:
-            self._remember_summary(alert_id, summary, now)
-
-    def record_delivered_summary(self, alert_payload: AlertPayload) -> None:
-        """Seed the summary an alert was last notified with."""
-        alert_id = alert_payload.get("id")
-        if alert_id is None:
+        if seq <= self._replayed_through:
             return
-        self._remember_summary(
-            alert_id,
-            (
-                str(alert_payload.get("severity", "")),
-                str(alert_payload.get("title", "")),
-            ),
-            None,
-        )
+        try:
+            await self.enqueue(seq, event_type, payload)
+        except Exception:
+            logger.exception("Failed to queue alert event %d for delivery", seq)
 
-    def _remember_summary(
-        self,
-        alert_id: Any,
-        summary: tuple[str, str],
-        renotified_at: float | None,
-    ) -> None:
-        """Record a bounded, least-recently-updated notification baseline."""
-        self._notified_summaries.pop(alert_id, None)
-        self._notified_summaries[alert_id] = (summary, renotified_at)
-        while len(self._notified_summaries) > self._max_tracked_alerts:
-            self._notified_summaries.popitem(last=False)
-
-    @staticmethod
-    def _payload_of(
-        event: dict[str, Any] | str,
-        payload: AlertPayload | None,
-    ) -> AlertPayload | None:
-        if payload is not None:
-            return payload
-        if isinstance(event, dict) and isinstance(event.get("payload"), dict):
-            return event["payload"]
-        if isinstance(event, dict):
-            return event
-        return None
-
-    async def _on_alert_event(
-        self,
-        event: dict[str, Any] | str,
-        payload: AlertPayload | None = None,
-        *args: Any,
-    ) -> None:
-        """Event bus callback -- dispatches the alert payload.
-
-        The production EventBus calls subscribers with one event dict, while
-        older tests and lightweight stubs call ``callback(event_type, payload)``.
-        Accept both shapes so dispatch is not silently disconnected.
-        """
-        if payload is None:
-            if isinstance(event, dict) and isinstance(event.get("payload"), dict):
-                payload = event["payload"]
-            elif isinstance(event, dict):
-                payload = event
-        if payload is None:
-            logger.warning("Alert dispatcher received event without payload: %r", event)
+    async def enqueue(self, seq: int, event_type: str, payload: AlertPayload) -> None:
+        """Queue one persisted alert event for every method that takes it."""
+        try:
+            severity = Severity(payload["severity"])
+        except (KeyError, ValueError):
+            logger.warning("Alert event %d has no valid severity; not delivered", seq)
             return
-        await self.dispatch(payload, event_type="alert.new")
+        methods = self._methods()
+        lifecycle = event_type == "alert.updated" and _is_lifecycle_update(payload)
 
-    async def dispatch(
-        self,
-        alert_payload: AlertPayload,
-        *,
-        event_type: str = "alert.new",
-    ) -> None:
-        """Send the alert to all methods whose severity threshold is met.
+        if not lifecycle:
+            for method in methods:
+                if method.name in UNQUEUED_METHODS and method.accepts(severity):
+                    try:
+                        await method.handler({**payload, "event_type": event_type})
+                    except Exception as exc:
+                        logger.error(
+                            "Alert log method failed (error=%s)", type(exc).__name__
+                        )
 
-        If a method handler raises an exception, the error is logged but
-        dispatch continues to remaining methods (best-effort fan-out).
-        Handlers receive a copy carrying ``event_type`` so an outbound
-        contract can say whether this is a new alert or a material change.
-        """
-        severity = Severity(alert_payload["severity"])
-        self.record_delivered_summary(alert_payload)
-        alert_payload = {**alert_payload, "event_type": event_type}
-
-        for method in self._methods:
-            if not method.accepts(severity):
-                continue
-
-            state = self._failure_states.setdefault(
-                method.name, _DeliveryFailureState()
-            )
-            now = self._clock()
-            if now < state.retry_after:
-                continue
-
+        alert_id = _int_or_none(payload.get("id"))
+        title = str(payload.get("title", ""))
+        dropped: list[str] = []
+        async with self._serialized():
             try:
-                await method.handler(alert_payload)
+                if alert_id is not None and await self._outbox.alert_exists(alert_id):
+                    if lifecycle:
+                        await self._outbox.forget_notified(alert_id)
+                    else:
+                        now = self._clock()
+                        now_iso = iso(now)
+                        for method in methods:
+                            if method.name in UNQUEUED_METHODS or not method.accepts(severity):
+                                continue
+                            if payload.get("delivery_method") == method.name:
+                                continue
+                            next_attempt = now
+                            if event_type == "alert.updated":
+                                last = await self._outbox.last_notified(alert_id, method.name)
+                                if last is not None and (last.severity, last.title) == (
+                                    severity.value, title,
+                                ):
+                                    await self._outbox.cancel_pending_update(
+                                        alert_id, method.name, now_iso
+                                    )
+                                    continue
+                                renotified = await self._outbox.last_renotified_at(
+                                    alert_id, method.name
+                                )
+                                if renotified is not None:
+                                    next_attempt = max(
+                                        now, parse_iso(renotified) + self._renotify_cooldown
+                                    )
+                            await self._outbox.upsert_pending(
+                                alert_id=alert_id,
+                                method=method.name,
+                                event_type=event_type,
+                                event_seq=seq,
+                                next_attempt_at=iso(next_attempt),
+                                now=now_iso,
+                            )
+                            if await self._outbox.enforce_depth(
+                                method.name, self._max_pending, now_iso
+                            ):
+                                dropped.append(method.name)
+                elif alert_id is None:
+                    logger.warning("Alert event %d has no alert id; not delivered", seq)
+                await self._outbox.advance_watermark(seq)
+                await self._db.commit()
+            except Exception:
+                await self._db.rollback()
+                raise
+
+        for method_name in dropped:
+            await self._report_delivery_problem(method_name)
+        self._wake.set()
+
+    # -- Send --------------------------------------------------------------
+
+    async def drain_once(self) -> None:
+        """Deliver everything due now, every method in parallel."""
+        methods = [m for m in self._methods() if m.name not in UNQUEUED_METHODS]
+        async with self._serialized():
+            await self._outbox.cancel_methods_not_in(
+                {m.name for m in methods}, iso(self._clock())
+            )
+            await self._db.commit()
+        await asyncio.gather(*(self._drain_method(method) for method in methods))
+        await self._housekeeping()
+
+    async def _drain_method(self, method: MethodConfig) -> None:
+        lock = self._method_locks.setdefault(method.name, asyncio.Lock())
+        async with lock:
+            try:
+                await self._drain_method_locked(method)
+            except Exception:
+                logger.exception("Alert delivery for method %s failed", method.name)
+
+    async def _drain_method_locked(self, method: MethodConfig) -> None:
+        now = self._clock()
+        now_iso = iso(now)
+        async with self._serialized():
+            expired = await self._outbox.expire_old(
+                method.name, iso(now - self._max_age), now_iso
+            )
+            health = await self._outbox.health(method.name)
+            due = await self._outbox.due(method.name, now_iso)
+            await self._db.commit()
+        if expired:
+            await self._report_delivery_problem(method.name)
+        if health.retry_after is not None and parse_iso(health.retry_after) > now:
+            await self._check_failing(method.name, health, now)
+            return
+        if not due:
+            return
+
+        rendered: list[tuple[DueDelivery, AlertPayload]] = []
+        for delivery in due:
+            payload = await self._render(delivery, now)
+            if payload is None:
+                async with self._serialized():
+                    await self._outbox.mark_dropped(delivery.id, "EventMissing", now_iso)
+                    await self._db.commit()
+                await self._report_delivery_problem(method.name)
+                continue
+            rendered.append((delivery, payload))
+
+        if method.digest_handler is not None and len(rendered) > self._digest_threshold:
+            await self._send_digest(method, rendered, now)
+            return
+
+        for delivery, payload in rendered:
+            try:
+                await method.handler(payload)
             except Exception as exc:
-                state.consecutive_failures += 1
-                delay = min(
-                    self._failure_backoff_base
-                    * (2 ** (state.consecutive_failures - 1)),
-                    self._failure_backoff_max,
+                await self._record_failure(method.name, [delivery.id], exc, now)
+                return
+            await self._record_success(method.name, [(delivery, payload)], now)
+
+    async def _send_digest(
+        self,
+        method: MethodConfig,
+        rendered: list[tuple[DueDelivery, AlertPayload]],
+        now: datetime,
+    ) -> None:
+        """One message for a backlog instead of a burst after an outage."""
+        digest_handler = method.digest_handler
+        if digest_handler is None:
+            raise RuntimeError(f"Method {method.name} has no digest handler")
+        try:
+            await digest_handler([payload for _, payload in rendered])
+        except Exception as exc:
+            await self._record_failure(
+                method.name, [delivery.id for delivery, _ in rendered], exc, now
+            )
+            return
+        await self._record_success(method.name, rendered, now)
+
+    async def _render(self, delivery: DueDelivery, now: datetime) -> AlertPayload | None:
+        async with self._serialized():
+            payload = await self._outbox.event_payload(delivery.event_seq)
+        if payload is None:
+            return None
+        payload = {**payload, "event_type": delivery.event_type}
+        attempt = delivery.attempts + 1
+        delayed = max(0, int((now - parse_iso(delivery.enqueued_at)).total_seconds()))
+        if attempt > 1 or delayed >= LATE_DELIVERY_SECONDS:
+            payload["delivery"] = {"attempt": attempt, "delayed_seconds": delayed}
+        return payload
+
+    async def _record_failure(
+        self, method: str, delivery_ids: list[int], exc: Exception, now: datetime
+    ) -> None:
+        error = type(exc).__name__
+        async with self._serialized():
+            await self._outbox.mark_failed(delivery_ids, error, iso(now))
+            health, delay = await self._outbox.record_failure(
+                method,
+                error,
+                now,
+                backoff_base=self._failure_backoff_base,
+                backoff_max=self._failure_backoff_max,
+            )
+            await self._db.commit()
+        # Do not interpolate exception text or retain a traceback here.
+        # HTTP client exceptions commonly embed credential-bearing URLs.
+        logger.error(
+            "Alert delivery failed for method %s (error=%s); %d queued, retrying after %.0fs",
+            method,
+            error,
+            len(delivery_ids),
+            delay,
+        )
+        await self._check_failing(method, health, now)
+
+    async def _record_success(
+        self,
+        method: str,
+        delivered: list[tuple[DueDelivery, AlertPayload]],
+        now: datetime,
+    ) -> None:
+        now_iso = iso(now)
+        async with self._serialized():
+            for delivery, payload in delivered:
+                await self._outbox.mark_delivered(
+                    delivery.id,
+                    now_iso,
+                    severity=str(payload.get("severity", "")),
+                    title=str(payload.get("title", "")),
                 )
-                state.retry_after = now + delay
-                # Do not interpolate exception text or retain a traceback here.
-                # HTTP client exceptions commonly embed credential-bearing URLs.
-                logger.error(
-                    "Alert dispatch failed for method %s (alert_id=%s, error=%s); "
-                    "retrying after %.0fs",
-                    method.name,
-                    alert_payload.get("alert_id"),
-                    type(exc).__name__,
-                    delay,
+            previous = await self._outbox.record_success(method, now_iso)
+            await self._db.commit()
+        if previous.failing_since is not None:
+            await self._resolve_delivery_problem(method)
+
+    # -- Loop and housekeeping ---------------------------------------------
+
+    async def _run(self) -> None:
+        while True:
+            self._wake.clear()
+            try:
+                await self.drain_once()
+            except Exception:
+                logger.exception("Alert delivery pass failed")
+            timeout = await self._seconds_until_next_due()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout)
+
+    async def _seconds_until_next_due(self) -> float:
+        try:
+            async with self._serialized():
+                next_due = await self._outbox.next_due_at()
+        except Exception:
+            return self._poll_interval
+        if next_due is None:
+            return self._poll_interval
+        seconds = (parse_iso(next_due) - self._clock()).total_seconds()
+        return min(self._poll_interval, max(1.0, seconds))
+
+    async def _housekeeping(self) -> None:
+        now = self._clock()
+        if self._last_housekeeping is not None and now - self._last_housekeeping < timedelta(
+            hours=1
+        ):
+            return
+        self._last_housekeeping = now
+        async with self._serialized():
+            await self._outbox.prune_finished(iso(now - FINISHED_RETENTION))
+            await self._db.commit()
+
+    # -- Delivery problems -------------------------------------------------
+
+    async def _check_failing(self, method: str, health: MethodHealth, now: datetime) -> None:
+        if health.failing_since is None:
+            return
+        if now - parse_iso(health.failing_since) >= self._failing_alert_after:
+            await self._report_delivery_problem(method)
+
+    async def _report_delivery_problem(self, method: str) -> None:
+        """Raise or refresh the one open ``system.delivery_failed`` for a method."""
+        now = self._clock()
+        now_iso = iso(now)
+        label = method_label(method)
+        pending_event: tuple[str, AlertPayload] | None = None
+        async with self._serialized():
+            try:
+                counts = await self._outbox.counts(method, iso(now - DELIVERY_MAX_AGE))
+                health = await self._outbox.health(method)
+                detail = {
+                    "method": method,
+                    "method_label": label,
+                    "failing_since": health.failing_since,
+                    "last_error": health.last_error,
+                    **counts,
+                }
+                summary = _delivery_problem_summary(label, detail)
+                title = f"{label} alert delivery failed"
+                existing = await self._open_delivery_alert(method)
+                if existing is not None:
+                    old = _load_detail(existing["detail"])
+                    if {k: old.get(k) for k in detail} == detail:
+                        await self._db.commit()
+                        return
+                    await self._db.execute(
+                        "UPDATE home_alerts SET detail = ? WHERE id = ?",
+                        (json.dumps(detail, sort_keys=True), existing["id"]),
+                    )
+                    pending_event = (
+                        "alert.updated",
+                        _delivery_alert_payload(
+                            existing["id"], title, summary, method,
+                            existing["created_at"], existing["read_at"],
+                        ),
+                    )
+                else:
+                    cursor = await self._db.execute(
+                        """INSERT INTO home_alerts
+                           (alert_type, severity, title, detail, issue_key,
+                            device_count, risk_description, remediation, created_at)
+                           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+                        (
+                            AlertType.SYSTEM_DELIVERY_FAILED.value,
+                            Severity.MEDIUM.value,
+                            title,
+                            json.dumps(detail, sort_keys=True),
+                            _delivery_issue_key(method),
+                            DELIVERY_RISK,
+                            DELIVERY_REMEDIATION,
+                            now_iso,
+                        ),
+                    )
+                    alert_id = cursor.lastrowid
+                    if alert_id is None:
+                        raise RuntimeError("Delivery alert insert did not return an id")
+                    pending_event = (
+                        "alert.new",
+                        _delivery_alert_payload(alert_id, title, summary, method, now_iso, None),
+                    )
+                await self._db.commit()
+            except Exception:
+                await self._db.rollback()
+                logger.exception("Could not record a delivery problem for %s", method)
+                return
+        if pending_event is not None and self._bus is not None:
+            event_type, payload = pending_event
+            await self._bus.publish(event_type, payload, source_id=f"delivery:{method}")
+
+    async def _resolve_delivery_problem(self, method: str) -> None:
+        now_iso = iso(self._clock())
+        pending_event: AlertPayload | None = None
+        async with self._serialized():
+            try:
+                existing = await self._open_delivery_alert(method)
+                if existing is None:
+                    return
+                detail = _load_detail(existing["detail"])
+                detail["resolved_at"] = now_iso
+                await self._db.execute(
+                    """UPDATE home_alerts
+                       SET detail = ?, read_at = COALESCE(read_at, ?), actioned_at = ?,
+                           action_note = 'Delivery recovered'
+                       WHERE id = ?""",
+                    (json.dumps(detail, sort_keys=True), now_iso, now_iso, existing["id"]),
                 )
-            else:
-                state.consecutive_failures = 0
-                state.retry_after = 0.0
+                await self._db.commit()
+                pending_event = {
+                    **_delivery_alert_payload(
+                        existing["id"], existing["title"],
+                        _delivery_problem_summary(method_label(method), detail),
+                        method, existing["created_at"], existing["read_at"] or now_iso,
+                    ),
+                    "actioned_at": now_iso,
+                    "detail": {"resolved_at": now_iso},
+                }
+            except Exception:
+                await self._db.rollback()
+                logger.exception("Could not resolve the delivery problem for %s", method)
+                return
+        if pending_event is not None and self._bus is not None:
+            await self._bus.publish("alert.updated", pending_event, source_id=f"delivery:{method}")
+
+    async def _open_delivery_alert(self, method: str) -> aiosqlite.Row | None:
+        cursor = await self._db.execute(
+            """SELECT * FROM home_alerts
+               WHERE issue_key = ? AND alert_type = ?
+                 AND json_extract(detail, '$.resolved_at') IS NULL
+               ORDER BY id DESC LIMIT 1""",
+            (_delivery_issue_key(method), AlertType.SYSTEM_DELIVERY_FAILED.value),
+        )
+        return await cursor.fetchone()
+
+
+# Delivered more than this long after it was queued, a send says so.
+LATE_DELIVERY_SECONDS = 60
+
+DELIVERY_RISK = (
+    "SquirrelOps could not deliver alerts to one of your alert methods. Alerts are "
+    "kept and retried for 24 hours, then dropped. Anyone who can make the endpoint "
+    "fail could otherwise hide an alert from you."
+)
+DELIVERY_REMEDIATION = (
+    "Check that the endpoint is reachable and its URL, token, or webhook is still "
+    "valid in Settings > Alert Methods. Alerts raised meanwhile are listed in the "
+    "app, which always receives them."
+)
+
+
+def _delivery_issue_key(method: str) -> str:
+    return f"delivery:{method}"
+
+
+def _delivery_problem_summary(label: str, detail: dict[str, Any]) -> str:
+    parts = [f"{detail.get('pending', 0)} queued"]
+    if detail.get("expired_24h"):
+        parts.append(f"{detail['expired_24h']} expired in the last 24 hours")
+    if detail.get("dropped_24h"):
+        parts.append(f"{detail['dropped_24h']} dropped in the last 24 hours")
+    failing_since = detail.get("failing_since")
+    lead = f"{label} failing since {failing_since}" if failing_since else f"{label} delivery"
+    return f"{lead}: " + ", ".join(parts)
+
+
+def _delivery_alert_payload(
+    alert_id: int,
+    title: str,
+    summary: str,
+    method: str,
+    created_at: str,
+    read_at: str | None,
+) -> AlertPayload:
+    return {
+        "id": alert_id,
+        "alert_type": AlertType.SYSTEM_DELIVERY_FAILED.value,
+        "severity": Severity.MEDIUM.value,
+        "title": title,
+        "source_ip": None,
+        "created_at": created_at,
+        "incident_id": None,
+        "read_at": read_at,
+        "actioned_at": None,
+        "summary": summary,
+        "issue_key": _delivery_issue_key(method),
+        "alert_count": None,
+        "device_count": 0,
+        # The dispatcher never queues this alert for the method it is about.
+        "delivery_method": method,
+    }
+
+
+def _load_detail(raw: object) -> dict[str, Any]:
+    try:
+        decoded = json.loads(raw) if isinstance(raw, str) else None
+    except (json.JSONDecodeError, TypeError, ValueError):
+        decoded = None
+    return decoded if isinstance(decoded, dict) else {}
 
 
 def build_methods_from_config(
@@ -317,6 +711,7 @@ def build_methods_from_config(
                     webhook_url,
                     include_device_info=bool(slack_cfg.get("include_device_info", False)),
                 ),
+                "digest_handler": create_slack_digest_handler(webhook_url),
                 "min_severity": slack_cfg.get("min_severity", "low"),
             })
         else:
@@ -382,6 +777,11 @@ def build_methods_from_config(
     return methods
 
 
+def configured_method_names(config: dict[str, Any]) -> list[str]:
+    """Names of the delivery methods the live config enables, log included."""
+    return [method["name"] for method in build_methods_from_config(config)]
+
+
 def _is_http_url(value: str) -> bool:
     try:
         parts = urlsplit(value)
@@ -397,29 +797,23 @@ class ConfigurableAlertDispatcher(AlertDispatcher):
         self,
         config: dict[str, Any],
         *,
+        db: aiosqlite.Connection,
         sensor_id: str | None = None,
         sensor_version: str | None = None,
+        **kwargs: Any,
     ) -> None:
         self._config = config
         self._sensor_id = sensor_id
         self._sensor_version = sensor_version
-        super().__init__(methods=[])
-
-    async def dispatch(
-        self,
-        alert_payload: AlertPayload,
-        *,
-        event_type: str = "alert.new",
-    ) -> None:
-        self._methods = [
-            MethodConfig(m)
-            for m in build_methods_from_config(
+        super().__init__(
+            db=db,
+            methods_provider=lambda: build_methods_from_config(
                 self._config,
                 sensor_id=self._sensor_id,
                 sensor_version=self._sensor_version,
-            )
-        ]
-        await super().dispatch(alert_payload, event_type=event_type)
+            ),
+            **kwargs,
+        )
 
 
 # -- Response contract ------------------------------------------------
@@ -487,7 +881,7 @@ def format_response_event(
         }
 
     event_type = alert_payload.get("event_type")
-    return {
+    event: dict[str, Any] = {
         "schema": RESPONSE_EVENT_SCHEMA,
         "event": event_type if event_type in ("alert.new", "alert.updated") else "alert.new",
         "sent_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -504,6 +898,23 @@ def format_response_event(
         "decoy": decoy,
         "campaign": campaign,
     }
+    # Present only on a late send: a retry, or a send held by an outage or
+    # the update cooldown. ``sent_at`` stays the real send time.
+    delivery = _delivery_info(alert_payload)
+    if delivery is not None:
+        event["delivery"] = delivery
+    return event
+
+
+def _delivery_info(alert_payload: AlertPayload) -> dict[str, int] | None:
+    raw = alert_payload.get("delivery")
+    if not isinstance(raw, dict):
+        return None
+    attempt = _int_or_none(raw.get("attempt"))
+    delayed = _int_or_none(raw.get("delayed_seconds"))
+    if attempt is None or delayed is None or attempt < 1 or delayed < 0:
+        return None
+    return {"attempt": attempt, "delayed_seconds": delayed}
 
 
 def encode_response_event(event: dict[str, Any]) -> bytes:
@@ -748,6 +1159,18 @@ def format_slack_payload(
     if context_fields:
         blocks.append({"type": "section", "fields": context_fields})
 
+    delivery = _delivery_info(alert_payload)
+    if delivery is not None:
+        minutes = delivery["delayed_seconds"] // 60
+        when = f"{minutes} min after the alert" if minutes else "after a retry"
+        blocks.append({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": f"Delivered late: attempt {delivery['attempt']}, {when}",
+            }],
+        })
+
     # Device identifiers (only if opted in)
     if include_device_info:
         device_fields: list[dict[str, Any]] = []
@@ -785,41 +1208,88 @@ def create_slack_handler(
 
     async def _handler(alert_payload: AlertPayload) -> None:
         slack_msg = format_slack_payload(alert_payload, include_device_info=include_device_info)
-
-        if session_factory is not None:
-            session = session_factory()
-        else:
-            import aiohttp
-
-            session = aiohttp.ClientSession()
-
-        try:
-            async with session:
-                if session_factory is None:
-                    import aiohttp
-
-                    resp = await session.post(
-                        webhook_url,
-                        json=slack_msg,
-                        timeout=aiohttp.ClientTimeout(total=10),
-                    )
-                else:
-                    resp = await session.post(webhook_url, json=slack_msg)
-                status = int(getattr(resp, "status", 0))
-                if not 200 <= status < 300:
-                    raise AlertDeliveryError(
-                        f"Slack webhook returned HTTP {status}"
-                    )
-        except AlertDeliveryError:
-            raise
-        except Exception as exc:
-            # aiohttp exceptions include the full request URL in their string
-            # representation. Replace them before the dispatcher logs anything.
-            raise AlertDeliveryError(
-                f"Slack webhook request failed ({type(exc).__name__})"
-            ) from None
+        await _post_slack(webhook_url, slack_msg, session_factory)
 
     return _handler
+
+
+def create_slack_digest_handler(
+    webhook_url: str,
+    *,
+    session_factory: Callable | None = None,
+) -> Callable[[list[AlertPayload]], Awaitable[None]]:
+    """One Slack message for a backlog of alerts held during an outage."""
+
+    async def _handler(alert_payloads: list[AlertPayload]) -> None:
+        await _post_slack(webhook_url, format_slack_digest(alert_payloads), session_factory)
+
+    return _handler
+
+
+_DIGEST_LINES = 20
+
+
+def format_slack_digest(alert_payloads: list[AlertPayload]) -> dict[str, Any]:
+    """List held alerts by severity and title. No identifiers, no detail."""
+    count = len(alert_payloads)
+    text = f"{count} SquirrelOps alerts were held while Slack was unreachable"
+    lines = []
+    for payload in alert_payloads[:_DIGEST_LINES]:
+        try:
+            emoji = severity_emoji(Severity(payload.get("severity", "low")))
+        except ValueError:
+            emoji = ""
+        title = _bounded_str(payload.get("title"), _TITLE_LIMIT) or "Alert"
+        created = _bounded_str(payload.get("created_at"), 64) or ""
+        lines.append(f"{emoji} *{title}* {created}".strip())
+    if count > _DIGEST_LINES:
+        lines.append(f"...and {count - _DIGEST_LINES} more. Open SquirrelOps to see them all.")
+    return {
+        "text": text,
+        "blocks": [
+            {"type": "header", "text": {"type": "plain_text", "text": text[:150]}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}},
+        ],
+    }
+
+
+async def _post_slack(
+    webhook_url: str,
+    message: dict[str, Any],
+    session_factory: Callable | None,
+) -> None:
+    if session_factory is not None:
+        session = session_factory()
+    else:
+        import aiohttp
+
+        session = aiohttp.ClientSession()
+
+    try:
+        async with session:
+            if session_factory is None:
+                import aiohttp
+
+                resp = await session.post(
+                    webhook_url,
+                    json=message,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                )
+            else:
+                resp = await session.post(webhook_url, json=message)
+            status = int(getattr(resp, "status", 0))
+            if not 200 <= status < 300:
+                raise AlertDeliveryError(
+                    f"Slack webhook returned HTTP {status}"
+                )
+    except AlertDeliveryError:
+        raise
+    except Exception as exc:
+        # aiohttp exceptions include the full request URL in their string
+        # representation. Replace them before the dispatcher logs anything.
+        raise AlertDeliveryError(
+            f"Slack webhook request failed ({type(exc).__name__})"
+        ) from None
 
 
 def create_log_handler(
@@ -897,10 +1367,16 @@ def create_apns_handler(
         try:
             async with session:
                 resp = await session.post(relay_url, **post_kwargs)  # type: ignore[arg-type]
-                if resp.status != 200:
-                    logger.warning("APNs relay returned %d", resp.status)
-        except Exception:
-            logger.exception("APNs relay request failed")
+                status = int(getattr(resp, "status", 0))
+                if status != 200:
+                    raise AlertDeliveryError(f"APNs relay returned HTTP {status}")
+        except AlertDeliveryError:
+            raise
+        except Exception as exc:
+            # Raise so the push is retried. Client exceptions embed the URL.
+            raise AlertDeliveryError(
+                f"APNs relay request failed ({type(exc).__name__})"
+            ) from None
 
     return _handler
 

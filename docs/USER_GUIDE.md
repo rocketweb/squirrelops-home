@@ -992,11 +992,28 @@ Every individual connection is still retained in the decoy's forensic log.
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
 | Internet Exposure | Low, Medium, or High | Your router forwards a port from the internet to a device on your network (see [Internet Exposure](#internet-exposure)). High for remote shell, remote desktop, file, database, and camera stream services, for a device that is not approved or not in inventory, and for any forward that reaches the sensor or a decoy; Medium for anything else. Low for router-wide findings: the router lets devices open ports through UPnP, or it answers NAT-PMP or PCP |
 | New Service on Known Device | Medium or High | An approved device started offering a service it did not offer while the sensor learned it (see below). High for remote shell or desktop services (SSH, Telnet, RDP, VNC, Android Debug Bridge) and for file or database services (FTP, SMB, AFP, MySQL, PostgreSQL); Medium for web admin pages and any other scanned port. One alert per device |
+| Alert Delivery Failed | Medium | The sensor could not deliver alerts to Slack, the Automation Webhook, Home Assistant Events, or push: the method has been failing for 30 minutes, or alerts were given up after 24 hours or dropped from a full queue. One alert per method, sent through your other methods and never through the failing one; it resolves when the method delivers again |
 | Sensor Disconnected | Medium or High | The Mac app has not reached the sensor for five minutes. High when the sensor was connected earlier in this app session, Medium when it never was. Raised by the app, not the sensor, and delivered by the app to Notification Center and to your Slack webhook (see Alert Methods) |
 
 When a folded alert's title or severity changes, it is delivered again as a
 new message to every alert method, macOS notifications included, at most once
-per five minutes per alert. Connection-count changes alone are not redelivered.
+per five minutes per alert; a change inside that window is sent when it ends.
+Connection-count changes alone are not redelivered.
+
+**Delivery to Slack, the Automation Webhook, Home Assistant Events, and push is
+retried.** Each alert waits in a queue on the sensor until its method accepts it,
+including across a sensor restart. A method that fails backs off (30 seconds,
+doubling to 15 minutes) and then sends everything that waited, oldest first.
+When Slack comes back with more than five alerts waiting, they arrive as one
+summary message instead of a burst; the webhook and Home Assistant always get
+each event, because automations need each one. A message sent late says so.
+An alert that cannot be delivered within 24 hours is given up, and each method
+holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
+first, Critical last). When that happens, or a method has been failing for 30
+minutes, you get an **Alert Delivery Failed** alert in the app and through your
+other methods. The dashboard shows a banner once a method has been failing for
+ten minutes, and each alert's detail view has a **Delivery** card. Turning a
+method off discards what was waiting for it.
 
 Device alerts are gated on trust: approving a device in its detail view stops
 new-device and verification alerts for it. Approving does not dismiss an alert
@@ -1228,7 +1245,7 @@ connection comes up.
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, New Service, Security (port risks, internet exposure, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected)
+- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, New Service, Security (port risks, internet exposure, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected, Alert Delivery Failed)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1266,6 +1283,9 @@ it records, and a card with nothing recorded is hidden:
 - **Router Guard alerts:** **Network Identity**, showing what you accepted,
   when and how it was pinned, what the sensor sees now, and each device
   answering, with the **This was me** button while the alert is open
+- **Delivery:** each alert method the alert was queued for (Slack, Automation
+  Webhook, Home Assistant Events, push) and whether it was delivered, is being
+  retried, or was given up
 - Every type ends with **What To Do** guidance
 
 Click **Done** to close the detail sheet.

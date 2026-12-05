@@ -13,6 +13,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from squirrelops_home_sensor import __version__
+from squirrelops_home_sensor.alerts.dispatcher import configured_method_names
+from squirrelops_home_sensor.alerts.outbox import delivery_status
 from squirrelops_home_sensor.api.deps import get_config, get_db, verify_client_cert
 from squirrelops_home_sensor.api.routes_decoys import (
     get_decoy_orchestrator,
@@ -63,6 +65,18 @@ class DeepDecoyStatus(BaseModel):
     reason: str | None = None
 
 
+class AlertDeliveryStatus(BaseModel):
+    """One queued delivery method's health. Never carries a URL or message."""
+
+    method: str
+    label: str
+    pending: int
+    failing_since: str | None = None
+    last_delivered_at: str | None = None
+    expired_24h: int
+    dropped_24h: int
+
+
 class StatusResponse(BaseModel):
     version: str
     api_protocol_version: int
@@ -73,6 +87,7 @@ class StatusResponse(BaseModel):
     alert_count: int
     event_seq: int
     deep_decoy: DeepDecoyStatus | None = None
+    alert_delivery: list[AlertDeliveryStatus] = []
 
 
 class ProfileResponse(BaseModel):
@@ -167,6 +182,10 @@ async def status(
         alert_count=alert_count,
         event_seq=event_seq,
         deep_decoy=deep_status,
+        alert_delivery=[
+            AlertDeliveryStatus(**entry)
+            for entry in await delivery_status(db, configured_method_names(config))
+        ],
     )
 
 

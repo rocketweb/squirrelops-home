@@ -122,7 +122,9 @@ class TestFreshDatabase:
         assert "device_port_baselines" in names
         assert "port_mappings" in names
         assert "exposure_audit_state" in names
-        assert len(names) == 29
+        for table in ("alert_deliveries", "alert_delivery_methods", "alert_delivery_watermark"):
+            assert table in names
+        assert len(names) == 32
 
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:

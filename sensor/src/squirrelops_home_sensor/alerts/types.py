@@ -62,6 +62,7 @@ class AlertType(enum.Enum):
     DEVICE_SERVICE_OPENED = "device.service_opened"
     SYSTEM_SENSOR_OFFLINE = "system.sensor_offline"
     SYSTEM_LEARNING_COMPLETE = "system.learning_complete"
+    SYSTEM_DELIVERY_FAILED = "system.delivery_failed"
     DEVICE_REVIEW_REMINDER = "device.review_reminder"
     BEHAVIORAL_ANOMALY = "behavioral.anomaly"
     SECURITY_ARP_CONFLICT = "security.arp_conflict"
@@ -89,6 +90,7 @@ ALERT_SEVERITY_MAP: dict[AlertType, Severity] = {
     AlertType.DEVICE_SERVICE_OPENED: Severity.MEDIUM,
     AlertType.SYSTEM_SENSOR_OFFLINE: Severity.LOW,
     AlertType.SYSTEM_LEARNING_COMPLETE: Severity.LOW,
+    AlertType.SYSTEM_DELIVERY_FAILED: Severity.MEDIUM,
     AlertType.DEVICE_REVIEW_REMINDER: Severity.LOW,
     AlertType.BEHAVIORAL_ANOMALY: Severity.MEDIUM,
     AlertType.SECURITY_ARP_CONFLICT: Severity.HIGH,

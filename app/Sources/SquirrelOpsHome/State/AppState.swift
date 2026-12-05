@@ -406,7 +406,8 @@ public final class AppState {
                 version: status.version,
                 apiProtocolVersion: status.apiProtocolVersion,
                 eventSeq: status.eventSeq,
-                deepDecoy: status.deepDecoy
+                deepDecoy: status.deepDecoy,
+                alertDelivery: status.alertDelivery
             )
         }
     }
@@ -423,7 +424,8 @@ public final class AppState {
                 version: status.version,
                 apiProtocolVersion: status.apiProtocolVersion,
                 eventSeq: status.eventSeq,
-                deepDecoy: status.deepDecoy
+                deepDecoy: status.deepDecoy,
+                alertDelivery: status.alertDelivery
             )
         }
     }

@@ -2192,6 +2192,86 @@ async def _apply_v17(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+
+async def _apply_v20(db: aiosqlite.Connection) -> None:
+    """V20: durable alert delivery (alert_deliveries, method health, watermark).
+
+    ``alert_deliveries`` holds one row per alert and delivery method. It
+    stores no payload, URL, or secret: ``event_seq`` points at the event the
+    send renders, and ``last_error`` holds an exception class name only.
+    ``notified_severity`` and ``notified_title`` are what a delivered row
+    told the method; they are cleared when the alert is dismissed or
+    resolved so a reactivation is news again.
+
+    The watermark starts at the current event high-water mark, so upgrading
+    does not resend history. Tables use IF NOT EXISTS so the migration can
+    be renumbered if another feature lands a schema version first. It
+    follows the name-probe tripwire (V14 to V16), Router Guard (V17),
+    known-device drift (V18), and the internet exposure audit (V19).
+    """
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_deliveries (
+               id                INTEGER PRIMARY KEY,
+               alert_id          INTEGER NOT NULL
+                                 REFERENCES home_alerts(id) ON DELETE CASCADE,
+               method            TEXT NOT NULL,
+               event_type        TEXT NOT NULL
+                                 CHECK(event_type IN ('alert.new', 'alert.updated')),
+               event_seq         INTEGER NOT NULL,
+               state             TEXT NOT NULL CHECK(state IN (
+                   'pending', 'delivered', 'expired', 'dropped', 'cancelled'
+               )),
+               attempts          INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+               next_attempt_at   TEXT NOT NULL,
+               last_error        TEXT,
+               last_attempt_at   TEXT,
+               enqueued_at       TEXT NOT NULL,
+               delivered_at      TEXT,
+               finished_at       TEXT,
+               notified_severity TEXT,
+               notified_title    TEXT
+           )"""
+    )
+    await db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_deliveries_due
+           ON alert_deliveries(method, state, next_attempt_at)"""
+    )
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_open
+           ON alert_deliveries(alert_id, method) WHERE state = 'pending'"""
+    )
+    await db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_deliveries_alert
+           ON alert_deliveries(alert_id, method, state)"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_delivery_methods (
+               method               TEXT PRIMARY KEY,
+               consecutive_failures INTEGER NOT NULL DEFAULT 0,
+               retry_after          TEXT,
+               failing_since        TEXT,
+               last_error           TEXT,
+               last_attempt_at      TEXT,
+               last_delivered_at    TEXT
+           )"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_delivery_watermark (
+               id       INTEGER PRIMARY KEY CHECK(id = 1),
+               last_seq INTEGER NOT NULL
+           )"""
+    )
+    await db.execute(
+        """INSERT OR IGNORE INTO alert_delivery_watermark (id, last_seq)
+           SELECT 1, COALESCE(MAX(seq), 0) FROM events"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (20, now),
+    )
+    await db.commit()
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 
 
@@ -2360,6 +2440,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (17, _apply_v17),
     (18, _apply_v18),
     (19, _apply_v19),
+    (20, _apply_v20),
 ]
 
 

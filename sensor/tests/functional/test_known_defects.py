@@ -303,7 +303,7 @@ class TestD07UpdatedAlertsAreDelivered:
         from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
 
         bus = _RecordingBus()
-        AlertDispatcher(methods=[]).subscribe_to(bus)
+        AlertDispatcher(methods=[], db=None).subscribe_to(bus)  # type: ignore[arg-type]
 
         subscribed = {kind for kinds, _ in bus.subscriptions for kind in kinds}
         assert "alert.new" in subscribed
