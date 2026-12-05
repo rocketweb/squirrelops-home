@@ -23,10 +23,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 DEFAULT_TTL_SECONDS = 10.0
-# Bounds memory and the number of concurrent tickets one paired client can
-# hold. A local run registers one probe at a time.
+# Bounds memory. A local run registers one probe at a time.
 MAX_OUTSTANDING = 64
-MAX_OUTSTANDING_PER_CLIENT = 4
+# One "Test from this Mac" run, and so one ticket, at a time per paired
+# client: several at once would let a client sweep every fake host.
+MAX_OUTSTANDING_PER_CLIENT = 1
 _CONSUMED_MEMORY = 1024
 
 
@@ -35,7 +36,7 @@ class TicketError(Exception):
 
     ``code`` is stable and maps to an HTTP status in the API layer:
     ``unknown``, ``expired``, ``reused``, ``wrong_client``, ``unknown_decoy``,
-    ``too_many``, ``in_use``.
+    ``too_many``, ``in_use``, ``in_progress``.
     """
 
     def __init__(self, code: str, message: str) -> None:
@@ -149,7 +150,9 @@ class ProbeRegistry:
             issued_to is not None
             and self.outstanding_for(issued_to) >= MAX_OUTSTANDING_PER_CLIENT
         ):
-            raise TicketError("too_many", "Too many outstanding tickets for this client")
+            raise TicketError(
+                "in_progress", "A Test from this Mac run is already in progress"
+            )
         now = self._monotonic()
         ticket = ProbeTicket(
             nonce=secrets.token_urlsafe(32),

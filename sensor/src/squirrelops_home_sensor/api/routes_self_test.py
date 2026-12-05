@@ -4,7 +4,9 @@
   event to each delivery method (or to the methods named).
 - ``GET /system/self-test``: per-decoy verification times and delivery health.
 - ``POST /system/self-test/ticket``: the paired app, on another machine,
-  asks to probe one decoy over the LAN from a source port it has bound.
+  asks to probe over the LAN from a source port it has bound. The sensor
+  picks one fake host with a CSPRNG; the app cannot name one, and a client
+  holds one ticket at a time, so a run never sweeps every fake host.
 - ``POST /system/self-test/ticket/{nonce}/result``: the four stages for that
   probe. A nonce is good for ten seconds and one redemption, by the
   certificate it was issued to.
@@ -34,6 +36,7 @@ _TICKET_STATUS = {
     "expired": 410,
     "reused": 409,
     "in_use": 409,
+    "in_progress": 409,
     "wrong_client": 403,
     "too_many": 429,
 }
@@ -75,7 +78,6 @@ class TicketRequest(BaseModel):
     # The app binds this port before asking, then connects from it. A
     # privileged port is never an ephemeral client port.
     source_port: int = Field(ge=1024, le=65535, strict=True)
-    decoy_id: int | None = Field(default=None, ge=1, strict=True)
 
 
 @router.post("")
@@ -129,7 +131,6 @@ async def issue_ticket(
             client_host=client_host,
             fingerprint=str(auth.get("fingerprint") or ""),
             source_port=body.source_port,
-            decoy_id=body.decoy_id,
         )
     except TicketError as exc:
         raise _ticket_http_error(exc) from exc

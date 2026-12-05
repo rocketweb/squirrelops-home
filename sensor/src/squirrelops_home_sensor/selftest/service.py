@@ -25,6 +25,8 @@ import hashlib
 import ipaddress
 import json
 import logging
+import random
+import secrets
 import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -58,6 +60,8 @@ STALENESS_CHECK_SECONDS = 900.0
 _HISTORY_DAYS = 14
 _HISTORY_LIMIT = 500
 _MAX_READ_BYTES = 65536
+# Decoys behind a virtual IP, proxy ARP, and port forwarding.
+_FAKE_HOST_TYPES = frozenset({"mimic", "deep"})
 
 
 class SelfTestBusyError(RuntimeError):
@@ -113,6 +117,7 @@ class SelfTestService:
         settle_timeout: float = 4.0,
         startup_delay: float = STARTUP_DELAY_SECONDS,
         staleness_interval: float = STALENESS_CHECK_SECONDS,
+        rng: random.Random | None = None,
     ) -> None:
         self._db = db
         self._bus = event_bus
@@ -126,6 +131,8 @@ class SelfTestService:
         self._settle_timeout = settle_timeout
         self._startup_delay = startup_delay
         self._staleness_interval = staleness_interval
+        # Which fake host an app probe tests must not be predictable.
+        self._rng: random.Random = rng or secrets.SystemRandom()
         self._alert = TripwireAlert(db=db, event_bus=event_bus)
         self._run_lock = asyncio.Lock()
         self._record_lock = asyncio.Lock()
@@ -405,19 +412,20 @@ class SelfTestService:
         client_host: str,
         fingerprint: str,
         source_port: int,
-        decoy_id: int | None = None,
     ) -> TicketGrant:
-        """Expect one connection from the app's address and chosen source port."""
-        targets = [t for t in await self._targets.targets() if t.state == "ready"]
-        if decoy_id is not None:
-            targets = [t for t in targets if t.decoy_id == int(decoy_id)]
-        if not targets:
-            raise TicketError("unknown_decoy", "No active decoy matches that request")
-        # The LAN path through proxy ARP and port forwarding is the point of
-        # this mode, so a fake host is preferred when the app does not choose.
-        target = sorted(
-            targets, key=lambda t: (t.decoy_type not in ("mimic", "deep"), t.decoy_id)
-        )[0]
+        """Expect one connection from the app's address and chosen source port.
+
+        One ticket is one run of "Test from this Mac", and it probes exactly
+        one fake host. Connecting to every fake host in turn would show
+        anyone watching the LAN which hosts are decoys, so the sensor picks
+        one with a CSPRNG: a host first, so a host with many services is not
+        favoured, then one of its services. Over several runs the operator
+        sees each host's network path proven. The app cannot choose, and
+        the registry holds one outstanding ticket per client certificate.
+        """
+        target = self._choose_lan_target(
+            [t for t in await self._targets.targets() if t.state == "ready"]
+        )
         source_ip = normalize_ip(client_host)
         baseline = await self._latest_seq()
         ticket = self._registry.register(
@@ -437,6 +445,21 @@ class SelfTestService:
             port=target.advertised_port,
             expires_at=_iso(issued + timedelta(seconds=self._registry.ttl_seconds)),
         )
+
+    def _choose_lan_target(self, ready: list[ProbeTarget]) -> ProbeTarget:
+        # The LAN path through proxy ARP and port forwarding is the point of
+        # this mode, so only fake hosts (Scouts hosts and the Studio Build
+        # Mac) are drawn while any is ready; an install without them proves
+        # the path to a classic listener instead.
+        fake_hosts = [t for t in ready if t.decoy_type in _FAKE_HOST_TYPES]
+        pool = fake_hosts or ready
+        if not pool:
+            raise TicketError("unknown_decoy", "No active decoy is ready to test")
+        host = self._rng.choice(sorted({t.advertised_host for t in pool}))
+        services = sorted(
+            (t for t in pool if t.advertised_host == host), key=lambda t: t.decoy_id
+        )
+        return self._rng.choice(services)
 
     def _forget_stale_tickets(self) -> None:
         """Drop app tickets nobody redeemed within a minute of issue."""
