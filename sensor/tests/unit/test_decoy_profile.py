@@ -111,7 +111,6 @@ class TestCompile:
         assert profile.server_software == "express"
         assert profile.framework_software == "next"
         assert profile.server_header is None, "Express sets X-Powered-By, not Server"
-        assert 60 <= profile.uptime_seconds <= 90 * 86400
         assert profile.app_version.count(".") == 2
         paths = _corpus("dev_paths")
         assert profile.project_root is not None

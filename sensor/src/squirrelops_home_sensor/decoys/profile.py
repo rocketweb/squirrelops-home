@@ -104,7 +104,6 @@ class DecoyProfile:
     framework_version: str | None
     hostname: str
     app_version: str
-    uptime_seconds: int
     listing: tuple[ListingEntry, ...] = ()
     project_root: str | None = None
     """The dev server's project directory, which its error pages name."""
@@ -163,7 +162,6 @@ def compile_profile(
         else str(_uniform(key("app_version", str(index)), 20))
         for index in range(3)
     )
-    uptime_seconds = 60 + _uniform(key("uptime"), 90 * 86400 - 60)
 
     if decoy_type == "file_share":
         version = _weighted(key("server_version"), versions["nginx"])
@@ -176,7 +174,6 @@ def compile_profile(
             framework_version=None,
             hostname="",
             app_version=app_version,
-            uptime_seconds=uptime_seconds,
             listing=_compile_listing(key, password_filename),
         )
 
@@ -190,7 +187,6 @@ def compile_profile(
             framework_version=_weighted(key("framework_version"), versions["next"]),
             hostname="",
             app_version=app_version,
-            uptime_seconds=uptime_seconds,
             project_root=_compile_project_root(key, host_platform or sys.platform),
         )
 
@@ -204,7 +200,6 @@ def compile_profile(
         framework_version=None,
         hostname=hostnames[_uniform(key("hostname"), len(hostnames))],
         app_version=app_version,
-        uptime_seconds=uptime_seconds,
     )
 
 

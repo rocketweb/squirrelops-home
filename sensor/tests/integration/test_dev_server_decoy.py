@@ -151,6 +151,22 @@ class TestApiHealthRoute:
             assert "application/json" in resp.headers.get("content-type", "")
 
     @pytest.mark.asyncio
+    async def test_uptime_counts_up_from_when_the_server_started(self, decoy, base_url):
+        """A custom health route reports process.uptime(): it grows between requests.
+
+        A value fixed per install, the same seconds apart, is something no
+        running server reports. It restarts near zero with the listener, as a
+        server process does.
+        """
+        async with httpx.AsyncClient() as client:
+            first = (await client.get(f"{base_url}/api/health")).json()["uptime"]
+            await asyncio.sleep(0.25)
+            second = (await client.get(f"{base_url}/api/health")).json()["uptime"]
+        assert isinstance(first, float)
+        assert 0 < first < 60
+        assert second - first >= 0.2
+
+    @pytest.mark.asyncio
     async def test_has_status_field(self, decoy, base_url):
         async with httpx.AsyncClient() as client:
             resp = await client.get(f"{base_url}/api/health")

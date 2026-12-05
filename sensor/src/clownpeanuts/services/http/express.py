@@ -114,6 +114,9 @@ class Route:
     body: bytes
     conditional: bool = True
     """Whether ``res.send``'s freshness check applies (it does for ``res.send``)."""
+    render: Callable[[], tuple[list[tuple[str, str]], bytes]] | None = None
+    """For a handler whose body changes per request (``process.uptime()``):
+    returns that request's headers and body, used instead of the fixed ones."""
 
     def matches(self, path: str) -> bool:
         if self.path == "/":
@@ -418,10 +421,13 @@ class ExpressApp:
             return self._not_found(method, None)
         for route in self.routes:
             if route.matches(path) and route.answers(method):
+                route_headers, body = (
+                    route.render() if route.render is not None else (route.headers, route.body)
+                )
                 return self._send(
                     route.status,
-                    route.headers,
-                    route.body,
+                    route_headers,
+                    body,
                     method,
                     headers,
                     conditional=route.conditional,

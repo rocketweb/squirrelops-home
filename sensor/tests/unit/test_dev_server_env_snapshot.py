@@ -235,6 +235,10 @@ async def _ask(content: str, request: bytes) -> bytes:
         ],
         profile=profile,
     )
+    # /api/health reports process.uptime(), which grows with real time. Pin
+    # it to a value at the nanosecond resolution Node reports, so the golden
+    # also pins how the float is written.
+    decoy._uptime = lambda: 4.218733125  # type: ignore[method-assign]
     await decoy.start()
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", decoy.port)

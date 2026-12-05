@@ -1,9 +1,9 @@
 HTTP/1.1 200 OK
 X-Powered-By: Express
 Content-Type: application/json; charset=utf-8
-Content-Length: 80
-ETag: W/"50-fvCzBGvtsF06S/DgW3nRj8RgmNM"
+Content-Length: 84
+ETag: W/"54-wAx6u/Ae5M5x66ze6Faf66cz+yw"
 Date: <masked>
 Connection: close
 
-{"status":"ok","uptime":5506892,"version":"1.15.18","environment":"development"}
+{"status":"ok","uptime":4.218733125,"version":"1.15.18","environment":"development"}

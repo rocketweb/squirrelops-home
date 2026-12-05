@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -68,6 +70,9 @@ class DevServerDecoy(BaseDecoy):
         self._planted_credentials = planted_credentials or []
         self._emulator: Emulator | None = None
         self._running = False
+        # When the imitated Node process started, on the monotonic clock. Set
+        # at each start; /api/health reports process.uptime() from it.
+        self._process_started_ns: int | None = None
 
         # Build the credential lookup set for fast detection
         self._credential_values: set[str] = {
@@ -94,19 +99,35 @@ class DevServerDecoy(BaseDecoy):
             microsecond=now.microsecond - now.microsecond % 1000
         )
 
-    def _build_app(self, request_id: Callable[[], str] = new_request_id) -> ExpressApp:
-        """The Express app this decoy presents, at the profile's versions."""
+    def _build_app(
+        self,
+        request_id: Callable[[], str] = new_request_id,
+        uptime: Callable[[], float] | None = None,
+    ) -> ExpressApp:
+        """The Express app this decoy presents, at the profile's versions.
+
+        ``uptime`` is what the health route reports as ``process.uptime()``;
+        by default the seconds since this decoy's imitated process started.
+        """
         profile = self._profile
-        # res.json: JSON.stringify with no spacing, sent as application/json.
-        health = json.dumps(
-            {
-                "status": "ok",
-                "uptime": profile.uptime_seconds,
-                "version": profile.app_version,
-                "environment": "development",
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+        current_uptime = uptime or self._uptime
+
+        def health() -> tuple[list[tuple[str, str]], bytes]:
+            # res.json: JSON.stringify with no spacing, sent as application/json.
+            # Python's float repr and V8's Number#toString both give the
+            # shortest round-trip form for these magnitudes.
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "uptime": current_uptime(),
+                    "version": profile.app_version,
+                    "environment": "development",
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            return send_headers("application/json", body), body
+
+        health_headers, health_body = health()
         root = profile.project_root or ""
         next_app = NextApp(
             version=profile.framework_version or "",
@@ -120,8 +141,9 @@ class DevServerDecoy(BaseDecoy):
                     path="/api/health",
                     method="GET",
                     status=200,
-                    headers=send_headers("application/json", health),
-                    body=health,
+                    headers=health_headers,
+                    body=health_body,
+                    render=health,
                 ),
             ],
             version=profile.server_version,
@@ -140,7 +162,7 @@ class DevServerDecoy(BaseDecoy):
         The per-request id Next writes into each page is fixed here so the
         output is stable; the server draws a fresh one for every request.
         """
-        app = self._build_app(request_id=lambda: "_" * 21)
+        app = self._build_app(request_id=lambda: "_" * 21, uptime=lambda: 12.5)
         routes = []
         for path in _SAMPLE_PATHS:
             response = app.respond("GET", path, {})
@@ -210,8 +232,19 @@ class DevServerDecoy(BaseDecoy):
         )
         self._notify_connection(event)
 
+    def _uptime(self) -> float:
+        """``process.uptime()``: seconds, at nanosecond resolution, since start."""
+        started = self._process_started_ns
+        if started is None:
+            return 0.0
+        return (time.monotonic_ns() - started) / 1e9
+
     async def start(self) -> None:
         """Start the dev server decoy via ClownPeanuts Emulator."""
+        # The imitated Node process starts before Express listens: the dev
+        # server compiles first. Drawn per start so restarts do not repeat.
+        boot_ns = 1_500_000_000 + secrets.randbelow(4_500_000_000)
+        self._process_started_ns = time.monotonic_ns() - boot_ns
         self._emulator = Emulator(
             bind_address=self.bind_address,
             port=self.port,
