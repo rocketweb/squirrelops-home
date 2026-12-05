@@ -112,7 +112,9 @@ class SecurityInsightAnalyzer:
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         pending_event: tuple[str, dict[str, Any]] | None = None
 
-        async with self._bus.serialized():
+        # The alert row and its event commit together, under the ordering
+        # lock Clear History also takes.
+        async with self._bus.transaction(self._db) as transaction:
             cursor = await self._db.execute(
                 """SELECT *
                    FROM home_alerts
@@ -125,39 +127,149 @@ class SecurityInsightAnalyzer:
             )
             existing = await cursor.fetchone()
 
-            try:
-                if not normalized:
-                    if existing is None:
+            if not normalized:
+                if existing is None:
+                    return
+                detail = _load_persisted_json(existing["detail"])
+                if not isinstance(detail, dict):
+                    detail = {}
+                # Keep what was ambiguous so the resolved row still
+                # explains itself.
+                previous_conflicts = detail.get("conflicts")
+                if isinstance(previous_conflicts, list) and previous_conflicts:
+                    detail["resolved_conflicts"] = previous_conflicts
+                detail["conflicts"] = []
+                detail["conflict_count"] = 0
+                detail["resolved_at"] = now
+                title = "Resolved: ARP identity claims are no longer ambiguous"
+                await self._db.execute(
+                    """UPDATE home_alerts
+                       SET title = ?,
+                           detail = ?,
+                           device_count = 0,
+                           read_at = COALESCE(read_at, ?),
+                           actioned_at = COALESCE(actioned_at, ?),
+                           action_note = COALESCE(
+                               action_note,
+                               'Automatically resolved by a clean ARP scan'
+                           )
+                       WHERE id = ?""",
+                    (
+                        title,
+                        json.dumps(detail, sort_keys=True),
+                        now,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                pending_event = (
+                    "alert.updated",
+                    {
+                        "id": existing["id"],
+                        "alert_type": AlertType.SECURITY_ARP_CONFLICT.value,
+                        "severity": existing["severity"],
+                        "title": title,
+                        "source_ip": None,
+                        "created_at": existing["created_at"],
+                        "incident_id": existing["incident_id"],
+                        "read_at": existing["read_at"] or now,
+                        "actioned_at": existing["actioned_at"] or now,
+                        "detail": detail,
+                        "affected_devices": None,
+                        "alert_count": None,
+                        "device_count": 0,
+                        "issue_key": issue_key,
+                    },
+                )
+            else:
+                detail = {
+                    "issue_key": issue_key,
+                    "conflict_count": len(normalized),
+                    "conflicts": await self._with_known_devices(normalized),
+                }
+                summary = _arp_conflict_summary(normalized)
+                title = (
+                    "Conflicting ARP identity claims detected"
+                    if len(normalized) == 1
+                    else (
+                        f"{len(normalized)} conflicting ARP identity "
+                        "claims detected"
+                    )
+                )
+                if existing is None:
+                    cursor = await self._db.execute(
+                        """INSERT INTO home_alerts
+                           (alert_type, severity, title, detail, issue_key,
+                            device_count, risk_description, remediation,
+                            created_at)
+                           VALUES (?, 'high', ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            AlertType.SECURITY_ARP_CONFLICT.value,
+                            title,
+                            json.dumps(detail, sort_keys=True),
+                            issue_key,
+                            len(normalized),
+                            (
+                                "One IP is claimed by several MAC addresses, "
+                                "or one MAC is answering at several IPs. This "
+                                "may indicate ARP spoofing."
+                            ),
+                            (
+                                "Inspect switch and ARP tables, isolate the "
+                                "conflicting host, and rescan before trusting "
+                                "device identity or port results."
+                            ),
+                            now,
+                        ),
+                    )
+                    alert_id = cursor.lastrowid
+                    if alert_id is None:
+                        raise RuntimeError(
+                            "ARP conflict alert insert did not return an id"
+                        )
+                    pending_event = (
+                        "alert.new",
+                        {
+                            "id": alert_id,
+                            "alert_type": (
+                                AlertType.SECURITY_ARP_CONFLICT.value
+                            ),
+                            "severity": "high",
+                            "title": title,
+                            "source_ip": None,
+                            "created_at": now,
+                            "incident_id": None,
+                            "read_at": None,
+                            "actioned_at": None,
+                            "detail": detail,
+                            "summary": summary,
+                            "affected_devices": None,
+                            "alert_count": None,
+                            "device_count": len(normalized),
+                            "issue_key": issue_key,
+                        },
+                    )
+                else:
+                    previous_detail = _load_persisted_json(existing["detail"])
+                    if previous_detail == detail:
                         return
-                    detail = _load_persisted_json(existing["detail"])
-                    if not isinstance(detail, dict):
-                        detail = {}
-                    # Keep what was ambiguous so the resolved row still
-                    # explains itself.
-                    previous_conflicts = detail.get("conflicts")
-                    if isinstance(previous_conflicts, list) and previous_conflicts:
-                        detail["resolved_conflicts"] = previous_conflicts
-                    detail["conflicts"] = []
-                    detail["conflict_count"] = 0
-                    detail["resolved_at"] = now
-                    title = "Resolved: ARP identity claims are no longer ambiguous"
+                    if _arp_conflict_identities(previous_detail) == normalized:
+                        # Same claims, fresher device names. The alert
+                        # has not changed, so nobody is notified again.
+                        await self._db.execute(
+                            "UPDATE home_alerts SET detail = ? WHERE id = ?",
+                            (json.dumps(detail, sort_keys=True), existing["id"]),
+                        )
+                        await self._db.commit()
+                        return
                     await self._db.execute(
                         """UPDATE home_alerts
-                           SET title = ?,
-                               detail = ?,
-                               device_count = 0,
-                               read_at = COALESCE(read_at, ?),
-                               actioned_at = COALESCE(actioned_at, ?),
-                               action_note = COALESCE(
-                                   action_note,
-                                   'Automatically resolved by a clean ARP scan'
-                               )
+                           SET title = ?, detail = ?, device_count = ?
                            WHERE id = ?""",
                         (
                             title,
                             json.dumps(detail, sort_keys=True),
-                            now,
-                            now,
+                            len(normalized),
                             existing["id"],
                         ),
                     )
@@ -165,147 +277,31 @@ class SecurityInsightAnalyzer:
                         "alert.updated",
                         {
                             "id": existing["id"],
-                            "alert_type": AlertType.SECURITY_ARP_CONFLICT.value,
+                            "alert_type": (
+                                AlertType.SECURITY_ARP_CONFLICT.value
+                            ),
                             "severity": existing["severity"],
                             "title": title,
                             "source_ip": None,
                             "created_at": existing["created_at"],
                             "incident_id": existing["incident_id"],
-                            "read_at": existing["read_at"] or now,
-                            "actioned_at": existing["actioned_at"] or now,
+                            "read_at": existing["read_at"],
+                            "actioned_at": existing["actioned_at"],
                             "detail": detail,
+                            "summary": summary,
                             "affected_devices": None,
                             "alert_count": None,
-                            "device_count": 0,
+                            "device_count": len(normalized),
                             "issue_key": issue_key,
                         },
                     )
-                else:
-                    detail = {
-                        "issue_key": issue_key,
-                        "conflict_count": len(normalized),
-                        "conflicts": await self._with_known_devices(normalized),
-                    }
-                    summary = _arp_conflict_summary(normalized)
-                    title = (
-                        "Conflicting ARP identity claims detected"
-                        if len(normalized) == 1
-                        else (
-                            f"{len(normalized)} conflicting ARP identity "
-                            "claims detected"
-                        )
-                    )
-                    if existing is None:
-                        cursor = await self._db.execute(
-                            """INSERT INTO home_alerts
-                               (alert_type, severity, title, detail, issue_key,
-                                device_count, risk_description, remediation,
-                                created_at)
-                               VALUES (?, 'high', ?, ?, ?, ?, ?, ?, ?)""",
-                            (
-                                AlertType.SECURITY_ARP_CONFLICT.value,
-                                title,
-                                json.dumps(detail, sort_keys=True),
-                                issue_key,
-                                len(normalized),
-                                (
-                                    "One IP is claimed by several MAC addresses, "
-                                    "or one MAC is answering at several IPs. This "
-                                    "may indicate ARP spoofing."
-                                ),
-                                (
-                                    "Inspect switch and ARP tables, isolate the "
-                                    "conflicting host, and rescan before trusting "
-                                    "device identity or port results."
-                                ),
-                                now,
-                            ),
-                        )
-                        alert_id = cursor.lastrowid
-                        if alert_id is None:
-                            raise RuntimeError(
-                                "ARP conflict alert insert did not return an id"
-                            )
-                        pending_event = (
-                            "alert.new",
-                            {
-                                "id": alert_id,
-                                "alert_type": (
-                                    AlertType.SECURITY_ARP_CONFLICT.value
-                                ),
-                                "severity": "high",
-                                "title": title,
-                                "source_ip": None,
-                                "created_at": now,
-                                "incident_id": None,
-                                "read_at": None,
-                                "actioned_at": None,
-                                "detail": detail,
-                                "summary": summary,
-                                "affected_devices": None,
-                                "alert_count": None,
-                                "device_count": len(normalized),
-                                "issue_key": issue_key,
-                            },
-                        )
-                    else:
-                        previous_detail = _load_persisted_json(existing["detail"])
-                        if previous_detail == detail:
-                            return
-                        if _arp_conflict_identities(previous_detail) == normalized:
-                            # Same claims, fresher device names. The alert
-                            # has not changed, so nobody is notified again.
-                            await self._db.execute(
-                                "UPDATE home_alerts SET detail = ? WHERE id = ?",
-                                (json.dumps(detail, sort_keys=True), existing["id"]),
-                            )
-                            await self._db.commit()
-                            return
-                        await self._db.execute(
-                            """UPDATE home_alerts
-                               SET title = ?, detail = ?, device_count = ?
-                               WHERE id = ?""",
-                            (
-                                title,
-                                json.dumps(detail, sort_keys=True),
-                                len(normalized),
-                                existing["id"],
-                            ),
-                        )
-                        pending_event = (
-                            "alert.updated",
-                            {
-                                "id": existing["id"],
-                                "alert_type": (
-                                    AlertType.SECURITY_ARP_CONFLICT.value
-                                ),
-                                "severity": existing["severity"],
-                                "title": title,
-                                "source_ip": None,
-                                "created_at": existing["created_at"],
-                                "incident_id": existing["incident_id"],
-                                "read_at": existing["read_at"],
-                                "actioned_at": existing["actioned_at"],
-                                "detail": detail,
-                                "summary": summary,
-                                "affected_devices": None,
-                                "alert_count": None,
-                                "device_count": len(normalized),
-                                "issue_key": issue_key,
-                            },
-                        )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-
-        if pending_event is not None:
-            event_type, payload = pending_event
-            await self._bus.publish(
-                event_type,
-                payload,
-                source_id=f"issue:{issue_key}",
-            )
+            if pending_event is not None:
+                event_type, payload = pending_event
+                await transaction.publish(
+                    event_type,
+                    payload,
+                    source_id=f"issue:{issue_key}",
+                )
 
     async def _with_known_devices(
         self,
@@ -397,115 +393,109 @@ class SecurityInsightAnalyzer:
         pending_events: list[tuple[str, dict[str, Any], str]] = []
 
         # Clear History owns this same lock. Keep the full analyzer mutation
-        # batch inside it so a clear cannot split an alert update from its
-        # state bindings, pruning, or stale-state resolution.
-        async with self._bus.serialized():
-            try:
-                for issue_key, group in groups.items():
-                    finding: PortRisk = group["finding"]
-                    affected: list[dict] = group["devices"]
-                    existing = await self._get_grouped_alert(issue_key)
+        # batch, and its events, inside it so a clear cannot split an alert
+        # update from its state bindings, pruning, or stale-state resolution.
+        async with self._bus.transaction(self._db) as transaction:
+            for issue_key, group in groups.items():
+                finding: PortRisk = group["finding"]
+                affected: list[dict] = group["devices"]
+                existing = await self._get_grouped_alert(issue_key)
 
-                    if existing is None:
-                        if await self._all_affected_insights_were_cleared(affected):
-                            continue
+                if existing is None:
+                    if await self._all_affected_insights_were_cleared(affected):
+                        continue
 
-                        alert_id, event_payload = await self._create_grouped_alert(
-                            issue_key, finding, affected
+                    alert_id, event_payload = await self._create_grouped_alert(
+                        issue_key, finding, affected
+                    )
+                    # Record insight state for each device in the same
+                    # transaction as the grouped alert.
+                    for dev_info in affected:
+                        insight_key = f"risky_port:{dev_info['port']}"
+                        await self._upsert_insight_state(
+                            dev_info["device_id"],
+                            insight_key,
+                            alert_id,
                         )
-                        # Record insight state for each device in the same
-                        # transaction as the grouped alert.
-                        for dev_info in affected:
+                    pending_events.append(
+                        (
+                            "alert.new",
+                            event_payload,
+                            f"issue:{issue_key}",
+                        )
+                    )
+                    new_count += 1
+                    continue
+
+                # Existing grouped alert -- check if devices changed.
+                alert_id = existing["id"]
+                old_devices = self._parse_affected_devices(
+                    existing["affected_devices"]
+                )
+                old_device_ids = {d["device_id"] for d in old_devices}
+                new_device_ids = {d["device_id"] for d in affected}
+
+                added_ids = new_device_ids - old_device_ids
+
+                if added_ids:
+                    # Dismissed means dismissed. Keep read_at intact even
+                    # when the grouped issue gains more devices. Persist
+                    # the authoritative current snapshot so simultaneous
+                    # DHCP changes and removals are reflected as well.
+                    event_payload = await self._update_grouped_alert(
+                        alert_id,
+                        finding,
+                        affected,
+                        clear_read=False,
+                    )
+
+                    # Bind every new device in the same transaction as the
+                    # alert update.
+                    for dev_info in affected:
+                        if dev_info["device_id"] in added_ids:
                             insight_key = f"risky_port:{dev_info['port']}"
                             await self._upsert_insight_state(
                                 dev_info["device_id"],
                                 insight_key,
                                 alert_id,
                             )
+                    if event_payload is not None:
                         pending_events.append(
                             (
-                                "alert.new",
+                                "alert.updated",
                                 event_payload,
                                 f"issue:{issue_key}",
                             )
                         )
-                        new_count += 1
-                        continue
-
-                    # Existing grouped alert -- check if devices changed.
-                    alert_id = existing["id"]
-                    old_devices = self._parse_affected_devices(
-                        existing["affected_devices"]
-                    )
-                    old_device_ids = {d["device_id"] for d in old_devices}
-                    new_device_ids = {d["device_id"] for d in affected}
-
-                    added_ids = new_device_ids - old_device_ids
-
-                    if added_ids:
-                        # Dismissed means dismissed. Keep read_at intact even
-                        # when the grouped issue gains more devices. Persist
-                        # the authoritative current snapshot so simultaneous
-                        # DHCP changes and removals are reflected as well.
-                        event_payload = await self._update_grouped_alert(
+                else:
+                    # Update IPs in case of DHCP reassignment. This is a
+                    # silent database refresh, but still serialized with
+                    # clear and the rest of the analyzer transaction.
+                    old_ips = {d["ip_address"] for d in old_devices}
+                    new_ips = {d["ip_address"] for d in affected}
+                    if old_ips != new_ips:
+                        await self._update_grouped_alert(
                             alert_id,
                             finding,
                             affected,
                             clear_read=False,
+                            silent=True,
                         )
 
-                        # Bind every new device in the same transaction as the
-                        # alert update.
-                        for dev_info in affected:
-                            if dev_info["device_id"] in added_ids:
-                                insight_key = f"risky_port:{dev_info['port']}"
-                                await self._upsert_insight_state(
-                                    dev_info["device_id"],
-                                    insight_key,
-                                    alert_id,
-                                )
-                        if event_payload is not None:
-                            pending_events.append(
-                                (
-                                    "alert.updated",
-                                    event_payload,
-                                    f"issue:{issue_key}",
-                                )
-                            )
-                    else:
-                        # Update IPs in case of DHCP reassignment. This is a
-                        # silent database refresh, but still serialized with
-                        # clear and the rest of the analyzer transaction.
-                        old_ips = {d["ip_address"] for d in old_devices}
-                        new_ips = {d["ip_address"] for d in affected}
-                        if old_ips != new_ips:
-                            await self._update_grouped_alert(
-                                alert_id,
-                                finding,
-                                affected,
-                                clear_read=False,
-                                silent=True,
-                            )
+            # Step 3: Handle device removal from groups.
+            await self._prune_removed_devices(groups)
 
-                # Step 3: Handle device removal from groups.
-                await self._prune_removed_devices(groups)
+            # Step 4: Resolve stale per-device insight states.
+            await self._resolve_stale_insights_batch(all_active_per_device)
 
-                # Step 4: Resolve stale per-device insight states.
-                await self._resolve_stale_insights_batch(all_active_per_device)
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-
-        # Publish only after releasing the ordering lock. A clear already
-        # waiting for the lock may run first; EventBus then suppresses each
-        # orphaned event because its alert row no longer exists.
-        for event_type, payload, source_id in pending_events:
-            await self._bus.publish(
-                event_type,
-                payload,
-                source_id=source_id,
-            )
+            # The events commit with the rows they describe, so a crash
+            # cannot leave an alert that is never delivered.
+            for event_type, payload, source_id in pending_events:
+                await transaction.publish(
+                    event_type,
+                    payload,
+                    source_id=source_id,
+                )
 
         if new_count > 0:
             logger.info("Security analysis generated %d new grouped alerts", new_count)

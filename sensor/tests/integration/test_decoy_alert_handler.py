@@ -17,10 +17,11 @@ import pytest_asyncio
 
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from tests.fake_event_transactions import TransactionalFake
 
 # -- Helpers ---------------------------------------------------------------
 
-class FakeEventBus:
+class FakeEventBus(TransactionalFake):
     """Minimal event bus that records publications and delivers to subscribers."""
 
     def __init__(self) -> None:

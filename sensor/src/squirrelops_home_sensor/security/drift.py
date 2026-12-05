@@ -161,31 +161,25 @@ class PortDriftMonitor:
     async def observe(self, observations: Iterable[DevicePortObservation]) -> int:
         """Apply one scan's observations. Returns the number of new alerts."""
         pending: list[tuple[str, dict[str, Any], str]] = []
-        async with self._bus.serialized():
-            try:
-                for observation in observations:
-                    await self._db.execute("SAVEPOINT port_drift_device")
-                    try:
-                        event = await self._observe_device(observation)
-                    except Exception:
-                        await self._db.execute("ROLLBACK TO SAVEPOINT port_drift_device")
-                        await self._db.execute("RELEASE SAVEPOINT port_drift_device")
-                        logger.exception(
-                            "Drift analysis failed for device %d", observation.device_id
-                        )
-                        continue
+        # The alert rows and their events commit together, under the ordering
+        # lock Clear History also takes.
+        async with self._bus.transaction(self._db) as transaction:
+            for observation in observations:
+                await self._db.execute("SAVEPOINT port_drift_device")
+                try:
+                    event = await self._observe_device(observation)
+                except Exception:
+                    await self._db.execute("ROLLBACK TO SAVEPOINT port_drift_device")
                     await self._db.execute("RELEASE SAVEPOINT port_drift_device")
-                    if event is not None:
-                        pending.append(event)
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-
-        # Publish after releasing the ordering lock, as the security analyzer
-        # does. A clear that ran first suppresses events for removed rows.
-        for event_type, payload, source_id in pending:
-            await self._bus.publish(event_type, payload, source_id=source_id)
+                    logger.exception(
+                        "Drift analysis failed for device %d", observation.device_id
+                    )
+                    continue
+                await self._db.execute("RELEASE SAVEPOINT port_drift_device")
+                if event is not None:
+                    pending.append(event)
+            for event_type, payload, source_id in pending:
+                await transaction.publish(event_type, payload, source_id=source_id)
         return sum(1 for event_type, _, _ in pending if event_type == "alert.new")
 
     async def _observe_device(
@@ -372,83 +366,73 @@ class PortDriftMonitor:
         device does not exist. ``accepted_by`` is the accepting client
         certificate fingerprint and is stored with the baseline only.
         """
-        pending: tuple[str, dict[str, Any], str] | None = None
-        async with self._bus.serialized():
-            try:
-                device = await self._device_row(device_id)
-                if device is None:
-                    return None
-                now_iso = _iso(self._clock())
-                cursor = await self._db.execute(
-                    "SELECT port FROM device_open_ports WHERE device_id = ? ORDER BY port",
-                    (device_id,),
+        async with self._bus.transaction(self._db) as transaction:
+            device = await self._device_row(device_id)
+            if device is None:
+                return None
+            now_iso = _iso(self._clock())
+            cursor = await self._db.execute(
+                "SELECT port FROM device_open_ports WHERE device_id = ? ORDER BY port",
+                (device_id,),
+            )
+            current = [int(row[0]) for row in await cursor.fetchall()]
+
+            baseline = await self._load(device_id)
+            alert = await self._alert_row(baseline.alert_id if baseline else None)
+            if alert is None:
+                alert = await self._latest_unresolved_alert(device_id)
+
+            if baseline is not None:
+                baseline.baseline_ports = set(current)
+                baseline.observed_ports |= set(current)
+                baseline.candidate_ports = {}
+                baseline.reported_ports = set()
+                baseline.alert_id = None
+                baseline.accepted_by = accepted_by
+                baseline.accepted_at = now_iso
+                await self._save(baseline, now_iso)
+
+            resolved_alert_id = None
+            if alert is not None:
+                detail = _load_detail(alert["detail"])
+                detail.update(
+                    {
+                        "resolution": "expected",
+                        "resolved_at": now_iso,
+                        "accepted_ports": current,
+                    }
                 )
-                current = [int(row[0]) for row in await cursor.fetchall()]
-
-                baseline = await self._load(device_id)
-                alert = await self._alert_row(baseline.alert_id if baseline else None)
-                if alert is None:
-                    alert = await self._latest_unresolved_alert(device_id)
-
-                if baseline is not None:
-                    baseline.baseline_ports = set(current)
-                    baseline.observed_ports |= set(current)
-                    baseline.candidate_ports = {}
-                    baseline.reported_ports = set()
-                    baseline.alert_id = None
-                    baseline.accepted_by = accepted_by
-                    baseline.accepted_at = now_iso
-                    await self._save(baseline, now_iso)
-
-                resolved_alert_id = None
-                if alert is not None:
-                    detail = _load_detail(alert["detail"])
-                    detail.update(
-                        {
-                            "resolution": "expected",
-                            "resolved_at": now_iso,
-                            "accepted_ports": current,
-                        }
-                    )
-                    await self._db.execute(
-                        """UPDATE home_alerts
-                           SET detail = ?, read_at = COALESCE(read_at, ?),
-                               actioned_at = ?, action_note = ?
-                           WHERE id = ?""",
-                        (
-                            json.dumps(detail, sort_keys=True),
-                            now_iso, now_iso, EXPECTED_NOTE, alert["id"],
+                await self._db.execute(
+                    """UPDATE home_alerts
+                       SET detail = ?, read_at = COALESCE(read_at, ?),
+                           actioned_at = ?, action_note = ?
+                       WHERE id = ?""",
+                    (
+                        json.dumps(detail, sort_keys=True),
+                        now_iso, now_iso, EXPECTED_NOTE, alert["id"],
+                    ),
+                )
+                resolved_alert_id = alert["id"]
+                refreshed = await self._alert_row(alert["id"])
+                if refreshed is None:
+                    raise RuntimeError("Resolved drift alert disappeared mid-transaction")
+                await transaction.publish(
+                    "alert.updated",
+                    {
+                        **_payload(
+                            alert_id=refreshed["id"],
+                            severity=Severity(refreshed["severity"]),
+                            title=refreshed["title"],
+                            device=device,
+                            created_at=refreshed["created_at"],
+                            summary=None,
+                            issue_key=refreshed["issue_key"],
                         ),
-                    )
-                    resolved_alert_id = alert["id"]
-                    refreshed = await self._alert_row(alert["id"])
-                    if refreshed is None:
-                        raise RuntimeError("Resolved drift alert disappeared mid-transaction")
-                    pending = (
-                        "alert.updated",
-                        {
-                            **_payload(
-                                alert_id=refreshed["id"],
-                                severity=Severity(refreshed["severity"]),
-                                title=refreshed["title"],
-                                device=device,
-                                created_at=refreshed["created_at"],
-                                summary=None,
-                                issue_key=refreshed["issue_key"],
-                            ),
-                            "read_at": refreshed["read_at"],
-                            "actioned_at": refreshed["actioned_at"],
-                        },
-                        f"device:{device_id}",
-                    )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-
-        if pending is not None:
-            event_type, payload, source_id = pending
-            await self._bus.publish(event_type, payload, source_id=source_id)
+                        "read_at": refreshed["read_at"],
+                        "actioned_at": refreshed["actioned_at"],
+                    },
+                    source_id=f"device:{device_id}",
+                )
         return AcceptResult(
             device_id=device_id,
             baseline_ports=current,

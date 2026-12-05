@@ -35,6 +35,8 @@ severity to High until you change it; a hand-edited configuration with no
 Each alert is queued for each method whose minimum severity it meets, and the
 queue survives a sensor restart. Delivery is at least once, within limits:
 
+- An alert and its event are stored together. If the sensor stops just after
+  storing an alert, the alert is sent after the restart.
 - A failed send is retried. The method, not the event, backs off: 30 seconds,
   doubling to at most 15 minutes however long the outage lasts, so a dead
   endpoint is probed once per interval rather than once per queued alert.

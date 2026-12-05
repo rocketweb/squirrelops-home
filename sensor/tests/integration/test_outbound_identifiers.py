@@ -43,6 +43,7 @@ from squirrelops_home_sensor.security.network_identity import (
     dns_value,
     gateway_value,
 )
+from tests.fake_event_transactions import TransactionalFake
 
 DEVICE_IP = "192.0.2.30"
 OLD_MAC = "00:00:5e:00:53:30"
@@ -58,7 +59,7 @@ _MAC = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{1,2}[:-]){5}[0-9a-f]{1,2}(?![0-9a-f
 _ADDRESSES = (DEVICE_IP, ROUTER_IP, ROGUE_RESOLVER, RESOLVER_V6, "192.0.2.77", "192.0.2.78")
 
 
-class FakeEventBus:
+class FakeEventBus(TransactionalFake):
     def __init__(self) -> None:
         self.published: list[tuple[str, dict[str, Any]]] = []
         self._subscribers: dict[str, list[Any]] = {}

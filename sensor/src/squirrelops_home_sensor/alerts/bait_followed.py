@@ -10,7 +10,8 @@ One open alert per device and bait file, keyed through ``issue_key``
 (``bait:<credential>:<mac>``, or ``bait:<credential>:ip:<address>`` while the
 hardware address is unknown). A repeat lookup updates that alert and brings it
 back if it was read. A new alert joins the source's incident, so a scan, the
-file fetch, and the lookup read as one story.
+file fetch, and the lookup read as one story. The alert row and its event
+are written in one transaction, so a stored alert is always delivered.
 
 The alert names the bait file and decoy. Only the row's detail, which stays on
 the sensor and in the app, carries the name that was looked up; the summary
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -45,9 +47,7 @@ _TYPE = AlertType.DECOY_BAIT_FOLLOWED
 
 
 class EventBus(Protocol):
-    async def publish(
-        self, event_type: str, payload: dict[str, Any], source_id: str | None = None
-    ) -> int: ...
+    def transaction(self, db: aiosqlite.Connection) -> AbstractAsyncContextManager[Any]: ...
 
 
 class IncidentGrouper(Protocol):
@@ -124,29 +124,35 @@ class BaitFollowedRecorder:
         fetched_at = await self._last_fetch(decoy_id, source_ip, planted_location, observed_at)
         issue_key = issue_key_for(credential_id, source_ip, source_mac)
 
-        existing = await self._open_alert(issue_key)
-        if existing is None and source_mac:
-            existing = await self._open_alert(issue_key_for(credential_id, source_ip, None))
-
-        if existing is None:
-            detail: dict[str, Any] = {
-                "issue_key": issue_key,
-                "honey_name": honey_name[:255],
-                "planted_location": planted_location,
-                "credential_id": credential_id,
-                "protocol": _bounded(payload.get("protocol"), 16) or "mdns",
-                "lookup_count": 1,
-                "first_seen": observed_at,
-                "last_seen": observed_at,
-            }
-            if decoy_name:
-                detail["decoy_name"] = decoy_name
-            if fetched_at is not None:
-                detail["fetched_at"] = fetched_at[0]
-                detail["fetch_to_lookup_seconds"] = fetched_at[1]
-            detail.update(_device_detail(device))
-            return await self._insert(
-                detail,
+        async with self._bus.transaction(self._db) as transaction:
+            existing = await self._open_alert(issue_key)
+            if existing is None and source_mac:
+                existing = await self._open_alert(issue_key_for(credential_id, source_ip, None))
+            if existing is not None:
+                await self._reactivate(
+                    transaction,
+                    existing,
+                    observed_at=observed_at,
+                    fetched_at=fetched_at,
+                    issue_key=issue_key,
+                    source_ip=source_ip,
+                    source_mac=source_mac,
+                    device=device,
+                )
+                return int(existing["id"])
+            alert_id = await self._insert(
+                transaction,
+                self._new_detail(
+                    payload,
+                    credential_id=credential_id,
+                    honey_name=honey_name,
+                    planted_location=planted_location,
+                    decoy_name=decoy_name,
+                    issue_key=issue_key,
+                    observed_at=observed_at,
+                    fetched_at=fetched_at,
+                    device=device,
+                ),
                 issue_key=issue_key,
                 source_ip=source_ip,
                 source_mac=source_mac,
@@ -155,17 +161,43 @@ class BaitFollowedRecorder:
                 decoy_name=decoy_name,
                 source_event_seq=source_event_seq,
             )
+        if alert_id is None:
+            return None
+        logger.warning("Raised bait-followed alert %d for %s", alert_id, source_ip)
+        if self._grouper is not None:
+            await self._grouper.process_alert(alert_id, source_event_seq=source_event_seq)
+        return alert_id
 
-        detail = _load(existing["detail"])
-        detail["issue_key"] = issue_key
-        detail["lookup_count"] = int(detail.get("lookup_count") or 0) + 1
-        detail["last_seen"] = observed_at
-        if fetched_at is not None and "fetched_at" not in detail:
+    @staticmethod
+    def _new_detail(
+        payload: dict[str, Any],
+        *,
+        credential_id: int,
+        honey_name: str,
+        planted_location: str | None,
+        decoy_name: str | None,
+        issue_key: str,
+        observed_at: str,
+        fetched_at: tuple[str, int] | None,
+        device: aiosqlite.Row | None,
+    ) -> dict[str, Any]:
+        detail: dict[str, Any] = {
+            "issue_key": issue_key,
+            "honey_name": honey_name[:255],
+            "planted_location": planted_location,
+            "credential_id": credential_id,
+            "protocol": _bounded(payload.get("protocol"), 16) or "mdns",
+            "lookup_count": 1,
+            "first_seen": observed_at,
+            "last_seen": observed_at,
+        }
+        if decoy_name:
+            detail["decoy_name"] = decoy_name
+        if fetched_at is not None:
             detail["fetched_at"] = fetched_at[0]
             detail["fetch_to_lookup_seconds"] = fetched_at[1]
         detail.update(_device_detail(device))
-        await self._reactivate(existing, detail, issue_key, source_ip, source_mac, device)
-        return int(existing["id"])
+        return detail
 
     # -- Queries ---------------------------------------------------------------
 
@@ -257,6 +289,7 @@ class BaitFollowedRecorder:
 
     async def _insert(
         self,
+        transaction: Any,
         detail: dict[str, Any],
         *,
         issue_key: str,
@@ -296,13 +329,12 @@ class BaitFollowedRecorder:
                 source_event_seq,
             ),
         )
-        await self._db.commit()
         if cursor.rowcount != 1:
             return None
         alert_id = cursor.lastrowid
         if alert_id is None:
             raise RuntimeError("Bait-followed alert insert did not return an id")
-        await self._bus.publish(
+        await transaction.publish(
             "alert.new",
             {
                 "id": alert_id,
@@ -327,20 +359,28 @@ class BaitFollowedRecorder:
             },
             source_id=source_ip,
         )
-        logger.warning("Raised bait-followed alert %d for %s", alert_id, source_ip)
-        if self._grouper is not None:
-            await self._grouper.process_alert(alert_id, source_event_seq=source_event_seq)
         return int(alert_id)
 
     async def _reactivate(
         self,
+        transaction: Any,
         existing: aiosqlite.Row,
-        detail: dict[str, Any],
+        *,
+        observed_at: str,
+        fetched_at: tuple[str, int] | None,
         issue_key: str,
         source_ip: str,
         source_mac: str | None,
         device: aiosqlite.Row | None,
     ) -> None:
+        detail = _load(existing["detail"])
+        detail["issue_key"] = issue_key
+        detail["lookup_count"] = int(detail.get("lookup_count") or 0) + 1
+        detail["last_seen"] = observed_at
+        if fetched_at is not None and "fetched_at" not in detail:
+            detail["fetched_at"] = fetched_at[0]
+            detail["fetch_to_lookup_seconds"] = fetched_at[1]
+        detail.update(_device_detail(device))
         device_id = device["id"] if device is not None else existing["device_id"]
         await self._db.execute(
             """UPDATE home_alerts
@@ -358,8 +398,7 @@ class BaitFollowedRecorder:
                 existing["id"],
             ),
         )
-        await self._db.commit()
-        await self._bus.publish(
+        await transaction.publish(
             "alert.updated",
             {
                 "id": existing["id"],

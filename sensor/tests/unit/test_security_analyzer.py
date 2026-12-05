@@ -17,6 +17,7 @@ import pytest
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.security.analyzer import SecurityInsightAnalyzer
+from tests.fake_event_transactions import add_transactions
 
 
 def _now_iso() -> str:
@@ -87,7 +88,7 @@ def mock_event_bus() -> AsyncMock:
         yield
 
     bus.serialized = serialized
-    return bus
+    return add_transactions(bus)
 
 
 # ---------------------------------------------------------------------------

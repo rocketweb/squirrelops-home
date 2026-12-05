@@ -13,9 +13,10 @@ import pytest
 
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.db import queries as q
+from tests.fake_event_transactions import TransactionalFake
 
 
-class RecordingBus:
+class RecordingBus(TransactionalFake):
     """Captures publications and hands out monotonic sequences."""
 
     def __init__(self):

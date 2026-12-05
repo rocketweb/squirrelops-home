@@ -294,3 +294,106 @@ class TestEventBus:
 
         await asyncio.sleep(0.05)
         assert len(received) == 2
+
+
+class TestEventTransactions:
+    """Events written with the rows they describe, announced after the commit."""
+
+    @staticmethod
+    async def _insert_alert(db: aiosqlite.Connection) -> int:
+        cursor = await db.execute(
+            "INSERT INTO home_alerts (alert_type, severity, title, detail, created_at) "
+            "VALUES ('decoy.trip', 'high', 'Decoy tripped', '{}', '2026-12-05T10:00:00Z')"
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    @pytest.mark.asyncio
+    async def test_events_commit_with_their_rows_and_fan_out_after(
+        self, db: aiosqlite.Connection, bus: EventBus, event_log: EventLog
+    ) -> None:
+        received: list[dict] = []
+
+        async def handler(event: dict) -> None:
+            received.append(event)
+
+        bus.subscribe(["alert.new", "alert.updated"], handler)
+        async with bus.transaction(db) as transaction:
+            alert_id = await self._insert_alert(db)
+            first = await transaction.publish("alert.new", {"id": alert_id})
+            second = await transaction.publish("alert.updated", {"id": alert_id})
+            await asyncio.sleep(0.01)
+            assert received == []
+        await asyncio.sleep(0.01)
+
+        assert 0 < first < second
+        assert [(e["seq"], e["event_type"]) for e in received] == [
+            (first, "alert.new"), (second, "alert.updated"),
+        ]
+        assert [e["seq"] for e in await event_log.replay(0)] == [first, second]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+    async def test_a_failed_transaction_stores_and_announces_nothing(
+        self, db: aiosqlite.Connection, bus: EventBus, event_log: EventLog, failure
+    ) -> None:
+        received: list[dict] = []
+
+        async def handler(event: dict) -> None:
+            received.append(event)
+
+        bus.subscribe(["*"], handler)
+        with pytest.raises(failure):
+            async with bus.transaction(db) as transaction:
+                alert_id = await self._insert_alert(db)
+                await transaction.publish("alert.new", {"id": alert_id})
+                raise failure()
+        await asyncio.sleep(0.01)
+
+        assert received == []
+        assert await event_log.replay(0) == []
+        cursor = await db.execute("SELECT COUNT(*) FROM home_alerts")
+        assert (await cursor.fetchone())[0] == 0
+
+    @pytest.mark.asyncio
+    async def test_an_event_for_a_missing_alert_is_not_written(
+        self, db: aiosqlite.Connection, bus: EventBus, event_log: EventLog
+    ) -> None:
+        async with bus.transaction(db) as transaction:
+            assert await transaction.publish("alert.new", {"id": 4242}) == 0
+        assert await event_log.replay(0) == []
+
+    @pytest.mark.asyncio
+    async def test_an_isolated_transaction_holds_other_writers_until_it_ends(
+        self, tmp_path
+    ) -> None:
+        from squirrelops_home_sensor.db.schema import create_all_tables
+
+        shared = await aiosqlite.connect(str(tmp_path / "squirrelops.db"))
+        try:
+            await create_all_tables(shared)
+            bus = EventBus(EventLog(shared))
+            order: list[str] = []
+
+            async def other_writer() -> None:
+                await shared.execute(
+                    "INSERT INTO events (event_type, payload) VALUES ('system.test', '{}')"
+                )
+                await shared.commit()
+                order.append("other writer committed")
+
+            async with bus.isolated_transaction(shared) as transaction:
+                assert transaction.db is not shared
+                alert_id = await self._insert_alert(transaction.db)
+                writer = asyncio.create_task(other_writer())
+                await asyncio.sleep(0.2)
+                assert order == []
+                await transaction.publish("alert.new", {"id": alert_id})
+                order.append("transaction ending")
+            await writer
+
+            assert order == ["transaction ending", "other writer committed"]
+            cursor = await shared.execute("SELECT event_type FROM events ORDER BY seq")
+            assert [row[0] for row in await cursor.fetchall()] == ["alert.new", "system.test"]
+        finally:
+            await shared.close()

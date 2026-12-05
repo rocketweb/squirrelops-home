@@ -278,47 +278,39 @@ class ExposureLedger:
     async def record(self, report: RouterReport, *, status: str = "ok") -> RecordResult:
         """Apply one audit's findings. Returns how many alerts it raised."""
         pending = _Pending()
-        async with self._bus.serialized():
-            try:
-                now_iso = _iso(self._clock())
-                state = await self._load_state()
-                table = report.table
+        # The alert rows and their events commit together, under the ordering
+        # lock Clear History also takes. A cancelled audit rolls back whole.
+        async with self._bus.transaction(self._db) as transaction:
+            now_iso = _iso(self._clock())
+            state = await self._load_state()
+            table = report.table
 
-                if table is not None:
-                    seen, new_ids, touched = await self._apply_table(table, now_iso)
-                    establishing = table.complete and state.established_at is None
-                    if establishing:
-                        state.established_at = now_iso
-                        await self._discard_unconfirmed(seen, now_iso)
-                        await self._raise_review(seen, now_iso, pending)
-                    elif state.established_at is not None:
-                        await self._raise_new(new_ids, now_iso, pending)
-                    for alert_id in sorted(touched):
-                        await self._refresh_alert(alert_id, now_iso, pending)
-                    state.last_read_complete = 1 if table.complete else 0
+            if table is not None:
+                seen, new_ids, touched = await self._apply_table(table, now_iso)
+                establishing = table.complete and state.established_at is None
+                if establishing:
+                    state.established_at = now_iso
+                    await self._discard_unconfirmed(seen, now_iso)
+                    await self._raise_review(seen, now_iso, pending)
+                elif state.established_at is not None:
+                    await self._raise_new(new_ids, now_iso, pending)
+                for alert_id in sorted(touched):
+                    await self._refresh_alert(alert_id, now_iso, pending)
+                state.last_read_complete = 1 if table.complete else 0
 
-                await self._observe_low(
-                    state, "upnp", report.igd_found, ISSUE_UPNP, now_iso, pending
-                )
-                await self._observe_low(
-                    state, "natpmp", report.natpmp, ISSUE_NATPMP, now_iso, pending
-                )
-                await self._purge_removed(now_iso)
+            await self._observe_low(
+                state, "upnp", report.igd_found, ISSUE_UPNP, now_iso, pending
+            )
+            await self._observe_low(
+                state, "natpmp", report.natpmp, ISSUE_NATPMP, now_iso, pending
+            )
+            await self._purge_removed(now_iso)
 
-                state.last_run_at = now_iso
-                state.last_status = status
-                await self._save_state(state, now_iso)
-                await self._db.commit()
-            except BaseException:
-                # BaseException: a scheduler stop cancels the audit mid-write,
-                # and the open transaction must not survive the cancellation.
-                await self._db.rollback()
-                raise
-
-        # Publish after releasing the ordering lock, as the security analyzer
-        # does. A clear that ran first suppresses events for removed rows.
-        for event_type, payload, source_id in pending.events:
-            await self._bus.publish(event_type, payload, source_id=source_id)
+            state.last_run_at = now_iso
+            state.last_status = status
+            await self._save_state(state, now_iso)
+            for event_type, payload, source_id in pending.events:
+                await transaction.publish(event_type, payload, source_id=source_id)
         return RecordResult(pending.new_alerts, pending.updated_alerts)
 
     async def record_status(self, status: str) -> None:
@@ -839,44 +831,36 @@ class ExposureLedger:
         pending = _Pending()
         resolved: list[int] = []
         updated: list[int] = []
-        async with self._bus.serialized():
-            try:
-                row = await self._mapping(mapping_id)
-                if row is None:
-                    raise MappingNotFoundError(mapping_id)
-                if row["sensor_target"]:
-                    raise SensorMappingNotAcceptableError(mapping_id)
-                now_iso = _iso(self._clock())
-                device_clause, device_args = _accept_key_clause(row["device_id"], row["internal_ip"])
-                cursor = await self._db.execute(
-                    f"""SELECT id, alert_id FROM port_mappings
-                        WHERE removed_at IS NULL AND accepted_at IS NULL
-                          AND sensor_target = 0
-                          AND protocol = ? AND internal_port = ? AND {device_clause}""",
-                    (row["protocol"], row["internal_port"], *device_args),
-                )
-                matches = [dict(match) for match in await cursor.fetchall()]
-                if row["accepted_at"] is None and all(m["id"] != mapping_id for m in matches):
-                    matches.append({"id": mapping_id, "alert_id": row["alert_id"]})
-                await self._db.executemany(
-                    "UPDATE port_mappings SET accepted_at = ?, accepted_by = ? WHERE id = ?",
-                    [(now_iso, accepted_by, match["id"]) for match in matches],
-                )
-                for alert_id in sorted({m["alert_id"] for m in matches if m["alert_id"] is not None}):
-                    if await self._refresh_alert(alert_id, now_iso, pending):
-                        resolved.append(alert_id)
-                    else:
-                        updated.append(alert_id)
-                await self._db.commit()
-                accepted_at = now_iso if matches else row["accepted_at"]
-            except BaseException:
-                # BaseException: a scheduler stop cancels the audit mid-write,
-                # and the open transaction must not survive the cancellation.
-                await self._db.rollback()
-                raise
-
-        for event_type, payload, source_id in pending.events:
-            await self._bus.publish(event_type, payload, source_id=source_id)
+        async with self._bus.transaction(self._db) as transaction:
+            row = await self._mapping(mapping_id)
+            if row is None:
+                raise MappingNotFoundError(mapping_id)
+            if row["sensor_target"]:
+                raise SensorMappingNotAcceptableError(mapping_id)
+            now_iso = _iso(self._clock())
+            device_clause, device_args = _accept_key_clause(row["device_id"], row["internal_ip"])
+            cursor = await self._db.execute(
+                f"""SELECT id, alert_id FROM port_mappings
+                    WHERE removed_at IS NULL AND accepted_at IS NULL
+                      AND sensor_target = 0
+                      AND protocol = ? AND internal_port = ? AND {device_clause}""",
+                (row["protocol"], row["internal_port"], *device_args),
+            )
+            matches = [dict(match) for match in await cursor.fetchall()]
+            if row["accepted_at"] is None and all(m["id"] != mapping_id for m in matches):
+                matches.append({"id": mapping_id, "alert_id": row["alert_id"]})
+            await self._db.executemany(
+                "UPDATE port_mappings SET accepted_at = ?, accepted_by = ? WHERE id = ?",
+                [(now_iso, accepted_by, match["id"]) for match in matches],
+            )
+            for alert_id in sorted({m["alert_id"] for m in matches if m["alert_id"] is not None}):
+                if await self._refresh_alert(alert_id, now_iso, pending):
+                    resolved.append(alert_id)
+                else:
+                    updated.append(alert_id)
+            accepted_at = now_iso if matches else row["accepted_at"]
+            for event_type, payload, source_id in pending.events:
+                await transaction.publish(event_type, payload, source_id=source_id)
         return AcceptResult(
             mapping_id=mapping_id,
             accepted_at=accepted_at,
