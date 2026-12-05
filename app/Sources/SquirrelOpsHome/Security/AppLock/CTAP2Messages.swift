@@ -113,6 +113,37 @@ enum CTAP2Error: Error, Equatable, Sendable {
     case unsupportedKey(String)
 }
 
+// MARK: - Device-reported counts
+
+/// Ranges for integers a key reports that the app uses as counts, lengths,
+/// sizes or retry counters. CTAP defines all of them as unsigned.
+enum CTAP2Bounds {
+    /// List lengths, message sizes and credential ID lengths. A CTAPHID
+    /// message length and the credentialIdLength in authenticator data are
+    /// both 16-bit, so nothing larger is meaningful; none of these is zero.
+    static let size = 1...65_535
+    /// Section 6.5.1: a PIN has at least 4 code points and at most 63 bytes,
+    /// so a minimum PIN length outside 4...63 is one no valid PIN meets.
+    static let minPINLength = 4...63
+    /// pinRetries and uvRetries (section 6.5.5.2, 6.5.5.6) are small
+    /// counters; anything past a byte is not a real count.
+    static let retries = 0...255
+}
+
+extension CBOR {
+    /// An unsigned integer inside `range`, or nil for anything else.
+    ///
+    /// A key's counts and sizes are decoded through this, never through
+    /// `intValue`: a faulty or hostile key can send a negative or absurd
+    /// value, and Swift traps on a negative count in calls such as
+    /// `prefix`, which would end the app.
+    func unsignedValue(in range: ClosedRange<Int>) -> Int? {
+        guard let value = uint64Value, value <= UInt64(Int.max) else { return nil }
+        let count = Int(value)
+        return range.contains(count) ? count : nil
+    }
+}
+
 // MARK: - COSE keys
 
 /// An EC2 P-256 COSE_Key (RFC 9052 section 7, RFC 9053 section 7.1.1).
@@ -269,6 +300,9 @@ struct AuthenticatorData: Equatable, Sendable {
 
 // MARK: - authenticatorGetInfo (section 6.4)
 
+/// The members the app reads. Counts, lengths and sizes are nil when the key
+/// leaves them out or sends a value outside `CTAP2Bounds`, so every use can
+/// rely on a present value being in range.
 struct CTAP2GetInfo: Equatable, Sendable {
     let versions: [String]
     let extensions: [String]
@@ -301,16 +335,16 @@ struct CTAP2GetInfo: Equatable, Sendable {
             }
         }
         self.options = options
-        maxMessageSize = cbor[0x05]?.intValue
+        maxMessageSize = cbor[0x05]?.unsignedValue(in: CTAP2Bounds.size)
         pinUvAuthProtocols = cbor[0x06]?.arrayValue?.compactMap(\.intValue) ?? []
-        maxCredentialCountInList = cbor[0x07]?.intValue
-        maxCredentialIdLength = cbor[0x08]?.intValue
+        maxCredentialCountInList = cbor[0x07]?.unsignedValue(in: CTAP2Bounds.size)
+        maxCredentialIdLength = cbor[0x08]?.unsignedValue(in: CTAP2Bounds.size)
         transports = cbor[0x09]?.arrayValue?.compactMap(\.textValue) ?? []
         algorithms = cbor[0x0A]?.arrayValue?.compactMap { entry -> Int? in
             guard entry["type"]?.textValue == "public-key" else { return nil }
             return entry["alg"]?.intValue
         }
-        minPINLength = cbor[0x0D]?.intValue
+        minPINLength = cbor[0x0D]?.unsignedValue(in: CTAP2Bounds.minPINLength)
         firmwareVersion = cbor[0x0E]?.intValue
     }
 
@@ -464,7 +498,7 @@ struct GetAssertionResponse: Sendable {
         rawAuthenticatorData = authData
         authenticatorData = try AuthenticatorData(authData)
         self.signature = signature
-        numberOfCredentials = cbor[0x05]?.intValue
+        numberOfCredentials = cbor[0x05]?.unsignedValue(in: CTAP2Bounds.size)
     }
 }
 

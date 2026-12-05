@@ -122,6 +122,36 @@ def test_accept_of_a_value_not_observed_is_a_conflict(client, monitor) -> None:
     assert response.status_code == 409
 
 
+def test_accept_of_a_change_no_longer_seen_says_why(client, db, monitor) -> None:
+    _run(monitor.evaluate(_dns("192.0.2.1")))
+    _run(monitor.evaluate(_dns("198.51.100.53")))
+    _run(monitor.evaluate(Observation.unknown(DNS_RESOLVER, "resolver list unreadable")))
+
+    response = client.post(
+        "/network/pins/accept",
+        json={"kind": "dns_resolver", "value": {"resolvers": ["198.51.100.53"]}},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"].startswith("The sensor cannot see the DNS resolvers right now")
+
+    async def check():
+        pin = await (
+            await db.execute(
+                "SELECT value FROM network_identity_pins "
+                "WHERE kind = 'dns_resolver' AND superseded_at IS NULL"
+            )
+        ).fetchone()
+        alert = await (
+            await db.execute("SELECT device_count FROM home_alerts WHERE issue_key = 'netid:dns'")
+        ).fetchone()
+        return pin, alert
+
+    pin, alert = _run(check())
+    assert pin["value"] == '{"resolvers":["192.0.2.1"]}'
+    assert alert["device_count"] == 1
+
+
 @pytest.mark.parametrize(
     "body",
     [

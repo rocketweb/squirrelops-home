@@ -291,7 +291,10 @@ behind mutual TLS. The sensor records the accepting client certificate's
 fingerprint with the new pin and keeps the superseded pin as an audit row. It
 accepts only the value it currently observes, or the active pin itself (to
 confirm a first-use pin), and refuses a gateway that several MAC addresses are
-claiming at once. Trust on first use cannot detect an impersonation already in
+claiming at once. An observation stops being current when a later check of the
+same identity is unknown or when no scan has reported it within two scan
+intervals and ten minutes; without a current observation only the active pin
+can be confirmed, and that resolves no alert. Trust on first use cannot detect an impersonation already in
 place when the sensor starts, so the app shows first-use pins as unconfirmed
 and asks the operator to check them, on the dashboard until every pin is
 confirmed or accepted. A source whose list may still be incomplete, the Linux

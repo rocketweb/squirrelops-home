@@ -17,6 +17,9 @@ final class SoftwareAuthenticator: @unchecked Sendable {
         var countsSignatures = true
         var declinesUserPresence = false
         var maxCredentialCountInList = 8
+        /// What getInfo reports as maxCredentialCountInList when it is not
+        /// the limit the key enforces, as a faulty key might.
+        var reportedMaxCredentialCountInList: CBOR?
         /// When false, selection waits for a touch that never comes.
         var touchedForSelection = true
         var touchKeepalives = 2
@@ -107,7 +110,8 @@ final class SoftwareAuthenticator: @unchecked Sendable {
             .unsigned(0x01): .array(configuration.ctap21 ? [.text("FIDO_2_0"), .text("FIDO_2_1")] : [.text("FIDO_2_0")]),
             .unsigned(0x03): .bytes(Data(repeating: 0x5A, count: 16)),
             .unsigned(0x04): .map(options),
-            .unsigned(0x07): .int(configuration.maxCredentialCountInList),
+            .unsigned(0x07): configuration.reportedMaxCredentialCountInList
+                ?? .int(configuration.maxCredentialCountInList),
         ]
         if !configuration.pinProtocols.isEmpty {
             map[.unsigned(0x06)] = .array(configuration.pinProtocols.map { .int($0) })

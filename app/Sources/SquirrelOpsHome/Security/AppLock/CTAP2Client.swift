@@ -80,8 +80,8 @@ struct CTAP2Client: Sendable {
     /// getPINRetries, section 6.5.5.2.
     func pinRetries(protocolVersion: Int) async throws -> (retries: Int, powerCycleRequired: Bool) {
         let body = try await clientPIN(.getPINRetries, protocolVersion: protocolVersion)
-        guard let retries = body[0x03]?.intValue else {
-            throw CTAP2Error.malformedResponse("getPINRetries has no pinRetries")
+        guard let retries = body[0x03]?.unsignedValue(in: CTAP2Bounds.retries) else {
+            throw CTAP2Error.malformedResponse("getPINRetries has no valid pinRetries")
         }
         return (retries, body[0x04]?.boolValue ?? false)
     }
@@ -89,8 +89,8 @@ struct CTAP2Client: Sendable {
     /// getUVRetries, section 6.5.5.6.
     func uvRetries(protocolVersion: Int) async throws -> Int {
         let body = try await clientPIN(.getUVRetries, protocolVersion: protocolVersion)
-        guard let retries = body[0x05]?.intValue else {
-            throw CTAP2Error.malformedResponse("getUVRetries has no uvRetries")
+        guard let retries = body[0x05]?.unsignedValue(in: CTAP2Bounds.retries) else {
+            throw CTAP2Error.malformedResponse("getUVRetries has no valid uvRetries")
         }
         return retries
     }

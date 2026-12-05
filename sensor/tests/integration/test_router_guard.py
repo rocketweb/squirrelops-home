@@ -41,6 +41,7 @@ from squirrelops_home_sensor.security.network_identity import (
     dhcp_value,
     dns_value,
     ipv6_value,
+    observation_lifetime,
     snapshot_from_sidecar,
 )
 
@@ -618,6 +619,77 @@ class TestAccept:
         assert json.loads((await _active_pin(db, DNS_RESOLVER))["value"]) == {
             "resolvers": [GATEWAY_IP]
         }
+
+    async def test_a_change_the_sensor_can_no_longer_see_cannot_be_accepted(
+        self, scan_loop, db, mock_ops, monitor
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ATTACKER_MAC), (LAPTOP_IP, LAPTOP_MAC)]
+        await scan_loop.run_single_scan()
+        # The gateway stops answering ARP: the sensor cannot tell who has it.
+        mock_ops.arp_scan.return_value = [(LAPTOP_IP, LAPTOP_MAC)]
+        await scan_loop.run_single_scan()
+
+        with pytest.raises(AcceptError, match="cannot see the gateway"):
+            await monitor.accept(
+                GATEWAY, {"ip": GATEWAY_IP, "mac": ATTACKER_MAC}, accepted_by=FINGERPRINT
+            )
+
+        # Unknown neither raised nor cleared anything, and nothing was pinned.
+        [alert] = await _alerts(db, "security.router_impersonation")
+        assert alert["device_count"] == 1
+        assert alert["actioned_at"] is None
+        assert json.loads((await _active_pin(db, GATEWAY))["value"]) == {
+            "ip": GATEWAY_IP,
+            "mac": ROUTER_MAC,
+        }
+
+        # Once the sensor sees the new router again, the change can be accepted.
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ATTACKER_MAC), (LAPTOP_IP, LAPTOP_MAC)]
+        await scan_loop.run_single_scan()
+        result = await monitor.accept(
+            GATEWAY, {"ip": GATEWAY_IP, "mac": ATTACKER_MAC}, accepted_by=FINGERPRINT
+        )
+        assert result.resolved_alert_id == alert["id"]
+
+    async def test_an_old_observation_cannot_be_accepted(self, db, event_bus) -> None:
+        now = [datetime(2026, 12, 1, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dhcp(GATEWAY_IP, ROUTER_MAC), scan_interval=300)
+        await monitor.evaluate(_dhcp(ATTACKER_IP, ATTACKER_MAC), scan_interval=300)
+        # No scan has reported anything since: the scan loop stalled.
+        now[0] += observation_lifetime(300) + timedelta(seconds=1)
+
+        with pytest.raises(AcceptError, match="cannot see the DHCP servers"):
+            await monitor.accept(DHCP_SERVER, {"servers": [ATTACKER_IP]}, accepted_by=FINGERPRINT)
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 1
+
+    async def test_a_recent_observation_can_be_accepted(self, db, event_bus) -> None:
+        now = [datetime(2026, 12, 1, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dhcp(GATEWAY_IP, ROUTER_MAC), scan_interval=300)
+        await monitor.evaluate(_dhcp(ATTACKER_IP, ATTACKER_MAC), scan_interval=300)
+        now[0] += observation_lifetime(300) - timedelta(seconds=1)
+
+        result = await monitor.accept(
+            DHCP_SERVER, {"servers": [ATTACKER_IP]}, accepted_by=FINGERPRINT
+        )
+        assert result.resolved_alert_id is not None
+
+    async def test_confirming_the_pin_needs_no_current_observation_and_resolves_nothing(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_dhcp(GATEWAY_IP, ROUTER_MAC))
+        await monitor.evaluate(_dhcp(ATTACKER_IP, ATTACKER_MAC))
+        await monitor.evaluate(Observation.unknown(DHCP_SERVER, "lease unreadable"))
+
+        result = await monitor.accept(
+            DHCP_SERVER, {"servers": [GATEWAY_IP]}, accepted_by=FINGERPRINT
+        )
+
+        assert result.pin.confirmed
+        assert result.resolved_alert_id is None
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 1
 
     async def test_contested_gateway_cannot_be_accepted(self, monitor) -> None:
         with pytest.raises(ValueError):

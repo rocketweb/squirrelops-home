@@ -1332,7 +1332,10 @@ redirects DNS.
 turned on IPv6, open the alert and click **This was me**, then confirm. The
 sensor pins what it currently sees, records which paired client accepted it,
 and resolves the alert. It refuses the acceptance if the network changed again
-since the alert was shown. It also refuses to accept the router while several
+since the alert was shown, or if the sensor cannot see that identity right now:
+its latest check could not tell (see above), or no scan has reported it within
+two scan intervals and ten minutes. The alert stays open, and you can accept
+once a scan sees the change again. It also refuses to accept the router while several
 devices are answering for the gateway address at once, because only one of
 them can be your router: disconnect the one you do not recognize, and the alert
 resolves once only your router answers. Without an acceptance an alert stays

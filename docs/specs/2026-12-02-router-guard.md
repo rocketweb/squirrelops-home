@@ -87,7 +87,10 @@ Rules, as built:
    `POST /network/pins/accept` with the pin kind and the observed value, records the accepting
    client certificate fingerprint, re-pins, and resolves the alert. The sensor accepts only the
    value it currently observes or the active pin itself (confirming a first-use pin), and answers
-   409 for anything else. It refuses a contested gateway (several MACs at once) with 422, and the
+   409 for anything else. An observation is current until an unknown observation of the same
+   kind supersedes it or no scan has reported the kind for two scan intervals plus ten minutes;
+   with none current, the 409 says the sensor cannot see the identity, and confirming the pin
+   resolves nothing. It refuses a contested gateway (several MACs at once) with 422, and the
    alert marks itself not acceptable, because only one claimant can be the router. Confirming the
    old pin while an alert is open leaves the alert open. Without an acceptance the alert stays open
    and re-notifies only when its title or severity changes.
