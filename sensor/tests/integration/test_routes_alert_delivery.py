@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 
 def _run(coro):
@@ -85,3 +86,48 @@ def test_status_reports_configured_methods(client, db, sensor_config) -> None:
 def test_status_without_queued_methods_reports_none(client, db, sensor_config) -> None:
     sensor_config["alert_methods"] = {}
     assert client.get("/system/status").json()["alert_delivery"] == []
+
+
+async def test_a_dismissed_name_poisoning_alert_confirmed_again_is_sent_as_new(
+    db, event_bus
+) -> None:
+    """Review 3 (93de279), finding 1, on the production path: the real
+    recorder, the app's Dismiss route, and the real dispatcher. The route
+    committed ``read_at`` with no event, so the outbox kept the first episode
+    open and judged the second confirmation, same title and severity,
+    unchanged: the webhook got one ``alert.new`` for two confirmations."""
+    from types import SimpleNamespace
+
+    from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+    from squirrelops_home_sensor.alerts.name_poisoning import NamePoisoningAlertRecorder
+    from squirrelops_home_sensor.api.routes_alerts import mark_alert_read
+
+    received: list[dict] = []
+
+    async def webhook(payload: dict) -> None:
+        received.append(payload)
+
+    dispatcher = AlertDispatcher(
+        [{"name": "webhook", "handler": webhook, "min_severity": "high"}], db=db
+    )
+    dispatcher.subscribe_to(event_bus)
+    recorder = NamePoisoningAlertRecorder(db=db, event_bus=event_bus)
+    finding = SimpleNamespace(
+        source_ip="192.0.2.60", source_mac="00:00:5e:00:53:02", protocols=["llmnr"],
+        addresses=["192.0.2.60"], confirmed_at=None,
+    )
+
+    await recorder.record(finding)
+    await dispatcher.drain_once()
+    alert_id = received[0]["id"]
+    await mark_alert_read(alert_id, db=db, event_bus=event_bus, _auth={})
+    await recorder.record(finding)
+    await dispatcher.drain_once()
+
+    cursor = await db.execute("SELECT read_at, detail FROM home_alerts WHERE id = ?", (alert_id,))
+    row = await cursor.fetchone()
+    assert row["read_at"] is None
+    assert json.loads(row["detail"])["confirmation_count"] == 2
+    assert [(p["id"], p["event_type"]) for p in received] == [
+        (alert_id, "alert.new"), (alert_id, "alert.new")
+    ]

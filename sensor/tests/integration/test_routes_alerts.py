@@ -1201,6 +1201,90 @@ class TestMarkRead:
         assert response.status_code == 404
 
 
+def _alert_events(db, alert_id=None):
+    """Alert events in the log, oldest first, optionally for one alert."""
+
+    async def read():
+        cursor = await db.execute(
+            "SELECT event_type, payload FROM events "
+            "WHERE event_type IN ('alert.new', 'alert.updated') ORDER BY seq"
+        )
+        events = [(row[0], json.loads(row[1])) for row in await cursor.fetchall()]
+        return [e for e in events if alert_id is None or e[1].get("id") == alert_id]
+
+    return asyncio.get_event_loop().run_until_complete(read())
+
+
+# The fields the app decodes from an alert event (AlertSummary): the required
+# ones must be present, the rest may be null.
+_SUMMARY_REQUIRED = {"id", "alert_type", "severity", "title", "created_at"}
+_SUMMARY_FIELDS = _SUMMARY_REQUIRED | {
+    "incident_id", "source_ip", "read_at", "actioned_at", "alert_count",
+    "connection_count", "ports", "service_counts", "device_count", "issue_key",
+}
+
+
+class TestLifecycleEvents:
+    """A dismissal, an action, and an incident read end the alert's episode.
+
+    Outbound delivery learns that only from the event log: each route
+    announces the change as ``alert.updated`` in the transaction that makes
+    it, so a later reconfirmation is a new episode and is sent as
+    ``alert.new``.
+    """
+
+    def test_mark_alert_read_announces_the_dismissal(self, client, db):
+        alert_ids = asyncio.get_event_loop().run_until_complete(seed_alerts(db, count=1))
+        response = client.put(f"/alerts/{alert_ids[0]}/read")
+        events = _alert_events(db, alert_ids[0])
+        assert [event_type for event_type, _ in events] == ["alert.updated"]
+        payload = events[0][1]
+        assert payload["read_at"] == response.json()["read_at"]
+        assert payload["actioned_at"] is None
+        assert payload["title"] == "Test Alert 1"
+        assert _SUMMARY_REQUIRED <= payload.keys() <= _SUMMARY_FIELDS | {"source_mac"}
+
+        client.put(f"/alerts/{alert_ids[0]}/read")
+        assert len(_alert_events(db, alert_ids[0])) == 1, "nothing changed, nothing announced"
+
+    def test_mark_actioned_announces_the_action(self, client, db):
+        alert_ids = asyncio.get_event_loop().run_until_complete(seed_alerts(db, count=1))
+        response = client.put(f"/alerts/{alert_ids[0]}/action", json={"note": "fixed"})
+        events = _alert_events(db, alert_ids[0])
+        assert [event_type for event_type, _ in events] == ["alert.updated"]
+        assert events[0][1]["actioned_at"] == response.json()["actioned_at"]
+        assert events[0][1]["read_at"] is None
+
+    def test_mark_incident_read_announces_each_alert_it_marks(self, client, db):
+        incident_id, alert_ids = asyncio.get_event_loop().run_until_complete(
+            seed_incidents(db)
+        )
+        client.put(f"/alerts/{alert_ids[0]}/read")
+        response = client.put(f"/incidents/{incident_id}/read")
+        assert response.json()["alerts_marked"] == 2
+        events = _alert_events(db)
+        assert [payload["id"] for _, payload in events] == [alert_ids[0], *alert_ids[1:]]
+        for _, payload in events[1:]:
+            assert payload["read_at"] == response.json()["read_at"]
+            assert payload["incident_id"] == incident_id
+        # The incident's representative in the list carries its count.
+        by_id = {payload["id"]: payload for _, payload in events}
+        assert by_id[max(alert_ids)]["alert_count"] == 3
+        assert by_id[alert_ids[1]]["alert_count"] is None
+
+    def test_lifecycle_payload_matches_the_list_entry(self, client, db):
+        incident_id, alert_ids = asyncio.get_event_loop().run_until_complete(
+            seed_incidents(db)
+        )
+        client.put(f"/alerts/{max(alert_ids)}/read")
+        listed = next(
+            item for item in client.get("/alerts").json()["items"]
+            if item["id"] == max(alert_ids)
+        )
+        _, payload = _alert_events(db, max(alert_ids))[0]
+        assert {key: payload.get(key) for key in listed} == listed
+
+
 class TestMarkActioned:
     """PUT /alerts/{id}/action -- mark alert as actioned with optional note."""
 

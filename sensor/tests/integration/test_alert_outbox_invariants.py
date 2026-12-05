@@ -186,7 +186,8 @@ async def test_a_reactivated_alert_is_notified_again_after_its_first_notice_went
     world = await _world(tmp_path)
     try:
         alert_id = await _raise(world, "high", "Decoy tripped")
-        await _change(world, alert_id, dismiss=True)
+        await world.do(world.dismiss(alert_id))
+        await world.settle()
         await _drain(world)
         await _change(world, alert_id, reopen=True)
         await _drain(world)
@@ -422,6 +423,50 @@ async def test_an_event_read_before_clear_history_is_not_applied_to_a_reused_id(
         await world.close()
 
 
+
+# ---------------------------------------------------------------------------
+# Review 3 (93de279), finding 1: the production dismissal path (I1/I3, I2).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("close", ["dismiss", "action", "incident"])
+async def test_a_reconfirmation_after_the_operator_closes_an_alert_is_new(
+    tmp_path, close
+) -> None:
+    """On 93de279 ``PUT /alerts/{id}/read`` (the app's Dismiss),
+    ``PUT /alerts/{id}/action`` and ``PUT /incidents/{id}/read`` committed
+    ``read_at`` or ``actioned_at`` with no event, so the outbox kept the first
+    episode open. The recorder's reconfirmation, same title and severity, was
+    then judged unchanged and never queued: I1/I3 (episode 2 never notified).
+    The harness had modelled a dismissal as an ``alert.updated`` it
+    published itself, so it could not see this; it now dismisses through the
+    routes, and its oracle closes the episode on the operation, not on an
+    event."""
+    world = await _world(tmp_path)
+    try:
+        alert_id = await _raise(world, "critical", "Credential used")
+        await _drain(world)
+        if close == "dismiss":
+            await world.do(world.dismiss(alert_id))
+        elif close == "action":
+            await world.do(world.action(alert_id))
+        else:
+            other = await _raise(world, "low", "Port scan detected")
+            incident = await world.do(world.group_incident([alert_id, other]))
+            await world.do(world.read_incident(incident))
+        await world.settle()
+        await _change(world, alert_id, reopen=True)
+        await _drain(world)
+        await world.finish(keep_poison=False)
+        _clean(world)
+        sent = world.oracle.receipts[("webhook", world.oracle.alert_key(alert_id))]
+        assert [(r.event_type, r.event.episode) for r in sent] == [
+            ("alert.new", 1), ("alert.new", 2)
+        ]
+    finally:
+        await world.close()
+
+
 # ---------------------------------------------------------------------------
 # Review 3, finding 4: a send in flight across Clear History (I5, I1).
 # ---------------------------------------------------------------------------
@@ -505,6 +550,8 @@ async def test_held_successors_of_one_alert_cost_the_same_each_pass(tmp_path) ->
 _FIXED_SEEDS = list(range(1, 41)) + [
     690661338, 1438899060, 1796558822, 1473031855, 1431974642, 1405835854,
     1854196698, 542814684, 1419706214, 695467578,
+    # Review 3: a dismissal through the API that announced nothing (I2, I6).
+    2061905973, 56566922,
 ]
 
 
