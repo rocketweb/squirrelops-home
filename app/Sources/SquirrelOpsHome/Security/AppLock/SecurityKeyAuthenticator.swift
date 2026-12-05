@@ -433,10 +433,9 @@ struct SecurityKeyAuthenticator: Sendable {
                 guard let result = try await group.next() else { break }
                 remaining -= 1
                 if let index = result {
+                    // The others send CTAPHID_CANCEL and drain their replies;
+                    // the group waits for them before it returns.
                     group.cancelAll()
-                    // Let the cancelled transactions send CTAPHID_CANCEL and
-                    // drain their replies before the chosen key is used.
-                    while (try? await group.next()) != nil {}
                     return keys[index]
                 }
             }
