@@ -1105,7 +1105,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | Internet Exposure | Low, Medium, or High | Your router forwards a port from the internet to a device on your network (see [Internet Exposure](#internet-exposure)). High for a TCP forward to a remote shell, remote desktop, file, database, or camera stream service, for a device that is not approved or not in inventory, and for any forward that reaches the sensor or a decoy; Medium for anything else. Low for router-wide findings: the router lets devices open ports through UPnP, or it answers NAT-PMP or PCP |
 | New Service on Known Device | Medium or High | An approved device started offering a service it did not offer while the sensor learned it (see below). High for remote shell or desktop services (SSH, Telnet, RDP, VNC, Android Debug Bridge) and for file or database services (FTP, SMB, AFP, MySQL, PostgreSQL); Medium for web admin pages and any other scanned port. One alert per device |
 | Detection Self-Test | High | A self-test found a decoy that no longer turns a connection into an alert, or no self-test has passed for 48 hours. It names each failing decoy and stage and resolves on the next passing run (see [Detection self-test](#detection-self-test)) |
-| Alert Delivery Failed | Medium | The sensor could not deliver alerts to Slack, the Automation Webhook, Home Assistant Events, or push: the method has been failing for 30 minutes, or alerts were given up after 24 hours or dropped from a full queue. One alert per method, sent through your other methods and never through the failing one; it resolves when the method delivers again |
+| Alert Delivery Failed | Medium | The sensor could not deliver alerts to Slack, the Automation Webhook, Home Assistant Events, or push: the method has been failing for 30 minutes, or alerts were given up after 24 hours or dropped from a full queue. One alert per method, sent through your other methods and never through the failing one. It resolves when a failing method delivers again; one raised for drops while the method was otherwise working resolves once the method has delivered since and an hour has passed with no further drop |
 | Sensor Disconnected | Medium or High | The Mac app has not reached the sensor for five minutes. High when the sensor was connected earlier in this app session, Medium when it never was. Raised by the app, not the sensor, and delivered by the app to Notification Center and to your Slack webhook (see Alert Methods) |
 
 When a folded alert's title or severity changes, it is delivered again as a
@@ -1126,9 +1126,17 @@ An alert that cannot be delivered within 24 hours is given up, and each method
 holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
 first, Critical last). When that happens, or a method has been failing for 30
 minutes, you get an **Alert Delivery Failed** alert in the app and through your
-other methods. The dashboard shows a banner once a method has been failing for
-ten minutes, and each alert's detail view has a **Delivery** card. Turning a
-method off discards what was waiting for it.
+other methods. It closes itself once the method is delivering again (after an
+hour with no further drops, when the method never stopped working). The
+dashboard shows a banner once a method has been failing for ten minutes, and
+each alert's detail view has a **Delivery** card. If an alert changes while its
+message is being sent, the change follows as an update rather than being lost.
+Settings are read before every message: turning a method off discards what was
+waiting for it, even partway through a backlog, and a new URL, a higher minimum
+severity, or turning off Include Device Identifiers applies from the next
+message. Alert delivery never follows an HTTP redirect, so a message only ever
+goes to the address you configured; an endpoint that answers with a redirect
+is treated as failing until you enter its final URL.
 
 Device alerts are gated on trust: approving a device in its detail view stops
 new-device and verification alerts for it. Approving does not dismiss an alert
@@ -1634,6 +1642,12 @@ APNs sender and relay source is present for manual sensor configuration with
 an enabled delivery method, relay URL, relay credentials, and device token.
 The app does not register an APNs token, and this repository contains no iPhone
 app. APNs delivery is not a ready-to-enable iPhone/Mac feature in Settings.
+The macOS Notifications toggle is stored on the sensor as `alert_methods.push`,
+but turning it on does not make push a sensor delivery method: the sensor sends
+push only when both an http(s) `relay_url` and a `device_token` are set. Without
+them nothing is queued for push, push is not listed under alert delivery, and a
+self-test that names push reports it as not configured (`MethodNotConfigured`)
+instead of claiming a send.
 
 **Menu Bar Alerts**: The menu bar icon changes color to indicate alert status.
 
@@ -1663,7 +1677,8 @@ Notification Center and to the same Slack webhook, honoring the Slack minimum
 severity. To make that possible the app keeps a copy of the webhook URL in its
 own macOS Keychain entry from the moment you type it in Settings; the sensor
 redacts the URL in every response, so there is no other time the app sees it.
-Clearing the Webhook URL field removes the app's copy. The sensor's manually
+Clearing the Webhook URL field removes the app's copy. Like the sensor, the app
+does not follow a redirect from the webhook; it reports the message as failed. The sensor's manually
 configured APNs relay is not used by the app: the app never holds the relay
 credentials.
 
@@ -2140,7 +2155,7 @@ After pairing, app management traffic uses mutual TLS over your local network.
 
 | Feature | Data Sent | Destination | How to Disable |
 |---------|-----------|-------------|----------------|
-| **Manually configured APNs relay** | Device token, alert title/body, type, and severity. Push has no Include Device Identifiers setting and never carries a MAC address; the body carries no IP address either | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
+| **Manually configured APNs relay** | Device token, alert title/body, type, and severity. Push has no Include Device Identifiers setting and never carries a MAC address; the body carries no IP address either. Nothing is sent unless both a relay URL and a device token are configured | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
 | **Cloud AI Classification and Decoy Naming** | Classification: OUI prefix, sanitized DNS and mDNS names, open port numbers, detected services, mDNS service types, and available UPnP metadata. DHCP option codes are supported if supplied, but are not collected by the current scanner. Naming: a bounded, sanitized hostname sample. No fingerprint hashes, connection destinations, device IPs, full MAC addresses, packet contents, alerts, or credentials. | Your selected cloud or custom AI provider, using your own API key | Choose **None** or switch to Lite |
 | **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alert Methods |
 | **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alert Methods |

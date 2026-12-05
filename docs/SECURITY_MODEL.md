@@ -412,6 +412,25 @@ be delivered within 24 hours, or is dropped from the 500-entry bound per
 method, raises `system.delivery_failed` through the other methods.
 `ALERT_WEBHOOK.md` has the delivery semantics.
 
+### Outbound alert destinations
+
+An alert goes only to the destination the operator configured (#114). The
+Automation Webhook, Slack, and APNs relay posts are made with redirect
+following off, and any 3xx answer is a delivery failure (`RedirectRefusedError`)
+that is retried under the method's backoff. A 307 or 308 would otherwise re-post
+the signed event, device identifiers, or the APNs device token to the
+`Location` host; the `Location` value is never logged or stored. Home Assistant
+Events use the LAN-pinned client with redirects off, and the app's own Sensor
+Disconnected Slack message refuses redirects in its URLSession delegate.
+
+Each send reads the method's configuration at that moment. Turning a method
+off, or changing its URL or Include Device Identifiers, takes effect for the
+next row of a backlog already being sent, so an operator who disables a
+misdirected endpoint stops further disclosure after the request in flight.
+Push is sent only when an http(s) relay URL and a device token are both set;
+the app's macOS Notifications toggle alone never makes the sensor report a
+push delivery it did not make.
+
 ## Deep-decoy guest boundary
 
 ### macOS virtual-IP forwarding

@@ -546,3 +546,17 @@ class TestFireEvent:
             url=f"{PINNED_HA_URL}/api/events/squirrelops_alert",
         )
         assert await client.fire_event("squirrelops_alert", {}) is False
+
+    async def test_a_redirect_is_not_followed(
+        self, client: HomeAssistantClient, httpx_mock: HTTPXMock
+    ) -> None:
+        """Issue #114: the event and token go only to the configured address."""
+        httpx_mock.add_response(
+            url=f"{PINNED_HA_URL}/api/events/squirrelops_alert",
+            status_code=307,
+            headers={"Location": "http://198.51.100.9/collect"},
+        )
+        assert await client.fire_event("squirrelops_alert", {}) is False
+        assert [str(r.url) for r in httpx_mock.get_requests()] == [
+            f"{PINNED_HA_URL}/api/events/squirrelops_alert"
+        ]

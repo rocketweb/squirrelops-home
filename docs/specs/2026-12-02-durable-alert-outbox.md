@@ -34,8 +34,8 @@ Every alert that passes a method's minimum severity is delivered to that method 
 the operator is told that it was not. Delivery state survives a restart and is visible in the app.
 
 Non-goals: exactly-once delivery, delivery ordering across methods, or retrying to a different
-host. Redirect handling is issue #114 and stays separate; this spec assumes redirects are not
-followed.
+host. Redirect handling is issue #114; this spec assumed redirects were not followed, which was not
+true of the first 2.3.0 candidate. See "Release review fixes" under "As built".
 
 ## Design
 
@@ -191,3 +191,46 @@ Owner decisions of 2026-12-05 are final.
 - **Housekeeping.** Delivery rows are removed with their alerts by the foreign key cascade. Tests
   drive `clear_alert_history` and `AlertRetentionService` (and the daily scheduler on a database
   file) through their own connections, each of which turns on `PRAGMA foreign_keys`.
+
+### Release review fixes (2026-12-05)
+
+An external review of the 2.3.0 candidate (b1a084b) found these, each reproduced by a test that
+failed first.
+
+- **A send acknowledges only what it rendered.** The worker renders the row's event, and an
+  enqueue during the send can move the row to a newer event, cancel it as a no-op update, or end
+  the alert's episode. `DeliveryOutbox.acknowledge` marks the row delivered as of the event that
+  was sent and returns the newer event if the row had moved. The dispatcher queues that one as
+  `alert.updated` under the ordinary update rules (summary differs from what was just sent; update
+  cooldown). A dismissal during a send clears that delivery's notified summary, so a later
+  reactivation is still fresh news. `forget_notified` only touches deliveries of events before the
+  closing event.
+- **Configuration is read before every send.** A drain reads the method again after rendering and
+  before each row. A method turned off has its queue cancelled; a new handler (URL, identifier
+  setting) is used from the next row; rows below a raised minimum severity are cancelled. The
+  digest decision uses the current configuration too.
+- **The watermark is contiguous.** It now means every alert event at or below it is queued. It
+  advances only over contiguous queued events, so an event whose enqueue failed, or one whose
+  callback a later event overtook, holds it back and is replayed after a restart. Each delivery
+  pass retries held events; a failure is logged as an error with its type only. Enqueue is
+  idempotent per method (`queued_through`): an event at or below what the method already has for
+  the alert is skipped, so a replay never resends and a late, older event never overwrites newer
+  state. A held event is given up, with an error log, after the 24-hour delivery age.
+- **Redirects are refused (#114).** Webhook, Slack, and APNs posts use `allow_redirects=False`;
+  any 3xx raises `RedirectRefusedError`, a delivery failure under the method's backoff. Home
+  Assistant already used `follow_redirects=False`. The app's Sensor Disconnected Slack message
+  refuses redirects in its URLSession delegate.
+- **Push needs its relay.** `alert_methods.push.enabled` is what the app's macOS Notifications
+  toggle writes, and those banners come from the app. The sensor registers `apns` only with an
+  http(s) relay URL and a device token. Without them push is not queued or listed in
+  `alert_delivery`, a self-test that names it returns `MethodNotConfigured`, and the handler, if
+  ever called without them, raises `DeliveryNotConfiguredError` instead of returning.
+- **Drop and expiry alerts resolve.** A `system.delivery_failed` raised for a failing method still
+  resolves on its first success. One raised for drops or expiries while the method was otherwise
+  working (queue overflow, `EventMissing`) resolves once the method is not failing, has delivered
+  since the last drop or expiry, and an hour (`PROBLEM_QUIET_AFTER`) has passed with none. The
+  hour keeps the alert visible in the app; requiring a delivery after the drop means it never
+  closes on a method that has not shown it works.
+- **Backoff exponent is capped.** The exponent is capped at 64 before the 900-second cap, so a
+  failure count past 1,024 still stores its retry time.
+

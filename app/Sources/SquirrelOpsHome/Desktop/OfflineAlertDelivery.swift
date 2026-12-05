@@ -231,9 +231,20 @@ final class OfflineAlertDispatcher: Sendable {
 
     init(cache: SlackDeliveryCache, post: Post? = nil) {
         self.cache = cache
-        self.post = post ?? { request in
-            // Ephemeral: nothing about the webhook or the message touches disk.
-            let session = URLSession(configuration: .ephemeral)
+        self.post = post ?? Self.sessionPost()
+    }
+
+    /// The real transport. Ephemeral: nothing about the webhook or the message
+    /// touches disk. Redirects are refused, so the message goes only to the
+    /// webhook the operator configured (#114); the 3xx comes back as the
+    /// response and is reported as a failure.
+    static func sessionPost(configuration: URLSessionConfiguration = .ephemeral) -> Post {
+        { request in
+            let session = URLSession(
+                configuration: configuration,
+                delegate: RedirectRefusingDelegate(),
+                delegateQueue: nil
+            )
             defer { session.finishTasksAndInvalidate() }
             return try await session.data(for: request)
         }
@@ -261,6 +272,12 @@ final class OfflineAlertDispatcher: Sendable {
             guard let http = response as? HTTPURLResponse else {
                 return failure("Slack webhook returned a non-HTTP response")
             }
+            if (300..<400).contains(http.statusCode) {
+                // The Location value is never logged.
+                return failure(
+                    "Slack webhook answered with a redirect (HTTP \(http.statusCode)); redirects are not followed"
+                )
+            }
             guard (200..<300).contains(http.statusCode) else {
                 return failure("Slack webhook returned HTTP \(http.statusCode)")
             }
@@ -274,5 +291,18 @@ final class OfflineAlertDispatcher: Sendable {
     private func failure(_ message: String) -> OfflineDeliveryOutcome {
         logger.error("\(message, privacy: .public)")
         return .failed(message)
+    }
+}
+
+/// Answers every redirect with "do not follow". A 307 or 308 would otherwise
+/// re-post the alert to whatever host the webhook names.
+final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        nil
     }
 }
