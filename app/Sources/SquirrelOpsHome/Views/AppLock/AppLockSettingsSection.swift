@@ -101,7 +101,7 @@ struct AppLockSettingsSection: View {
             Button("Remove", role: .destructive) { request(change) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("It will no longer unlock SquirrelOps Home on this Mac. A security key keeps its credential until you delete it with the key maker's tool.")
+            Text("It will no longer unlock SquirrelOps Home on this Mac. Nothing is stored on the key itself, so there is nothing to delete from it.")
         }
     }
 
@@ -172,7 +172,7 @@ struct AppLockSettingsSection: View {
                 namingKey = true
             }
             .disabled(working)
-            Text("Any FIDO2 security key works. If the key has a PIN, you enter it each time you unlock.")
+            Text("Use a FIDO2 security key plugged in over USB. Older U2F-only keys, NFC, and Bluetooth are not supported. If the key has a PIN, you enter it each time you unlock.")
                 .font(Typography.caption)
                 .foregroundStyle(Theme.textTertiary(colorScheme))
         }
