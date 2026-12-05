@@ -14,7 +14,8 @@ from __future__ import annotations
 import json
 import re
 import socket
-from collections.abc import Iterable
+from collections.abc import Container
+from dataclasses import dataclass
 from typing import Any
 
 from squirrelops_home_sensor.decoys.profile import (
@@ -23,6 +24,7 @@ from squirrelops_home_sensor.decoys.profile import (
     HONEY_NAME_DOMAIN,
     compile_honey_name,
 )
+from squirrelops_home_sensor.security.probe_names import history_digest, history_key
 
 # Attempts before giving up on a collision-free draw. Every attempt is a fresh
 # HKDF draw, so running out means the LAN already uses almost every form.
@@ -93,11 +95,38 @@ def database_host(content: str) -> str | None:
     return match.group("host") if match else None
 
 
-async def reserved_labels(db: Any) -> set[str]:
-    """First labels of every name this LAN, its decoys, or its bait already uses.
+@dataclass(frozen=True)
+class ReservedNames:
+    """Every first label a honey name must not take.
+
+    ``labels`` are names stored as they are. The name-probe history stores
+    only a keyed digest of each name it has looked up, so a candidate is also
+    checked against ``digests`` under the same key.
+    """
+
+    labels: frozenset[str]
+    digests: frozenset[str] = frozenset()
+    digest_key: bytes | None = None
+
+    def __contains__(self, label: object) -> bool:
+        if not isinstance(label, str):
+            return False
+        if label in self.labels:
+            return True
+        return self.digest_key is not None and (
+            history_digest(self.digest_key, label) in self.digests
+        )
+
+
+async def reserved_labels(db: Any, *, seed: bytes) -> ReservedNames:
+    """First labels of every name this LAN, its decoys, its bait, or its tripwire uses.
 
     A honey name must not be one of them: a real device's lookup would then
     read as bait being followed, and the sensor's own lookups would trip it.
+    The name-poisoning tripwire counts too: names it has looked up (kept as
+    digests keyed from ``seed``), names it recorded answers for, and the names
+    it keeps asking for again. Its lookup of a honey name would read as bait
+    followed, and an answer to it would read as poisoning.
     """
     raw: list[str] = []
 
@@ -117,8 +146,16 @@ async def reserved_labels(db: Any) -> set[str]:
     )
     for config in await column("SELECT config FROM decoys WHERE config IS NOT NULL"):
         raw += _config_hostnames(config)
+    raw += await column(
+        "SELECT probed_name FROM name_probe_observations WHERE probed_name IS NOT NULL"
+    )
+    raw += await column("SELECT name FROM name_probe_recurring")
     raw.append(socket.gethostname())
-    return {label for label in (_label_forms(name) for name in raw) if label}
+    return ReservedNames(
+        labels=frozenset(label for label in (_label_forms(name) for name in raw) if label),
+        digests=frozenset(await column("SELECT digest FROM name_probe_history")),
+        digest_key=history_key(seed),
+    )
 
 
 async def vouched_labels(db: Any) -> set[str]:
@@ -175,13 +212,12 @@ async def honey_name_rows(db: Any) -> list[dict[str, Any]]:
 
 
 def draw_honey_name(
-    seed: bytes, *, decoy_type: str, decoy_id: int, reserved: Iterable[str]
+    seed: bytes, *, decoy_type: str, decoy_id: int, reserved: Container[str]
 ) -> str:
     """The first draw for this decoy whose label the LAN does not already use."""
-    taken = set(reserved)
     for attempt in range(MAX_HONEY_ATTEMPTS):
         name = compile_honey_name(seed, decoy_type=decoy_type, decoy_id=decoy_id, attempt=attempt)
-        if first_label(name) not in taken:
+        if first_label(name) not in reserved:
             return name
     raise HoneyNameUnavailableError(
         f"no honey name for {decoy_type} decoy {decoy_id} avoided the LAN's names"

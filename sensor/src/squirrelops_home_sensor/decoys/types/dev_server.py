@@ -62,8 +62,8 @@ class DevServerDecoy(BaseDecoy):
         )
         if profile.decoy_type != "dev_server":
             raise ValueError("profile was compiled for a different decoy type")
-        if profile.project_root is None or profile.env_modified is None:
-            raise ValueError("dev server profile lacks a project directory or .env time")
+        if profile.project_root is None:
+            raise ValueError("dev server profile lacks a project directory")
         self._profile = profile
         self._planted_credentials = planted_credentials or []
         self._emulator: Emulator | None = None
@@ -74,15 +74,25 @@ class DevServerDecoy(BaseDecoy):
             c.credential_value for c in self._planted_credentials
         }
 
-        # Build .env content from planted env_file credentials
-        self._env_content = self._build_env_content()
+        # The served .env and the file time its Last-Modified and ETag state.
+        self._env_content, self._env_modified = self._build_env_file()
 
-    def _build_env_content(self) -> str:
-        """Build .env file content from planted env_file credentials."""
+    def _build_env_file(self) -> tuple[str, datetime]:
+        """The planted ``.env`` and when it was last written.
+
+        The orchestrator draws and stores the time with the bait row, so a
+        served ``.env`` without one is a wiring error, not something to guess.
+        Without any planted ``.env`` (ad hoc use) the placeholder is dated now.
+        """
         for cred in self._planted_credentials:
             if cred.credential_type == "env_file":
-                return cred.credential_value
-        return "# No environment configuration\n"
+                if cred.modified_at is None:
+                    raise ValueError("the planted .env has no file time")
+                return cred.credential_value, cred.modified_at
+        now = datetime.now(UTC)
+        return "# No environment configuration\n", now.replace(
+            microsecond=now.microsecond - now.microsecond % 1000
+        )
 
     def _build_app(self, request_id: Callable[[], str] = new_request_id) -> ExpressApp:
         """The Express app this decoy presents, at the profile's versions."""
@@ -118,7 +128,7 @@ class DevServerDecoy(BaseDecoy):
             static=StaticFile(
                 name=".env",
                 body=self._env_content.encode("utf-8"),
-                modified=profile.env_modified or datetime.now(UTC),
+                modified=self._env_modified,
                 root=root,
             ),
             fallback=next_app.respond,

@@ -5,7 +5,8 @@ routes, banners, connection logging, and credential detection.
 """
 
 import asyncio
-from datetime import datetime
+import dataclasses
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -24,7 +25,8 @@ TEST_SEED = b"dev-server-integration-seed-00000000000"
 def credentials():
     """Generate a standard set of planted credentials for the decoy."""
     gen = CredentialGenerator()
-    env_cred = gen.generate_env_file()
+    # The orchestrator dates a served .env; these tests date it now.
+    env_cred = dataclasses.replace(gen.generate_env_file(), modified_at=datetime.now(UTC))
     aws_cred = gen.generate_aws_key()
     return [env_cred, aws_cred]
 

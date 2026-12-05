@@ -13,17 +13,25 @@ Neither test enumerates a tell. They assert the shape of the property.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
+import random
 import re
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from clownpeanuts.services.http.nextjs import released_at
 from squirrelops_home_sensor.decoys import types as decoy_types
 from squirrelops_home_sensor.decoys.credentials import GeneratedCredential
+from squirrelops_home_sensor.decoys.file_times import first_file_time
 from squirrelops_home_sensor.decoys.orchestrator import _create_decoy_instance
 from squirrelops_home_sensor.decoys.profile import compile_profile
+
+# The moment every seed's bait is "first served", so only the draw varies.
+_FIRST_SERVED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 
 SEEDS = [hashlib.sha256(f"entropy-seed-{index}".encode()).digest() for index in range(16)]
 
@@ -55,8 +63,23 @@ _CREDENTIALS = [
 
 def _observables(decoy_type: str, seed: bytes) -> dict[str, str]:
     profile = compile_profile(seed, decoy_type=decoy_type, decoy_id=7)
+    credentials = _CREDENTIALS
+    if profile.framework_version is not None:
+        # The orchestrator draws the .env's time with the CSPRNG when it plants
+        # the file; a seeded stand-in gives each seed its own draw.
+        written = first_file_time(
+            released_at(profile.framework_version),
+            _FIRST_SERVED,
+            randbelow=random.Random(seed).randrange,
+        )
+        credentials = [
+            dataclasses.replace(cred, modified_at=written)
+            if cred.credential_type == "env_file"
+            else cred
+            for cred in _CREDENTIALS
+        ]
     decoy = _create_decoy_instance(
-        decoy_type, 7, "QA", 0, "127.0.0.1", _CREDENTIALS, {}, profile=profile
+        decoy_type, 7, "QA", 0, "127.0.0.1", credentials, {}, profile=profile
     )
     seen: dict[str, str] = {}
     for route in decoy._build_routes():

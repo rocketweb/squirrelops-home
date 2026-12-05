@@ -22,9 +22,12 @@ import secrets
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
+from clownpeanuts.services.http.nextjs import released_at
+from squirrelops_home_sensor.decoys.file_times import first_file_time, later_file_time
 from squirrelops_home_sensor.decoys.honey_names import (
     database_host,
     draw_honey_name,
@@ -145,6 +148,20 @@ class DBProtocol(Protocol):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _stored_time(when: datetime | None) -> str | None:
+    return None if when is None else when.astimezone(UTC).isoformat()
+
+
+def _loaded_time(raw: str | None) -> datetime | None:
+    """A stored ISO time as an aware UTC datetime (legacy rows may say ``Z``)."""
+    if not raw:
+        return None
+    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
 
 def _parse_config(raw: str | None) -> dict:
     """Parse a JSON config string from the DB, returning an empty dict on failure."""
@@ -403,6 +420,29 @@ class DecoyOrchestrator:
         # threads (HTTP-emulator decoys use ThreadingHTTPServer) can schedule
         # the async handler back onto the loop thread-safely.
         self._loop: asyncio.AbstractEventLoop | None = None
+        # When each decoy's listener last stopped serving, and when this
+        # process started (the previous one served until it exited). A served
+        # file whose bytes change is dated after the old bytes were last seen.
+        self._started_at = datetime.now(UTC)
+        self._stopped_at: dict[int, datetime] = {}
+
+    async def _stop_listener(self, decoy: BaseDecoy) -> None:
+        """Stop a classic listener and note when it stopped serving."""
+        try:
+            await decoy.stop()
+        finally:
+            self._stopped_at[decoy.decoy_id] = datetime.now(UTC)
+
+    def _last_served(self, decoy_id: int) -> datetime:
+        """The latest moment this decoy's current bytes can have been served."""
+        record = self._records.get(decoy_id)
+        if record is not None and (
+            record.decoy.is_running or decoy_id not in self._stopped_at
+        ):
+            # A listener this process did not stop may still have served
+            # until now.
+            return datetime.now(UTC)
+        return self._stopped_at.get(decoy_id, self._started_at)
 
     def _profile_for(
         self, decoy_type: str, decoy_id: int, config: dict | None
@@ -519,7 +559,7 @@ class DecoyOrchestrator:
                             raise RuntimeError(
                                 f"Could not withdraw classic decoy {decoy_id}"
                             )
-                        await record.decoy.stop()
+                        await self._stop_listener(record.decoy)
                         record.health = DecoyHealth.STOPPED
                 await self._db.execute(
                     "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
@@ -805,7 +845,7 @@ class DecoyOrchestrator:
                 self._deployment_secret,
                 decoy_type=decoy_type,
                 decoy_id=decoy_id,
-                reserved=await reserved_labels(self._db),
+                reserved=await reserved_labels(self._db, seed=self._deployment_secret),
             )
             env_template = compile_env_template(
                 self._deployment_secret, decoy_type=decoy_type, decoy_id=decoy_id
@@ -818,16 +858,26 @@ class DecoyOrchestrator:
             honey_name=honey_name,
             env_template=env_template,
         )
+        profile = self._profile_for(decoy_type, decoy_id, config)
+        if profile.framework_version is not None:
+            # The dev server dates its .env: written after the framework the
+            # project runs on was published, and before it is first served.
+            written = first_file_time(released_at(profile.framework_version), datetime.now(UTC))
+            creds = [
+                replace(cred, modified_at=written) if cred.credential_type == "env_file" else cred
+                for cred in creds
+            ]
 
         # Persist planted credentials
         for cred in creds:
             await self._db.execute(
                 """INSERT INTO planted_credentials
                    (credential_type, credential_value, planted_location,
-                    decoy_id, canary_hostname, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                    decoy_id, canary_hostname, created_at, file_modified_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (cred.credential_type, cred.credential_value,
-                 cred.planted_location, decoy_id, cred.canary_hostname, now),
+                 cred.planted_location, decoy_id, cred.canary_hostname, now,
+                 _stored_time(cred.modified_at)),
             )
         await self._db.commit()
 
@@ -839,7 +889,7 @@ class DecoyOrchestrator:
             bind_address=bind_address,
             credentials=creds,
             config=config,
-            profile=self._profile_for(decoy_type, decoy_id, config),
+            profile=profile,
         )
         return decoy, now
 
@@ -867,6 +917,7 @@ class DecoyOrchestrator:
                 credential_value=row["credential_value"],
                 planted_location=row["planted_location"],
                 canary_hostname=row["canary_hostname"],
+                modified_at=_loaded_time(row["file_modified_at"]),
             )
             for row in rows
         ]
@@ -943,20 +994,20 @@ class DecoyOrchestrator:
         legacy_template = has_legacy_env_template(value)
         if legacy_template:
             reasons.append("it carried the shared template values")
-        if not reasons:
-            return kept
 
         type_cursor = await self._db.execute(
             "SELECT decoy_type FROM decoys WHERE id = ?", (decoy_id,)
         )
         decoy_row = await type_cursor.fetchone()
         decoy_type = decoy_row["decoy_type"] if decoy_row is not None else "dev_server"
+        if not reasons:
+            return await self._date_served_env(decoy_type, decoy_id, kept, current)
         if move_host:
             honey_name = draw_honey_name(
                 self._deployment_secret,
                 decoy_type=decoy_type,
                 decoy_id=decoy_id,
-                reserved=await reserved_labels(self._db),
+                reserved=await reserved_labels(self._db, seed=self._deployment_secret),
             )
             swapped = swap_database_host(value, honey_name)
             if swapped is not None:
@@ -969,14 +1020,20 @@ class DecoyOrchestrator:
                 ),
             )
         if value == current["credential_value"]:
-            return kept
+            return await self._date_served_env(decoy_type, decoy_id, kept, current)
+        # New bytes are a newer file: dated after the old file's time and after
+        # anyone can last have been served the old bytes.
+        previous = _loaded_time(current["file_modified_at"])
+        last_served = self._last_served(decoy_id)
+        after = last_served if previous is None else max(previous, last_served)
+        modified = _stored_time(later_file_time(after, datetime.now(UTC)))
         now = datetime.now(UTC).isoformat()
         insert = await self._db.execute(
             """INSERT INTO planted_credentials
                (credential_type, credential_value, planted_location,
-                decoy_id, canary_hostname, created_at)
-               VALUES ('env_file', ?, ?, ?, ?, ?)""",
-            (value, current["planted_location"], decoy_id, host, now),
+                decoy_id, canary_hostname, created_at, file_modified_at)
+               VALUES ('env_file', ?, ?, ?, ?, ?, ?)""",
+            (value, current["planted_location"], decoy_id, host, now, modified),
         )
         await self._db.commit()
         logger.info(
@@ -990,8 +1047,38 @@ class DecoyOrchestrator:
             "credential_value": value,
             "planted_location": current["planted_location"],
             "canary_hostname": host,
+            "file_modified_at": modified,
         }
         return [replacement if row["id"] == current["id"] else row for row in kept]
+
+    async def _date_served_env(
+        self, decoy_type: str, decoy_id: int, rows: list, current: Any
+    ) -> list:
+        """Give a served ``.env`` written before file times were stored its time.
+
+        The bytes have not changed, so the time is drawn as the file's first:
+        after the framework the project runs on was published, and no later
+        than when the row was written if that is possible, else now. It is
+        stored, so every later load serves the same time.
+        """
+        if current["file_modified_at"] is not None:
+            return rows
+        profile = self._profile_for(decoy_type, decoy_id, None)
+        if profile.framework_version is None:
+            return rows
+        released = released_at(profile.framework_version)
+        now = datetime.now(UTC)
+        written = _loaded_time(current["created_at"]) or now
+        latest = written if released < written < now else now
+        modified = _stored_time(first_file_time(released, latest))
+        await self._db.execute(
+            "UPDATE planted_credentials SET file_modified_at = ? WHERE id = ?",
+            (modified, current["id"]),
+        )
+        await self._db.commit()
+        dated = {key: current[key] for key in current.keys()}
+        dated["file_modified_at"] = modified
+        return [dated if row["id"] == current["id"] else row for row in rows]
 
     # -----------------------------------------------------------------
     # Deployment
@@ -1018,7 +1105,7 @@ class DecoyOrchestrator:
                 decoy.port,
             )
         ):
-            await decoy.stop()
+            await self._stop_listener(decoy)
             raise RuntimeError(
                 f"Could not publish classic decoy {decoy.decoy_id}"
             )
@@ -1086,7 +1173,7 @@ class DecoyOrchestrator:
                     await self._network_publisher.unpublish_listener(
                         record.decoy.decoy_id
                     )
-                await record.decoy.stop()
+                await self._stop_listener(record.decoy)
                 record.health = DecoyHealth.STOPPED
             except Exception:
                 logger.exception("Error stopping decoy %d", record.decoy.decoy_id)
@@ -1116,7 +1203,7 @@ class DecoyOrchestrator:
         ):
             raise RuntimeError(f"Could not withdraw classic decoy {decoy.decoy_id}")
         try:
-            await decoy.stop()
+            await self._stop_listener(decoy)
         except Exception:
             logger.debug(
                 "Stopping dead decoy %d before restart failed", decoy.decoy_id,
@@ -1129,7 +1216,7 @@ class DecoyOrchestrator:
                 decoy.decoy_id, decoy.port,
             )
         ):
-            await decoy.stop()
+            await self._stop_listener(decoy)
             raise RuntimeError(f"Could not publish classic decoy {decoy.decoy_id}")
 
     async def _persist_health(
@@ -1375,7 +1462,7 @@ class DecoyOrchestrator:
                     and not await self._network_publisher.unpublish_listener(decoy_id)
                 ):
                     return False
-                await record.decoy.stop()
+                await self._stop_listener(record.decoy)
                 record.health = DecoyHealth.STOPPED
             except Exception:
                 logger.exception("Failed to stop decoy %d before restart", decoy_id)
@@ -1484,7 +1571,7 @@ class DecoyOrchestrator:
                     and not await self._network_publisher.unpublish_listener(decoy_id)
                 ):
                     return False
-                await record.decoy.stop()
+                await self._stop_listener(record.decoy)
             except Exception:
                 logger.exception("Failed to stop classic decoy %d", decoy_id)
                 return False

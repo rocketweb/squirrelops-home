@@ -12,6 +12,7 @@ import dataclasses
 import re
 import secrets
 import string
+from datetime import datetime
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
@@ -143,12 +144,16 @@ class GeneratedCredential:
         planted_location: Where this credential is served (e.g. 'passwords.txt', '.env').
         canary_hostname: DNS canary hostname, if this credential type triggers DNS
             lookups when used. None for types that don't (DB strings, SSH keys).
+        modified_at: When the served file was last written, for a file its
+            server dates (the dev server's ``.env``). None until the
+            orchestrator draws it.
     """
 
     credential_type: str
     credential_value: str
     planted_location: str
     canary_hostname: str | None = None
+    modified_at: datetime | None = None
 
 
 class CredentialGenerator:

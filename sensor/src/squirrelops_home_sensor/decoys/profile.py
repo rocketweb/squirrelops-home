@@ -15,6 +15,7 @@ random-looking value is itself a tell.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -26,7 +27,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from squirrelops_home_sensor.decoys import corpora
 
-PROFILE_SCHEMA = "squirrelops.decoy-profile/2"
+PROFILE_SCHEMA = "squirrelops.decoy-profile/3"
 
 _MIN_SEED_BYTES = 32
 _DOMAIN = b"squirrelops.decoy.v1"
@@ -107,16 +108,12 @@ class DecoyProfile:
     listing: tuple[ListingEntry, ...] = ()
     project_root: str | None = None
     """The dev server's project directory, which its error pages name."""
-    env_modified: datetime | None = None
-    """When the dev server's ``public/.env`` was last written."""
     schema: str = field(default=PROFILE_SCHEMA)
 
     def to_json(self) -> str:
         data = asdict(self)
         for entry in data["listing"]:
             entry["modified"] = entry["modified"].isoformat()
-        if self.env_modified is not None:
-            data["env_modified"] = self.env_modified.isoformat()
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -133,12 +130,7 @@ class DecoyProfile:
             )
             for entry in data.pop("listing", [])
         )
-        env_modified = data.pop("env_modified", None)
-        return cls(
-            listing=listing,
-            env_modified=None if env_modified is None else datetime.fromisoformat(env_modified),
-            **data,
-        )
+        return cls(listing=listing, **data)
 
 
 def compile_profile(
@@ -147,11 +139,15 @@ def compile_profile(
     decoy_type: str,
     decoy_id: int,
     password_filename: str = "passwords.txt",
+    host_platform: str | None = None,
 ) -> DecoyProfile:
     """Compile the profile for one decoy on one install.
 
     ``decoy_id`` is part of every derivation so two decoys of the same type on
-    one install do not present the same values.
+    one install do not present the same values. ``host_platform`` is the
+    ``sys.platform`` of the machine the decoy answers from (this one when not
+    given): the dev server's project directory is a home directory of that
+    operating system.
     """
     if decoy_type not in _CLASSIC_TYPES:
         raise ValueError(f"no profile compiler for decoy type {decoy_type!r}")
@@ -195,8 +191,7 @@ def compile_profile(
             hostname="",
             app_version=app_version,
             uptime_seconds=uptime_seconds,
-            project_root=_compile_project_root(key),
-            env_modified=_drawn_time(key, "env_modified", with_millis=True),
+            project_root=_compile_project_root(key, host_platform or sys.platform),
         )
 
     hostnames = _corpus("hostnames")["home_assistant"]
@@ -213,21 +208,21 @@ def compile_profile(
     )
 
 
-def _drawn_time(key, *parts: str, with_millis: bool = False) -> datetime:
-    """A time inside the listing window, so nothing is dated the day of install."""
-    day = _uniform(key(*parts, "day"), _LISTING_WINDOW_DAYS)
-    second = _uniform(key(*parts, "second"), 86400)
-    millis = _uniform(key(*parts, "millis"), 1000) if with_millis else 0
-    return _LISTING_EPOCH + timedelta(days=day, seconds=second, milliseconds=millis)
+def _compile_project_root(key, host_platform: str) -> str:
+    """A project directory in a home directory of the sensor's operating system.
 
-
-def _compile_project_root(key) -> str:
-    """A macOS project directory: ``/Users/<user>/<parent>/<app>``."""
+    ``/home/<user>/<parent>/<app>`` on Linux, ``/Users/<user>/<parent>/<app>``
+    elsewhere. A Linux host whose error pages name a macOS home is a tell.
+    The draws are the same on both, so only the home and the parent differ.
+    """
     paths = _corpus("dev_paths")
+    linux = host_platform.startswith("linux")
+    home = "/home" if linux else "/Users"
+    parents = paths["parents"]["linux" if linux else "macos"]
     user = paths["users"][_uniform(key("project_root", "user"), len(paths["users"]))]
-    parent = str(_weighted_entry(key("project_root", "parent"), paths["parents"])["value"])
+    parent = str(_weighted_entry(key("project_root", "parent"), parents)["value"])
     app = paths["apps"][_uniform(key("project_root", "app"), len(paths["apps"]))]
-    return f"/Users/{user}/{parent}/{app}"
+    return f"{home}/{user}/{parent}/{app}"
 
 
 def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:

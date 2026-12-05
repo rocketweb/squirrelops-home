@@ -2470,6 +2470,27 @@ async def _apply_v19(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v22(db: aiosqlite.Connection) -> None:
+    """V22: the modification time a served bait file reports.
+
+    ``planted_credentials.file_modified_at`` is when the served file was last
+    written, as its server states it (the dev server's ``.env`` sends it as
+    Last-Modified and in its ETag). It is drawn once when the file is first
+    served and moves forward only when the served bytes change, so it is
+    stored with the row that holds those bytes. NULL on rows written before
+    this version; the orchestrator draws a time for a served row on its next
+    load. The column is added only when missing, so the migration is safe to
+    renumber.
+    """
+    if not await _column_exists(db, "planted_credentials", "file_modified_at"):
+        await db.execute("ALTER TABLE planted_credentials ADD COLUMN file_modified_at TEXT")
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (22, datetime.now(UTC).isoformat()),
+    )
+    await db.commit()
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2493,6 +2514,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (19, _apply_v19),
     (20, _apply_v20),
     (21, _apply_v21),
+    (22, _apply_v22),
 ]
 
 
