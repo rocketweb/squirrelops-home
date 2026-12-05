@@ -484,6 +484,27 @@ public final class AppState {
         }
     }
 
+    /// Forget the paired sensor and everything learned from it. Used when
+    /// this Mac's pairing is reset, so no sensor data stays in memory.
+    public func clearSensorSession() {
+        WSEventProcessor.discardAllPending()
+        pairedSensor = nil
+        sensorClient = nil
+        connectionState = .disconnected
+        sensorInfo = nil
+        systemStatus = nil
+        resourceProfile = nil
+        learningStatus = nil
+        selfTestDetail = nil
+        devices.removeAll()
+        alerts.removeAll()
+        incidents.removeAll()
+        decoys.removeAll()
+        reviewedCriticalAlertRevisions.removeAll()
+        silenceUntil = nil
+        selectedDashboardSection = .dashboard
+    }
+
     public func applyResourceProfile(_ profile: ResourceProfileResponse) {
         resourceProfile = profile
         if let status = systemStatus {

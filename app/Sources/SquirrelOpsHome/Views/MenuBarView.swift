@@ -6,17 +6,60 @@ public struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     let appState: AppState
+    let lockController: AppLockController?
 
-    public init(appState: AppState) {
+    init(appState: AppState, lockController: AppLockController? = nil) {
         self.appState = appState
+        self.lockController = lockController
     }
 
     public var body: some View {
+        if let lockController, !lockController.contentVisible {
+            lockedBody(lockController)
+        } else {
+            unlockedBody
+        }
+    }
+
+    /// While locked: a lock state and an Unlock action, nothing else.
+    private func lockedBody(_ lock: AppLockController) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.sm) {
+            HStack(spacing: Spacing.sm) {
+                Image(systemName: LockedPresentation.menuBarIconName)
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
+                Text(LockedPresentation.menuBarStatus(for: lock.state))
+                    .font(Typography.body)
+                    .foregroundStyle(Theme.textPrimary(colorScheme))
+            }
+            Divider()
+            Button {
+                WindowActivationController.present(.dashboard) {
+                    openWindow(id: AppWindow.dashboard.rawValue)
+                }
+            } label: {
+                HStack {
+                    Image(systemName: "lock.open")
+                    Text("Unlock")
+                        .font(Typography.bodySmall)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.textPrimary(colorScheme))
+            .padding(.vertical, Spacing.xs)
+        }
+        .padding(Spacing.md)
+        .frame(width: 240)
+        .background(Theme.background(colorScheme))
+    }
+
+    private var unlockedBody: some View {
         let metrics = MenuBarLayoutMetrics(
             hasUnreadAlerts: !appState.unreadAlertCounts.isEmpty,
             severityCount: appState.unreadAlertCounts.count
         )
-        VStack(alignment: .leading, spacing: Spacing.sm) {
+        return VStack(alignment: .leading, spacing: Spacing.sm) {
             statusLine
             Divider()
             alertCountsSection

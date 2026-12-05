@@ -91,6 +91,9 @@ final class AppLockController {
     @ObservationIgnored private let securityKeys: SecurityKeyAuthenticator
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var confirmedAt: Date?
+    /// Bumped by every lock trigger, so an authentication that started
+    /// before the Mac slept or the screen locked cannot complete after it.
+    @ObservationIgnored private var lockEpoch = 0
 
     init(
         store: AppLockStore,
@@ -183,6 +186,7 @@ final class AppLockController {
 
     func lock(_ trigger: AppLockTrigger) {
         confirmedAt = nil
+        lockEpoch &+= 1
         guard isLockEnabled, state == .unlocked else { return }
         state = .locked
         lastError = nil
@@ -196,8 +200,13 @@ final class AppLockController {
         guard state == .locked, !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
+        let epoch = lockEpoch
         do {
             try await authenticateWithTouchID(reason: "unlock SquirrelOps Home")
+            guard epoch == lockEpoch else {
+                lastError = Self.lockedDuringAttempt
+                return
+            }
             lastError = nil
             state = .unlocked
         } catch BiometricError.cancelled {
@@ -211,8 +220,13 @@ final class AppLockController {
         guard state == .locked, !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
+        let epoch = lockEpoch
         do {
             try await authenticateWithSecurityKey(interaction: interaction)
+            guard epoch == lockEpoch else {
+                lastError = Self.lockedDuringAttempt
+                return
+            }
             lastError = nil
             state = .unlocked
         } catch is CancellationError {
@@ -227,6 +241,7 @@ final class AppLockController {
     /// Prove presence again before a protected change in Settings.
     func confirmIdentity(with method: AppLockMethod, interaction: (any SecurityKeyInteraction)?) async throws {
         guard contentVisible else { throw AppLockControllerError.confirmationRequired }
+        let epoch = lockEpoch
         switch method {
         case .touchID:
             try await authenticateWithTouchID(reason: "change the SquirrelOps Home app lock")
@@ -234,6 +249,7 @@ final class AppLockController {
             guard let interaction else { throw AppLockControllerError.methodNotEnrolled }
             try await authenticateWithSecurityKey(interaction: interaction)
         }
+        try requireUninterrupted(since: epoch)
         confirmedAt = now()
     }
 
@@ -251,7 +267,9 @@ final class AppLockController {
         case .unavailable(let reason):
             throw AppLockControllerError.touchIDUnavailable(reason)
         }
+        let epoch = lockEpoch
         let state = try await biometrics.authenticate(reason: "set up Touch ID for SquirrelOps Home")
+        try requireUninterrupted(since: epoch)
         var next = configuration ?? AppLockConfiguration()
         next.touchID = .init(domainState: state, enrolledAt: now())
         try save(next, for: sensor)
@@ -263,7 +281,9 @@ final class AppLockController {
         let sensor = try requirePairing()
         try requireConfirmationIfNeeded()
         let existing = configuration?.securityKeys.map(\.credentialId) ?? []
+        let epoch = lockEpoch
         let enrollment = try await securityKeys.enroll(excluding: existing, interaction: interaction)
+        try requireUninterrupted(since: epoch)
         var next = configuration ?? AppLockConfiguration()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         next.securityKeys.append(.init(
@@ -336,6 +356,16 @@ final class AppLockController {
     private func requirePairing() throws -> PairingManager.PairedSensor {
         guard let sensor, contentVisible else { throw AppLockControllerError.notPaired }
         return sensor
+    }
+
+    private static let lockedDuringAttempt = "SquirrelOps Home locked again while unlocking. Try again."
+
+    /// Refuse to finish a change if the app locked while it was waiting for
+    /// the user's finger or key.
+    private func requireUninterrupted(since epoch: Int) throws {
+        guard epoch == lockEpoch, contentVisible else {
+            throw AppLockControllerError.confirmationRequired
+        }
     }
 
     private func requireConfirmationIfNeeded() throws {

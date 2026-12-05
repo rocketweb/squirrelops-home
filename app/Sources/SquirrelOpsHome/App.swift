@@ -12,6 +12,10 @@ struct SquirrelOpsHomeApp: App {
         )
     )
     @State private var helpGuideNavigation = HelpGuideNavigation()
+    // Evaluated synchronously here, before any scene renders, so the first
+    // frame of the window and the menu bar already knows whether to lock.
+    @State private var lockController = AppLockController.launch()
+    @State private var lockEvents = AppLockSystemEvents()
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     private let notificationService = MacNotificationService.shared
 
@@ -25,9 +29,9 @@ struct SquirrelOpsHomeApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarView(appState: appState)
+            MenuBarView(appState: appState, lockController: lockController)
         } label: {
-            MenuBarIcon(status: appState.menuBarStatus)
+            MenuBarIcon(status: appState.menuBarStatus, isLocked: !lockController.contentVisible)
         }
         .menuBarExtraStyle(.window)
 
@@ -35,7 +39,9 @@ struct SquirrelOpsHomeApp: App {
             RootView(
                 appState: appState,
                 pairingManager: pairingManager,
+                lockController: lockController,
                 onPaired: { sensor in
+                    lockController.didPair(sensor)
                     connectToSensor(sensor)
                 }
             )
@@ -45,42 +51,34 @@ struct SquirrelOpsHomeApp: App {
                 NSApp.activate(ignoringOtherApps: true)
             }
             .task {
-                notificationService.onOpenAlerts = { [appState] in
-                    appState.selectedDashboardSection = .alerts
+                installAppLockHandlers()
+                notificationService.onOpenAlerts = { [appState, lockController] in
+                    if lockController.contentVisible {
+                        appState.selectedDashboardSection = .alerts
+                    }
                     WindowActivationController.present(.dashboard) {}
                 }
                 appState.onAlertNotificationsRequested = {
-                    [notificationService, appState] alerts in
+                    [notificationService, appState, lockController] alerts in
                     Task { @MainActor in
                         await notificationService.deliver(
                             alerts,
-                            isSilenced: appState.isSilenced
+                            isSilenced: appState.isSilenced,
+                            isLocked: !lockController.contentVisible
                         )
                     }
                 }
                 await notificationService.start()
 
                 // Wire up repair action for auth-failed banner
-                appState.onRepairRequested = { [weak appState] in
-                    guard let appState else { return }
-                    connectionOwner.disconnect()
-                    let pairedSensor = appState.pairedSensor
-                    // Clear persisted pairing from Keychain
-                    if let pairedSensor {
-                        try? PairingManager.deleteStoredCredentials(for: pairedSensor)
-                    } else {
-                        try? PairingManager.deletePairedSensor()
-                    }
-                    appState.pairedSensor = nil
-                    appState.connectionState = .disconnected
-                    appState.sensorClient = nil
+                appState.onRepairRequested = {
+                    forgetPairing()
                 }
 
-                // Load persisted pairing from Keychain if not already set
-                if appState.pairedSensor == nil {
-                    appState.pairedSensor = PairingManager.loadPairedSensor()
-                }
-                if let sensor = appState.pairedSensor {
+                // The lock controller read and verified the persisted pairing
+                // at launch. Locked apps still connect so monitoring and alert
+                // delivery continue; tampered or unreadable states do not.
+                if appState.pairedSensor == nil, let sensor = lockController.sensorToConnect {
                     connectToSensor(sensor)
                 }
             }
@@ -102,6 +100,43 @@ struct SquirrelOpsHomeApp: App {
                 }
         }
         .defaultSize(width: 980, height: 720)
+    }
+
+    private func installAppLockHandlers() {
+        lockController.onLocked = { [notificationService] in
+            notificationService.removeDetailedAlertNotifications()
+            LockSurfaceSweeper.dismissTransientSurfaces()
+        }
+        lockController.onReset = { [connectionOwner, appState] in
+            connectionOwner.disconnect()
+            appState.clearSensorSession()
+        }
+        lockEvents.start { [lockController] trigger in
+            lockController.lock(trigger)
+        }
+        // Notification Center may still hold detailed notifications from
+        // the last unlocked session.
+        if !lockController.contentVisible {
+            notificationService.removeDetailedAlertNotifications()
+        }
+    }
+
+    /// Delete this Mac's pairing (and with it any app lock configuration)
+    /// so the setup flow can pair again.
+    private func forgetPairing() {
+        do {
+            try lockController.resetThisMac()
+        } catch {
+            // Keep the previous repair behaviour if the Keychain refuses:
+            // drop the in-memory session regardless.
+            connectionOwner.disconnect()
+            if let pairedSensor = appState.pairedSensor {
+                try? PairingManager.deleteStoredCredentials(for: pairedSensor)
+            } else {
+                try? PairingManager.deletePairedSensor()
+            }
+            appState.clearSensorSession()
+        }
     }
 
     private func connectToSensor(_ sensor: PairingManager.PairedSensor) {

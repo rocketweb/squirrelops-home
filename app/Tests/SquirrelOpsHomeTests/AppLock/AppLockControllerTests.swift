@@ -8,6 +8,7 @@ final class FakeBiometrics: BiometricAuthenticating, @unchecked Sendable {
     private var _domainState = Data([0xD1])
     private var _result: Result<Void, BiometricError> = .success(())
     private var _prompts = 0
+    var delay: Duration?
     var availabilityValue: BiometricAvailability = .available
 
     var domainState: Data {
@@ -26,6 +27,7 @@ final class FakeBiometrics: BiometricAuthenticating, @unchecked Sendable {
 
     func authenticate(reason: String) async throws -> Data {
         lock.withLock { _prompts += 1 }
+        if let delay { try await Task.sleep(for: delay) }
         try result.get()
         return domainState
     }
@@ -110,6 +112,29 @@ struct AppLockControllerTests {
         #expect(controller.sensorToConnect == nil)
     }
 
+    @Test("The window shows the lock screen for every hidden state, whatever the data")
+    func rootContentGate() async throws {
+        let appState = AppState()
+        appState.pairedSensor = sensor
+        appState.alerts = [AlertSummary(
+            id: 1, alertType: "decoy.trip", severity: "critical", title: "Decoy tripped",
+            sourceIp: "192.0.2.9", createdAt: "2026-12-05T00:00:00Z"
+        )]
+        let fresh = makeController()
+        #expect(RootContent.select(lock: fresh, appState: appState) == .lockScreen)
+
+        let controller = try await lockedWithTouchID()
+        #expect(RootContent.select(lock: controller, appState: appState) == .lockScreen)
+        await controller.unlockWithTouchID()
+        #expect(RootContent.select(lock: controller, appState: appState) == .dashboard(showCriticalPrompt: true))
+        controller.lock(.sleep)
+        #expect(RootContent.select(lock: controller, appState: appState) == .lockScreen)
+
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        controller.evaluate()
+        #expect(RootContent.select(lock: controller, appState: appState) == .lockScreen)
+    }
+
     // MARK: Unlock
 
     @Test("Touch ID unlocks when the biometry set is unchanged")
@@ -156,6 +181,33 @@ struct AppLockControllerTests {
         controller.lock(trigger)
         #expect(controller.state == .locked)
         #expect(lockedCount == 1)
+    }
+
+    @Test("A lock trigger during an unlock attempt wins")
+    func lockDuringUnlock() async throws {
+        let controller = try await lockedWithTouchID()
+        biometrics.delay = .milliseconds(200)
+        let attempt = Task { await controller.unlockWithTouchID() }
+        try await Task.sleep(for: .milliseconds(50))
+        controller.lock(.sleep)
+        await attempt.value
+        #expect(controller.state == .locked)
+        #expect(controller.lastError != nil)
+    }
+
+    @Test("A lock during enrolment stops the change from being saved")
+    func lockDuringEnrolment() async throws {
+        try makeStore().sealNewPairing(sensor)
+        let controller = makeController()
+        controller.evaluate()
+        biometrics.delay = .milliseconds(200)
+        let attempt = Task { try await controller.enrollTouchID() }
+        try await Task.sleep(for: .milliseconds(50))
+        controller.lock(.screenLocked)
+        await #expect(throws: AppLockControllerError.confirmationRequired) {
+            try await attempt.value
+        }
+        #expect(controller.configuration?.touchID == nil)
     }
 
     @Test("Lock triggers do nothing when the lock is off")
