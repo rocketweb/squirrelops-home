@@ -493,7 +493,7 @@ class TestMonitor:
             event_bus=bus,
             listener=listener,
             self_addresses=lambda: {SENSOR},
-            arp_mac=lambda ip: None,
+            hardware_sighting=lambda ip: None,
             clock=_Clock(),
             refresh_seconds=0.01,
         )
