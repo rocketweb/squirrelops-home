@@ -423,6 +423,80 @@ async def test_an_event_read_before_clear_history_is_not_applied_to_a_reused_id(
 
 
 # ---------------------------------------------------------------------------
+# Review 3, finding 4: a send in flight across Clear History (I5, I1).
+# ---------------------------------------------------------------------------
+
+
+async def test_a_send_from_before_clear_history_leaves_a_new_alert_with_its_id_alone(
+    tmp_path,
+) -> None:
+    """On 93de279 the old send's failure went to ``release``, which found the
+    new alert's pending row by alert id and method (Clear History had deleted
+    the claimed row, and SQLite reused both the alert id and the delivery id),
+    copied the old row's age onto it and deleted its severity history. A
+    minute later the fresh Critical alert expired undelivered: I5 (expired
+    before any owed event of it was 24 hours old)."""
+    world = await _world(tmp_path)
+    try:
+        old = await _raise(world, "critical", "Write activity")
+        world.clock.advance(24 * 3600 - 60)
+        world.current_endpoint("webhook").fail_next = 1
+        world.start(world.dispatcher.drain_once(), "drain")
+        await world.run_until(lambda p: p.label == "send:webhook")
+        await world.do(world.clear_history())
+        new = await world.do(world.raise_alert("critical", "Credential used"))
+        assert new == old, "the alert id is reused"
+        # The new alert is queued while the old send is still on the wire.
+        await world.run_only(lambda p: not p.label.startswith("send:"))
+        cursor = await world.db.execute(
+            "SELECT id FROM alert_deliveries WHERE alert_id = ? AND state = 'pending'", (new,)
+        )
+        assert await cursor.fetchone() is not None
+        await world.settle()  # The old send fails.
+        world.clock.advance(61)
+        await _drain(world)
+        await world.finish(keep_poison=False)
+        _clean(world)
+        sent = world.oracle.receipts.get(("webhook", world.oracle.alert_key(new)), [])
+        assert [(r.event_type, r.event.title) for r in sent] == [("alert.new", "Credential used")]
+    finally:
+        await world.close()
+
+
+# ---------------------------------------------------------------------------
+# Review 3, finding 10: held successors of one alert (I8).
+# ---------------------------------------------------------------------------
+
+
+async def test_held_successors_of_one_alert_cost_the_same_each_pass(tmp_path) -> None:
+    """On 93de279 every delivery pass loaded every held event, then skipped
+    those queued behind the alert's first one, so with one stuck event and
+    32 updates the passes read about 560 held rows; and the successors, each
+    due at once, kept the next wake at one second while the first event
+    backed off: I8."""
+    world = await _world(tmp_path)
+    try:
+        stuck = await world.do(world.raise_alert("high", "stuck"))
+        world.faults.poisoned.add(stuck)
+        await world.settle()
+        await _drain(world)
+        before = world.held_rows_read
+        passes = 32
+        for index in range(passes):
+            await _change(world, stuck, title=f"update {index}")
+            await _drain(world)
+        reads = world.held_rows_read - before
+        assert reads <= 4 * passes, f"{reads} held rows read by {passes} passes"
+        cursor = await world.db.execute("SELECT COUNT(*) FROM alert_delivery_held")
+        assert (await cursor.fetchone())[0] == passes + 1
+        world.sched.free = True
+        wake = await world.dispatcher._seconds_until_next_due()
+        assert wake > 1.0, "the wake follows the stuck event's backoff"
+    finally:
+        await world.close()
+
+
+# ---------------------------------------------------------------------------
 # Randomized schedules
 # ---------------------------------------------------------------------------
 

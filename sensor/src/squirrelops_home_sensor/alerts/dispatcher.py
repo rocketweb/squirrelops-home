@@ -173,7 +173,9 @@ class AlertDispatcher:
     A success acknowledges exactly the claimed event; a newer event that
     arrived meanwhile is in its own pending row. A failure returns the row to
     ``pending``, merged with any newer one, and backs off the method (30 s
-    doubling to 900 s), not the row.
+    doubling to 900 s), not the row. Every outcome first checks that the
+    claim is still there as claimed: Clear History may have deleted it, and
+    a new alert may have its ids.
 
     Bounds. Rows whose first event is 24 hours old expire; overflow beyond
     ``max_pending_per_method`` drops the oldest of the lowest severity. Both,
@@ -549,60 +551,59 @@ class AlertDispatcher:
 
         Time-driven, once per delivery pass, never per new event: a stuck
         event costs one retry per backoff interval, whatever arrives after.
+        Only each alert's first held event is read; the ones behind it are
+        read one at a time once the one ahead is released, and retried then
+        whatever their own backoff, so a stuck event's successors cost
+        nothing per pass.
         """
         now = self._clock()
         async with self._serialized():
-            held = await self._outbox.held_events()
+            heads = await self._outbox.held_heads()
         force, self._held_retried = not self._held_retried, True
-        blocked: set[int] = set()
-        released: set[int] = set()
-        for entry in held:
-            if entry.alert_id in blocked:
-                continue
-            if parse_iso(entry.raised_at) < now - self._max_age:
-                if await self._give_up(entry, now, EXPIRED, "NotQueued"):
-                    released.add(entry.alert_id)
-                else:
-                    blocked.add(entry.alert_id)
-                continue
-            if (
-                not force
-                and entry.alert_id not in released
-                and parse_iso(entry.next_retry_at) > now
-            ):
-                blocked.add(entry.alert_id)
-                continue
-            async with self._serialized():
-                event = await self._outbox.event(entry.seq, now)
-            if event is None:
-                if await self._give_up(entry, now, DROPPED, "EventMissing"):
-                    released.add(entry.alert_id)
-                else:
-                    blocked.add(entry.alert_id)
-                continue
-            try:
+        for head in heads:
+            entry: HeldEvent | None = head
+            due_now = force
+            while entry is not None and await self._retry_one(entry, now, due_now=due_now):
+                due_now = True
+                seq = entry.seq
+                async with self._serialized():
+                    entry = await self._outbox.held_head(entry.alert_id)
+                if entry is not None and entry.seq <= seq:
+                    break
+
+    async def _retry_one(self, entry: HeldEvent, now: datetime, *, due_now: bool) -> bool:
+        """Retry, or give up, one alert's first held event. True if it is no
+        longer held, so the alert's next held event can go."""
+        if parse_iso(entry.raised_at) < now - self._max_age:
+            return await self._give_up(entry, now, EXPIRED, "NotQueued")
+        if not due_now and parse_iso(entry.next_retry_at) > now:
+            return False
+        async with self._serialized():
+            event = await self._outbox.event(entry.seq, now)
+        if event is None:
+            return await self._give_up(entry, now, DROPPED, "EventMissing")
+        try:
+            async with self._transaction():
+                problems = await self._apply(event, now)
+                await self._outbox.release_held(entry.seq)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
                 async with self._transaction():
-                    problems = await self._apply(event, now)
-                    await self._outbox.release_held(entry.seq)
-            except Exception as exc:
-                blocked.add(entry.alert_id)
-                with contextlib.suppress(Exception):
-                    async with self._transaction():
-                        await self._outbox.hold(
-                            seq=entry.seq, alert_id=entry.alert_id, severity=entry.severity,
-                            raised_at=entry.raised_at, now=now, error=type(exc).__name__,
-                            retry_base=self._failure_backoff_base,
-                            retry_max=self._failure_backoff_max,
-                        )
-                logger.error(
-                    "Alert event %d is still not queued (error=%s)",
-                    entry.seq, type(exc).__name__,
-                )
-                continue
-            released.add(entry.alert_id)
-            logger.info("Alert event %d queued for delivery on retry", entry.seq)
-            await self._report_problems(problems)
-            self._wake.set()
+                    await self._outbox.hold(
+                        seq=entry.seq, alert_id=entry.alert_id, severity=entry.severity,
+                        raised_at=entry.raised_at, now=now, error=type(exc).__name__,
+                        retry_base=self._failure_backoff_base,
+                        retry_max=self._failure_backoff_max,
+                    )
+            logger.error(
+                "Alert event %d is still not queued (error=%s)",
+                entry.seq, type(exc).__name__,
+            )
+            return False
+        logger.info("Alert event %d queued for delivery on retry", entry.seq)
+        await self._report_problems(problems)
+        self._wake.set()
+        return True
 
     async def _give_up(self, entry: HeldEvent, now: datetime, state: str, error: str) -> bool:
         """Report a held event as not delivered, for every method that takes it.
@@ -689,10 +690,10 @@ class AlertDispatcher:
             async with self._transaction():
                 now_iso = iso(self._clock())
                 for row in await self._outbox.claimed():
-                    await self._outbox.mark_uncertain(row.alert_id, row.method)
-                    await self._outbox.release(
+                    if await self._outbox.release(
                         row, now=now_iso, error="Interrupted", attempted=True
-                    )
+                    ):
+                        await self._outbox.mark_uncertain(row.alert_id, row.method)
         except Exception as exc:
             logger.error("Could not release interrupted sends (error=%s)", type(exc).__name__)
 
@@ -970,11 +971,13 @@ class AlertDispatcher:
         try:
             async with self._transaction():
                 for claim in claims:
-                    # The request may have reached the receiver.
-                    await self._outbox.mark_uncertain(claim.row.alert_id, method)
-                    await self._outbox.release(
+                    # A claim Clear History deleted mid-send is left alone:
+                    # the alert's id may belong to a new alert by now.
+                    if await self._outbox.release(
                         claim.row, now=now_iso, error=error, attempted=True
-                    )
+                    ):
+                        # The request may have reached the receiver.
+                        await self._outbox.mark_uncertain(claim.row.alert_id, method)
                 health, delay = await self._outbox.record_failure(
                     method,
                     error,

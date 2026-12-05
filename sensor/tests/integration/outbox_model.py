@@ -242,22 +242,28 @@ class Faults:
 
 
 class _CountingCursor:
-    def __init__(self, cursor: Any, world: World) -> None:
+    """Counts the rows the dispatcher reads from one table (I8)."""
+
+    def __init__(self, cursor: Any, world: World, counter: str) -> None:
         self._cursor = cursor
         self._world = world
+        self._counter = counter
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
 
+    def _count(self, rows: int) -> None:
+        setattr(self._world, self._counter, getattr(self._world, self._counter) + rows)
+
     async def fetchall(self) -> Any:
         rows = await self._cursor.fetchall()
-        self._world.event_rows_read += len(rows)
+        self._count(len(rows))
         return rows
 
     async def fetchone(self) -> Any:
         row = await self._cursor.fetchone()
         if row is not None:
-            self._world.event_rows_read += 1
+            self._count(1)
         return row
 
 
@@ -276,7 +282,9 @@ class PointDB:
         self._world.faults.check(sql, parameters)
         cursor = await self._db.execute(sql, parameters)
         if "FROM events" in sql:
-            return _CountingCursor(cursor, self._world)
+            return _CountingCursor(cursor, self._world, "event_rows_read")
+        if "FROM alert_delivery_held" in sql:
+            return _CountingCursor(cursor, self._world, "held_rows_read")
         return cursor
 
     async def commit(self) -> None:
@@ -867,6 +875,7 @@ class World:
             self.oracle.record_config(method, conf)
         self.endpoints: dict[tuple[str, int], Endpoint] = {}
         self.event_rows_read = 0
+        self.held_rows_read = 0
         self.token = 0
         self.drain_task: asyncio.Task[Any] | None = None
         self.subscriptions: list[Any] = []
