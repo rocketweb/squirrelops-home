@@ -10,7 +10,10 @@ struct AlertDetailView: View {
     @State private var errorMessage: String?
     @State private var isConfirmingAccept = false
     @State private var isAccepting = false
+    @State private var isAcceptingServices = false
     @State private var acceptError: String?
+    @State private var acceptingMappingId: Int?
+    @State private var mappingError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -82,6 +85,10 @@ struct AlertDetailView: View {
             arpConflictSection(presentation)
         case .portRisk:
             portRiskSection(presentation)
+        case .serviceDrift:
+            serviceDriftSection(presentation)
+        case .portForwards:
+            portForwardsSection(presentation)
         case .connections:
             connectionTimelineSection(presentation)
         case .details:
@@ -99,6 +106,8 @@ struct AlertDetailView: View {
         case .portRisk: return "AFFECTED DEVICES"
         case .device: return "DEVICE"
         case .macChange: return "MAC ADDRESS CHANGE"
+        case .serviceDrift: return "NEW SERVICES"
+        case .portForwards: return "PORT FORWARDS"
         case .source: return "SOURCE"
         case .intrusion: return "INTRUSION DETAILS"
         case .connections: return "RECENT CONNECTIONS"
@@ -403,6 +412,165 @@ struct AlertDetailView: View {
         }
     }
 
+    // MARK: - Known-Device Drift Section
+
+    private func serviceDriftSection(_ presentation: AlertDetailPresentation) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.s12) {
+            sectionHeader(Self.title(for: .serviceDrift))
+
+            VStack(alignment: .leading, spacing: Spacing.s12) {
+                VStack(spacing: Spacing.xs) {
+                    ForEach(presentation.driftServices) { service in
+                        HStack(spacing: Spacing.sm) {
+                            SeverityDot(severity: service.severity)
+                            Text(service.serviceName)
+                                .font(Typography.bodySmall)
+                                .foregroundStyle(Theme.textPrimary(colorScheme))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(service.port)/\(service.protocolName)")
+                                .font(Typography.mono)
+                                .tracking(Typography.monoTracking)
+                                .foregroundStyle(Theme.textSecondary(colorScheme))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                ForEach(presentation.rows(.serviceDrift), id: \.self) { row in
+                    detailRow(label: row.label, value: row.value, mono: row.mono)
+                }
+
+                let events = presentation.driftPortEvents
+                if !events.isEmpty {
+                    Divider()
+                    Text("RECENT PORT CHANGES")
+                        .font(Typography.caption)
+                        .tracking(Typography.captionTracking)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                    ForEach(Array(events.enumerated()), id: \.offset) { _, event in
+                        portEventRow(event)
+                    }
+                }
+
+                if presentation.canMarkServicesExpected, let deviceId = presentation.alert.deviceId {
+                    Divider()
+                    Text("If a firmware update or a setting you changed explains these services, mark them expected. They become this device's baseline and the alert is resolved.")
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: Spacing.sm) {
+                        Button {
+                            Task { await markServicesExpected(deviceId: deviceId) }
+                        } label: {
+                            Text(isAcceptingServices ? "Saving..." : "Expected")
+                        }
+                        .disabled(isAcceptingServices)
+                        if let acceptError {
+                            Text(acceptError)
+                                .font(Typography.caption)
+                                .foregroundStyle(Theme.statusError(colorScheme))
+                        }
+                    }
+                }
+            }
+            .sectionCard(colorScheme: colorScheme)
+        }
+    }
+
+    private func portEventRow(_ event: DevicePortEvent) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
+            Text(TimestampPresentation.local(event.observedAt))
+                .font(Typography.mono)
+                .tracking(Typography.monoTracking)
+                .foregroundStyle(Theme.textTertiary(colorScheme))
+            Spacer()
+            Text("\(event.changeLabel) \(event.serviceName ?? "port") :\(event.port)")
+                .font(Typography.mono)
+                .tracking(Typography.monoTracking)
+                .foregroundStyle(Theme.textSecondary(colorScheme))
+        }
+    }
+
+    // MARK: - Internet Exposure Section
+
+    private func portForwardsSection(_ presentation: AlertDetailPresentation) -> some View {
+        let mappings = presentation.exposureMappings
+        return VStack(alignment: .leading, spacing: Spacing.s12) {
+            sectionHeader(Self.title(for: .portForwards))
+
+            VStack(alignment: .leading, spacing: Spacing.s12) {
+                ForEach(presentation.rows(.portForwards), id: \.self) { row in
+                    detailRow(label: row.label, value: row.value, mono: row.mono)
+                }
+
+                ForEach(Array(mappings.enumerated()), id: \.element.id) { index, mapping in
+                    if index > 0 { Divider() }
+                    portForwardRow(mapping, canAccept: presentation.exposureIsOpen)
+                }
+
+                if presentation.exposureIsOpen, mappings.contains(where: \.canMarkExpected) {
+                    Divider()
+                    Text("Mark a forward Expected if you set it up on purpose. It covers that device, protocol, and internal port, so a renewed lease or a new external port stays quiet.")
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let mappingError {
+                    Text(mappingError)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.statusError(colorScheme))
+                }
+            }
+            .sectionCard(colorScheme: colorScheme)
+        }
+    }
+
+    private func portForwardRow(_ mapping: PortMapping, canAccept: Bool) -> some View {
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            SeverityDot(severity: mapping.severity)
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text(mapping.serviceName)
+                    .font(Typography.bodySmall)
+                    .foregroundStyle(Theme.textPrimary(colorScheme))
+                Text("\(mapping.deviceName) \u{00B7} \(mapping.internalIp)")
+                    .font(Typography.caption)
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
+                    .textSelection(.enabled)
+                ForEach(mapping.flagLabels, id: \.self) { label in
+                    Text(label)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.statusWarning(colorScheme))
+                }
+                if let note = mapping.mappingDescription {
+                    Text("Router note: \(note)")
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: Spacing.xs) {
+                Text(mapping.forwardLabel)
+                    .font(Typography.mono)
+                    .tracking(Typography.monoTracking)
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
+                    .textSelection(.enabled)
+                Text(mapping.stateLabel)
+                    .font(Typography.caption)
+                    .foregroundStyle(Theme.textTertiary(colorScheme))
+                if canAccept && mapping.canMarkExpected {
+                    Button {
+                        Task { await markMappingExpected(mapping.mappingId) }
+                    } label: {
+                        Text(acceptingMappingId == mapping.mappingId ? "Saving..." : "Expected")
+                    }
+                    .disabled(acceptingMappingId != nil)
+                }
+            }
+        }
+    }
+
     // MARK: - Connection Timeline Section
 
     private func connectionTimelineSection(_ presentation: AlertDetailPresentation) -> some View {
@@ -484,6 +652,8 @@ struct AlertDetailView: View {
         case "device.new": return "New Device"
         case "device.verification_needed": return "Device Verification"
         case "device.mac_changed": return "MAC Address Changed"
+        case "device.service_opened": return "New Service on Known Device"
+        case "security.internet_exposure": return "Internet Exposure"
         case "security.arp_conflict": return "ARP Identity Conflict"
         case "security.port_risk": return "Port Risk"
         case "security.vendor_advisory": return "Vendor Advisory"
@@ -507,6 +677,50 @@ struct AlertDetailView: View {
     }
 
     // MARK: - Network
+
+    private func markServicesExpected(deviceId: Int) async {
+        await MainActor.run {
+            isAcceptingServices = true
+            acceptError = nil
+        }
+        do {
+            guard let client = appState.sensorClient else {
+                throw SensorClientError.connectionFailed("Sensor is not connected")
+            }
+            let _: AcceptDevicePortsResponse = try await client.request(
+                .acceptDevicePorts(id: deviceId)
+            )
+            await MainActor.run { isAcceptingServices = false }
+            await fetchAlert()
+        } catch {
+            await MainActor.run {
+                isAcceptingServices = false
+                acceptError = "Could not save: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func markMappingExpected(_ mappingId: Int) async {
+        await MainActor.run {
+            acceptingMappingId = mappingId
+            mappingError = nil
+        }
+        do {
+            guard let client = appState.sensorClient else {
+                throw SensorClientError.connectionFailed("Sensor is not connected")
+            }
+            let _: MarkMappingExpectedResponse = try await client.request(
+                .markMappingExpected(id: mappingId)
+            )
+            await MainActor.run { acceptingMappingId = nil }
+            await fetchAlert()
+        } catch {
+            await MainActor.run {
+                acceptingMappingId = nil
+                mappingError = "Could not save: \(error.localizedDescription)"
+            }
+        }
+    }
 
     private func fetchAlert() async {
         isLoading = true

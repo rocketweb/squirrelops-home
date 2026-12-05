@@ -46,6 +46,17 @@ logger = logging.getLogger(__name__)
 AUTO_APPROVE_THRESHOLD = 0.75
 VERIFY_THRESHOLD = 0.20
 
+# Banners and service names are text the scanned device chose. Keep the
+# port-change history bounded no matter what a device sends.
+_EVENT_BANNER_LIMIT = 512
+_EVENT_SERVICE_LIMIT = 64
+
+
+def _bounded(value: str | None, limit: int) -> str | None:
+    if value is None:
+        return None
+    return value[:limit]
+
 
 # ---------------------------------------------------------------------------
 # Scan result input
@@ -784,6 +795,40 @@ class DeviceManager:
         """Return the list of all known tracked devices."""
         return list(self._known_devices)
 
+    async def ports_verified_open_since(
+        self,
+        device_ids: Collection[int],
+        ports: Collection[int],
+        since: datetime,
+    ) -> dict[int, frozenset[int]]:
+        """Return, per device, which of ``ports`` a scan last proved open at or after ``since``.
+
+        ``last_seen`` moves only when a scan proves a port open; a port kept
+        through an inconclusive or deferred probe keeps its old value.
+        """
+        device_list = sorted(set(device_ids))
+        port_list = sorted(set(ports))
+        if not device_list or not port_list:
+            return {}
+        device_marks = ",".join("?" for _ in device_list)
+        port_marks = ",".join("?" for _ in port_list)
+        cursor = await self._db.execute(
+            f"""SELECT device_id, port FROM device_open_ports
+                WHERE protocol = 'tcp'
+                  AND device_id IN ({device_marks})
+                  AND port IN ({port_marks})
+                  AND last_seen >= ?""",
+            (
+                *device_list,
+                *port_list,
+                since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            ),
+        )
+        verified: dict[int, set[int]] = {}
+        for row in await cursor.fetchall():
+            verified.setdefault(row[0], set()).add(row[1])
+        return {device_id: frozenset(found) for device_id, found in verified.items()}
+
     async def _persist_open_ports(
         self,
         device_id: int,
@@ -797,20 +842,69 @@ class DeviceManager:
         or a frozenset/list of plain ints (backward compatible). Ports whose
         latest probe was inconclusive are retained without refreshing their
         metadata or last-seen timestamp.
+
+        Every conclusive change is also recorded in ``device_port_events``
+        in the same transaction: a port that opened, a port that closed, and
+        a banner whose identity differs from the stored one. Identity, not
+        the raw banner, is compared: the raw text of many services changes on
+        every connection (an HTTP ``Date`` header, a MySQL scramble). A
+        retained (inconclusive) port records nothing, and an identity seen
+        for the first time on a known port is not a change.
         """
         from squirrelops_home_sensor.scanner.port_scanner import PortResult
 
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        normalized: list[tuple[int, str | None, str | None]] = []
+        normalized: list[tuple[int, str | None, str | None, str | None]] = []
         for item in port_results:
             if isinstance(item, PortResult):
                 port, svc, banner = item.port, item.service_name, item.banner
+                identity = item.banner_identity
             else:
-                port, svc, banner = int(item), None, None
-            normalized.append((port, svc, banner))
+                port, svc, banner, identity = int(item), None, None, None
+            normalized.append((port, svc, banner, identity))
 
-        current_ports = {port for port, _, _ in normalized}
+        cursor = await self._db.execute(
+            "SELECT port, service_name, banner, banner_identity "
+            "FROM device_open_ports WHERE device_id = ? AND protocol = 'tcp'",
+            (device_id,),
+        )
+        stored: dict[int, tuple[str | None, str | None, str | None]] = {
+            row[0]: (row[1], row[2], row[3]) for row in await cursor.fetchall()
+        }
+
+        current_ports = {port for port, _, _, _ in normalized}
         retained_ports = sorted(current_ports.union(preserve_ports))
+
+        changes: list[tuple[int, str, str | None, str | None]] = []
+        for port, svc, banner, identity in normalized:
+            if port not in stored:
+                changes.append((port, "opened", svc, banner))
+                continue
+            stored_svc, _, stored_identity = stored[port]
+            if (
+                identity is not None
+                and stored_identity is not None
+                and identity != stored_identity
+            ):
+                changes.append((port, "banner_changed", svc or stored_svc, banner))
+        for port in sorted(set(stored) - set(retained_ports)):
+            stored_svc, stored_banner, _ = stored[port]
+            changes.append((port, "closed", stored_svc, stored_banner))
+        for port, change, svc, banner in changes:
+            await self._db.execute(
+                """INSERT INTO device_port_events
+                   (device_id, port, protocol, change, service_name, banner, observed_at)
+                   VALUES (?, ?, 'tcp', ?, ?, ?, ?)""",
+                (
+                    device_id,
+                    port,
+                    change,
+                    _bounded(svc, _EVENT_SERVICE_LIMIT),
+                    _bounded(banner, _EVENT_BANNER_LIMIT),
+                    now,
+                ),
+            )
+
         if retained_ports:
             placeholders = ",".join("?" for _ in retained_ports)
             await self._db.execute(
@@ -824,17 +918,22 @@ class DeviceManager:
                 (device_id,),
             )
 
-        for port, svc, banner in normalized:
+        for port, svc, banner, identity in normalized:
             await self._db.execute(
                 """INSERT INTO device_open_ports
-                   (device_id, port, protocol, service_name, banner, first_seen, last_seen)
-                   VALUES (?, ?, 'tcp', ?, ?, ?, ?)
+                   (device_id, port, protocol, service_name, banner,
+                    banner_identity, first_seen, last_seen)
+                   VALUES (?, ?, 'tcp', ?, ?, ?, ?, ?)
                    ON CONFLICT(device_id, port, protocol)
                    DO UPDATE SET
                        last_seen = excluded.last_seen,
                        service_name = COALESCE(excluded.service_name, device_open_ports.service_name),
-                       banner = COALESCE(excluded.banner, device_open_ports.banner)""",
-                (device_id, port, svc, banner, now, now),
+                       banner = COALESCE(excluded.banner, device_open_ports.banner),
+                       banner_identity = COALESCE(
+                           excluded.banner_identity,
+                           device_open_ports.banner_identity
+                       )""",
+                (device_id, port, svc, banner, identity, now, now),
             )
         await self._db.commit()
 

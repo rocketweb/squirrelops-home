@@ -2193,6 +2193,153 @@ async def _apply_v17(db: aiosqlite.Connection) -> None:
 
 
 # Ordered list of migration functions. Index 0 = migration to version 1.
+
+
+async def _apply_v18(db: aiosqlite.Connection) -> None:
+    """V18: device_port_events and device_port_baselines (known-device drift).
+
+    ``device_port_events`` records every conclusive change to a device's open
+    ports, whether or not it alerts. ``device_port_baselines`` holds what each
+    approved device offered while the sensor learned it, the ports waiting for
+    a second confirming scan, the ports already reported, and who accepted the
+    current baseline. Port sets are JSON arrays of integers.
+
+    ``device_open_ports.banner_identity`` holds the stable part of each
+    port's banner (see ``scanner.port_scanner.banner_identity``). Drift
+    compares it, not the raw banner, so a per-connection value such as an
+    HTTP ``Date`` header does not read as a changed service. Rows from before
+    this version start with no identity, and the next scan fills it in
+    without recording a change.
+
+    Both tables are created with IF NOT EXISTS, and the column is added only
+    when missing, so the migration can be renumbered when another feature
+    lands a schema version first.
+
+    V18 follows the name-probe tripwire (V14 to V16) and Router Guard (V17).
+    It must not ship before them: ``apply_migrations`` records the highest
+    version applied, so a database already at V18 would never run V14 to V17.
+    """
+    if not await _column_exists(db, "device_open_ports", "banner_identity"):
+        await db.execute(
+            "ALTER TABLE device_open_ports ADD COLUMN banner_identity TEXT"
+        )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS device_port_events (
+               id           INTEGER PRIMARY KEY,
+               device_id    INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+               port         INTEGER NOT NULL,
+               protocol     TEXT NOT NULL DEFAULT 'tcp',
+               change       TEXT NOT NULL CHECK(change IN ('opened', 'closed', 'banner_changed')),
+               service_name TEXT,
+               banner       TEXT,
+               observed_at  TEXT NOT NULL
+           )"""
+    )
+    await db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_port_events_device
+           ON device_port_events(device_id, observed_at)"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS device_port_baselines (
+               device_id           INTEGER PRIMARY KEY
+                                   REFERENCES devices(id) ON DELETE CASCADE,
+               baseline_ports      TEXT NOT NULL DEFAULT '[]',
+               observed_ports      TEXT NOT NULL DEFAULT '[]',
+               candidate_ports     TEXT NOT NULL DEFAULT '{}',
+               reported_ports      TEXT NOT NULL DEFAULT '[]',
+               conclusive_scans    INTEGER NOT NULL DEFAULT 0
+                                   CHECK(conclusive_scans >= 0),
+               learning_started_at TEXT NOT NULL,
+               established_at      TEXT,
+               alert_id            INTEGER REFERENCES home_alerts(id) ON DELETE SET NULL,
+               accepted_by         TEXT,
+               accepted_at         TEXT,
+               updated_at          TEXT NOT NULL
+           )"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (18, now),
+    )
+    await db.commit()
+
+
+async def _apply_v19(db: aiosqlite.Connection) -> None:
+    """V19: port_mappings and exposure_audit_state (internet exposure audit).
+
+    ``port_mappings`` holds every port the router has reported forwarding
+    from the internet through UPnP, one row per (protocol, external port,
+    internal address, internal port) while it is active. ``removed_at`` is
+    set once the mapping is missing from ``missed_reads`` consecutive complete
+    reads. ``accepted_at`` and ``accepted_by`` record the operator's
+    "Expected"; acceptance carries to later rows with the same device,
+    protocol, and internal port. ``alert_id`` is the alert that reported the
+    row; Clear History deletes alerts and the link becomes NULL, which keeps a
+    reported mapping quiet. ``sensor_target`` marks a mapping to the sensor
+    host or one of its decoys, which can never be accepted.
+
+    ``exposure_audit_state`` is a single row: when the first complete read
+    established the review, the last run's outcome, and the router-wide Low
+    findings (UPnP and NAT-PMP) with their alerts.
+
+    Tables are created with IF NOT EXISTS so the version can be renumbered if
+    another feature lands a schema version first. V19 follows known-device
+    drift (V18) and must not ship before V14 to V18.
+    """
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS port_mappings (
+               id             INTEGER PRIMARY KEY,
+               protocol       TEXT NOT NULL CHECK(protocol IN ('tcp', 'udp')),
+               external_port  INTEGER NOT NULL CHECK(external_port BETWEEN 1 AND 65535),
+               internal_ip    TEXT NOT NULL,
+               internal_port  INTEGER NOT NULL CHECK(internal_port BETWEEN 1 AND 65535),
+               device_id      INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+               description    TEXT,
+               accepted_at    TEXT,
+               accepted_by    TEXT,
+               first_seen     TEXT NOT NULL,
+               last_seen      TEXT NOT NULL,
+               removed_at     TEXT,
+               alert_id       INTEGER REFERENCES home_alerts(id) ON DELETE SET NULL,
+               missed_reads   INTEGER NOT NULL DEFAULT 0 CHECK(missed_reads >= 0),
+               sensor_target  INTEGER NOT NULL DEFAULT 0 CHECK(sensor_target IN (0, 1))
+           )"""
+    )
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_port_mappings_active
+           ON port_mappings(protocol, external_port, internal_ip, internal_port)
+           WHERE removed_at IS NULL"""
+    )
+    await db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_port_mappings_alert
+           ON port_mappings(alert_id)"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS exposure_audit_state (
+               id                  INTEGER PRIMARY KEY CHECK(id = 1),
+               established_at      TEXT,
+               last_run_at         TEXT,
+               last_status         TEXT,
+               last_read_complete  INTEGER,
+               upnp_active         INTEGER,
+               upnp_misses         INTEGER NOT NULL DEFAULT 0,
+               upnp_alert_id       INTEGER REFERENCES home_alerts(id) ON DELETE SET NULL,
+               natpmp_active       INTEGER,
+               natpmp_misses       INTEGER NOT NULL DEFAULT 0,
+               natpmp_alert_id     INTEGER REFERENCES home_alerts(id) ON DELETE SET NULL,
+               updated_at          TEXT NOT NULL
+           )"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (19, now),
+    )
+    await db.commit()
+
+
+# Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
     (2, _apply_v2),
@@ -2211,6 +2358,8 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (15, _apply_v15),
     (16, _apply_v16),
     (17, _apply_v17),
+    (18, _apply_v18),
+    (19, _apply_v19),
 ]
 
 

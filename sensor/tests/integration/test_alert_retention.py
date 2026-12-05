@@ -128,6 +128,24 @@ CREATE TABLE name_probe_observations (
     stage TEXT NOT NULL,
     probed_name TEXT
 );
+
+CREATE TABLE devices (
+    id INTEGER PRIMARY KEY,
+    ip_address TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+);
+
+CREATE TABLE device_port_events (
+    id INTEGER PRIMARY KEY,
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    port INTEGER NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'tcp',
+    change TEXT NOT NULL,
+    service_name TEXT,
+    banner TEXT,
+    observed_at TEXT NOT NULL
+);
 """
 
 
@@ -684,3 +702,30 @@ class TestRetentionFailureSafety:
                 )
             ).fetchone()
             assert row[0] == 0
+
+
+class TestDevicePortEventPurge:
+    """Port-change history follows the same retention as alerts."""
+
+    @pytest.mark.asyncio
+    async def test_purges_old_port_events(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        await db.execute(
+            "INSERT INTO devices (id, ip_address, first_seen, last_seen) "
+            "VALUES (1, '192.0.2.40', ?, ?)",
+            (_iso_at(OLD), _iso_at(RECENT)),
+        )
+        for observed_at in (OLD, RECENT):
+            await db.execute(
+                "INSERT INTO device_port_events (device_id, port, change, observed_at) "
+                "VALUES (1, 22, 'opened', ?)",
+                (_iso_at(observed_at),),
+            )
+        await db.commit()
+
+        result = await AlertRetentionService(db=db, retention_days=90).purge()
+
+        assert result.device_port_events_purged == 1
+        assert await _count(db, "device_port_events") == 1
+        assert result.total_purged >= 1

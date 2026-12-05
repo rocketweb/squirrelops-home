@@ -192,6 +192,16 @@ async def resolve_runtime_network(config: dict[str, Any]) -> None:
     )
 
 
+def _lan_sensor_ip(config: dict[str, Any]) -> str | None:
+    """The helper-verified LAN address, or None when the LAN is unverified.
+
+    SSDP sends its multicast from this address. Without it the search follows
+    the multicast route, which a VPN points into its tunnel.
+    """
+    context = config.get("_lan_context")
+    return context.get("sensor_ip") if context else None
+
+
 def _sensor_ip_for_config(config: dict[str, Any], fallback: str) -> str:
     context = config.get("_lan_context")
     return context["sensor_ip"] if context else _detect_sensor_ip(fallback)
@@ -288,6 +298,7 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
     from squirrelops_home_sensor.privileged.helper import create_privileged_ops
     from squirrelops_home_sensor.scanner.loop import ScanLoop
     from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+    from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
 
     # Build signature DB. Runtime overrides in the data dir win, then the
     # packaged signatures bundled into Docker/wheels are used.
@@ -352,6 +363,10 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
         subnet=subnet,
     )
 
+    from squirrelops_home_sensor.security.drift import PortDriftMonitor
+
+    drift_monitor = PortDriftMonitor(db=db, event_bus=event_bus)
+
     # Orchestrator is attached later via set_orchestrator()
     wrapper = _ScanLoopWrapper(
         ScanLoop(
@@ -366,6 +381,10 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
             config=config,
             security_analyzer=security_analyzer,
             network_identity_monitor=network_identity_monitor,
+            drift_monitor=drift_monitor,
+            ssdp_scanner=SSDPScanner(
+                multicast_interface_ip=_lan_sensor_ip(config),
+            ),
         ),
         llm=llm,
     )
@@ -943,6 +962,48 @@ def create_scouts_subsystem(
     }
 
 
+def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
+    """Build the internet exposure audit (docs/specs/2026-12-02-internet-exposure-audit.md).
+
+    The audit trusts only the gateway the privileged helper verified
+    (``_lan_context``). Without one, as on the Linux deployment today, it
+    records ``no_gateway`` and sends nothing. Router Guard's gateway pin will
+    be passed as ``gateway_pin_intact`` when it lands.
+    """
+    from squirrelops_home_sensor.network.nat_pmp import probe_nat_pmp
+    from squirrelops_home_sensor.network.upnp_igd import IGDClient
+    from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+    from squirrelops_home_sensor.security.exposure import (
+        ExposureLedger,
+        GatewayContext,
+        InternetExposureAudit,
+    )
+
+    def gateway() -> GatewayContext | None:
+        context = config.get("_lan_context")
+        if not context or not context.get("gateway_ip") or not context.get("sensor_ip"):
+            return None
+        return GatewayContext(
+            gateway_ip=context["gateway_ip"], sensor_ip=context["sensor_ip"]
+        )
+
+    verified = gateway()
+    ledger = ExposureLedger(
+        db=db,
+        event_bus=event_bus,
+        sensor_ip=verified.sensor_ip if verified else None,
+    )
+    return InternetExposureAudit(
+        ledger=ledger,
+        gateway=gateway,
+        discover=SSDPScanner(
+            multicast_interface_ip=verified.sensor_ip if verified else None,
+        ).gateway_services,
+        client_factory=IGDClient,
+        nat_pmp_probe=probe_nat_pmp,
+    )
+
+
 class _OrchestratorWrapper:
     """Wraps DecoyOrchestrator to provide simple start()/stop()."""
 
@@ -1428,6 +1489,12 @@ async def run_sensor(
             priv_ops=priv_ops,
         )
         scout_scheduler = scouts["scheduler"] if scouts else None
+        if scout_scheduler is not None:
+            # The internet exposure audit runs on the Scouts interval: a few
+            # requests to one host, too light for its own timer and too
+            # heavy for every scan cycle.
+            exposure_audit = create_exposure_audit(config, db, event_bus)
+            scout_scheduler.add_cycle_hook("internet_exposure", exposure_audit.run)
         mimic_orchestrator = scouts["mimic_orchestrator"] if scouts else None
         ip_manager = scouts["ip_manager"] if scouts else None
         mimic_mdns = scouts["mimic_mdns"] if scouts else None

@@ -121,6 +121,7 @@ def mock_subsystems() -> dict[str, Any]:
     mock_scout_scheduler = AsyncMock()
     mock_scout_scheduler.start = AsyncMock()
     mock_scout_scheduler.stop = AsyncMock()
+    mock_scout_scheduler.add_cycle_hook = MagicMock()
     mocks["scout_scheduler"] = mock_scout_scheduler
 
     mock_mimic_orchestrator = AsyncMock()
@@ -534,6 +535,12 @@ class TestEntryPointStartup:
 
         mock_subsystems["create_retention_scheduler"].assert_called_once()
         mock_subsystems["retention_scheduler"].start.assert_awaited_once()
+        # The internet exposure audit rides on the Scouts interval.
+        mock_subsystems["scout_scheduler"].add_cycle_hook.assert_called_once()
+        assert (
+            mock_subsystems["scout_scheduler"].add_cycle_hook.call_args.args[0]
+            == "internet_exposure"
+        )
 
     @pytest.mark.asyncio
     async def test_starts_scan_loop(

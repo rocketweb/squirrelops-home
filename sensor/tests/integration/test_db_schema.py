@@ -118,7 +118,11 @@ class TestFreshDatabase:
         assert "name_probe_recurring" in names
         assert "name_probe_activity" in names
         assert "network_identity_pins" in names
-        assert len(names) == 25
+        assert "device_port_events" in names
+        assert "device_port_baselines" in names
+        assert "port_mappings" in names
+        assert "exposure_audit_state" in names
+        assert len(names) == 29
 
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:

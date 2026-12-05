@@ -23,6 +23,21 @@ from squirrelops_home_sensor.scouts.engine import ScoutEngine
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
 SCHEDULER_STOP_TIMEOUT_SECONDS = 10.0
 
+# The open ports scouts may turn into mimic templates. Scouts mirrors what a
+# real device offers onto a decoy, so this set decides which services a mimic
+# can present to an attacker. It is the scan list as it stood before the scan
+# grew to cover every risk rule and drift class (issue #120), plus FTP (21),
+# which a deception review admitted: a mimic replays a single-line FTP greeting
+# byte for byte, at the same parity as SSH. The scan also probes Telnet, MySQL,
+# PostgreSQL and Android Debug Bridge for alerting. A mimic cannot answer those
+# convincingly yet, so they stay out until each has a protocol responder and
+# its own review (squirrelops/docs/deception-integrity.md).
+SCOUT_SOURCE_PORTS: frozenset[int] = frozenset({
+    21, 22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
+    3000, 3001, 3389, 5000, 5173, 5353, 5900,
+    8000, 8080, 8123, 8443, 8888, 9090, 49152,
+})
+
 
 class ScoutScheduler:
     """Manages periodic scouting of all discovered devices.
@@ -68,6 +83,7 @@ class ScoutScheduler:
         self._post_scout_hook = post_scout_hook
         self._last_mimics_deployed = 0
         self._last_deployment_error: str | None = None
+        self._cycle_hooks: list[tuple[str, Callable[[], Awaitable[object]]]] = []
 
     @property
     def last_scout_at(self) -> datetime | None:
@@ -118,6 +134,18 @@ class ScoutScheduler:
     ) -> None:
         """Set the post-scout conflict reconciliation/deployment callback."""
         self._post_scout_hook = hook
+
+    def add_cycle_hook(self, name: str, hook: Callable[[], Awaitable[object]]) -> None:
+        """Run ``hook`` after every scheduled scout cycle, on the same interval.
+
+        Hooks run outside the cycle lock, in order, after mimic
+        reconciliation. A hook that raises is logged and does not stop the
+        loop. A manual ``run_now`` does not run them, so the API call that
+        triggers it never waits on a hook. Hooks see nothing scouting
+        produces and change nothing an attacker can observe; the internet
+        exposure audit is the one user.
+        """
+        self._cycle_hooks.append((name, hook))
 
     async def start(self) -> None:
         """Start the scout scheduler as a background asyncio task."""
@@ -227,6 +255,7 @@ class ScoutScheduler:
                 await self._run_scout_cycle()
             except Exception:
                 logger.exception("Scout cycle failed")
+            await self._run_cycle_hooks()
 
             # Wait for interval or manual trigger
             interval_seconds = self._interval_minutes * 60
@@ -252,6 +281,15 @@ class ScoutScheduler:
                 pass
 
         logger.info("Scout scheduler loop ended")
+
+    async def _run_cycle_hooks(self) -> None:
+        for name, hook in list(self._cycle_hooks):
+            if self._shutdown.is_set():
+                return
+            try:
+                await hook()
+            except Exception:
+                logger.exception("Scout cycle hook %s failed", name)
 
     async def _run_scout_cycle(self) -> int:
         """Execute a single scout cycle across all devices with open ports."""
@@ -314,13 +352,18 @@ class ScoutScheduler:
         """Query database for all devices with open ports.
 
         Returns a mapping of (device_id, ip_address) -> [port_numbers].
+        Only ports in ``SCOUT_SOURCE_PORTS`` are returned.
         """
+        allowed = sorted(SCOUT_SOURCE_PORTS)
+        placeholders = ",".join("?" for _ in allowed)
         cursor = await self._db.execute(
-            """SELECT d.id, d.ip_address, p.port
+            f"""SELECT d.id, d.ip_address, p.port
                FROM devices d
                JOIN device_open_ports p ON p.device_id = d.id
                WHERE d.is_online = 1
-               ORDER BY d.id, p.port"""
+                 AND p.port IN ({placeholders})
+               ORDER BY d.id, p.port""",
+            allowed,
         )
         rows = await cursor.fetchall()
 

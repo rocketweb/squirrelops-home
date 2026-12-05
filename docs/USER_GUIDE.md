@@ -316,7 +316,7 @@ The macOS app uses a sidebar navigation with six sections: **Dashboard**, **Devi
 
 ### Dashboard (Home)
 
-The home view shows two things at a glance:
+The home view shows three things at a glance:
 
 **System Health** — Connection status, resource profile, and key metrics:
 - Connection indicator: green (live), yellow (syncing), blue (connecting), gray (disconnected)
@@ -324,6 +324,12 @@ The home view shows two things at a glance:
 - A deployment breakdown that keeps fake hosts, their nested service decoys, and host listeners separate
 - Sensor version and uptime
 - Learning-status progress when explicitly enabled; it does not indicate active baseline collection
+
+**Internet Exposure**: every port your router reports forwarding from the
+internet, the device behind each one, and whether you marked it Expected. When
+the sensor has not read the router yet, could not verify its address, or found
+no UPnP on it, the card says so instead. See
+[Internet Exposure](#internet-exposure) for what this covers and what it cannot.
 
 **Network Map** — A categorized grid of all discovered devices, grouped by type:
 - Infrastructure (routers, switches)
@@ -377,6 +383,7 @@ Click any device to open its detail sheet, which shows:
 
 - **Network Info** — IP address, MAC address, hostname, vendor, device type, model, area, first seen, last seen
 - **Open Ports** — List of discovered open ports with service names and risk levels
+- **Port History**: The most recent recorded changes to the device's ports, such as a port that opened, a port that closed, or a service banner that changed. Changes are recorded whether or not they raised an alert, follow the alert retention period, and the card is hidden until the sensor has recorded one
 - **Fingerprint History** — Composite fingerprint records showing MAC addresses, mDNS hostnames, confidence scores, and signal counts. This is how the sensor tracks devices across MAC address changes (e.g., iPhone Private Wi-Fi Address)
 - **Actions:**
   - **Approve Device** — Add to known devices list
@@ -906,19 +913,21 @@ repeated clones of already represented sources simply to fill every slot.
 
 Lists all collected service fingerprints in a scrollable table:
 
-- **IP:Port** — The device and port that was probed
-- **Service name** — Identified service (HTTP, SSH, etc.)
-- **Server header** — The HTTP `Server:` header value, if present
-- **Protocol version** — SSH/SMTP version strings, if present
-- **HTTP status** — Response code from the probe
-- **TLS** — Certificate CN if TLS was detected (shown with a lock icon)
+- **IP:Port**: The device and port that was probed
+- **Service name**: Identified service (HTTP, SSH, etc.)
+- **Server header**: The HTTP `Server:` header value, if present
+- **Protocol version**: SSH, FTP, and SMTP version strings, if present
+- **HTTP status**: Response code from the probe
+- **TLS**: Certificate CN if TLS was detected (shown with a lock icon)
 
 ### Fake-host credential routes
 
 The mimic system adds synthetic bait files to one observed HTTP service per
 host. Without a supported HTTP route, no credential bait is planted. A generic
-mimic's SSH banner does not implement SSH negotiation or authentication;
-the Studio Build Mac's separate guest provides real SSH/SFTP and SMB.
+mimic's SSH banner does not implement SSH negotiation or authentication, and
+its FTP banner does not implement FTP login. A source whose FTP greeting spans
+several lines gets no FTP service on its mimic. The Studio Build Mac's separate
+guest provides real SSH/SFTP and SMB.
 
 | Category | Credential Strategy |
 |----------|-------------------|
@@ -981,6 +990,8 @@ Every individual connection is still retained in the decoy's forensic log.
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
+| Internet Exposure | Low, Medium, or High | Your router forwards a port from the internet to a device on your network (see [Internet Exposure](#internet-exposure)). High for remote shell, remote desktop, file, database, and camera stream services, for a device that is not approved or not in inventory, and for any forward that reaches the sensor or a decoy; Medium for anything else. Low for router-wide findings: the router lets devices open ports through UPnP, or it answers NAT-PMP or PCP |
+| New Service on Known Device | Medium or High | An approved device started offering a service it did not offer while the sensor learned it (see below). High for remote shell or desktop services (SSH, Telnet, RDP, VNC, Android Debug Bridge) and for file or database services (FTP, SMB, AFP, MySQL, PostgreSQL); Medium for web admin pages and any other scanned port. One alert per device |
 | Sensor Disconnected | Medium or High | The Mac app has not reached the sensor for five minutes. High when the sensor was connected earlier in this app session, Medium when it never was. Raised by the app, not the sensor, and delivered by the app to Notification Center and to your Slack webhook (see Alert Methods) |
 
 When a folded alert's title or severity changes, it is delivered again as a
@@ -996,6 +1007,129 @@ learning-complete, vendor-advisory, and review-reminder types are present
 without active runtime producers, and rejected-device reappearance is not an
 implemented alert type. Those definitions are not promises of automatic
 notifications.
+
+### New Services on Known Devices
+
+Once you approve a device, the sensor learns what it normally offers and tells
+you when that changes. A camera that starts accepting SSH, or a smart plug that
+suddenly serves a web page, is the clearest sign a home network gives that a
+device was taken over or reflashed.
+
+- **Learning.** After a device is approved, the sensor watches it for at least
+  three scans spread over at least 24 hours. Every port seen open in that time
+  is part of its normal set. Nothing alerts while it learns. A device that
+  stops being approved starts learning again when you approve it again.
+- **Confirming.** A new port must be open in two scans in a row before it
+  alerts, so a flaky probe or a brief restart does not page you. A scan that
+  cannot reach the port neither confirms nor cancels it. At the Lite profile's
+  15-minute interval this means an alert arrives about 30 minutes after the
+  service appears.
+- **One alert per device.** Further new services on the same device update its
+  alert and bring it back if you had dismissed it. The title names the device
+  and the service, for example "Living Room Camera started offering SSH".
+- **Expected.** If a firmware update or a setting you changed explains the new
+  service, open the alert and click **Expected**. The device's current ports
+  become its normal set and the alert is resolved. The app records which paired
+  Mac accepted it. A service that appears later raises a new alert.
+- **Not alerted:** ports that close and banners that change. Both are recorded
+  in the device's Port History. A banner counts as changed only when the
+  service or version it names changes: the web server name, the MySQL version,
+  or a greeting's first line. Values that differ on every connection, such as
+  the date in a web reply, are ignored. Devices that are not approved already have an
+  open New Device alert and are not watched for new services. The sensor's own
+  decoys are never watched.
+
+The sensor scans a fixed list of TCP ports. Since this release that list
+includes every port a security insight or new-service rule refers to (adding
+FTP, Telnet, its alternate port 2323, Android Debug Bridge, MySQL, and
+PostgreSQL), so FTP, Telnet, MySQL, and PostgreSQL security insights can now
+fire. After upgrading, expect a first round of those insights on devices that
+already offered them. New-service alerts stay quiet for ports the sensor had
+not scanned before: those are learned silently. Of the newly
+scanned ports, Squirrel Scouts copies only FTP onto mimic decoys, so a mimic of
+a device that offers FTP now offers FTP too. Telnet, MySQL, PostgreSQL, and
+Android Debug Bridge are not copied.
+
+Once MySQL (port 3306) is found open on a device, the sensor checks that port
+again only once a day, not on every scan. MariaDB blocks a computer after 100
+connections in a row that never log in, and a port check counts as one, so
+checking every scan would lock the sensor's computer out of your database
+within a couple of hours. A device where 3306 is not open is still checked on
+every scan. As a result, a MySQL service that appears on an approved device is
+confirmed by the next day's check, so its New Service alert can take up to a
+day.
+
+### Internet Exposure
+
+Home devices open ports to the internet on their own. A camera, a game console,
+or a NAS asks the router for a port forward through UPnP, the router grants it,
+and nobody is told. With each Squirrel Scouts cycle, the sensor asks your
+router which ports it forwards from the internet and names the device behind
+each one.
+
+- **Read only.** The sensor sends the router one kind of UPnP request,
+  "list port forward number N", and nothing else. It never adds, removes, or
+  changes a forward, and it never asks the router for your public IP address.
+  It talks only to the router address the privileged helper verified, refuses
+  any other address the router's description points at, and does not follow
+  redirects.
+- **The first read is a review.** The forwards that exist the first time the
+  sensor reads your router make one alert, "N ports are open to the internet",
+  listing each with its device. Only forwards that appear after that alert one
+  at a time, grouped by service, for example "SSH open to the internet on 1
+  device". A new forward joins an open alert for the same service and brings it
+  back if you had dismissed it.
+- **Severity.** High for remote shell, remote desktop, file, database, and
+  camera stream services (SSH, Telnet, RDP, VNC, Android Debug Bridge, FTP, SMB,
+  AFP, MySQL, PostgreSQL, RTSP), the same classes New Service on Known Device
+  uses. High for a device that is not approved or not in inventory. Medium for
+  anything else.
+- **A forward to the sensor or a decoy** is its own High alert. Decoys are
+  meant to be found from inside your network; open to the internet they draw
+  scanners from everywhere. It cannot be marked Expected.
+- **Expected.** If you set up a forward on purpose, open its alert and click
+  **Expected** next to it. Expected covers that device, protocol, and internal
+  port, so a renewed lease or a new external port does not alert again. A
+  different internal port, or the same port on another device, still alerts.
+  The app records which paired Mac accepted it. The alert resolves when every
+  forward in it is Expected or gone.
+- **Forwards that go away.** A forward must be missing from two complete reads
+  in a row before the sensor treats it as gone, so a lease renewal does not
+  close and reopen it. A read the router did not finish never closes anything.
+  The alert resolves when its last forward is gone. If the forward comes back
+  later, it alerts again.
+- **Router-wide findings.** Low alerts say that the router accepts UPnP port
+  forwards at all, and that it answers NAT-PMP or PCP. Each resolves after
+  three audits in a row without it.
+
+What it cannot tell you:
+
+- **NAT-PMP and PCP.** These protocols also let devices open ports, and neither
+  lets anyone else list the ports that are open. If your router answers them,
+  a clean audit is not proof that nothing is exposed.
+- **It is what the router reports, not an outside scan.** A router behind
+  carrier-grade NAT or behind a second router may forward a port that still
+  cannot be reached from the internet.
+- **Forwards you set by hand** in the router's admin page appear only on
+  routers that include them in the UPnP list. Many do not.
+- **UPnP turned off** means the router reports nothing. That is the good
+  outcome, and the dashboard card says so. The sensor concludes it only when
+  other devices answer its UPnP search and the router does not.
+- **When nobody answers.** If no device on the network answers the sensor's
+  UPnP search, the sensor could not look, and the card says so. It does not
+  report UPnP as off, and it keeps the forwards and findings it already knows.
+  A VPN or a network privacy setting on the sensor's computer can cause this.
+  The search always leaves from the sensor's verified LAN address, so a VPN
+  that takes over the default route does not carry it into the tunnel.
+- **Where it runs.** The audit needs the router address the macOS helper
+  verifies, so the Linux container does not read the router yet. It runs on the Squirrel
+  Scouts interval, so the Lite profile, which turns Scouts off, does not run it.
+
+The forward's description is text the device chose when it asked the router.
+It is kept on the sensor and shown in the app as "Router note", and never sent
+to Slack, push, or webhooks. Alert titles and summaries name services and
+device counts only, so no device name, MAC, or IP address leaves your network
+in them whatever the Include Device Identifiers setting.
 
 ### Grouped Security Alerts
 
@@ -1094,7 +1228,7 @@ connection comes up.
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected)
+- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, New Service, Security (port risks, internet exposure, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1119,6 +1253,13 @@ it records, and a card with nothing recorded is hidden:
   and ID)
 - **New device and verification alerts:** **Device** and **Details**
 - **MAC address changes:** **Device** and **MAC Address Change**
+- **New services on known devices:** **New Services** (each service with its
+  port and severity, the learned baseline, recent port changes, and the
+  **Expected** button while the alert is open) and **Device**
+- **Internet exposure:** **Port Forwards** (each forward with its service,
+  device and LAN address, external and internal port, severity, the router note,
+  any reason it is High, its state, and an **Expected** button while the alert
+  is open)
 - **ARP identity conflicts:** **Conflicts**, listing each address pair and the
   known device behind each address
 - **Port risk alerts:** **Affected Devices**
@@ -1691,6 +1832,7 @@ also requires each peer to prove possession of its corresponding private key.
   decoy addresses. The product does not implement a general device-blocking
   policy. Reserve its address pool and investigate reported IP conflicts.
 - **No scanning beyond your network** — The sensor only monitors subnets it has direct Layer 2 adjacency to.
+- **No router changes:** The internet exposure audit only reads the router's UPnP port forward list. It never adds or removes a forward and never asks the router for your public IP address.
 - **No product analytics:** There is no usage-analytics sender. Optional cloud
   classification and alert delivery send the specific data listed above.
 - **No auto-updates** — The sensor never updates itself without your explicit confirmation.

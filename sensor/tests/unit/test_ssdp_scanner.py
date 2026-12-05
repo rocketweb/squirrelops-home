@@ -219,3 +219,127 @@ class TestSSDPResult:
         assert result.manufacturer is None
         assert result.model_name is None
         assert result.server_header is None
+
+
+# ---------------------------------------------------------------------------
+# Gateway discovery for the internet exposure audit
+# ---------------------------------------------------------------------------
+
+_IGD_XML = """<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+    <deviceList><device>
+      <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
+      <deviceList><device>
+        <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>
+        <serviceList><service>
+          <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+          <controlURL>/ctl/IPConn</controlURL>
+        </service></serviceList>
+      </device></deviceList>
+    </device></deviceList>
+  </device>
+</root>"""
+
+
+def _ssdp_reply(location: str) -> str:
+    return (
+        "HTTP/1.1 200 OK\r\n"
+        f"LOCATION: {location}\r\n"
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    )
+
+
+class TestGatewayServices:
+    @pytest.mark.asyncio
+    async def test_reads_only_the_gateways_own_descriptions(self, monkeypatch) -> None:
+        fetched: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            fetched.append(str(request.url))
+            return httpx.Response(200, text=_IGD_XML)
+
+        scanner = SSDPScanner(http_transport=httpx.MockTransport(handler))
+
+        async def fake_msearch():
+            return [
+                (_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1"),
+                (_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1"),
+                # A second "gateway" elsewhere on the LAN is ignored unfetched.
+                (_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.50"),
+                # The gateway's datagram cannot point the fetch at another host.
+                (_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.1"),
+            ]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+
+        assert fetched == ["http://192.0.2.1:5000/rootDesc.xml"]
+        assert discovery.responders == 2
+        assert discovery.gateway_answered
+        assert [(s.service_type, s.control_url) for s in discovery.services] == [
+            (
+                "urn:schemas-upnp-org:service:WANIPConnection:1",
+                "http://192.0.2.1:5000/ctl/IPConn",
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_answer_from_the_gateway_means_no_services(self, monkeypatch) -> None:
+        scanner = SSDPScanner(http_transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+
+        async def fake_msearch():
+            return [(_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.50")]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.services == ()
+        assert discovery.responders == 1
+        assert not discovery.gateway_answered
+
+    @pytest.mark.asyncio
+    async def test_silence_from_the_whole_lan_is_reported_as_silence(self, monkeypatch) -> None:
+        scanner = SSDPScanner(http_transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+
+        async def fake_msearch():
+            return []
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.responders == 0
+        assert discovery.services == ()
+
+
+class TestMulticastInterface:
+    """M-SEARCH leaves from the verified LAN address, never the default route.
+
+    With a VPN up, the default route (and the multicast route with it) points
+    into the tunnel, so an unpinned M-SEARCH never reaches the LAN.
+    """
+
+    def test_the_socket_is_pinned_to_the_lan_address(self) -> None:
+        import socket
+
+        sock = SSDPScanner(multicast_interface_ip="127.0.0.1")._open_msearch_socket()
+        try:
+            assert sock.getsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, 4) == (
+                socket.inet_aton("127.0.0.1")
+            )
+        finally:
+            sock.close()
+
+    def test_without_a_lan_address_the_socket_is_left_to_the_system(self) -> None:
+        import socket
+
+        sock = SSDPScanner()._open_msearch_socket()
+        try:
+            assert sock.getsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, 4) == bytes(4)
+        finally:
+            sock.close()
+
+    @pytest.mark.asyncio
+    async def test_an_address_that_cannot_be_pinned_sends_nothing(self, caplog) -> None:
+        scanner = SSDPScanner(collect_timeout=0.1, multicast_interface_ip="192.0.2.123")
+        assert await scanner._send_msearch_local() == []
+        assert "not sending M-SEARCH" in caplog.text

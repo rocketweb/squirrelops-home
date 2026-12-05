@@ -35,6 +35,7 @@ class PurgeResult:
     decoy_connections_purged: int = 0
     canary_observations_purged: int = 0
     name_probe_observations_purged: int = 0
+    device_port_events_purged: int = 0
     incidents_purged: int = 0
 
     @property
@@ -45,6 +46,7 @@ class PurgeResult:
             + self.decoy_connections_purged
             + self.canary_observations_purged
             + self.name_probe_observations_purged
+            + self.device_port_events_purged
             + self.incidents_purged
         )
 
@@ -94,6 +96,9 @@ class AlertRetentionService:
             result.name_probe_observations_purged = (
                 await self._purge_name_probe_observations(cutoff_str)
             )
+            result.device_port_events_purged = (
+                await self._purge_device_port_events(cutoff_str)
+            )
             await self._detach_old_event_references(cutoff_str)
             result.events_purged = await self._purge_events(cutoff_str)
         except BaseException:
@@ -107,13 +112,14 @@ class AlertRetentionService:
             logger.info(
                 "Retention purge complete: %d total records purged "
                 "(alerts=%d, events=%d, connections=%d, observations=%d, "
-                "name_probe_observations=%d, incidents=%d)",
+                "name_probe_observations=%d, port_events=%d, incidents=%d)",
                 result.total_purged,
                 result.alerts_purged,
                 result.events_purged,
                 result.decoy_connections_purged,
                 result.canary_observations_purged,
                 result.name_probe_observations_purged,
+                result.device_port_events_purged,
                 result.incidents_purged,
             )
 
@@ -219,6 +225,18 @@ class AlertRetentionService:
         """Purge name-probe observations, and the names they hold, older than cutoff."""
         cursor = await self._db.execute(
             "DELETE FROM name_probe_observations WHERE probed_at < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
+    async def _purge_device_port_events(self, cutoff_str: str) -> int:
+        """Purge recorded port changes older than cutoff.
+
+        A flapping port records a change every scan, so the history needs the
+        same bound as the alerts it is evidence for.
+        """
+        cursor = await self._db.execute(
+            "DELETE FROM device_port_events WHERE observed_at < ?",
             (cutoff_str,),
         )
         return cursor.rowcount

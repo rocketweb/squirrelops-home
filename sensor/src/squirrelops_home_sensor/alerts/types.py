@@ -59,12 +59,14 @@ class AlertType(enum.Enum):
     DEVICE_NEW = "device.new"
     DEVICE_VERIFICATION_NEEDED = "device.verification_needed"
     DEVICE_MAC_CHANGED = "device.mac_changed"
+    DEVICE_SERVICE_OPENED = "device.service_opened"
     SYSTEM_SENSOR_OFFLINE = "system.sensor_offline"
     SYSTEM_LEARNING_COMPLETE = "system.learning_complete"
     DEVICE_REVIEW_REMINDER = "device.review_reminder"
     BEHAVIORAL_ANOMALY = "behavioral.anomaly"
     SECURITY_ARP_CONFLICT = "security.arp_conflict"
     SECURITY_PORT_RISK = "security.port_risk"
+    SECURITY_INTERNET_EXPOSURE = "security.internet_exposure"
     SECURITY_VENDOR_ADVISORY = "security.vendor_advisory"
     SECURITY_ROUTER_IMPERSONATION = "security.router_impersonation"
     SECURITY_ROGUE_DHCP = "security.rogue_dhcp"
@@ -82,12 +84,19 @@ ALERT_SEVERITY_MAP: dict[AlertType, Severity] = {
     AlertType.DEVICE_NEW: Severity.MEDIUM,
     AlertType.DEVICE_VERIFICATION_NEEDED: Severity.MEDIUM,
     AlertType.DEVICE_MAC_CHANGED: Severity.HIGH,
+    # The base severity. Each alert is graded by the drift class of the
+    # services it reports (port_risks.DRIFT_CLASS_SEVERITY), up to High.
+    AlertType.DEVICE_SERVICE_OPENED: Severity.MEDIUM,
     AlertType.SYSTEM_SENSOR_OFFLINE: Severity.LOW,
     AlertType.SYSTEM_LEARNING_COMPLETE: Severity.LOW,
     AlertType.DEVICE_REVIEW_REMINDER: Severity.LOW,
     AlertType.BEHAVIORAL_ANOMALY: Severity.MEDIUM,
     AlertType.SECURITY_ARP_CONFLICT: Severity.HIGH,
     AlertType.SECURITY_PORT_RISK: Severity.MEDIUM,
+    # The base severity. Each exposure alert is graded by what it forwards:
+    # Low for router-wide findings, High for risky services, unapproved
+    # devices, and the sensor itself (security.exposure).
+    AlertType.SECURITY_INTERNET_EXPOSURE: Severity.MEDIUM,
     AlertType.SECURITY_VENDOR_ADVISORY: Severity.MEDIUM,
     AlertType.SECURITY_ROUTER_IMPERSONATION: Severity.CRITICAL,
     AlertType.SECURITY_ROGUE_DHCP: Severity.HIGH,

@@ -42,11 +42,13 @@ struct AlertFeedView: View {
         ("Decoy Trip", ["decoy.trip", "decoy.credential_trip", "decoy.bait_followed"]),
         ("New Device", ["device.new", "device.verification_needed"]),
         ("MAC Changed", ["device.mac_changed"]),
+        ("New Service", ["device.service_opened"]),
         (
             "Security",
             [
                 "security.arp_conflict",
                 "security.port_risk",
+                "security.internet_exposure",
                 "security.vendor_advisory",
                 "security.router_impersonation",
                 "security.rogue_dhcp",

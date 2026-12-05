@@ -559,6 +559,261 @@ public struct DeviceOpenPortsResponse: Codable, Sendable {
     }
 }
 
+/// One recorded change to a device's open ports (known-device drift evidence).
+public struct DevicePortEvent: Codable, Sendable, Equatable, Hashable {
+    public let port: Int
+    public let protocol_: String
+    public let change: String
+    public let serviceName: String?
+    public let banner: String?
+    public let observedAt: String
+
+    public init(
+        port: Int,
+        protocol_: String = "tcp",
+        change: String,
+        serviceName: String? = nil,
+        banner: String? = nil,
+        observedAt: String
+    ) {
+        self.port = port
+        self.protocol_ = protocol_
+        self.change = change
+        self.serviceName = serviceName
+        self.banner = banner
+        self.observedAt = observedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case protocol_ = "protocol"
+        case change
+        case serviceName = "service_name"
+        case banner
+        case observedAt = "observed_at"
+    }
+
+    /// "Opened", "Closed", or "Banner changed".
+    public var changeLabel: String {
+        switch change {
+        case "opened": return "Opened"
+        case "closed": return "Closed"
+        case "banner_changed": return "Banner changed"
+        default: return change.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+}
+
+public struct DevicePortEventsResponse: Codable, Sendable {
+    public let items: [DevicePortEvent]
+
+    public init(items: [DevicePortEvent]) {
+        self.items = items
+    }
+}
+
+/// The sensor's answer to "Expected": the device's accepted ports.
+public struct AcceptDevicePortsResponse: Codable, Sendable, Equatable {
+    public let deviceId: Int
+    public let baselinePorts: [Int]
+    public let acceptedAt: String
+    public let resolvedAlertId: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case baselinePorts = "baseline_ports"
+        case acceptedAt = "accepted_at"
+        case resolvedAlertId = "resolved_alert_id"
+    }
+}
+
+/// A port the router reports forwarding from the internet (internet exposure audit).
+///
+/// `mappingDescription` is text the device chose when it asked the router for
+/// the mapping. It is shown as is, as plain text, and never trusted.
+public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable {
+    public let mappingId: Int
+    public let protocol_: String
+    public let externalPort: Int
+    public let internalIp: String
+    public let internalPort: Int
+    public let deviceId: Int?
+    public let deviceName: String
+    public let trustStatus: String?
+    public let serviceName: String
+    public let severity: String
+    public let flags: [String]
+    public let mappingDescription: String?
+    public let firstSeen: String
+    public let lastSeen: String
+    public let acceptedAt: String?
+    public let state: String
+    public let canMarkExpected: Bool
+
+    public var id: Int { mappingId }
+
+    public init(
+        mappingId: Int,
+        protocol_: String = "tcp",
+        externalPort: Int,
+        internalIp: String,
+        internalPort: Int,
+        deviceId: Int? = nil,
+        deviceName: String,
+        trustStatus: String? = nil,
+        serviceName: String,
+        severity: String = "medium",
+        flags: [String] = [],
+        mappingDescription: String? = nil,
+        firstSeen: String,
+        lastSeen: String,
+        acceptedAt: String? = nil,
+        state: String = "active",
+        canMarkExpected: Bool = true
+    ) {
+        self.mappingId = mappingId
+        self.protocol_ = protocol_
+        self.externalPort = externalPort
+        self.internalIp = internalIp
+        self.internalPort = internalPort
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.trustStatus = trustStatus
+        self.serviceName = serviceName
+        self.severity = severity
+        self.flags = flags
+        self.mappingDescription = mappingDescription
+        self.firstSeen = firstSeen
+        self.lastSeen = lastSeen
+        self.acceptedAt = acceptedAt
+        self.state = state
+        self.canMarkExpected = canMarkExpected
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mappingId = "mapping_id"
+        case protocol_ = "protocol"
+        case externalPort = "external_port"
+        case internalIp = "internal_ip"
+        case internalPort = "internal_port"
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+        case trustStatus = "trust_status"
+        case serviceName = "service_name"
+        case severity
+        case flags
+        case mappingDescription = "description"
+        case firstSeen = "first_seen"
+        case lastSeen = "last_seen"
+        case acceptedAt = "accepted_at"
+        case state
+        case canMarkExpected = "can_mark_expected"
+    }
+
+    /// "Internet 2222 → 22/tcp", the forward as the router reports it.
+    public var forwardLabel: String {
+        "Internet \(externalPort) \u{2192} \(internalPort)/\(protocol_)"
+    }
+
+    /// "Open", "Expected", or "Closed".
+    public var stateLabel: String {
+        switch state {
+        case "active": return "Open"
+        case "accepted": return "Expected"
+        case "removed": return "Closed"
+        default: return state.capitalized
+        }
+    }
+
+    /// Why this forward is graded High beyond its service, for display.
+    public var flagLabels: [String] {
+        flags.map { flag in
+            switch flag {
+            case "sensor_or_decoy": return "Reaches the sensor or a decoy"
+            case "unknown_device": return "Unknown device"
+            case "unapproved_device": return "Device not approved"
+            default: return flag.replacingOccurrences(of: "_", with: " ").capitalized
+            }
+        }
+    }
+}
+
+/// What the router reports forwarding now, and its router-wide findings.
+public struct InternetExposureStatus: Codable, Sendable, Equatable {
+    public let establishedAt: String?
+    public let lastRunAt: String?
+    public let lastStatus: String?
+    public let lastReadComplete: Bool?
+    public let upnpEnabled: Bool?
+    public let natpmpEnabled: Bool?
+    public let mappings: [PortMapping]
+
+    public init(
+        establishedAt: String? = nil,
+        lastRunAt: String? = nil,
+        lastStatus: String? = nil,
+        lastReadComplete: Bool? = nil,
+        upnpEnabled: Bool? = nil,
+        natpmpEnabled: Bool? = nil,
+        mappings: [PortMapping] = []
+    ) {
+        self.establishedAt = establishedAt
+        self.lastRunAt = lastRunAt
+        self.lastStatus = lastStatus
+        self.lastReadComplete = lastReadComplete
+        self.upnpEnabled = upnpEnabled
+        self.natpmpEnabled = natpmpEnabled
+        self.mappings = mappings
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case establishedAt = "established_at"
+        case lastRunAt = "last_run_at"
+        case lastStatus = "last_status"
+        case lastReadComplete = "last_read_complete"
+        case upnpEnabled = "upnp_enabled"
+        case natpmpEnabled = "natpmp_enabled"
+        case mappings
+    }
+
+    /// One line on where the audit stands, or nil when it read the router.
+    public var auditNote: String? {
+        switch lastStatus {
+        case nil:
+            return "Not checked yet. The audit runs with each Squirrel Scouts cycle."
+        case "no_gateway":
+            return "The sensor has not verified your router's address, so it has not asked the router."
+        case "gateway_unverified":
+            return "Skipped: the router's identity could not be verified."
+        case "timeout":
+            return "The router did not finish answering. The next cycle tries again."
+        case "no_upnp":
+            return "Your router does not offer UPnP port mapping, so devices cannot open ports through it."
+        case "discovery_silent":
+            return "No device on your network answered the sensor's UPnP search, so it could not check your router. A VPN or a network privacy setting on the sensor's computer can cause this. The last known forwards are kept."
+        case "error":
+            return "The last check failed before it reached the router. The next cycle tries again."
+        default:
+            return nil
+        }
+    }
+}
+
+/// The sensor's answer to marking a port forward Expected.
+public struct MarkMappingExpectedResponse: Codable, Sendable, Equatable {
+    public let mappingId: Int
+    public let acceptedAt: String
+    public let resolvedAlertIds: [Int]
+    public let updatedAlertIds: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case mappingId = "mapping_id"
+        case acceptedAt = "accepted_at"
+        case resolvedAlertIds = "resolved_alert_ids"
+        case updatedAlertIds = "updated_alert_ids"
+    }
+}
+
 public struct NetworkPortDevice: Codable, Sendable, Identifiable, Equatable, Hashable {
     public var id: Int { deviceId }
     public let deviceId: Int

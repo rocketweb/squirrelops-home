@@ -82,6 +82,12 @@ public enum Endpoint: Sendable {
     case verifyDevice(id: Int)
     case deviceFingerprints(id: Int)
     case devicePorts(id: Int)
+    case devicePortEvents(id: Int, limit: Int = 50)
+    case acceptDevicePorts(id: Int)
+
+    // Internet exposure audit
+    case internetExposure
+    case markMappingExpected(id: Int)
 
     // Ports (network-wide)
     case networkPorts
@@ -168,6 +174,14 @@ public enum Endpoint: Sendable {
             return "/devices/\(id)/fingerprints"
         case .devicePorts(let id):
             return "/devices/\(id)/ports"
+        case .devicePortEvents(let id, _):
+            return "/devices/\(id)/port-events"
+        case .acceptDevicePorts(let id):
+            return "/devices/\(id)/ports/accept"
+        case .internetExposure:
+            return "/exposure"
+        case .markMappingExpected(let id):
+            return "/exposure/mappings/\(id)/expected"
         case .networkPorts:
             return "/ports/network"
         case .probePorts:
@@ -250,7 +264,8 @@ public enum Endpoint: Sendable {
     public var method: String {
         switch self {
         case .health, .status, .profile, .learning,
-             .devices, .device, .deviceFingerprints, .devicePorts,
+             .devices, .device, .deviceFingerprints, .devicePorts, .devicePortEvents,
+             .internetExposure,
              .alerts, .alert, .incident,
              .exportAlerts, .networkPins,
              .decoys, .decoy, .decoyCredentials, .decoyConnections,
@@ -259,7 +274,8 @@ public enum Endpoint: Sendable {
              .pairingChallenge,
              .scoutStatus, .scoutProfiles, .scoutProfile, .mimicDecoys:
             return "GET"
-        case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice,
+        case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice, .acceptDevicePorts,
+             .markMappingExpected,
              .restartDecoy, .enableDecoy, .disableDecoy,
              .probePorts, .acceptNetworkPin,
              .pairingVerify, .pairingComplete, .confirmLocalEnrollment,
@@ -325,6 +341,8 @@ public enum Endpoint: Sendable {
                 items.append(URLQueryItem(name: "severity", value: severity))
             }
             return items
+        case .devicePortEvents(_, let limit):
+            return [URLQueryItem(name: "limit", value: String(limit))]
         case .decoyConnections(_, let limit, let offset):
             return [
                 URLQueryItem(name: "limit", value: String(limit)),

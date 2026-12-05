@@ -8,6 +8,8 @@ enum AlertDetailSection: String, CaseIterable, Sendable {
     case portRisk
     case device
     case macChange
+    case serviceDrift
+    case portForwards
     case source
     case intrusion
     case connections
@@ -50,6 +52,10 @@ struct AlertDetailPresentation {
             return !(RouterGuardAlertPresentation(alert)?.rows.isEmpty ?? true)
         case .connections:
             return !recentConnections.isEmpty
+        case .serviceDrift:
+            return !driftServices.isEmpty
+        case .portForwards:
+            return !exposureMappings.isEmpty
         case .details:
             return detailsText != nil || !rows(.details).isEmpty
         default:
@@ -75,6 +81,10 @@ struct AlertDetailPresentation {
             return [.status, .device, .details, .guidance]
         case "device.mac_changed":
             return [.status, .device, .macChange, .guidance]
+        case "device.service_opened":
+            return [.status, .serviceDrift, .device, .guidance]
+        case "security.internet_exposure":
+            return [.status, .portForwards, .guidance]
         case "decoy.trip", "decoy.credential_trip":
             return [.status, .source, .intrusion, .connections, .credential, .decoy, .guidance]
         default:
@@ -123,6 +133,19 @@ struct AlertDetailPresentation {
         case .portRisk:
             add("Service", string("service_name"))
             add("Port", string("port"), mono: true)
+
+        case .serviceDrift:
+            if case .array(let ports)? = value("baseline_ports") {
+                let numbers = ports.compactMap { if case .int(let n) = $0 { n } else { nil } }
+                add("Baseline", numbers.isEmpty ? "No open ports" : numbers.map(String.init).joined(separator: ", "), mono: true)
+            }
+            addTime("Learned", string("baseline_established_at"))
+
+        case .portForwards:
+            if !exposureMappings.isEmpty {
+                let open = exposureMappings.filter { $0.state == "active" }.count
+                add("Open Now", String(open), mono: true)
+            }
 
         case .device:
             let name = string("custom_name") ?? string("device_name") ?? string("hostname")
@@ -303,12 +326,93 @@ struct AlertDetailPresentation {
         return labels.isEmpty ? nil : labels.joined(separator: " · ")
     }
 
+    // MARK: - Known-device drift
+
+    struct DriftService: Equatable, Identifiable, Sendable {
+        let port: Int
+        let protocolName: String
+        let serviceName: String
+        let severity: String
+        let reportedAt: String?
+
+        var id: Int { port }
+    }
+
+    /// Services an approved device started offering, most severe first.
+    var driftServices: [DriftService] {
+        guard case .array(let raw)? = value("services") else { return [] }
+        return raw.compactMap { entry in
+            guard case .object(let fields) = entry,
+                  case .int(let port)? = fields["port"] else { return nil }
+            func text(_ key: String) -> String? { fields[key].flatMap(Self.primitive) }
+            return DriftService(
+                port: port,
+                protocolName: text("protocol") ?? "tcp",
+                serviceName: text("service_name") ?? "port \(port)",
+                severity: text("severity") ?? "medium",
+                reportedAt: text("reported_at")
+            )
+        }
+    }
+
+    /// Recent changes to the device's ports, as recorded when the alert last changed.
+    var driftPortEvents: [DevicePortEvent] {
+        guard case .array(let raw)? = value("recent_port_events") else { return [] }
+        return raw.compactMap { entry in
+            guard case .object(let fields) = entry,
+                  case .int(let port)? = fields["port"],
+                  case .string(let change)? = fields["change"],
+                  case .string(let observedAt)? = fields["observed_at"] else { return nil }
+            func text(_ key: String) -> String? { fields[key].flatMap(Self.primitive) }
+            return DevicePortEvent(
+                port: port,
+                protocol_: text("protocol") ?? "tcp",
+                change: change,
+                serviceName: text("service_name"),
+                observedAt: observedAt
+            )
+        }
+    }
+
+    // MARK: - Internet exposure
+
+    /// The port forwards this exposure alert reports, in the order the router
+    /// first listed them. Closed and accepted forwards stay listed as history.
+    var exposureMappings: [PortMapping] {
+        guard alert.alertType == "security.internet_exposure",
+              case .array(let raw)? = value("mappings") else { return [] }
+        // Each entry decodes on its own, so one malformed entry drops only itself.
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        return raw.compactMap { entry in
+            guard let data = try? encoder.encode(entry) else { return nil }
+            return try? decoder.decode(PortMapping.self, from: data)
+        }
+    }
+
+    /// True while marking a forward Expected can still resolve this alert.
+    var exposureIsOpen: Bool {
+        alert.alertType == "security.internet_exposure"
+            && string("resolved_at") == nil
+            && alert.actionedAt == nil
+    }
+
+    /// True while "Expected" would change something: an unresolved drift
+    /// alert for a known device.
+    var canMarkServicesExpected: Bool {
+        alert.alertType == "device.service_opened"
+            && alert.deviceId != nil
+            && string("resolution") == nil
+            && string("resolved_at") == nil
+    }
+
     // MARK: - Detail access
 
     private static let dedicatedTypes: Set<String> = [
         "security.arp_conflict", "security.port_risk", "device.new",
         "device.verification_needed", "device.review_reminder", "behavioral.anomaly",
-        "device.mac_changed", "decoy.trip", "decoy.credential_trip",
+        "device.mac_changed", "device.service_opened", "security.internet_exposure",
+        "decoy.trip", "decoy.credential_trip",
         "security.router_impersonation", "security.rogue_dhcp",
         "security.dns_changed", "security.rogue_ipv6_router",
         "decoy.bait_followed", "security.name_poisoning",

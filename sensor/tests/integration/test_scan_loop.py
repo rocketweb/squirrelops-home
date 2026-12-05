@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import aiosqlite
@@ -1942,3 +1943,157 @@ class TestScanLoopPhase3Conditional:
         # mDNS/SSDP should have been called as fallback
         mock_mdns_browser.browse.assert_called_once()
         mock_ssdp_scanner.scan.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Known-device drift
+# ---------------------------------------------------------------------------
+
+class TestDriftObservation:
+    async def test_drift_monitor_receives_open_inconclusive_and_scanned_ports(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+    ) -> None:
+        from squirrelops_home_sensor.security.drift import DevicePortObservation
+
+        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {"192.168.1.1": [PortResult(port=22, service_name="ssh")]},
+            inconclusive_ports={"192.168.1.1": frozenset({80})},
+        )
+        drift = AsyncMock()
+        drift.observe.return_value = 0
+        scan_loop._drift_monitor = drift
+
+        await scan_loop.run_single_scan()
+
+        (device,) = device_manager.get_known_devices()
+        drift.observe.assert_awaited_once()
+        (observations,) = drift.observe.await_args.args
+        assert observations == [
+            DevicePortObservation(
+                device_id=device.device_id,
+                open_ports=frozenset({22}),
+                inconclusive_ports=frozenset({80}),
+                scanned_ports=frozenset(scan_loop._scan_ports),
+            )
+        ]
+
+    async def test_drift_monitor_is_skipped_when_the_port_scan_fails(
+        self,
+        scan_loop: ScanLoop,
+        mock_port_scanner: AsyncMock,
+    ) -> None:
+        mock_port_scanner.scan_with_banners.side_effect = RuntimeError("scan failed")
+        drift = AsyncMock()
+        scan_loop._drift_monitor = drift
+
+        await scan_loop.run_single_scan()
+
+        drift.observe.assert_not_awaited()
+
+    async def test_drift_failure_does_not_break_the_scan(
+        self,
+        scan_loop: ScanLoop,
+        event_bus: EventBus,
+    ) -> None:
+        drift = AsyncMock()
+        drift.observe.side_effect = RuntimeError("drift broke")
+        scan_loop._drift_monitor = drift
+        completed: list[dict] = []
+
+        async def record(event: dict) -> None:
+            completed.append(event)
+
+        event_bus.subscribe([EventType.SYSTEM_SCAN_COMPLETE], record)
+
+        await scan_loop.run_single_scan()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert len(completed) == 1
+
+
+class TestProbeCooldown:
+    """A port in PROBE_COOLDOWNS that is known open is probed once per cooldown.
+
+    MariaDB blocks a host after 100 connections in a row that never log in, so
+    probing 3306 every scan locks the sensor host out of a real database.
+    """
+
+    async def _scan_once(
+        self,
+        scan_loop: ScanLoop,
+        mock_port_scanner: AsyncMock,
+        results: list[PortResult],
+    ) -> dict:
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {"192.168.1.1": results} if results else {}
+        )
+        await scan_loop.run_single_scan()
+        return mock_port_scanner.scan_with_banners.await_args.kwargs
+
+    async def test_unknown_port_is_probed_every_scan(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+    ) -> None:
+        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        for _ in range(2):
+            kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
+            assert 3306 in kwargs["ports"]
+            assert kwargs["deferred"] == {}
+
+    async def test_port_verified_open_is_deferred_until_the_cooldown_ends(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+        db: aiosqlite.Connection,
+    ) -> None:
+        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+        mysql = PortResult(port=3306, service_name="mysql", banner_identity="mysql 8.4.11")
+
+        first = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
+        assert first["deferred"] == {}
+
+        # The scanner reports a deferred port as inconclusive; mirror that.
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {}, inconclusive_ports={"192.168.1.1": frozenset({3306})}
+        )
+        await scan_loop.run_single_scan()
+        second = mock_port_scanner.scan_with_banners.await_args.kwargs
+        assert second["deferred"] == {"192.168.1.1": frozenset({3306})}
+
+        (device,) = device_manager.get_known_devices()
+        assert 3306 in device.open_ports, "a deferred port stays known open"
+
+        stale = (datetime.now(UTC) - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        await db.execute(
+            "UPDATE device_open_ports SET last_seen = ? WHERE port = 3306", (stale,)
+        )
+        await db.commit()
+        third = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
+        assert third["deferred"] == {}
+
+    async def test_lookup_failure_defers_cooldown_ports_everywhere(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mock_ops.arp_scan.return_value = [("192.168.1.1", "AA:BB:CC:DD:EE:01")]
+
+        async def broken(*args, **kwargs):
+            raise RuntimeError("db unavailable")
+
+        monkeypatch.setattr(device_manager, "ports_verified_open_since", broken)
+        kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
+        assert kwargs["deferred"] == {"192.168.1.1": frozenset({3306})}
