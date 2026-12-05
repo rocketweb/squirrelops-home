@@ -118,9 +118,6 @@ class TestCompile:
         _, users, user, *parent, app = profile.project_root.split("/")
         assert users == "Users" and user in paths["users"] and app in paths["apps"]
         assert "/".join(parent) in {entry["value"] for entry in paths["parents"]["macos"]}
-        assert profile.env_modified is not None
-        assert profile.env_modified.tzinfo is not None
-        assert profile.env_modified.microsecond % 1000 == 0, "a file time to the millisecond"
 
     def test_dev_server_draws_only_versions_the_emulator_can_present(self) -> None:
         # The Next.js pages are captured per version, and the send error pages

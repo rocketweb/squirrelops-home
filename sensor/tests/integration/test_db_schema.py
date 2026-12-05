@@ -1216,3 +1216,36 @@ class TestV14TripwireSelfTest:
                            VALUES ('2026-12-02T04:12:00+00:00', ?, ?, '{}')""",
                         (mode, result),
                     )
+
+
+# ---------------------------------------------------------------------------
+# Tests: V22 served file times
+# ---------------------------------------------------------------------------
+
+
+class TestV22ServedFileTimes:
+    @pytest.mark.asyncio
+    async def test_upgrade_adds_an_empty_file_time_to_existing_bait(self) -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA foreign_keys = ON")
+            for version, migration in db_migrations._MIGRATIONS:
+                if version >= 22:
+                    break
+                await migration(db)
+            await db.execute(
+                """INSERT INTO planted_credentials
+                   (credential_type, credential_value, planted_location, created_at)
+                   VALUES ('env_file', 'API_KEY=example-only', '.env',
+                           '2026-12-01T00:00:00Z')"""
+            )
+            await db.commit()
+
+            await apply_migrations(db)
+            await apply_migrations(db)
+
+            assert await _get_schema_version(db) == SCHEMA_VERSION
+            row = await (
+                await db.execute("SELECT file_modified_at FROM planted_credentials")
+            ).fetchone()
+            assert row["file_modified_at"] is None

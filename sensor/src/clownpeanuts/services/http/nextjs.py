@@ -29,6 +29,7 @@ import secrets
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cache
 from importlib import resources
 
@@ -98,6 +99,29 @@ def load_template(version: str) -> NextTemplate:
         status_page=data["status_page"],
         digest_input=data["digest_input"],
     )
+
+
+@cache
+def _release_times() -> dict[str, datetime]:
+    raw = resources.files(__package__).joinpath("nextjs_templates", "released.json")
+    return {
+        version: datetime.fromisoformat(stamp)
+        for version, stamp in json.loads(raw.read_text("utf-8")).items()
+    }
+
+
+def released_at(version: str) -> datetime:
+    """When this Next.js version was published, for each version a template exists for.
+
+    ``nextjs_templates/released.json`` records the npm registry's publish time
+    for each version: the ``time`` field of the ``next`` package document
+    (``npm view next time --json``), read 2026-12-05. A project cannot have
+    been set up on a version before it was published, so the dev server's
+    file times are drawn after it.
+    """
+    if version not in NEXT_VERSIONS:
+        raise ValueError(f"no captured Next.js template for {version!r}")
+    return _release_times()[version]
 
 
 def string_hash(text: str) -> int:

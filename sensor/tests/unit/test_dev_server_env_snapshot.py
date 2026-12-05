@@ -20,17 +20,20 @@ import hashlib
 import os
 import random
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from clownpeanuts.services.http.nextjs import released_at
 from squirrelops_home_sensor.decoys import credentials as credentials_module
 from squirrelops_home_sensor.decoys.credentials import (
     CredentialGenerator,
     GeneratedCredential,
     apply_env_template,
 )
+from squirrelops_home_sensor.decoys.file_times import first_file_time
 from squirrelops_home_sensor.decoys.honey_names import swap_database_host
 from squirrelops_home_sensor.decoys.profile import (
     EnvTemplate,
@@ -215,11 +218,21 @@ async def _ask(content: str, request: bytes) -> bytes:
         decoy_id=7,
         host_platform="darwin",
     )
+    # The .env's time as the orchestrator draws it when the file is planted,
+    # from a seeded stand-in for the CSPRNG and a fixed first serve.
+    assert profile.framework_version is not None
+    written = first_file_time(
+        released_at(profile.framework_version),
+        datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+        randbelow=random.Random("golden-env-time").randrange,
+    )
     decoy = DevServerDecoy(
         decoy_id=7,
         name="Dev Server",
         port=0,
-        planted_credentials=[GeneratedCredential("env_file", content, ".env", HONEY)],
+        planted_credentials=[
+            GeneratedCredential("env_file", content, ".env", HONEY, modified_at=written)
+        ],
         profile=profile,
     )
     await decoy.start()

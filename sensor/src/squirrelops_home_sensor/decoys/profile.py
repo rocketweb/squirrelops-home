@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from squirrelops_home_sensor.decoys import corpora
 
-PROFILE_SCHEMA = "squirrelops.decoy-profile/2"
+PROFILE_SCHEMA = "squirrelops.decoy-profile/3"
 
 _MIN_SEED_BYTES = 32
 _DOMAIN = b"squirrelops.decoy.v1"
@@ -108,16 +108,12 @@ class DecoyProfile:
     listing: tuple[ListingEntry, ...] = ()
     project_root: str | None = None
     """The dev server's project directory, which its error pages name."""
-    env_modified: datetime | None = None
-    """When the dev server's ``public/.env`` was last written."""
     schema: str = field(default=PROFILE_SCHEMA)
 
     def to_json(self) -> str:
         data = asdict(self)
         for entry in data["listing"]:
             entry["modified"] = entry["modified"].isoformat()
-        if self.env_modified is not None:
-            data["env_modified"] = self.env_modified.isoformat()
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     @classmethod
@@ -134,12 +130,7 @@ class DecoyProfile:
             )
             for entry in data.pop("listing", [])
         )
-        env_modified = data.pop("env_modified", None)
-        return cls(
-            listing=listing,
-            env_modified=None if env_modified is None else datetime.fromisoformat(env_modified),
-            **data,
-        )
+        return cls(listing=listing, **data)
 
 
 def compile_profile(
@@ -201,7 +192,6 @@ def compile_profile(
             app_version=app_version,
             uptime_seconds=uptime_seconds,
             project_root=_compile_project_root(key, host_platform or sys.platform),
-            env_modified=_drawn_time(key, "env_modified", with_millis=True),
         )
 
     hostnames = _corpus("hostnames")["home_assistant"]
@@ -216,14 +206,6 @@ def compile_profile(
         app_version=app_version,
         uptime_seconds=uptime_seconds,
     )
-
-
-def _drawn_time(key, *parts: str, with_millis: bool = False) -> datetime:
-    """A time inside the listing window, so nothing is dated the day of install."""
-    day = _uniform(key(*parts, "day"), _LISTING_WINDOW_DAYS)
-    second = _uniform(key(*parts, "second"), 86400)
-    millis = _uniform(key(*parts, "millis"), 1000) if with_millis else 0
-    return _LISTING_EPOCH + timedelta(days=day, seconds=second, milliseconds=millis)
 
 
 def _compile_project_root(key, host_platform: str) -> str:

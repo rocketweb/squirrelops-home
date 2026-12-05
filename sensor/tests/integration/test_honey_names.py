@@ -305,6 +305,131 @@ class TestNameTakenLater:
         assert "test-sensor" in await vouched_labels(db)
 
 
+def served_env(instance: DecoyOrchestrator, decoy_id: int, credentials: list[Any]) -> Any:
+    """The ``.env`` the dev server built from these credentials serves."""
+    from squirrelops_home_sensor.decoys.orchestrator import _create_decoy_instance
+
+    decoy = _create_decoy_instance(
+        decoy_type="dev_server",
+        decoy_id=decoy_id,
+        name="Dev Server",
+        port=0,
+        bind_address="127.0.0.1",
+        credentials=credentials,
+        config={},
+        profile=instance._profile_for("dev_server", decoy_id, {}),
+    )
+    return decoy._build_app().static
+
+
+def release_of(instance: DecoyOrchestrator, decoy_id: int) -> Any:
+    from clownpeanuts.services.http.nextjs import released_at
+
+    version = instance._profile_for("dev_server", decoy_id, {}).framework_version
+    return released_at(version)
+
+
+class TestEnvFileTime:
+    """The served ``.env``'s modification time, which Last-Modified and the ETag state."""
+
+    async def test_a_new_dev_servers_env_was_written_after_its_framework_was_released(
+        self, db: Any
+    ) -> None:
+        from datetime import UTC, datetime
+
+        instance = orchestrator(db)
+        decoy, _ = await instance._create_and_persist("dev_server")
+        static = decoy._build_app().static
+        assert release_of(instance, decoy.decoy_id) < static.modified <= datetime.now(UTC)
+        assert static.modified.microsecond % 1000 == 0, "a file time to the millisecond"
+        # The time is drawn once and kept: a restart serves the same file.
+        again = orchestrator(db)
+        served = served_env(again, decoy.decoy_id, await again._load_credentials(decoy.decoy_id))
+        assert served.modified == static.modified
+        assert served.etag == static.etag
+
+    async def test_an_upgraded_env_is_dated_after_the_old_bytes_were_last_served(
+        self, db: Any
+    ) -> None:
+        from datetime import UTC, datetime
+
+        await insert_decoy(db, 21)
+        await insert_credential(db, 21, LEGACY_ENV)
+        started = datetime.now(UTC)
+        instance = orchestrator(db)
+        static = served_env(instance, 21, await instance._load_credentials(21))
+        # The earlier release served the old bytes until this process started.
+        assert started <= static.modified <= datetime.now(UTC)
+        assert static.modified > release_of(instance, 21)
+
+    async def test_the_env_time_moves_forward_when_its_honey_name_moves(self, db: Any) -> None:
+        from datetime import UTC, datetime
+
+        await insert_decoy(db, 22)
+        await insert_credential(db, 22, LEGACY_ENV)
+        instance = orchestrator(db)
+        first_credentials = await instance._load_credentials(22)
+        before = served_env(instance, 22, first_credentials)
+        await name_device(
+            db, first_credentials[0].canary_hostname.split(".")[0], status="approved"
+        )
+
+        moved = await instance._load_credentials(22)
+        after = served_env(instance, 22, moved)
+        assert moved[0].credential_value != first_credentials[0].credential_value
+        assert before.modified < after.modified <= datetime.now(UTC)
+        assert after.etag != before.etag
+        assert after.etag == f'W/"{len(after.body):x}-{after._millis:x}"'
+        # Kept, not drawn again, on the next load.
+        assert served_env(instance, 22, await instance._load_credentials(22)).modified == (
+            after.modified
+        )
+
+    async def test_new_bytes_are_dated_after_the_listener_last_served_the_old_ones(
+        self, db: Any
+    ) -> None:
+        from datetime import UTC, datetime, timedelta
+        from types import SimpleNamespace
+
+        from squirrelops_home_sensor.decoys.orchestrator import DecoyRecord
+
+        await insert_decoy(db, 23)
+        await insert_credential(db, 23, LEGACY_ENV)
+        instance = orchestrator(db)
+        first = await instance._load_credentials(23)
+        listener = SimpleNamespace(decoy_id=23, is_running=True, stop=AsyncMock())
+        instance._records[23] = DecoyRecord(listener)
+        # Still serving: the old bytes may be seen until now.
+        assert datetime.now(UTC) - instance._last_served(23) < timedelta(seconds=1)
+        await instance._stop_listener(listener)
+        listener.is_running = False
+        stopped = instance._stopped_at[23]
+        assert instance._last_served(23) == stopped
+
+        await name_device(db, first[0].canary_hostname.split(".")[0], status="approved")
+        moved = served_env(instance, 23, await instance._load_credentials(23))
+        assert stopped < moved.modified <= datetime.now(UTC)
+
+    async def test_a_served_env_from_before_file_times_gets_one_and_keeps_it(
+        self, db: Any
+    ) -> None:
+        from datetime import UTC, datetime
+
+        # Bait whose bytes need no rewrite, stored before rows carried a time.
+        await insert_decoy(db, 24)
+        await insert_credential(db, 24, "API_KEY=sk-example-only")
+        instance = orchestrator(db)
+        served = await instance._load_credentials(24)
+        assert [cred.credential_value for cred in served] == ["API_KEY=sk-example-only"]
+        static = served_env(instance, 24, served)
+        assert release_of(instance, 24) < static.modified <= datetime.now(UTC)
+        rows = await credential_rows(db, 24)
+        assert len(rows) == 1
+        assert rows[0]["file_modified_at"] == static.modified.isoformat()
+        again = served_env(instance, 24, await instance._load_credentials(24))
+        assert again.modified == static.modified
+
+
 async def honey_setup(db: Any) -> tuple[int, str]:
     await insert_decoy(db, 9)
     await insert_credential(db, 9, LEGACY_ENV)
