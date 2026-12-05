@@ -333,8 +333,9 @@ values and opens the Router Guard section of Settings. See
 
 **Internet Exposure**: every port your router reports forwarding from the
 internet, the device behind each one, and whether you marked it Expected. When
-the sensor has not read the router yet, could not verify its address, or found
-no UPnP on it, the card says so instead. See
+the sensor has not read the router yet, could not verify its address, could
+not read its UPnP description, or found no UPnP on it, the card says so
+instead. See
 [Internet Exposure](#internet-exposure) for what this covers and what it cannot.
 
 **Network Map** — A categorized grid of all discovered devices, grouped by type:
@@ -1173,7 +1174,10 @@ it forwards from the internet and names the device behind each one.
   changes a forward, and it never asks the router for your public IP address.
   It talks only to the router address the privileged helper verified, refuses
   any other address the router's description points at, and does not follow
-  redirects.
+  redirects. It asks for plain, uncompressed answers and refuses a compressed
+  one unread, so a small answer cannot expand into a large one in memory. The
+  same rule applies when the sensor reads any device's UPnP description during
+  ordinary discovery.
 - **Only a router Router Guard vouches for.** Before each read the sensor
   checks [Router Guard](#router-guard). It asks the router nothing while Router
   Guard has not pinned the router yet, has pinned a different router address,
@@ -1203,6 +1207,13 @@ it forwards from the internet and names the device behind each one.
   different internal port, or the same port on another device, still alerts.
   The app records which paired Mac accepted it. The alert resolves when every
   forward in it is Expected or gone.
+- **Expected stays with the device.** The router forwards to an address, not
+  to a device. If that address later belongs to a different device (DHCP gave
+  it to another machine, the inventory has just identified the machine there,
+  or it is now the sensor or a decoy), the forward alerts again as a new one,
+  and the old entry shows as gone. For a device that is not in inventory,
+  Expected covers its address only until the inventory identifies a device
+  there.
 - **Forwards that go away.** A forward must be missing from two complete reads
   in a row before the sensor treats it as gone, so a lease renewal does not
   close and reopen it. A read the router did not finish never closes anything.
@@ -1231,6 +1242,14 @@ What it cannot tell you:
   A VPN or a network privacy setting on the sensor's computer can cause this.
   The search always leaves from the sensor's verified LAN address, so a VPN
   that takes over the default route does not carry it into the tunnel.
+- **When the router's description cannot be read.** If the router answers the
+  UPnP search but the sensor cannot read the description it points to (the
+  request fails, the answer is too large, compressed, or not valid XML, or it
+  points at another address), the sensor could not look either. The card says
+  so, UPnP is not reported as off, and the forwards and findings it already
+  knows are kept. If the router offers several descriptions and only some can
+  be read, the sensor reads the forwards it can reach but does not treat any
+  forward as gone until a read covers every description.
 - **Where it runs.** The audit needs the router address the macOS helper
   verifies, so the Linux container does not read the router yet. It has its own
   schedule, separate from Squirrel Scouts, so it runs on every profile,

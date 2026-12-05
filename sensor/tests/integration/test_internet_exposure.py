@@ -13,6 +13,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 
 from squirrelops_home_sensor.alerts.dispatcher import (
@@ -26,6 +27,7 @@ from squirrelops_home_sensor.network.upnp_igd import (
     PortMappingTable,
     WanConnectionService,
 )
+from squirrelops_home_sensor.scanner.ssdp_scanner import MAX_XML_BYTES, SSDPScanner
 from squirrelops_home_sensor.security.exposure import (
     LOW_FINDING_MISSES,
     REMOVAL_CONFIRM_READS,
@@ -45,6 +47,7 @@ from squirrelops_home_sensor.security.network_identity import (
     Observation,
     gateway_value,
 )
+from tests.http_streams import StreamingMockTransport
 
 GATEWAY = "192.0.2.1"
 SENSOR = "192.0.2.10"
@@ -445,6 +448,180 @@ class TestExpected:
             await ledger.accept(999, accepted_by="fp")
 
 
+# -- A different device behind the same forward --------------------------------
+
+REPLACEMENT = 4
+NAS_NEW_ADDRESS = "192.0.2.21"
+
+
+async def _move_device(db, device_id: int, ip: str, minutes: int) -> None:
+    """The scanner saw ``device_id`` at ``ip`` (a DHCP lease moved)."""
+    seen = f"2026-12-01T{8 + minutes // 60:02d}:{minutes % 60:02d}:00.000000Z"
+    await db.execute(
+        "UPDATE devices SET ip_address = ?, last_seen = ? WHERE id = ?", (ip, seen, device_id)
+    )
+    await db.commit()
+
+
+async def _add_device(db, device_id: int, ip: str, trust: str = "approved") -> None:
+    seen = "2026-12-01T10:00:00.000000Z"
+    await db.execute(
+        """INSERT INTO devices
+           (id, ip_address, mac_address, hostname, vendor, device_type, first_seen, last_seen)
+           VALUES (?, ?, '00:00:5E:00:53:44', NULL, 'ExampleVendor', 'laptop', ?, ?)""",
+        (device_id, ip, seen, seen),
+    )
+    await db.execute(
+        "INSERT INTO device_trust (device_id, status, approved_by, updated_at) "
+        "VALUES (?, ?, 'user', ?)",
+        (device_id, trust, seen),
+    )
+    await db.commit()
+
+
+class TestADifferentDeviceBehindTheForward:
+    """Expected is keyed on the device, so it never passes to another one.
+
+    The router keys a forward on the internal address. When DHCP gives that
+    address to another machine, the router keeps forwarding to whoever holds
+    it. The operator approved the old device, not the new one.
+    """
+
+    @pytest.mark.asyncio
+    async def test_expected_does_not_transfer_when_dhcp_moves_the_address(
+        self, seeded, ledger, clock, published
+    ) -> None:
+        await _read(ledger, clock)
+        await _read(ledger, clock, _m(2222, 22))
+        (original,) = await _mappings(seeded)
+        await ledger.accept(original["id"], accepted_by="fp")
+
+        # The NAS takes a new lease; another machine gets its old address.
+        await _move_device(seeded, 1, NAS_NEW_ADDRESS, minutes=90)
+        await _add_device(seeded, REPLACEMENT, NAS)
+        published.clear()
+
+        assert await _read(ledger, clock, _m(2222, 22)) == 1
+
+        old, new = await _mappings(seeded)
+        assert old["id"] == original["id"]
+        assert (old["device_id"], old["accepted_at"] is not None) == (1, True)
+        assert old["removed_at"] is not None
+        assert new["device_id"] == REPLACEMENT
+        assert new["accepted_at"] is None
+        assert new["removed_at"] is None
+        alerts = await _alerts(seeded)
+        assert [a["issue_key"] for a in alerts] == ["exposure:tcp:22", "exposure:tcp:22"]
+        assert alerts[-1]["device_count"] == 1
+        assert _entries(alerts[-1])[0]["device_id"] == REPLACEMENT
+        assert _entries(alerts[-1])[0]["state"] == "active"
+        assert [e["event_type"] for e in published] == ["alert.new"]
+
+    @pytest.mark.asyncio
+    async def test_an_address_with_no_device_yet_does_not_inherit_either(
+        self, seeded, ledger, clock
+    ) -> None:
+        """The usual order: the old device moves before the scan sees the new one."""
+        await _read(ledger, clock)
+        await _read(ledger, clock, _m(2222, 22))
+        (original,) = await _mappings(seeded)
+        await ledger.accept(original["id"], accepted_by="fp")
+
+        await _move_device(seeded, 1, NAS_NEW_ADDRESS, minutes=90)
+        assert await _read(ledger, clock, _m(2222, 22)) == 1
+        alert = (await _alerts(seeded))[-1]
+        assert alert["severity"] == "high"
+        assert "unknown_device" in _entries(alert)[0]["flags"]
+
+        # The scan then names the machine. It is still not the approved NAS.
+        await _add_device(seeded, REPLACEMENT, NAS)
+        await _read(ledger, clock, _m(2222, 22))
+        active = [m for m in await _mappings(seeded) if m["removed_at"] is None]
+        assert [(m["device_id"], m["accepted_at"]) for m in active] == [(REPLACEMENT, None)]
+        open_alerts = [a for a in await _alerts(seeded) if a["actioned_at"] is None]
+        assert [_entries(a)[-1]["device_id"] for a in open_alerts] == [REPLACEMENT]
+
+    @pytest.mark.asyncio
+    async def test_expected_for_an_unknown_device_stays_with_the_address_while_unknown(
+        self, seeded, ledger, clock
+    ) -> None:
+        await _read(ledger, clock)
+        await _read(ledger, clock, _m(8080, 8080, STRANGER))
+        (mapping,) = await _mappings(seeded)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+
+        # Still nobody in the inventory at that address: nothing new.
+        assert await _read(ledger, clock, _m(8080, 8080, STRANGER)) == 0
+        assert await _read(ledger, clock, _m(8081, 8080, STRANGER)) == 0
+
+        # A device the inventory knows now holds the address. The operator
+        # approved "whatever was there", not this device.
+        await _add_device(seeded, REPLACEMENT, STRANGER)
+        assert await _read(
+            ledger, clock, _m(8080, 8080, STRANGER), _m(8081, 8080, STRANGER)
+        ) == 1
+        active = [m for m in await _mappings(seeded) if m["removed_at"] is None]
+        assert [(m["device_id"], m["accepted_at"]) for m in active] == [(REPLACEMENT, None)] * 2
+
+    @pytest.mark.asyncio
+    async def test_an_accepted_forward_that_now_reaches_a_decoy_alerts(
+        self, seeded, ledger, clock
+    ) -> None:
+        await _read(ledger, clock)
+        await _read(ledger, clock, _m(8080, 8080, CONSOLE))
+        (mapping,) = await _mappings(seeded)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+
+        # The console leaves and the sensor puts a decoy on its old address.
+        await _move_device(seeded, 2, "192.0.2.31", minutes=90)
+        await seeded.execute(
+            "INSERT INTO virtual_ips (ip_address, interface, created_at) VALUES (?, 'en0', ?)",
+            (CONSOLE, "2026-12-01T09:30:00.000000Z"),
+        )
+        await seeded.commit()
+
+        assert await _read(ledger, clock, _m(8080, 8080, CONSOLE)) == 1
+        sensor_alert = (await _alerts(seeded))[-1]
+        assert sensor_alert["issue_key"] == "exposure:sensor"
+        assert sensor_alert["severity"] == "high"
+        (entry,) = _entries(sensor_alert)
+        assert entry["state"] == "active"
+        assert entry["can_mark_expected"] is False
+        with pytest.raises(SensorMappingNotAcceptableError):
+            await ledger.accept(entry["mapping_id"], accepted_by="fp")
+
+    @pytest.mark.asyncio
+    async def test_the_old_alert_says_the_forward_moved_rather_than_closed(
+        self, seeded, ledger, clock
+    ) -> None:
+        await _read(ledger, clock, _m(2222, 22))
+        await _move_device(seeded, 1, NAS_NEW_ADDRESS, minutes=90)
+        await _add_device(seeded, REPLACEMENT, NAS)
+
+        assert await _read(ledger, clock, _m(2222, 22)) == 1
+        review, new = await _alerts(seeded)
+        assert review["issue_key"] == "exposure:review"
+        assert review["actioned_at"] is not None
+        assert review["title"] == "Resolved: no port from the review reaches the same device"
+        assert "different device" in review["action_note"]
+        assert new["issue_key"] == "exposure:tcp:22"
+        assert new["device_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_same_device_keeps_its_acceptance_across_reads(
+        self, seeded, ledger, clock
+    ) -> None:
+        await _read(ledger, clock)
+        await _read(ledger, clock, _m(2222, 22))
+        (mapping,) = await _mappings(seeded)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+        for _ in range(3):
+            assert await _read(ledger, clock, _m(2222, 22, description="renewed")) == 0
+        (mapping,) = await _mappings(seeded)
+        assert mapping["removed_at"] is None
+        assert mapping["accepted_at"] is not None
+
+
 # -- Mappings that go away -----------------------------------------------------
 
 
@@ -835,6 +1012,156 @@ class TestDiscoverySilence:
     async def test_a_nat_pmp_answer_still_counts_when_ssdp_is_silent(self, seeded, ledger) -> None:
         await self._audit(ledger, natpmp=True).run()
         assert (await ledger.status())["natpmp_enabled"] is True
+
+
+_IGD_DESCRIPTION = f"""<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+    <serviceList><service>
+      <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+      <controlURL>http://{GATEWAY}:5000/ctl/IPConn</controlURL>
+    </service></serviceList>
+  </device>
+</root>"""
+
+
+def _ssdp_answer(location: str) -> str:
+    return (
+        "HTTP/1.1 200 OK\r\n"
+        f"LOCATION: {location}\r\n"
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    )
+
+
+def _describe_gateway(failure: str):
+    """An SSDP answer from the gateway and a description server that fails.
+
+    Returns (the gateway's SSDP LOCATION, an httpx handler).
+    """
+    location = f"http://{GATEWAY}:5000/rootDesc.xml"
+    if failure == "location_elsewhere":
+        location = "http://198.51.100.7/rootDesc.xml"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if failure == "server_error":
+            return httpx.Response(500)
+        if failure == "connection_error":
+            raise httpx.ConnectError("refused", request=request)
+        if failure == "malformed_xml":
+            return httpx.Response(200, text="<root><device><deviceType>")
+        if failure == "oversized":
+            return httpx.Response(200, content=b"<" * (MAX_XML_BYTES + 1))
+        raise AssertionError(f"unexpected request to {request.url}")
+
+    return location, handler
+
+
+class TestUnreadableGatewayDescription:
+    """The gateway answered SSDP but its description could not be read.
+
+    That is "could not look", not "UPnP is off": the router may still be
+    forwarding ports. The audit records it and changes nothing it knows.
+    """
+
+    def _audit(self, ledger, scanner, table: PortMappingTable | None = None):
+        return InternetExposureAudit(
+            ledger=ledger,
+            gateway=lambda: GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR),
+            discover=scanner.gateway_services,
+            client_factory=lambda gateway_ip: FakeClient(
+                table or PortMappingTable((), True, True)
+            ),
+            nat_pmp_probe=None,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        ["server_error", "connection_error", "malformed_xml", "oversized", "location_elsewhere"],
+    )
+    async def test_an_unreadable_description_never_clears_the_upnp_finding(
+        self, seeded, ledger, clock, monkeypatch, failure
+    ) -> None:
+        await _read(ledger, clock, _m(2222, 22))
+        location, handler = _describe_gateway(failure)
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
+
+        async def msearch():
+            return [
+                (_ssdp_answer(location), GATEWAY),
+                (_ssdp_answer(f"http://{NAS}/desc.xml"), NAS),
+            ]
+
+        monkeypatch.setattr(scanner, "_send_msearch", msearch)
+        audit = self._audit(ledger, scanner)
+        for _ in range(LOW_FINDING_MISSES + 1):
+            clock.advance()
+            assert (await audit.run()).status == "description_unreadable"
+
+        upnp = [
+            a for a in await _alerts(seeded, include_low=True)
+            if a["issue_key"] == "exposure:upnp-enabled"
+        ]
+        assert [a["actioned_at"] for a in upnp] == [None]
+        status = await ledger.status()
+        assert status["last_status"] == "description_unreadable"
+        assert status["upnp_enabled"] is True
+        assert status["last_read_complete"] is True
+        (mapping,) = status["mappings"]
+        assert mapping["internal_port"] == 22
+
+    @pytest.mark.asyncio
+    async def test_one_unreadable_description_makes_the_read_incomplete(
+        self, seeded, ledger, clock, monkeypatch
+    ) -> None:
+        """A WAN service may live in the description that failed, so the
+        table the audit did read cannot prove a mapping went away."""
+        await _read(ledger, clock, _m(2222, 22))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/rootDesc.xml":
+                return httpx.Response(200, text=_IGD_DESCRIPTION)
+            return httpx.Response(503)
+
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
+
+        async def msearch():
+            return [
+                (_ssdp_answer(f"http://{GATEWAY}:5000/rootDesc.xml"), GATEWAY),
+                (_ssdp_answer(f"http://{GATEWAY}:5000/wanDesc.xml"), GATEWAY),
+            ]
+
+        monkeypatch.setattr(scanner, "_send_msearch", msearch)
+        audit = self._audit(ledger, scanner, PortMappingTable((), True, True))
+        for _ in range(REMOVAL_CONFIRM_READS + 1):
+            clock.advance()
+            assert (await audit.run()).status == "ok"
+
+        status = await ledger.status()
+        assert status["last_read_complete"] is False
+        (mapping,) = status["mappings"]
+        assert mapping["internal_port"] == 22
+        assert (await _mappings(seeded))[0]["removed_at"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_readable_description_without_a_wan_service_is_upnp_off(
+        self, seeded, ledger, clock, monkeypatch
+    ) -> None:
+        """Reading the gateway's description and finding no WAN service is
+        a real answer, unlike failing to read it."""
+        media_server = _IGD_DESCRIPTION.replace(
+            "InternetGatewayDevice:1", "MediaServer:1"
+        )
+        scanner = SSDPScanner(
+            http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=media_server))
+        )
+
+        async def msearch():
+            return [(_ssdp_answer(f"http://{GATEWAY}:5000/rootDesc.xml"), GATEWAY)]
+
+        monkeypatch.setattr(scanner, "_send_msearch", msearch)
+        assert (await self._audit(ledger, scanner).run()).status == "no_upnp"
 
 
 class TestAuditFailure:

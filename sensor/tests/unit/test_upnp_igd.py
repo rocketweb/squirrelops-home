@@ -8,6 +8,9 @@ Fixtures use documentation addresses only (RFC 5737).
 
 from __future__ import annotations
 
+import gzip
+import tracemalloc
+
 import httpx
 import pytest
 
@@ -21,6 +24,7 @@ from squirrelops_home_sensor.network.upnp_igd import (
     is_gateway_url,
     parse_igd_description,
 )
+from tests.http_streams import StreamingMockTransport
 
 GATEWAY = "192.0.2.1"
 WANIP_V1 = "urn:schemas-upnp-org:service:WANIPConnection:1"
@@ -123,7 +127,7 @@ class Router:
         return self.end
 
     def client(self) -> IGDClient:
-        return IGDClient(GATEWAY, transport=httpx.MockTransport(self.handler))
+        return IGDClient(GATEWAY, transport=StreamingMockTransport(self.handler))
 
     @property
     def actions(self) -> list[str]:
@@ -162,8 +166,13 @@ class TestParseDescription:
         assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") == []
 
     @pytest.mark.parametrize("xml", ["", "<root", "<!DOCTYPE x [<!ENTITY a 'b'>]><root/>"])
-    def test_malformed_or_hostile_xml_yields_nothing(self, xml: str) -> None:
-        assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") == []
+    def test_malformed_or_hostile_xml_is_unreadable_not_empty(self, xml: str) -> None:
+        """None means "could not read", which the audit must not take for
+        "this gateway offers no WAN service" (an empty list)."""
+        assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") is None
+
+    def test_a_readable_document_without_a_root_device_offers_nothing(self) -> None:
+        assert parse_igd_description("<root/>", f"http://{GATEWAY}/d.xml") == []
 
 
 class TestGatewayUrl:
@@ -305,7 +314,7 @@ class TestReadPortMappings:
                 200, headers={"content-length": str(MAX_SOAP_BYTES + 1)}, content=b"x"
             )
 
-        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
         table = await client.read_port_mappings(_service())
         assert not table.complete
         assert table.entries == ()
@@ -318,7 +327,7 @@ class TestReadPortMappings:
             requests.append(str(request.url))
             return httpx.Response(307, headers={"location": "http://198.51.100.7/ctl"})
 
-        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
         table = await client.read_port_mappings(_service())
         assert not table.complete
         assert not table.answered
@@ -332,7 +341,7 @@ class TestReadPortMappings:
             requests.append(request)
             return httpx.Response(500, text=_fault(713))
 
-        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
         for control in (
             "http://192.0.2.99:5000/ctl/IPConn",
             "http://198.51.100.7/ctl",
@@ -386,7 +395,102 @@ class TestReadPortMappings:
         def handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("refused", request=request)
 
-        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
         table = await client.read_port_mappings(_service())
         assert not table.complete
         assert not table.answered
+
+
+# -- Compressed answers ----------------------------------------------------------
+
+
+class _Chunks(httpx.AsyncByteStream):
+    """A response body delivered in chunks, counting how many were pulled."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+        self.pulled = 0
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.pulled += 1
+            yield chunk
+
+
+class TestCompressedAnswers:
+    """The size limit holds for the bytes the reader keeps, not only the wire.
+
+    A compressed answer that fits under ``MAX_SOAP_BYTES`` on the wire can
+    inflate a thousandfold. The client asks for identity encoding and refuses
+    any answer that is encoded anyway, before a decoder runs.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_compressed_answer_cannot_inflate_past_the_limit(self) -> None:
+        inflated = 48 * 1024 * 1024
+        bomb = gzip.compress(b" " * inflated, compresslevel=9)
+        assert len(bomb) < MAX_SOAP_BYTES
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(bomb)
+            )
+
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
+        tracemalloc.start()
+        try:
+            table = await client.read_port_mappings(_service())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert not table.complete
+        assert table.entries == ()
+        assert peak < 8 * 1024 * 1024, f"peak allocation {peak} bytes"
+
+    @pytest.mark.asyncio
+    async def test_a_compressed_answer_is_refused_even_when_small(self) -> None:
+        body = gzip.compress(_entry_response(WANIP_V1).encode())
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body, headers={"content-encoding": "gzip"})
+
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
+        table = await client.read_port_mappings(_service())
+        assert not table.complete
+        assert table.entries == ()
+
+    @pytest.mark.asyncio
+    async def test_requests_ask_for_identity_encoding(self) -> None:
+        router = Router(WANIP_V1, [_entry_response(WANIP_V1)])
+        table = await router.client().read_port_mappings(_service())
+        assert table.complete
+        assert {r.headers["accept-encoding"] for r in router.requests} == {"identity"}
+
+    @pytest.mark.asyncio
+    async def test_an_explicit_identity_encoding_is_read(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = request.content.decode()
+            if "<NewPortMappingIndex>0<" in body:
+                return httpx.Response(
+                    200, text=_entry_response(WANIP_V1), headers={"content-encoding": "identity"}
+                )
+            return httpx.Response(500, text=_fault(713))
+
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
+        table = await client.read_port_mappings(_service())
+        assert table.complete
+        assert len(table.entries) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_limit_is_checked_before_a_chunk_is_kept(self) -> None:
+        half = MAX_SOAP_BYTES // 2 + 1
+        stream = _Chunks([b" " * half, b" " * half, b" " * half])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=stream)
+
+        client = IGDClient(GATEWAY, transport=StreamingMockTransport(handler))
+        table = await client.read_port_mappings(_service())
+        assert not table.complete
+        assert stream.pulled == 2

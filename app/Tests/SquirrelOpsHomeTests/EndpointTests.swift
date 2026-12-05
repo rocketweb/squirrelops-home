@@ -591,6 +591,10 @@ struct EndpointTests {
             InternetExposureStatus(lastStatus: "discovery_silent").auditNote?
                 .contains("could not check your router") == true
         )
+        // An unreadable description is "could not look", never "UPnP is off".
+        let unreadable = InternetExposureStatus(lastStatus: "description_unreadable").auditNote
+        #expect(unreadable?.contains("could not check the router") == true)
+        #expect(unreadable?.contains("does not offer UPnP") == false)
         // The audit has its own schedule; Squirrel Scouts no longer drives it.
         let notChecked = InternetExposureStatus(lastStatus: nil).auditNote
         #expect(notChecked?.contains("Scouts") == false)

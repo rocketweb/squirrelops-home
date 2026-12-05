@@ -179,6 +179,30 @@ What 2.3.0 ships, where it differs from the draft above.
   `discovery_silent` and changes nothing it already knows. UPnP is reported off only when other
   hosts answer and the gateway does not. The search leaves from the verified LAN address, so a VPN
   that takes the default route does not carry it into the tunnel.
+- **An unreadable description is not "UPnP off" either.** When the gateway offers a description
+  the sensor cannot read (a LOCATION it will not fetch or past the eight-location cap, a failed
+  or refused fetch, XML that does not parse), the audit records `description_unreadable` and
+  changes no UPnP or mapping state; a NAT-PMP answer from the same run still counts.
+  `GatewayDiscovery.descriptions_unread` carries the count, and `parse_igd_description` returns
+  None for a document it could not parse, distinct from the empty list of a readable one with no
+  WAN service. When some descriptions yield WAN services and others could not be read, the merged
+  table is marked incomplete: it can add mappings but never removes one.
+- **Bounded in memory, not only on the wire.** The description and SOAP readers send
+  `Accept-Encoding: identity`, refuse any answer with another `Content-Encoding` before a
+  decoder runs, and read the raw body with the limit checked before each chunk is kept
+  (`read_bounded_body`). The draft's "bounded response size" was measured on HTTPX's decoded
+  stream, which inflates each wire chunk whole: a 48 KiB gzip answer allocated over 100 MiB before
+  rejection. Decoding incrementally with a cap was the alternative; refusing compression is
+  simpler and loses nothing, because UPnP devices answer in plain XML.
+- **Expected never passes to another device.** The ledger finds an active row by protocol,
+  external port, internal address, and internal port, because that is what the router keys on.
+  When that row's device, or whether it is the sensor or a decoy, differs from what the address
+  leads to now, the row ends (`removed_at`) and the forward is inserted as a new row, which
+  inherits only an acceptance for its own device and alerts if it has none. A device not in
+  inventory is keyed on its address; an acceptance given then does not pass to a device the
+  inventory later identifies there, and a known device's acceptance never passes to its old
+  address. An alert that resolves because its forward moved says "no longer reaches the same
+  device" rather than "no longer open".
 - **Own schedule.** The draft ran the audit on the Squirrel Scouts interval, and the first build
   did, as a Scouts cycle hook. Turning Scouts off (the Lite profile, or `scouts.enabled: false`)
   then silently stopped it. The audit now has its own scheduler in the sensor lifecycle. It waits
