@@ -1255,42 +1255,59 @@ class DecoyOrchestrator:
             await self._stop_listener(decoy)
             raise RuntimeError(f"Could not publish classic decoy {decoy.decoy_id}")
 
-    async def _persist_health(
+    async def _save_health(
         self,
-        decoy_id: int,
+        decoy: BaseDecoy,
         status: str,
         *,
         failure_count: int,
         last_failure_at: datetime | None,
         held_for_operator: bool = False,
+        health_event: dict[str, Any] | None = None,
     ) -> None:
-        """Record an automatic degrade or recovery and push the row to clients.
+        """Save an automatic degrade or recovery, then announce it.
+
+        The row (status, counters, and any operator hold) and the events that
+        announce it, ``health_event`` as ``decoy.health_changed`` and the saved
+        row as ``decoy.status_changed``, commit in one transaction and reach
+        subscribers only after it. A crash therefore cannot leave clients told
+        a listener is down while its row still says to resume it.
 
         Only a row the operator left running is touched: a decoy they stopped
-        stays stopped. A decoy with no row (tests, ad hoc use) is skipped.
+        stays stopped, and gets no ``decoy.status_changed``. A decoy with no
+        row (tests, ad hoc use) is only announced.
         """
         now = datetime.now(UTC).isoformat()
-        cursor = await self._db.execute(
-            """UPDATE decoys
-               SET status = ?, failure_count = ?, last_failure_at = ?,
-                   held_for_operator = ?, updated_at = ?
-               WHERE id = ? AND status IN ('active', 'degraded')""",
-            (
-                status,
-                failure_count,
-                None if last_failure_at is None else last_failure_at.isoformat(),
-                int(held_for_operator),
-                now,
-                decoy_id,
-            ),
-        )
-        await self._db.commit()
-        if cursor.rowcount != 1:
-            return
-        await self._publish_status(decoy_id)
+        async with self._event_bus.transaction(self._db) as transaction:
+            cursor = await self._db.execute(
+                """UPDATE decoys
+                   SET status = ?, failure_count = ?, last_failure_at = ?,
+                       held_for_operator = ?, updated_at = ?
+                   WHERE id = ? AND status IN ('active', 'degraded')""",
+                (
+                    status,
+                    failure_count,
+                    None if last_failure_at is None else last_failure_at.isoformat(),
+                    int(held_for_operator),
+                    now,
+                    decoy.decoy_id,
+                ),
+            )
+            if health_event is not None:
+                await transaction.publish("decoy.health_changed", health_event)
+            if cursor.rowcount == 1:
+                payload = await self._status_payload(decoy.decoy_id)
+                if payload is not None:
+                    await transaction.publish("decoy.status_changed", payload)
 
     async def _publish_status(self, decoy_id: int) -> None:
         """Push a decoy's saved row to clients as ``decoy.status_changed``."""
+        payload = await self._status_payload(decoy_id)
+        if payload is not None:
+            await self._event_bus.publish("decoy.status_changed", payload)
+
+    async def _status_payload(self, decoy_id: int) -> dict[str, Any] | None:
+        """A decoy's saved row as ``decoy.status_changed`` carries it."""
         cursor = await self._db.execute(
             """SELECT id, name, decoy_type, bind_address, port, status,
                       connection_count, credential_trip_count, created_at, updated_at
@@ -1299,22 +1316,19 @@ class DecoyOrchestrator:
         )
         row = await cursor.fetchone()
         if row is None:
-            return
-        await self._event_bus.publish(
-            "decoy.status_changed",
-            {
-                "id": int(row["id"]),
-                "name": row["name"],
-                "decoy_type": row["decoy_type"],
-                "bind_address": row["bind_address"],
-                "port": int(row["port"]),
-                "status": row["status"],
-                "connection_count": int(row["connection_count"]),
-                "credential_trip_count": int(row["credential_trip_count"]),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-            },
-        )
+            return None
+        return {
+            "id": int(row["id"]),
+            "name": row["name"],
+            "decoy_type": row["decoy_type"],
+            "bind_address": row["bind_address"],
+            "port": int(row["port"]),
+            "status": row["status"],
+            "connection_count": int(row["connection_count"]),
+            "credential_trip_count": int(row["credential_trip_count"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
     async def check_health(self) -> None:
         """Check every ACTIVE decoy and restart a dead listener.
@@ -1419,22 +1433,22 @@ class DecoyOrchestrator:
             else f"at {record.next_retry_at.isoformat()}",
             exc_info=True,
         )
-        if newly_degraded:
-            await self._event_bus.publish(
-                "decoy.health_changed",
+        await self._save_health(
+            decoy,
+            "degraded",
+            failure_count=record.failure_count,
+            last_failure_at=now,
+            held_for_operator=record.next_retry_at is None,
+            health_event=(
                 {
                     "decoy_id": decoy.decoy_id,
                     "name": decoy.name,
                     "health": DecoyHealth.DEGRADED.value,
                     "failure_count": record.failure_count,
-                },
-            )
-        await self._persist_health(
-            decoy.decoy_id,
-            "degraded",
-            failure_count=record.failure_count,
-            last_failure_at=now,
-            held_for_operator=record.next_retry_at is None,
+                }
+                if newly_degraded
+                else None
+            ),
         )
 
     async def _note_restarted(self, record: DecoyRecord) -> None:
@@ -1451,16 +1465,16 @@ class DecoyOrchestrator:
         if not was_degraded:
             # Never shown degraded: the restart happened within the check.
             return
-        await self._event_bus.publish(
-            "decoy.health_changed",
-            {
+        await self._save_health(
+            decoy,
+            "active",
+            failure_count=0,
+            last_failure_at=None,
+            health_event={
                 "decoy_id": decoy.decoy_id,
                 "name": decoy.name,
                 "health": DecoyHealth.ACTIVE.value,
             },
-        )
-        await self._persist_health(
-            decoy.decoy_id, "active", failure_count=0, last_failure_at=None
         )
 
     async def _hold_for_operator(self, record: DecoyRecord, now: datetime) -> None:
@@ -1470,21 +1484,18 @@ class DecoyOrchestrator:
         record.failure_count = 1
         record.last_failure_at = now
         record.next_retry_at = None
-        await self._event_bus.publish(
-            "decoy.health_changed",
-            {
+        await self._save_health(
+            decoy,
+            "degraded",
+            failure_count=record.failure_count,
+            last_failure_at=now,
+            held_for_operator=True,
+            health_event={
                 "decoy_id": decoy.decoy_id,
                 "name": decoy.name,
                 "health": DecoyHealth.DEGRADED.value,
                 "failure_count": record.failure_count,
             },
-        )
-        await self._persist_health(
-            decoy.decoy_id,
-            "degraded",
-            failure_count=record.failure_count,
-            last_failure_at=now,
-            held_for_operator=True,
         )
 
     def next_retry_at(self) -> datetime | None:
