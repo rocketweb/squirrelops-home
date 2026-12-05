@@ -341,8 +341,8 @@ and the event sequence it expects.
 **Harness.** `sensor/tests/integration/outbox_model.py` runs the real dispatcher, database,
 and event bus under a cooperative scheduler that parks work before every lock region, every
 send and response, every bus callback, and a random share of database statements, and releases
-one piece at a time. It interleaves raising, updating, escalating, dismissing, resolving, and
-reactivating alerts; Clear History; retention; pruning finished rows; transient and persistent
+one piece at a time. It interleaves raising, updating, escalating, resolving, and reactivating
+alerts; dismissing and actioning them and reading incidents through the production API routes; Clear History; retention; pruning finished rows; transient and persistent
 enqueue failures and transient write failures; endpoints that succeed, refuse, redirect, or lose
 the response after the receiver has the request; every configuration change; delivery passes;
 self-test sends; restarts (every task stops and uncommitted writes are rolled back); and clock
@@ -353,3 +353,40 @@ a scripted schedule (each failed on 7f09bc9 for the stated reason) and runs fixe
 random schedules; `OUTBOX_SCHEDULES`, `OUTBOX_SEED`, `OUTBOX_STEPS`, and `OUTBOX_DB_POINTS` run
 longer or replay one.
 
+### Third release review fixes (2026-12-05)
+
+The third review of the 2.3.0 candidate (93de279) found these, each reproduced by a test that
+failed first for the stated reason.
+
+- **The operator's dismissal ends the episode.** `PUT /alerts/{id}/read` (the app's Dismiss
+  and Dismiss All), `PUT /alerts/{id}/action`, and `PUT /incidents/{id}/read` committed
+  `read_at` or `actioned_at` with no event, so the outbox kept the episode open and a
+  reconfirmation with the same title and severity was judged unchanged and never sent. Each
+  route now writes in `EventBus.transaction`, as the recorders do, and publishes
+  `alert.updated` for every alert it changed, with the alert as `GET /alerts` lists it (an
+  incident's latest alert carries its `alert_count`). A route that changes nothing writes
+  nothing and opens no transaction. The harness had modelled a dismissal as an event it
+  published itself; it now calls the routes, and its oracle closes an episode on the
+  operation, not on an event, so a route that tells the outbox nothing fails I1/I3 or I2.
+- **A send's outcome checks its claim.** Clear History can delete a claimed row mid-send,
+  and SQLite then reuses the alert id and the row id. `release` copied the old age onto the
+  new alert's pending row and deleted its severity history, and the fresh Critical expired.
+  Every outcome now first checks the claim is still there as claimed (row id, event
+  sequence, alert, method, episode, `sending`); if not, it changes no row and marks nothing
+  uncertain.
+- **V23 takes any `detail` text.** The episode backfill read `json_extract(detail)` without
+  `json_valid`, and an unread alert with plain-text detail stopped the migration.
+- **V23 keeps what an open V22 row folded.** A V22 row folded every event of its alert after
+  the method's previous row. Of those still in the log, from the last one raised before the
+  row was queued (earlier ones belonged to an earlier, possibly pruned, row), the latest of
+  each severity goes to `alert_delivery_levels`, so a Critical folded before a Low update is
+  still owed at High; and `raised_at` is when the first was raised, never later than
+  `enqueued_at`, so an expired event is not sent as fresh.
+- **V23 carries every V22 loss.** Method problem state now comes from expired and dropped
+  rows and from an open `system.delivery_failed` alert (problem open, no success since),
+  inserting a method row where none existed. A loss with no success after it and no open
+  alert is reported on the first pass.
+- **Held successors cost nothing per pass.** A pass reads only each alert's first held event;
+  the ones behind it are read one at a time once it is released. The wake is computed from
+  those first events, so a stuck event's backoff is no longer cut to one second by its
+  successors.
