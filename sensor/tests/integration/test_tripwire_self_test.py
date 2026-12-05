@@ -10,7 +10,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import re
 import socket
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -305,37 +304,8 @@ def _free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def _without_per_request_values(raw: bytes) -> bytes:
-    """Drop what the imitated server itself changes on every response.
-
-    The Date header, and the request id a development server writes into
-    each page. Both differ between any two clients, so they cannot tell a
-    probe from a stranger; everything else must match byte for byte.
-    """
-    raw = re.sub(rb"(?im)^date: [^\r\n]*\r\n", b"", raw)
-    return re.sub(rb'self\.__next_r="[A-Za-z0-9_-]+"', b'self.__next_r=""', raw)
-
-
-async def test_registered_probe_gets_the_same_bytes_as_any_client(
-    db, handler, event_bus, registry, classic,
-):
-    """Snapshot: the decoy cannot tell a self-test probe from a stranger."""
-    handler.subscribe_to(event_bus)
-    _orchestrator, decoy = classic
-
-    probe_port = _free_port(decoy.bind_address)
-    registry.register(
-        source_ip=decoy.bind_address, source_port=probe_port, decoy_id=DECOY_ID
-    )
-    probed = await asyncio.to_thread(
-        _raw_request, decoy.bind_address, decoy.port, probe_port
-    )
-    stranger = await asyncio.to_thread(
-        _raw_request, decoy.bind_address, decoy.port, None
-    )
-
-    assert probed
-    assert _without_per_request_values(probed) == _without_per_request_values(stranger)
+# The snapshot that a probe gets the same bytes as any client, for every
+# decoy type, is in test_tripwire_snapshot.py.
 
 
 def test_no_attacker_facing_module_can_reach_the_probe_registry():
