@@ -238,12 +238,14 @@ class SSDPScanner:
         responders = {source_ip for _, source_ip in responses}
         locations: list[str] = []
         unread: set[str] = set()
+        answered_without_location = False
         for raw, source_ip in responses:
             if source_ip != gateway_ip:
                 continue
             parsed = parse_ssdp_response(raw, source_ip)
             if parsed is None:
                 # No LOCATION: the answer offers no description to read.
+                answered_without_location = True
                 continue
             location = parsed["location"]
             if location in locations or location in unread:
@@ -269,6 +271,10 @@ class SSDPScanner:
                 for service in found.services:
                     if service not in services:
                         services.append(service)
+        if answered_without_location and not locations and not unread:
+            # The gateway answered the search but offered nothing to read:
+            # that says the sensor could not look, not that UPnP is off.
+            unread.add("<no LOCATION>")
         if unread:
             logger.warning(
                 "Could not read %d UPnP description(s) the gateway offered", len(unread)

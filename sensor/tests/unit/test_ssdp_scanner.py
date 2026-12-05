@@ -485,6 +485,29 @@ class TestGatewayServices:
         assert discovery.descriptions_unread == 2
 
     @pytest.mark.asyncio
+    async def test_a_gateway_answer_without_a_location_is_counted_unread(self, monkeypatch) -> None:
+        """The gateway answered the search but offered no description to read.
+
+        That is "could not look", not proof the gateway has no UPnP service,
+        even while other hosts on the LAN answer with descriptions.
+        """
+        scanner = SSDPScanner(
+            http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=_IGD_XML))
+        )
+
+        async def fake_msearch():
+            return [
+                ("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nUSN: uuid:x\r\n\r\n", "192.0.2.1"),
+                (_ssdp_reply("http://192.0.2.50:8080/desc.xml"), "192.0.2.50"),
+            ]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.gateway_answered is True
+        assert discovery.services == ()
+        assert discovery.descriptions_unread == 1
+
+    @pytest.mark.asyncio
     async def test_silence_from_the_whole_lan_is_reported_as_silence(self, monkeypatch) -> None:
         scanner = SSDPScanner(http_transport=StreamingMockTransport(lambda r: httpx.Response(500)))
 
