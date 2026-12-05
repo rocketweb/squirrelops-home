@@ -541,6 +541,30 @@ async def test_held_successors_of_one_alert_cost_the_same_each_pass(tmp_path) ->
         await world.close()
 
 
+async def test_the_poison_fault_goes_with_its_alert_not_its_id(tmp_path) -> None:
+    """Harness fault model. The poison fault (an alert that can never be
+    queued) was keyed by alert id, so after Clear History it fell on
+    whatever reused the id, the outbox's own delivery reports included, and
+    each report's give-up raised another a day later: a 300-step schedule
+    (``OUTBOX_SEED=1605523355 OUTBOX_STEPS=300``) never quiesced. A new alert
+    that reuses a poisoned alert's id is queued and delivered."""
+    world = await _world(tmp_path)
+    try:
+        old = await world.do(world.raise_alert("high", "Decoy tripped"))
+        world.faults.poisoned.add(old)
+        await world.settle()
+        await world.do(world.clear_history())
+        new = await _raise(world, "critical", "Write activity")
+        assert new == old, "the alert id is reused"
+        await _drain(world)
+        sent = world.oracle.receipts.get(("webhook", world.oracle.alert_key(new)), [])
+        assert [(r.event_type, r.event.title) for r in sent] == [("alert.new", "Write activity")]
+        await world.finish(keep_poison=True)
+        _clean(world)
+    finally:
+        await world.close()
+
+
 # ---------------------------------------------------------------------------
 # Randomized schedules
 # ---------------------------------------------------------------------------
@@ -552,6 +576,8 @@ _FIXED_SEEDS = list(range(1, 41)) + [
     1854196698, 542814684, 1419706214, 695467578,
     # Review 3: a dismissal through the API that announced nothing (I2, I6).
     2061905973, 56566922,
+    # The oracle judged a resolution against an expiry after it (I7).
+    1281128371, 292356306,
 ]
 
 

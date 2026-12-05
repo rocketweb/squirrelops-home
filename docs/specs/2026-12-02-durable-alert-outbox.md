@@ -390,3 +390,9 @@ failed first for the stated reason.
   the ones behind it are read one at a time once it is released. The wake is computed from
   those first events, so a stuck event's backoff is no longer cut to one second by its
   successors.
+- **Two harness corrections** found by longer random batches after these fixes. The poison
+  fault (an alert that can never be queued) now goes with its alert when Clear History or
+  retention deletes it; keyed by id, it fell on the outbox's own delivery reports that reused
+  the id, and the run never quiesced. The I7 oracle judges each resolution against the
+  successes and problems up to the moment it was published; it had counted an expiry that
+  came after the resolution.

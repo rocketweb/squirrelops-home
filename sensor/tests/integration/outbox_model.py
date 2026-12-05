@@ -498,7 +498,7 @@ class Oracle:
         self.problem_times: dict[str, list[datetime]] = {m: [] for m in QUEUED_METHODS}
         self.problem_told: dict[str, list[int]] = {m: [] for m in QUEUED_METHODS}
         self.acked: dict[tuple[tuple[int, int], str], int] = {}
-        self.resolutions: list[tuple[str, int]] = []
+        self.resolutions: list[tuple[str, datetime]] = []
         self.last_observed_tick = 0
         # Where the dispatcher's lock regions since the last observation began.
         self.region_starts: list[int] = []
@@ -528,9 +528,16 @@ class Oracle:
         return (self.generation.get(alert_id, 0), alert_id)
 
     def forget_alerts(self, deleted: set[int]) -> None:
-        """Alerts the operator deleted owe nothing; their ids may be reused."""
+        """Alerts the operator deleted owe nothing; their ids may be reused.
+
+        A poisoned alert's fault goes with it: the fault models one alert
+        that cannot be queued, not an id. Left on the id, it fell on the
+        outbox's own delivery reports that reused it, each report's give-up
+        raising another a day later, so the run could never quiesce.
+        """
         for alert_id in deleted:
             self.generation[alert_id] = self.generation.get(alert_id, 0) + 1
+        self.world.faults.poisoned -= deleted
 
     # -- events -------------------------------------------------------------
 
@@ -769,14 +776,17 @@ class Oracle:
             self.fail("I5", f"{method} dropped seq {row.event_seq} as missing while it exists")
 
     def on_resolution(self, method: str) -> None:
-        self.resolutions.append((method, self.tick))
+        self.resolutions.append((method, self.world.clock()))
 
     def _judge_resolutions(self) -> None:
-        for method, _ in self.resolutions:
+        """Each resolution against the successes and problems up to the
+        moment it was published. It is judged at the next observation, when
+        a drop or expiry after it may already be recorded."""
+        for method, at in self.resolutions:
             if method not in self.successes:
                 continue
-            successes = self.successes[method]
-            problems = self.problem_times[method]
+            successes = [when for when in self.successes[method] if when <= at]
+            problems = [when for when in self.problem_times[method] if when <= at]
             if not successes:
                 self.fail("I7", f"{method} delivery problem resolved without any success")
             elif problems and max(successes) < max(problems):
