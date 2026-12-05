@@ -7,6 +7,7 @@ migrations in order. Version 0 means no schema exists yet.
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 from datetime import UTC, datetime
 
@@ -2551,11 +2552,19 @@ async def _apply_v23(db: aiosqlite.Connection) -> None:
       cleared with the ``system.delivery_failed`` alert that reports it, so a
       restart between the two still reports it.
 
-    Existing rows are carried over: ``raised_at`` takes ``enqueued_at``,
-    ``episode`` is 1, the notified summary comes from each alert's latest
-    delivered row that still has one, and the problem state from the
-    expired and dropped rows. Every step checks before it acts, so the
-    migration is idempotent and safe to renumber; it follows V22.
+    Existing rows are carried over, ``episode`` 1, and the notified summary
+    from each alert's latest delivered row that still has one. An open V22
+    row folded every event of its alert after the method's previous row; for
+    those still in the log, ``alert_delivery_levels`` gets the latest of each
+    severity (so a Critical the row folded before a Low update is still owed
+    at High), and ``raised_at`` takes when the first of them was raised,
+    never later than ``enqueued_at`` (so an old event never looks fresh).
+    Each method's problem state comes from all V22 evidence: its expired and
+    dropped rows, and an open ``system.delivery_failed`` alert, which means
+    the problem is open even if housekeeping pruned the rows behind it. A
+    loss with no success after it and no open alert is reported on the first
+    pass. ``home_alerts.detail`` may be any text. Every step checks before it
+    acts, so the migration is idempotent and safe to renumber; it follows V22.
     """
     await db.execute("SAVEPOINT squirrelops_v23")
     try:
@@ -2604,8 +2613,22 @@ async def _apply_v23(db: aiosqlite.Connection) -> None:
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'alert_deliveries'"
         )
         row = await cursor.fetchone()
-        if row is not None and "'sending'" not in str(row[0]):
+        rebuild = row is not None and "'sending'" not in str(row[0])
+        if rebuild:
             await _v23_rebuild_deliveries(db)
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS alert_delivery_levels (
+                   delivery_id INTEGER NOT NULL
+                               REFERENCES alert_deliveries(id) ON DELETE CASCADE,
+                   severity    TEXT NOT NULL
+                               CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+                   event_seq   INTEGER NOT NULL,
+                   episode     INTEGER NOT NULL CHECK(episode >= 1),
+                   PRIMARY KEY (delivery_id, severity)
+               )"""
+        )
+        if rebuild:
+            await _v23_carry_open_rows(db)
 
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_deliveries_due "
@@ -2625,51 +2648,35 @@ async def _apply_v23(db: aiosqlite.Connection) -> None:
         )
 
         await db.execute(
-            """CREATE TABLE IF NOT EXISTS alert_delivery_levels (
-                   delivery_id INTEGER NOT NULL
-                               REFERENCES alert_deliveries(id) ON DELETE CASCADE,
-                   severity    TEXT NOT NULL
-                               CHECK(severity IN ('low', 'medium', 'high', 'critical')),
-                   event_seq   INTEGER NOT NULL,
-                   episode     INTEGER NOT NULL CHECK(episode >= 1),
-                   PRIMARY KEY (delivery_id, severity)
-               )"""
-        )
-        await db.execute(
             """INSERT OR IGNORE INTO alert_delivery_levels
                    (delivery_id, severity, event_seq, episode)
-               SELECT d.id, json_extract(e.payload, '$.severity'), d.event_seq, d.episode
-               FROM alert_deliveries d JOIN events e ON e.seq = d.event_seq
+               SELECT d.id, s.severity, d.event_seq, d.episode
+               FROM alert_deliveries d
+               JOIN (SELECT seq,
+                            CASE WHEN json_valid(payload)
+                                 THEN json_extract(payload, '$.severity') END AS severity
+                     FROM events) s ON s.seq = d.event_seq
                WHERE d.state IN ('pending', 'sending')
-                 AND json_valid(e.payload)
-                 AND json_extract(e.payload, '$.severity')
-                     IN ('low', 'medium', 'high', 'critical')"""
+                 AND s.severity IN ('low', 'medium', 'high', 'critical')"""
         )
 
-        if not await _column_exists(db, "alert_delivery_methods", "last_problem_at"):
+        carry_problems = not await _column_exists(
+            db, "alert_delivery_methods", "last_problem_at"
+        )
+        if carry_problems:
             await db.execute("ALTER TABLE alert_delivery_methods ADD COLUMN last_problem_at TEXT")
-            await db.execute(
-                """UPDATE alert_delivery_methods SET last_problem_at = (
-                       SELECT MAX(finished_at) FROM alert_deliveries d
-                       WHERE d.method = alert_delivery_methods.method
-                         AND d.state IN ('expired', 'dropped'))"""
-            )
         if not await _column_exists(db, "alert_delivery_methods", "delivered_since_problem"):
             await db.execute(
                 "ALTER TABLE alert_delivery_methods ADD COLUMN delivered_since_problem "
                 "INTEGER NOT NULL DEFAULT 0 CHECK(delivered_since_problem IN (0, 1))"
             )
-            await db.execute(
-                """UPDATE alert_delivery_methods SET delivered_since_problem = 1
-                   WHERE last_delivered_at IS NOT NULL
-                     AND (last_problem_at IS NULL OR last_delivered_at > last_problem_at)"""
-            )
-
         if not await _column_exists(db, "alert_delivery_methods", "report_due"):
             await db.execute(
                 "ALTER TABLE alert_delivery_methods ADD COLUMN report_due "
                 "INTEGER NOT NULL DEFAULT 0 CHECK(report_due IN (0, 1))"
             )
+        if carry_problems:
+            await _v23_carry_problem_state(db)
         await db.execute(
             "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
             (23, datetime.now(UTC).isoformat()),
@@ -2712,7 +2719,9 @@ async def _v23_rebuild_deliveries(db: aiosqlite.Connection) -> None:
         """INSERT OR IGNORE INTO alert_delivery_episodes (alert_id, episode, open)
            SELECT a.id, 1,
                   CASE WHEN a.read_at IS NULL AND a.actioned_at IS NULL
-                            AND json_extract(a.detail, '$.resolved_at') IS NULL
+                            AND (CASE WHEN json_valid(a.detail)
+                                      THEN json_extract(a.detail, '$.resolved_at') END)
+                                IS NULL
                        THEN 1 ELSE 0 END
            FROM home_alerts a
            WHERE a.id IN (SELECT alert_id FROM alert_deliveries)"""
@@ -2733,6 +2742,189 @@ async def _v23_rebuild_deliveries(db: aiosqlite.Connection) -> None:
            FROM alert_deliveries_v20"""
     )
     await db.execute("DROP TABLE alert_deliveries_v20")
+
+
+_ALERT_LEVELS = ("low", "medium", "high", "critical")
+
+
+def _v23_time(raw: object) -> datetime | None:
+    """A stored timestamp, or None if it is not one."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _v23_iso(value: datetime) -> str:
+    """The outbox's own timestamp format."""
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _v23_lifecycle(payload: dict) -> bool:
+    detail = payload.get("detail")
+    return bool(
+        payload.get("read_at")
+        or payload.get("actioned_at")
+        or (isinstance(detail, dict) and detail.get("resolved_at"))
+    )
+
+
+async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
+    """What each open V22 row carried: its folded severities and its age.
+
+    A V22 row folded every event of its alert after the method's previous
+    row for the alert (V22 skipped an event at or below the method's
+    highest queued sequence), up to its current event. Of those events
+    still in the log, the row's first is the last one raised before the row
+    was queued; any earlier one belonged to an earlier row, possibly pruned.
+    ``alert_delivery_levels`` gets the latest folded event of each severity,
+    and ``raised_at`` when the first was raised if that is earlier than
+    ``enqueued_at``. Events are read once, in one pass over the log.
+    """
+    cursor = await db.execute(
+        """SELECT id, alert_id, method, event_seq, enqueued_at, raised_at
+           FROM alert_deliveries WHERE state IN ('pending', 'sending')"""
+    )
+    rows = list(await cursor.fetchall())
+    if not rows:
+        return
+    alerts = {int(row[1]) for row in rows}
+    cursor = await db.execute(
+        """SELECT seq, payload, created_at FROM events
+           WHERE event_type IN ('alert.new', 'alert.updated') AND seq <= ?
+           ORDER BY seq""",
+        (max(int(row[3]) for row in rows),),
+    )
+    by_alert: dict[int, list[tuple[int, dict, datetime | None]]] = {}
+    for seq, raw, created_at in await cursor.fetchall():
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else None
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            continue
+        alert_id = payload.get("id")
+        if isinstance(alert_id, int) and alert_id in alerts:
+            by_alert.setdefault(alert_id, []).append((int(seq), payload, _v23_time(created_at)))
+
+    for delivery_id, alert_id, method, event_seq, enqueued_at, raised_at in rows:
+        cursor = await db.execute(
+            """SELECT MAX(event_seq) FROM alert_deliveries
+               WHERE alert_id = ? AND method = ? AND id != ? AND event_seq < ?""",
+            (alert_id, method, delivery_id, event_seq),
+        )
+        previous = (await cursor.fetchone())[0] or 0
+        folded = [
+            event for event in by_alert.get(int(alert_id), [])
+            if previous < event[0] <= event_seq
+            and (event[0] == event_seq or not _v23_lifecycle(event[1]))
+        ]
+        queued = _v23_time(enqueued_at)
+        if queued is not None:
+            before = [e for e in folded if e[2] is not None and e[2] <= queued]
+            if before:
+                first = max(e[0] for e in before)
+                folded = [e for e in folded if e[0] >= first]
+        latest: dict[str, int] = {}
+        for seq, payload, _ in folded:
+            severity = payload.get("severity")
+            if severity in _ALERT_LEVELS:
+                latest[severity] = max(latest.get(severity, 0), seq)
+        for severity, seq in latest.items():
+            await db.execute(
+                """INSERT INTO alert_delivery_levels (delivery_id, severity, event_seq, episode)
+                   VALUES (?, ?, ?, 1)
+                   ON CONFLICT(delivery_id, severity) DO UPDATE SET
+                       event_seq = excluded.event_seq
+                   WHERE excluded.event_seq > alert_delivery_levels.event_seq""",
+                (delivery_id, severity, seq),
+            )
+        times = [e[2] for e in folded if e[2] is not None]
+        current = _v23_time(raised_at)
+        if times and current is not None and min(times) < current:
+            await db.execute(
+                "UPDATE alert_deliveries SET raised_at = ? WHERE id = ?",
+                (_v23_iso(min(times)), delivery_id),
+            )
+
+
+async def _v23_carry_problem_state(db: aiosqlite.Connection) -> None:
+    """Each method's last drop or expiry, from every piece of V22 evidence.
+
+    An open ``system.delivery_failed`` alert for a method means its problem
+    is open: the rows behind it may have been pruned, and a success older
+    than the alert is no recovery. Expired and dropped rows still present
+    date the problem too. A loss with no success after it and no open alert
+    was never reported, so a report is due. A method with no row yet gets
+    one.
+    """
+    # Per method: the latest loss, open alert, and success; and whether an
+    # open alert exists (its time may be unreadable).
+    evidence: dict[str, dict[str, datetime | None]] = {}
+    has_open_alert: set[str] = set()
+
+    def note(method: str, key: str, value: object) -> None:
+        when = _v23_time(value)
+        entry = evidence.setdefault(method, {"loss": None, "alert": None, "delivered": None})
+        if when is not None and (entry[key] is None or when > entry[key]):
+            entry[key] = when
+
+    cursor = await db.execute(
+        """SELECT method, finished_at FROM alert_deliveries
+           WHERE state IN ('expired', 'dropped')"""
+    )
+    for method, finished_at in await cursor.fetchall():
+        note(str(method), "loss", finished_at)
+    cursor = await db.execute(
+        "SELECT method, delivered_at FROM alert_deliveries WHERE state = 'delivered'"
+    )
+    for method, delivered_at in await cursor.fetchall():
+        note(str(method), "delivered", delivered_at)
+    cursor = await db.execute(
+        """SELECT issue_key, created_at FROM home_alerts
+           WHERE alert_type = 'system.delivery_failed' AND issue_key LIKE 'delivery:%'
+             AND (CASE WHEN json_valid(detail)
+                       THEN json_extract(detail, '$.resolved_at') END) IS NULL"""
+    )
+    for issue_key, created_at in await cursor.fetchall():
+        method = str(issue_key).removeprefix("delivery:")
+        note(method, "alert", created_at)
+        has_open_alert.add(method)
+    cursor = await db.execute("SELECT method, last_delivered_at FROM alert_delivery_methods")
+    for method, last_delivered_at in await cursor.fetchall():
+        note(str(method), "delivered", last_delivered_at)
+
+    for method, entry in evidence.items():
+        loss, alert, delivered = entry["loss"], entry["alert"], entry["delivered"]
+        is_open = method in has_open_alert
+        problems = [when for when in (loss, alert) if when is not None]
+        last_problem = max(problems) if problems else None
+        if is_open:
+            delivered_since = False
+        elif loss is not None:
+            delivered_since = delivered is not None and delivered > loss
+        else:
+            delivered_since = delivered is not None
+        report_due = loss is not None and not delivered_since and not is_open
+        await db.execute(
+            """INSERT INTO alert_delivery_methods
+                   (method, consecutive_failures, last_problem_at, delivered_since_problem,
+                    report_due)
+               VALUES (?, 0, ?, ?, ?)
+               ON CONFLICT(method) DO UPDATE SET
+                   last_problem_at = excluded.last_problem_at,
+                   delivered_since_problem = excluded.delivered_since_problem,
+                   report_due = excluded.report_due""",
+            (
+                method,
+                _v23_iso(last_problem) if last_problem is not None else None,
+                1 if delivered_since else 0,
+                1 if report_due else 0,
+            ),
+        )
 
 
 async def _apply_v24(db: aiosqlite.Connection) -> None:
