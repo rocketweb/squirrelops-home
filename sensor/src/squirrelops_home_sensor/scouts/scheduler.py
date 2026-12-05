@@ -83,7 +83,6 @@ class ScoutScheduler:
         self._post_scout_hook = post_scout_hook
         self._last_mimics_deployed = 0
         self._last_deployment_error: str | None = None
-        self._cycle_hooks: list[tuple[str, Callable[[], Awaitable[object]]]] = []
 
     @property
     def last_scout_at(self) -> datetime | None:
@@ -134,18 +133,6 @@ class ScoutScheduler:
     ) -> None:
         """Set the post-scout conflict reconciliation/deployment callback."""
         self._post_scout_hook = hook
-
-    def add_cycle_hook(self, name: str, hook: Callable[[], Awaitable[object]]) -> None:
-        """Run ``hook`` after every scheduled scout cycle, on the same interval.
-
-        Hooks run outside the cycle lock, in order, after mimic
-        reconciliation. A hook that raises is logged and does not stop the
-        loop. A manual ``run_now`` does not run them, so the API call that
-        triggers it never waits on a hook. Hooks see nothing scouting
-        produces and change nothing an attacker can observe; the internet
-        exposure audit is the one user.
-        """
-        self._cycle_hooks.append((name, hook))
 
     async def start(self) -> None:
         """Start the scout scheduler as a background asyncio task."""
@@ -255,7 +242,6 @@ class ScoutScheduler:
                 await self._run_scout_cycle()
             except Exception:
                 logger.exception("Scout cycle failed")
-            await self._run_cycle_hooks()
 
             # Wait for interval or manual trigger
             interval_seconds = self._interval_minutes * 60
@@ -281,15 +267,6 @@ class ScoutScheduler:
                 pass
 
         logger.info("Scout scheduler loop ended")
-
-    async def _run_cycle_hooks(self) -> None:
-        for name, hook in list(self._cycle_hooks):
-            if self._shutdown.is_set():
-                return
-            try:
-                await hook()
-            except Exception:
-                logger.exception("Scout cycle hook %s failed", name)
 
     async def _run_scout_cycle(self) -> int:
         """Execute a single scout cycle across all devices with open ports."""

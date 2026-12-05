@@ -274,8 +274,8 @@ asks for.
 
 ### Internet exposure audit
 
-On the Squirrel Scouts interval the sensor reads the gateway's UPnP port
-mapping table. It is control surface and read only. The only SOAP action the
+On its own schedule (every 30 minutes by default, independent of Squirrel
+Scouts) the sensor reads the gateway's UPnP port mapping table. It is control surface and read only. The only SOAP action the
 client can build is `GetGenericPortMappingEntry`; it cannot send
 `AddPortMapping`, `DeletePortMapping`, or `GetExternalIPAddress`. The gateway
 is the address the privileged helper verified (`lan_context`); without one, as
@@ -288,8 +288,17 @@ than letting the search follow a VPN's route. When no LAN host answers, the
 audit records that it could not look and changes no state, so silence never
 reads as "UPnP off". Redirects and environment proxies are disabled,
 each answer is capped at 64 KiB and parsed with `defusedxml`, and a read stops
-at 256 entries and two minutes. When Router Guard pins the gateway, the audit
-will also require the pin to be intact.
+at 256 entries and two minutes. Each run also requires Router Guard's gateway
+pin to be intact for the verified gateway address, and otherwise records
+`gateway_unverified` and sends nothing. Intact means a gateway pin exists for
+that address (a first-use pin the operator has not confirmed counts), no Router
+Guard gateway alert is open (a changed MAC, a move, or several MACs claiming
+the address), and the latest gateway observation, if any, matches the pin. No
+pin at all is not intact: nothing vouches for the gateway yet. An unknown
+observation proves nothing either way, so the last conclusion stands, and the
+open alert is in the database, so a change seen before a restart still stops
+the audit after it. The first run waits for the first completed scan, so
+Router Guard has observed the gateway before the audit asks.
 
 The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
 creates nothing and its answer carries no external address, and the probe

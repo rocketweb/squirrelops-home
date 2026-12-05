@@ -1141,9 +1141,8 @@ port closes.
 
 Home devices open ports to the internet on their own. A camera, a game console,
 or a NAS asks the router for a port forward through UPnP, the router grants it,
-and nobody is told. With each Squirrel Scouts cycle, the sensor asks your
-router which ports it forwards from the internet and names the device behind
-each one.
+and nobody is told. Every 30 minutes, the sensor asks your router which ports
+it forwards from the internet and names the device behind each one.
 
 - **Read only.** The sensor sends the router one kind of UPnP request,
   "list port forward number N", and nothing else. It never adds, removes, or
@@ -1151,6 +1150,15 @@ each one.
   It talks only to the router address the privileged helper verified, refuses
   any other address the router's description points at, and does not follow
   redirects.
+- **Only a router Router Guard vouches for.** Before each read the sensor
+  checks [Router Guard](#router-guard). It asks the router nothing while Router
+  Guard has not pinned the router yet, has pinned a different router address,
+  or has an open Router Impersonation alert (the router answered from a new MAC
+  address, from several at once, or moved). A router pinned on first use that
+  you have not confirmed yet counts as vouched for. A scan where the router did
+  not answer changes nothing: an open alert keeps the audit stopped, including
+  after a restart. The dashboard card then says the check was skipped. It
+  starts again once the alert resolves or you accept the change.
 - **The first read is a review.** The forwards that exist the first time the
   sensor reads your router make one alert, "N ports are open to the internet",
   listing each with its device. Only forwards that appear after that alert one
@@ -1200,8 +1208,13 @@ What it cannot tell you:
   The search always leaves from the sensor's verified LAN address, so a VPN
   that takes over the default route does not carry it into the tunnel.
 - **Where it runs.** The audit needs the router address the macOS helper
-  verifies, so the Linux container does not read the router yet. It runs on the Squirrel
-  Scouts interval, so the Lite profile, which turns Scouts off, does not run it.
+  verifies, so the Linux container does not read the router yet. It has its own
+  schedule, separate from Squirrel Scouts, so it runs on every profile,
+  including Lite, and whether or not Scouts is on. The first check runs about
+  30 seconds after the sensor's first scan finishes, so Router Guard has seen
+  the router first, then every 30 minutes. To change the interval, set
+  `exposure_audit.interval_minutes` (5 to 1440) in the sensor's configuration
+  file and restart the sensor.
 
 The forward's description is text the device chose when it asked the router.
 It is kept on the sensor and shown in the app as "Router note", and never sent

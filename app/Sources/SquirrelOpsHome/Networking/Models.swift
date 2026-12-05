@@ -781,11 +781,11 @@ public struct InternetExposureStatus: Codable, Sendable, Equatable {
     public var auditNote: String? {
         switch lastStatus {
         case nil:
-            return "Not checked yet. The audit runs with each Squirrel Scouts cycle."
+            return "Not checked yet. The first check runs shortly after the sensor's first scan."
         case "no_gateway":
             return "The sensor has not verified your router's address, so it has not asked the router."
         case "gateway_unverified":
-            return "Skipped: the router's identity could not be verified."
+            return "Skipped: Router Guard has not confirmed this router, or reports that it changed. The sensor does not ask a router it cannot vouch for. Check Router Guard in Settings and any Router Guard alert."
         case "timeout":
             return "The router did not finish answering. The next cycle tries again."
         case "no_upnp":

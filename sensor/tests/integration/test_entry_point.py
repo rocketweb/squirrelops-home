@@ -121,7 +121,6 @@ def mock_subsystems() -> dict[str, Any]:
     mock_scout_scheduler = AsyncMock()
     mock_scout_scheduler.start = AsyncMock()
     mock_scout_scheduler.stop = AsyncMock()
-    mock_scout_scheduler.add_cycle_hook = MagicMock()
     mocks["scout_scheduler"] = mock_scout_scheduler
 
     mock_mimic_orchestrator = AsyncMock()
@@ -166,6 +165,15 @@ def mock_subsystems() -> dict[str, Any]:
     }
     mock_create_scouts = MagicMock(return_value=mock_scouts)
     mocks["create_scouts_subsystem"] = mock_create_scouts
+
+    # Internet exposure audit, on its own schedule.
+    mock_exposure_scheduler = MagicMock()
+    mock_exposure_scheduler.start = AsyncMock()
+    mock_exposure_scheduler.stop = AsyncMock()
+    mocks["exposure_scheduler"] = mock_exposure_scheduler
+    mocks["create_exposure_audit_scheduler"] = MagicMock(
+        return_value=mock_exposure_scheduler
+    )
 
     # FastAPI app factory
     mock_app = MagicMock()
@@ -283,6 +291,12 @@ def patched(mock_subsystems: dict[str, Any]):
             patch(
                 "squirrelops_home_sensor.__main__.create_scouts_subsystem",
                 mock_subsystems["create_scouts_subsystem"],
+            )
+        )
+        stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.create_exposure_audit_scheduler",
+                mock_subsystems["create_exposure_audit_scheduler"],
             )
         )
         stack.enter_context(
@@ -535,12 +549,32 @@ class TestEntryPointStartup:
 
         mock_subsystems["create_retention_scheduler"].assert_called_once()
         mock_subsystems["retention_scheduler"].start.assert_awaited_once()
-        # The internet exposure audit rides on the Scouts interval.
-        mock_subsystems["scout_scheduler"].add_cycle_hook.assert_called_once()
-        assert (
-            mock_subsystems["scout_scheduler"].add_cycle_hook.call_args.args[0]
-            == "internet_exposure"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scouts_enabled", [True, False], ids=["scouts", "no-scouts"])
+    async def test_starts_and_stops_the_exposure_audit_on_its_own_schedule(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+        scouts_enabled: bool,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        if not scouts_enabled:
+            mock_subsystems["create_scouts_subsystem"].return_value = None
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        create = mock_subsystems["create_exposure_audit_scheduler"]
+        create.assert_called_once()
+        # Router Guard's monitor gates the audit on the gateway pin.
+        assert create.call_args.args[3] is (
+            mock_subsystems["scan_loop"].network_identity_monitor
         )
+        mock_subsystems["exposure_scheduler"].start.assert_awaited_once()
+        mock_subsystems["exposure_scheduler"].stop.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_starts_scan_loop(

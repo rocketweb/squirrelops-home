@@ -3,13 +3,16 @@
 Home devices open ports to the internet on their own. A camera, a game
 console, or a NAS asks the router for a mapping through UPnP, the router
 grants it, and nobody is told. This audit reads the gateway's UPnP port
-mapping table on the Squirrel Scouts interval, names the device behind each
-mapping, and alerts when a new one appears.
+mapping table on its own schedule (``ExposureAuditScheduler``, every 30
+minutes by default), names the device behind each mapping, and alerts when a
+new one appears.
 
 Rules (docs/specs/2026-12-02-internet-exposure-audit.md):
 
 1. Read only, and only the verified gateway (``network.upnp_igd``). The
    product never changes a mapping and never asks for the public address.
+   Nothing is sent unless the helper verified the gateway address and Router
+   Guard's gateway pin is intact (``RouterGuardGatewayCheck``).
 2. The first complete read is a review, not a storm: the mappings that exist
    then make one grouped alert, ``exposure:review``. Only mappings that appear
    afterwards alert individually, grouped by ``exposure:<proto>:<port>``.
@@ -38,6 +41,7 @@ Alert payloads carry no ``source_ip``, ``source_mac``, or ``device_id``.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
@@ -49,11 +53,20 @@ import aiosqlite
 
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
 from squirrelops_home_sensor.devices.decoy_filter import is_decoy_device_ip
+from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.network.upnp_igd import (
     GatewayDiscovery,
     PortMappingEntry,
     PortMappingTable,
     WanConnectionService,
+)
+from squirrelops_home_sensor.security.network_identity import (
+    ALERT_TYPE_FOR_KIND,
+    ISSUE_KEY_FOR_KIND,
+    compare,
+)
+from squirrelops_home_sensor.security.network_identity import (
+    GATEWAY as GATEWAY_PIN_KIND,
 )
 from squirrelops_home_sensor.security.port_risks import drift_port, is_high_risk_exposure
 
@@ -62,6 +75,10 @@ logger = logging.getLogger(__name__)
 REMOVAL_CONFIRM_READS = 2
 LOW_FINDING_MISSES = 3
 AUDIT_DEADLINE_SECONDS = 120.0
+# The Squirrel Scouts default the audit ran on before it had its own timer.
+DEFAULT_AUDIT_INTERVAL_MINUTES = 30
+AUDIT_INITIAL_DELAY_SECONDS = 30.0
+SCHEDULER_STOP_TIMEOUT_SECONDS = 10.0
 REMOVED_RETENTION = timedelta(days=90)
 
 ISSUE_REVIEW = "exposure:review"
@@ -979,9 +996,10 @@ class InternetExposureAudit:
     nat_pmp_probe:
         Answers whether the gateway speaks NAT-PMP or PCP, or None to skip.
     gateway_pin_intact:
-        When Router Guard pins the gateway, returns False while the pin is
-        broken. The audit then sends nothing, because the address it would
-        trust may belong to an impostor.
+        Called with the gateway address the audit is about to ask. Returns
+        False unless Router Guard vouches for that gateway
+        (``RouterGuardGatewayCheck``). The audit then sends nothing, because
+        the address it would trust may belong to an impostor.
     """
 
     def __init__(
@@ -992,7 +1010,7 @@ class InternetExposureAudit:
         discover: Callable[[str], Awaitable[GatewayDiscovery]],
         client_factory: Callable[[str], _MappingReader],
         nat_pmp_probe: Callable[[str, str], Awaitable[bool]] | None,
-        gateway_pin_intact: Callable[[], Awaitable[bool]] | None = None,
+        gateway_pin_intact: Callable[[str], Awaitable[bool]] | None = None,
         deadline_seconds: float = AUDIT_DEADLINE_SECONDS,
     ) -> None:
         self._ledger = ledger
@@ -1011,7 +1029,9 @@ class InternetExposureAudit:
             if context is None:
                 await self._ledger.record_status("no_gateway")
                 return AuditOutcome("no_gateway")
-            if self._gateway_pin_intact is not None and not await self._gateway_pin_intact():
+            if self._gateway_pin_intact is not None and not await self._gateway_pin_intact(
+                context.gateway_ip
+            ):
                 logger.warning("Internet exposure audit skipped: the gateway pin is not intact")
                 await self._ledger.record_status("gateway_unverified")
                 return AuditOutcome("gateway_unverified")
@@ -1068,6 +1088,186 @@ class InternetExposureAudit:
             if natpmp is False:
                 natpmp = None
         return RouterReport(igd_found=igd_found, table=table, natpmp=natpmp)
+
+
+class RouterGuardGatewayCheck:
+    """Whether Router Guard vouches for the gateway the audit is about to ask.
+
+    Intact means all of these hold:
+
+    * Router Guard holds a gateway pin. A first-use pin the operator has not
+      confirmed counts: it is what the sensor has trusted since it first saw
+      the network. No pin means Router Guard has not seen the gateway yet, or
+      saw it contested before it could pin, so nothing vouches for it.
+    * The pin is for this address. A pin for another gateway says nothing
+      about this one.
+    * No Router Guard gateway alert is open. Both a changed gateway (a new
+      MAC or address) and a contested one (several MACs) keep one open until
+      the network matches the pin again or the operator accepts the change.
+      The alert is in the database, so it holds across a restart.
+    * The latest gateway observation this run, if there is one, matches the
+      pin. This covers a change whose alert was removed by Clear History.
+
+    An unknown observation (the gateway did not answer ARP, the ARP inventory
+    was degraded) is not evidence either way. Router Guard neither raises nor
+    clears on one, so the last conclusion stands: intact stays intact, and an
+    open alert keeps the audit stopped. A pin that cannot be read counts as
+    not intact.
+    """
+
+    def __init__(self, monitor: Any, db: aiosqlite.Connection) -> None:
+        self._monitor = monitor
+        self._db = db
+
+    async def __call__(self, gateway_ip: str) -> bool:
+        problem = await self.problem(gateway_ip)
+        if problem is not None:
+            logger.warning("Router Guard does not vouch for the gateway: %s", problem)
+            return False
+        return True
+
+    async def problem(self, gateway_ip: str) -> str | None:
+        """Why the pin is not intact for ``gateway_ip``, or None when it is."""
+        try:
+            pin = await self._monitor.store.active(GATEWAY_PIN_KIND)
+        except Exception:
+            logger.exception("Could not read the gateway pin")
+            return "the gateway pin could not be read"
+        if pin is None:
+            return "Router Guard has not pinned the gateway yet"
+        if not _same_address(pin.value.get("ip"), gateway_ip):
+            return "Router Guard pinned a different gateway address"
+        if await self._gateway_alert_open():
+            return "Router Guard reports the gateway changed or is contested"
+        latest = self._monitor.latest_observation(GATEWAY_PIN_KIND)
+        if latest is not None and latest.value is not None:
+            if compare(GATEWAY_PIN_KIND, pin.value, latest.value).entries:
+                return "the latest gateway observation does not match the pin"
+        return None
+
+    async def _gateway_alert_open(self) -> bool:
+        cursor = await self._db.execute(
+            """SELECT 1 FROM home_alerts
+               WHERE alert_type = ? AND issue_key = ? AND device_count > 0
+               LIMIT 1""",
+            (
+                ALERT_TYPE_FOR_KIND[GATEWAY_PIN_KIND].value,
+                ISSUE_KEY_FOR_KIND[GATEWAY_PIN_KIND],
+            ),
+        )
+        return await cursor.fetchone() is not None
+
+
+def _same_address(left: object, right: object) -> bool:
+    try:
+        return ipaddress.ip_address(str(left)) == ipaddress.ip_address(str(right))
+    except ValueError:
+        return False
+
+
+class ExposureAuditScheduler:
+    """Run the audit on its own timer, whatever Squirrel Scouts is doing.
+
+    The first audit waits for the first completed scan, so Router Guard has
+    observed the gateway (and pinned it on first use) before the audit asks
+    whether the pin is intact, then for ``initial_delay_seconds``. After that
+    it runs every ``interval_seconds``. An audit that raises is logged and the
+    schedule continues. ``stop`` lets an audit in progress finish for up to
+    ``stop_timeout_seconds``, then cancels it.
+    """
+
+    def __init__(
+        self,
+        run: Callable[[], Awaitable[object]],
+        event_bus: Any,
+        *,
+        interval_seconds: float = DEFAULT_AUDIT_INTERVAL_MINUTES * 60.0,
+        initial_delay_seconds: float = AUDIT_INITIAL_DELAY_SECONDS,
+        stop_timeout_seconds: float = SCHEDULER_STOP_TIMEOUT_SECONDS,
+    ) -> None:
+        if interval_seconds <= 0:
+            raise ValueError("The exposure audit interval must be positive")
+        self._run = run
+        self._bus = event_bus
+        self._interval = float(interval_seconds)
+        self._initial_delay = max(0.0, float(initial_delay_seconds))
+        self._stop_timeout = float(stop_timeout_seconds)
+        self._first_scan = asyncio.Event()
+        self._shutdown = asyncio.Event()
+        self._subscription: Any = None
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def interval_seconds(self) -> float:
+        return self._interval
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(self) -> None:
+        if self.running:
+            return
+        self._shutdown.clear()
+        self._subscription = self._bus.subscribe(
+            [EventType.SYSTEM_SCAN_COMPLETE], self._on_scan_complete
+        )
+        self._task = asyncio.create_task(self._loop(), name="internet-exposure-audit")
+        logger.info(
+            "Internet exposure audit scheduled every %.0f minutes after the first scan",
+            self._interval / 60,
+        )
+
+    async def stop(self) -> None:
+        self._shutdown.set()
+        if self._subscription is not None:
+            self._bus.unsubscribe(self._subscription)
+            self._subscription = None
+        task, self._task = self._task, None
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=self._stop_timeout)
+        except TimeoutError:
+            logger.warning(
+                "Internet exposure audit did not stop in %.0fs; cancelling it",
+                self._stop_timeout,
+            )
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    async def _on_scan_complete(self, event: dict[str, Any]) -> None:
+        self._first_scan.set()
+
+    async def _wait(self, event: asyncio.Event, timeout: float | None) -> bool:
+        """Wait for ``event`` or shutdown. Returns False on shutdown."""
+        waiters = [asyncio.ensure_future(self._shutdown.wait())]
+        if event is not self._shutdown:
+            waiters.append(asyncio.ensure_future(event.wait()))
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return not self._shutdown.is_set()
+
+    async def _loop(self) -> None:
+        if not await self._wait(self._first_scan, None):
+            return
+        if not await self._wait(self._shutdown, self._initial_delay):
+            return
+        while not self._shutdown.is_set():
+            try:
+                await self._run()
+            except Exception:
+                logger.exception("Internet exposure audit failed")
+            if not await self._wait(self._shutdown, self._interval):
+                return
 
 
 def _merge(tables: Iterable[PortMappingTable]) -> PortMappingTable:
