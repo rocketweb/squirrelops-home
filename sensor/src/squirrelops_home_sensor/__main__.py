@@ -517,8 +517,12 @@ class _ScanLoopWrapper:
         return self._loop.subnet
 
     def latest_mac_for(self, ip: str) -> str | None:
-        """The hardware address the last ARP sweep saw at ``ip``."""
+        """The hardware address a recent ARP sweep saw at ``ip``."""
         return self._loop.latest_mac_for(ip)
+
+    def arp_sighting(self, ip: str) -> Any:
+        """The hardware address a recent ARP sweep saw at ``ip``, and when."""
+        return self._loop.arp_sighting(ip)
 
     def set_classifier_mode(self, mode: str, config: dict[str, Any]) -> None:
         """Rebuild the optional LLM fallback for a live profile change."""
@@ -688,7 +692,7 @@ def create_honey_name_monitor(
         event_bus=event_bus,
         listener=create_name_query_listener(sensor_ip=sensor_ip),
         self_addresses=self_addresses,
-        arp_mac=scan_loop.latest_mac_for,
+        hardware_sighting=scan_loop.arp_sighting,
     )
 
 
@@ -803,6 +807,7 @@ def create_orchestrator(
     db: Any,
     event_bus: Any,
     deployment_secret: bytes | None = None,
+    hardware_sighting: Any | None = None,
 ) -> Any:
     """Create the decoy orchestrator.
 
@@ -837,6 +842,7 @@ def create_orchestrator(
             deployment_secret=deployment_secret,
             restart_max_attempts=int(decoy_cfg.get("restart_max_attempts", 3)),
             restart_window_seconds=int(decoy_cfg.get("restart_window_seconds", 300)),
+            hardware_sighting=hardware_sighting,
         ),
         health_check_interval=int(decoy_cfg.get("health_check_interval", 1800)),
     )
@@ -847,6 +853,7 @@ def create_scouts_subsystem(
     db: Any,
     event_bus: Any,
     priv_ops: Any,
+    hardware_sighting: Any | None = None,
 ) -> dict[str, Any] | None:
     """Create the Squirrel Scouts subsystem (scout engine, scheduler, IP manager, mimic orchestrator).
 
@@ -944,6 +951,7 @@ def create_scouts_subsystem(
         port_forward_manager=port_fwd,
         sensor_hostnames=sensor_hostnames,
         backend_bind_address_for=priv_ops.listener_bind_address,
+        hardware_sighting=hardware_sighting,
     )
     # Every scheduled or manual scout cycle also fills available mimic capacity.
     scheduler.set_post_scout_hook(mimic_orchestrator.evaluate_and_deploy)
@@ -1558,6 +1566,7 @@ async def run_sensor(
             db=db,
             event_bus=event_bus,
             deployment_secret=deployment_secret,
+            hardware_sighting=scan_loop.arp_sighting,
         )
         runtime.orchestrator = orchestrator
 
@@ -1569,6 +1578,7 @@ async def run_sensor(
             db=db,
             event_bus=event_bus,
             priv_ops=priv_ops,
+            hardware_sighting=scan_loop.arp_sighting,
         )
         scout_scheduler = scouts["scheduler"] if scouts else None
         mimic_orchestrator = scouts["mimic_orchestrator"] if scouts else None
@@ -1608,6 +1618,7 @@ async def run_sensor(
                 state_dir=Path(config["sensor"]["data_dir"]).parent
                 / "run/deception-guest",
                 grading_exclusion=probe_registry.expects,
+                hardware_sighting=scan_loop.arp_sighting,
             )
         runtime.deep_orchestrator = deep_orchestrator
         if mimic_orchestrator is not None:
@@ -1783,7 +1794,6 @@ async def run_sensor(
             event_bus=event_bus,
             incident_grouper=incident_grouper,
             probe_registry=probe_registry,
-            arp_mac=scan_loop.latest_mac_for,
         )
         decoy_alert_handler.subscribe_to(event_bus)
         runtime.decoy_alert_handler = decoy_alert_handler

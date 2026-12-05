@@ -16,9 +16,10 @@ import pytest_asyncio
 
 from squirrelops_home_sensor.alerts.device_handler import DeviceAlertHandler
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from tests.fake_event_transactions import TransactionalFake
 
 
-class FakeEventBus:
+class FakeEventBus(TransactionalFake):
     def __init__(self) -> None:
         self.published: list[tuple[str, dict[str, Any]]] = []
         self._subscribers: dict[str, list[Any]] = {}

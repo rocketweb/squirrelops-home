@@ -957,18 +957,21 @@ class NameProbe:
         )
         await self._db.commit()
 
-    async def _mark_confirmed(self, round_id: str, source_ip: str, held_ids: list[int]) -> None:
+    async def _mark_confirmed(
+        self, round_id: str, source_ip: str, held_ids: list[int], db: aiosqlite.Connection
+    ) -> None:
         """Mark this lookup's answers from the source, and the held evidence it
         confirmed, so neither confirms anything again.
 
-        Runs inside the recorder's alert transaction and does not commit.
+        Runs on ``db``, the connection holding the recorder's alert
+        transaction, and does not commit.
         """
-        await self._db.execute(
+        await db.execute(
             "UPDATE name_probe_observations SET confirmed = 1 "
             "WHERE probe_round = ? AND answered_by_ip = ?",
             (round_id, source_ip),
         )
-        await self._db.executemany(
+        await db.executemany(
             "UPDATE name_probe_observations SET confirmed = 1 WHERE id = ?",
             [(row_id,) for row_id in held_ids],
         )

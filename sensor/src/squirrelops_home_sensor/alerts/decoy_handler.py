@@ -3,10 +3,10 @@
 Subscribes to ``decoy.trip`` and ``decoy.credential_trip`` events on the
 event bus. For actionable events it:
 
-1. Inserts a ``home_alerts`` row.
+1. Inserts a ``home_alerts`` row and its ``alert.new`` event in one
+   transaction, so the ``AlertDispatcher`` can deliver notifications (Slack,
+   APNS, log) even if the sensor stops before subscribers hear of it.
 2. Groups the alert into an incident via ``IncidentGrouper``.
-3. Publishes ``alert.new`` so the ``AlertDispatcher`` can deliver
-   notifications (Slack, APNS, log).
 
 Every connection is still written to ``decoy_connections`` and reflected in
 the service counter. Protocol-defined automatic discovery traffic is kept as
@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -38,6 +38,7 @@ from squirrelops_home_sensor.db.queries import (
     insert_decoy_connection,
     mark_credential_tripped,
 )
+from squirrelops_home_sensor.events.attribution import observed_hardware
 from squirrelops_home_sensor.selftest.registry import (
     ProbeOutcome,
     ProbeRegistry,
@@ -58,6 +59,7 @@ _MAX_QUEUED_BAIT_EVENTS = 256
 class EventBusProtocol(Protocol):
     async def publish(self, event_type: str, payload: dict[str, Any], source_id: str | None = None) -> int: ...
     def subscribe(self, event_types: list[str], callback: Any) -> Any: ...
+    def transaction(self, db: aiosqlite.Connection) -> AbstractAsyncContextManager[Any]: ...
 
 
 class IncidentGrouperProtocol(Protocol):
@@ -97,10 +99,12 @@ class DecoyAlertHandler:
     incident_grouper:
         Groups alerts by source IP into incidents.  May be ``None`` to
         skip incident grouping.
-    arp_mac:
-        The hardware address the latest ARP sweep saw at an IP address, if
-        any. It names the device behind a connection; see ``_source_device``.
-        Without it every source is matched by its IP address alone.
+
+    The device behind a connection is named by the hardware address its
+    producer recorded when the connection arrived (``source_hardware``); see
+    ``_source_device``. The handler never consults the scan cache itself:
+    by the time a trip is processed, a newer sweep may have given the address
+    to another device.
     """
 
     def __init__(
@@ -110,12 +114,10 @@ class DecoyAlertHandler:
         event_bus: EventBusProtocol,
         incident_grouper: IncidentGrouperProtocol | None = None,
         probe_registry: ProbeRegistry | None = None,
-        arp_mac: Callable[[str], str | None] | None = None,
     ) -> None:
         self._db = db
         self._event_bus = event_bus
         self._incident_grouper = incident_grouper
-        self._arp_mac = arp_mac
         self._bait_followed = BaitFollowedRecorder(
             db=db, event_bus=event_bus, incident_grouper=incident_grouper
         )
@@ -417,7 +419,7 @@ class DecoyAlertHandler:
         source_ip = payload.get("source_ip")
         if not isinstance(source_ip, str) or not source_ip:
             return False
-        device, _ = await self._source_device(source_ip)
+        device, _ = await self._source_device(payload)
         return bool(device and device["trusted_scanner"])
 
     @staticmethod
@@ -462,140 +464,153 @@ class DecoyAlertHandler:
         of indistinguishable high-severity rows.
         """
         source_ip = str(payload.get("source_ip") or "unknown")
-        # Fold repeat hits from one device, not one address: when the ARP
-        # sweep names a hardware address, an alert recorded for a different
-        # one belongs to the device that held the address before. An alert
-        # recorded before any hardware address was known can still fold.
-        _, source_mac = await self._source_device(payload.get("source_ip"))
-        cursor = await self._db.execute(
-            """SELECT alert.*, incident.status AS incident_status
-               FROM home_alerts alert
-               LEFT JOIN incidents incident ON incident.id = alert.incident_id
-               WHERE alert.alert_type = ?
-                 AND alert.source_ip = ?
-                 AND (
-                     ? IS NULL
-                     OR alert.source_mac IS NULL
-                     OR lower(alert.source_mac) = lower(?)
-                 )
-                 AND alert.read_at IS NULL
-                 AND alert.actioned_at IS NULL
-                 AND (
-                     alert.incident_id IS NULL
-                     OR incident.status = 'active'
-                 )
-               ORDER BY alert.id DESC
-               LIMIT 1""",
-            (AlertType.DECOY_TRIP.value, source_ip, source_mac, source_mac),
-        )
-        existing = await cursor.fetchone()
-        if existing is None:
-            alert_id = await self._create_alert(
-                AlertType.DECOY_TRIP,
-                payload,
-                source_event_seq=source_event_seq,
+        async with self._event_bus.transaction(self._db) as transaction:
+            # Fold repeat hits from one device, not one address: when the ARP
+            # sweep names a hardware address, an alert recorded for a different
+            # one belongs to the device that held the address before. An alert
+            # recorded before any hardware address was known can still fold.
+            device, source_mac = await self._source_device(payload)
+            cursor = await self._db.execute(
+                """SELECT alert.*, incident.status AS incident_status
+                   FROM home_alerts alert
+                   LEFT JOIN incidents incident ON incident.id = alert.incident_id
+                   WHERE alert.alert_type = ?
+                     AND alert.source_ip = ?
+                     AND (
+                         ? IS NULL
+                         OR alert.source_mac IS NULL
+                         OR lower(alert.source_mac) = lower(?)
+                     )
+                     AND alert.read_at IS NULL
+                     AND alert.actioned_at IS NULL
+                     AND (
+                         alert.incident_id IS NULL
+                         OR incident.status = 'active'
+                     )
+                   ORDER BY alert.id DESC
+                   LIMIT 1""",
+                (AlertType.DECOY_TRIP.value, source_ip, source_mac, source_mac),
             )
-            return alert_id, alert_id is not None
+            existing = await cursor.fetchone()
+            if existing is None:
+                alert_id = await self._insert_alert(
+                    transaction,
+                    AlertType.DECOY_TRIP,
+                    payload,
+                    source_event_seq=source_event_seq,
+                )
+                return alert_id, alert_id is not None
 
-        now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        detail = self._merged_trip_detail(existing, payload, observed_at=now)
-        endpoint_count = len(detail["endpoints"])
-        new_severity, title = trip_presentation(
-            source_ip=source_ip,
-            dest_port=payload.get("dest_port", detail.get("dest_port", "?")),
-            decoy_name=detail.get("decoy_name") or payload.get("decoy_name"),
-            strongest_intent=_clean_intent(detail.get("strongest_intent")),
-            max_stage=_clean_stage(detail.get("max_narrative_stage")),
-            endpoint_count=endpoint_count,
-        )
-        # Severity only ever rises. A row that reached write activity stays
-        # Critical even if the next connection is a plain probe.
-        try:
-            prior_severity = Severity(str(existing["severity"]))
-        except ValueError:
-            prior_severity = Severity.HIGH
-        severity = max(prior_severity, new_severity, key=lambda s: s._rank)
-        detail_json = json.dumps(detail)
-
-        update_cursor = await self._db.execute(
-            """UPDATE home_alerts
-               SET title = ?, detail = ?, severity = ?,
-                   source_mac = COALESCE(source_mac, ?)
-               WHERE id = ?
-                 AND read_at IS NULL
-                 AND actioned_at IS NULL
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
-            (
-                title,
-                detail_json,
-                severity.value,
-                source_mac,
-                int(existing["id"]),
-                source_event_seq,
-            ),
-        )
-        if update_cursor.rowcount != 1:
-            await self._db.commit()
-            alert_id = await self._create_alert(
-                AlertType.DECOY_TRIP,
-                payload,
-                source_event_seq=source_event_seq,
+            now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            detail = self._merged_trip_detail(existing, payload, observed_at=now)
+            endpoint_count = len(detail["endpoints"])
+            new_severity, title = trip_presentation(
+                source_ip=source_ip,
+                dest_port=payload.get("dest_port", detail.get("dest_port", "?")),
+                decoy_name=detail.get("decoy_name") or payload.get("decoy_name"),
+                strongest_intent=_clean_intent(detail.get("strongest_intent")),
+                max_stage=_clean_stage(detail.get("max_narrative_stage")),
+                endpoint_count=endpoint_count,
             )
-            return alert_id, alert_id is not None
+            # Severity only ever rises. A row that reached write activity stays
+            # Critical even if the next connection is a plain probe.
+            try:
+                prior_severity = Severity(str(existing["severity"]))
+            except ValueError:
+                prior_severity = Severity.HIGH
+            severity = max(prior_severity, new_severity, key=lambda s: s._rank)
+            detail_json = json.dumps(detail)
 
-        incident_id = existing["incident_id"]
-        if incident_id is not None:
-            await self._db.execute(
-                """UPDATE incidents
-                   SET last_alert_at = ?,
-                       summary = ?
-                   WHERE id = ? AND status = 'active'""",
+            # A device unknown at the first trip may be named by this one.
+            update_cursor = await self._db.execute(
+                """UPDATE home_alerts
+                   SET title = ?, detail = ?, severity = ?,
+                       source_mac = COALESCE(source_mac, ?),
+                       device_id = COALESCE(device_id, ?)
+                   WHERE id = ?
+                     AND read_at IS NULL
+                     AND actioned_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM events
+                         WHERE event_type = 'alerts.history_cleared'
+                           AND seq >= ?
+                     )""",
                 (
-                    now,
-                    self._scan_summary(
-                        source_ip=source_ip,
-                        connection_count=int(detail["connection_count"]),
-                        endpoint_count=endpoint_count,
-                    ),
-                    int(incident_id),
+                    title,
+                    detail_json,
+                    severity.value,
+                    source_mac,
+                    device["id"] if device is not None else None,
+                    int(existing["id"]),
+                    source_event_seq,
                 ),
             )
-        await self._db.commit()
+            if update_cursor.rowcount != 1:
+                alert_id = await self._insert_alert(
+                    transaction,
+                    AlertType.DECOY_TRIP,
+                    payload,
+                    source_event_seq=source_event_seq,
+                )
+                return alert_id, alert_id is not None
 
-        await self._event_bus.publish(
-            "alert.updated",
-            {
-                "id": int(existing["id"]),
-                "alert_type": AlertType.DECOY_TRIP.value,
-                "severity": severity.value,
-                "title": title,
-                "source_ip": source_ip,
-                "source_mac": existing["source_mac"],
-                "created_at": existing["created_at"],
-                "incident_id": incident_id,
-                "read_at": None,
-                "actioned_at": None,
-                "alert_count": None,
-                "connection_count": int(detail["connection_count"]),
-                "ports": detail["ports"],
-                "service_counts": detail["service_counts"],
-                "intruder_intent": detail.get("intruder_intent"),
-                "narrative_stage": detail.get("narrative_stage"),
-                "summary": trip_summary(detail),
-                "device_id": self._coerce_int(existing["device_id"]),
-                "decoy_id": self._coerce_int(existing["decoy_id"]),
-                "decoy_name": detail.get("latest_decoy_name") or detail.get("decoy_name"),
-                "dest_port": self._coerce_int(payload.get("dest_port", detail.get("dest_port"))),
-                "protocol": detail.get("protocol"),
-                "source_event_seq": source_event_seq,
-            },
-            source_id=source_ip,
-        )
+            incident_id = existing["incident_id"]
+            if incident_id is not None:
+                await self._db.execute(
+                    """UPDATE incidents
+                       SET last_alert_at = ?,
+                           summary = ?
+                       WHERE id = ? AND status = 'active'""",
+                    (
+                        now,
+                        self._scan_summary(
+                            source_ip=source_ip,
+                            connection_count=int(detail["connection_count"]),
+                            endpoint_count=endpoint_count,
+                        ),
+                        int(incident_id),
+                    ),
+                )
+
+            # Announce the row as it now stands, with what this trip filled in.
+            cursor = await self._db.execute(
+                "SELECT * FROM home_alerts WHERE id = ?", (int(existing["id"]),)
+            )
+            updated = await cursor.fetchone()
+            if updated is None:
+                raise RuntimeError("Folded decoy alert disappeared mid-transaction")
+            await transaction.publish(
+                "alert.updated",
+                {
+                    "id": int(updated["id"]),
+                    "alert_type": AlertType.DECOY_TRIP.value,
+                    "severity": updated["severity"],
+                    "title": updated["title"],
+                    "source_ip": source_ip,
+                    "source_mac": updated["source_mac"],
+                    "created_at": updated["created_at"],
+                    "incident_id": incident_id,
+                    "read_at": None,
+                    "actioned_at": None,
+                    "alert_count": None,
+                    "connection_count": int(detail["connection_count"]),
+                    "ports": detail["ports"],
+                    "service_counts": detail["service_counts"],
+                    "intruder_intent": detail.get("intruder_intent"),
+                    "narrative_stage": detail.get("narrative_stage"),
+                    "summary": trip_summary(detail),
+                    "device_id": self._coerce_int(updated["device_id"]),
+                    "decoy_id": self._coerce_int(updated["decoy_id"]),
+                    "decoy_name": detail.get("latest_decoy_name") or detail.get("decoy_name"),
+                    "dest_port": self._coerce_int(
+                        payload.get("dest_port", detail.get("dest_port"))
+                    ),
+                    "protocol": detail.get("protocol"),
+                    "source_event_seq": source_event_seq,
+                },
+                source_id=source_ip,
+            )
         logger.info(
             "Updated decoy activity alert %d for %s (%d connections, "
             "%d endpoints)",
@@ -824,7 +839,7 @@ class DecoyAlertHandler:
             if decoy_id is None:
                 return
             source_ip = payload.get("source_ip", "unknown")
-            _, source_mac = await self._source_device(source_ip)
+            _, source_mac = await self._source_device(payload)
             credential_id = None
             if credential_used:
                 cred = await get_credential_by_value(self._db, credential_used)
@@ -891,28 +906,36 @@ class DecoyAlertHandler:
             },
         )
 
-    async def _source_device(self, source_ip: object) -> tuple[aiosqlite.Row | None, str | None]:
+    async def _source_device(
+        self, payload: dict[str, Any]
+    ) -> tuple[aiosqlite.Row | None, str | None]:
         """The inventory device behind a connection, and its hardware address.
 
         Decoy connections carry only an IP address, so the hardware address
-        is the one the latest ARP sweep saw there. It names the device: with
-        one in hand and no device that has it, the source is a device the
-        inventory does not know yet, and the device last seen at the address
-        must not lend it a name, a hardware address, or a trusted-scanner
-        exemption. Only when no hardware address was seen does the address
-        decide. The honey-name recorder applies the same rule.
+        is the one a recent ARP sweep had seen there when the connection
+        arrived, recorded in the event (``source_hardware``). It names the
+        device: with one in hand and no device that has it, the source is a
+        device the inventory does not know yet, and the device last seen at
+        the address must not lend it a name, a hardware address, or a
+        trusted-scanner exemption. When no recent sweep had seen the address,
+        nothing names the device, so none is named. Only an event from a
+        producer with no sweep to consult falls back to the address. The
+        honey-name recorder applies the same rule.
         """
+        source_ip = payload.get("source_ip")
         if not isinstance(source_ip, str) or not source_ip:
             return None, None
-        observed = self._arp_mac(source_ip) if self._arp_mac is not None else None
-        if observed:
+        hardware = observed_hardware(payload)
+        if hardware.mac is not None:
             async with self._db.execute(
                 "SELECT id, mac_address, hostname, vendor, trusted_scanner FROM devices "
                 "WHERE lower(mac_address) = ? ORDER BY last_seen DESC LIMIT 1",
-                (observed.lower(),),
+                (hardware.mac.lower(),),
             ) as cur:
                 device = await cur.fetchone()
-            return device, (device["mac_address"] if device else observed)
+            return device, (device["mac_address"] if device else hardware.mac)
+        if hardware.checked:
+            return None, None
         async with self._db.execute(
             "SELECT id, mac_address, hostname, vendor, trusted_scanner FROM devices "
             "WHERE ip_address = ? ORDER BY last_seen DESC LIMIT 1",
@@ -940,7 +963,7 @@ class DecoyAlertHandler:
 
         # The device behind the connection enriches the alert with its
         # hardware address, hostname, and vendor.
-        device, source_mac = await self._source_device(source_ip)
+        device, source_mac = await self._source_device(payload)
         device_id = device["id"] if device else None
 
         intent = _clean_intent(payload.get("intruder_intent"))
@@ -1036,7 +1059,21 @@ class DecoyAlertHandler:
         *,
         source_event_seq: int,
     ) -> int | None:
-        """Insert an alert unless its source event predates a history clear."""
+        """Insert an alert and its event unless the source predates a history clear."""
+        async with self._event_bus.transaction(self._db) as transaction:
+            return await self._insert_alert(
+                transaction, alert_type, payload, source_event_seq=source_event_seq
+            )
+
+    async def _insert_alert(
+        self,
+        transaction: Any,
+        alert_type: AlertType,
+        payload: dict[str, Any],
+        *,
+        source_event_seq: int,
+    ) -> int | None:
+        """Write the alert row and its ``alert.new`` in ``transaction``."""
         draft = await self._build_alert(alert_type, payload)
         severity = draft.severity
         title = draft.title
@@ -1073,7 +1110,6 @@ class DecoyAlertHandler:
                 source_event_seq,
             ),
         )
-        await self._db.commit()
         if cursor.rowcount != 1:
             return None
 
@@ -1081,7 +1117,7 @@ class DecoyAlertHandler:
         if alert_id is None:
             raise RuntimeError("Alert insert did not return an ID")
 
-        await self._event_bus.publish(
+        await transaction.publish(
             "alert.new",
             {
                 "id": alert_id,

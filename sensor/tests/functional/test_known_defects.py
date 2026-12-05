@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from squirrelops_home_sensor.network.port_forward import PortForwardManager
+from tests.fake_event_transactions import TransactionalFake
 
 # ---------------------------------------------------------------------------
 # KD-4: config endpoint returns secrets
@@ -231,7 +232,7 @@ class TestB09NoFalseDegradedDuringRegistration:
 # KD-3: rolling decoy-trip alerts notify once and then go silent
 # ---------------------------------------------------------------------------
 
-class _RecordingBus:
+class _RecordingBus(TransactionalFake):
     """Captures subscriptions and publications."""
 
     def __init__(self):

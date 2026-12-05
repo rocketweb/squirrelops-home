@@ -17,10 +17,11 @@ import pytest_asyncio
 
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from tests.fake_event_transactions import TransactionalFake
 
 # -- Helpers ---------------------------------------------------------------
 
-class FakeEventBus:
+class FakeEventBus(TransactionalFake):
     """Minimal event bus that records publications and delivers to subscribers."""
 
     def __init__(self) -> None:
@@ -945,22 +946,31 @@ class TestTrustedScanner:
 class TestTrustedScannerIdentity:
     """Trust, and the device an alert names, follow the hardware address.
 
-    The ARP sweep's latest hardware address at the source address names the
-    device. A device the inventory does not know never inherits the trust or
-    the identity of the device last seen at that address; only when no
-    hardware address was seen does the handler fall back to the address.
+    The hardware address a recent ARP sweep saw at the source address when
+    the connection arrived, recorded in the trip, names the device. A device
+    the inventory does not know never inherits the trust or the identity of
+    the device last seen at that address. When no recent sweep had seen the
+    address, no device is named; only a trip from a producer with no sweep to
+    consult falls back to the address.
     """
 
     SCANNER_MAC = "00:00:5E:00:53:10"
     NEWCOMER_MAC = "00:00:5E:00:53:20"
+    SEEN_AT = "2026-10-18T11:58:00.000000Z"
 
-    @staticmethod
-    def _handler(db, bus, arp: dict[str, str]) -> DecoyAlertHandler:
-        h = DecoyAlertHandler(
-            db=db, event_bus=bus, incident_grouper=AsyncMock(), arp_mac=arp.get
-        )
+    def _handler(self, db, bus, arp: dict[str, str] | None) -> DecoyAlertHandler:
+        """``arp`` is what the producer's sweep shows; None for no sweep at all."""
+        self._arp = arp
+        h = DecoyAlertHandler(db=db, event_bus=bus, incident_grouper=AsyncMock())
         h.subscribe_to(bus)
         return h
+
+    def _hardware(self, ip: str) -> dict[str, Any]:
+        arp = getattr(self, "_arp", None)
+        if arp is None:
+            return {}
+        mac = arp.get(ip)
+        return {"source_hardware": {"mac": mac, "seen_at": self.SEEN_AT if mac else None}}
 
     async def _seed_scanner(self, db, ip: str) -> int:
         cursor = await db.execute(
@@ -972,11 +982,11 @@ class TestTrustedScannerIdentity:
         await db.commit()
         return int(cursor.lastrowid)
 
-    @staticmethod
-    async def _trip(bus, ip: str, **extra: Any) -> None:
+    async def _trip(self, bus, ip: str, **extra: Any) -> None:
+        """A trip as its producer publishes it, with the sweep's sighting then."""
         await bus.deliver("decoy.trip", {
             "source_ip": ip, "source_port": 40000, "dest_port": 80, "protocol": "tcp",
-            "timestamp": "2026-10-18T12:00:00Z", **extra,
+            "timestamp": "2026-10-18T12:00:00Z", **self._hardware(ip), **extra,
         })
 
     @pytest.mark.asyncio
@@ -1028,6 +1038,58 @@ class TestTrustedScannerIdentity:
         assert [m.lower() for m in macs] == ["00:00:5e:00:53:31", "00:00:5e:00:53:32"]
 
     @pytest.mark.asyncio
+    async def test_a_trip_keeps_the_device_seen_when_it_connected(self, db, bus):
+        """The address passes to a trusted scanner while the trip waits its turn.
+
+        The trip carries the hardware address the ARP sweep had seen when the
+        connection was made. A later sweep that gives the address to the
+        operator's scanner must not lend the earlier connection its exemption.
+        """
+        await self._seed_scanner(db, "192.0.2.21")
+        arp = {"192.0.2.21": self.NEWCOMER_MAC}
+        self._handler(db, bus, arp)
+        payload = self._trip_payload("192.0.2.21")
+        # The trip was recorded; a sweep now finds the scanner at the address
+        # before the handler gets to it.
+        arp["192.0.2.21"] = self.SCANNER_MAC
+        await bus.deliver("decoy.trip", payload)
+
+        async with db.execute("SELECT source_mac, device_id FROM home_alerts") as cur:
+            rows = await cur.fetchall()
+        assert [(r["source_mac"], r["device_id"]) for r in rows] == [(self.NEWCOMER_MAC, None)]
+        assert len(bus.events_of_type("alert.new")) == 1
+
+    def _trip_payload(self, ip: str) -> dict[str, Any]:
+        return {
+            "source_ip": ip, "source_port": 40000, "dest_port": 80, "protocol": "tcp",
+            "timestamp": "2026-10-18T12:00:00Z", **self._hardware(ip),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_folded_update_carries_the_hardware_address_it_recorded(self, db, bus):
+        """The first trip came before the device was known; the second names it."""
+        self._handler(db, bus, None)
+        await self._trip(bus, "192.0.2.22")
+        await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen)
+               VALUES ('192.0.2.22', ?, 'test-host-c', '2026-10-18T00:00:00Z',
+                       '2026-10-18T12:00:00Z')""",
+            (self.NEWCOMER_MAC,),
+        )
+        await db.commit()
+
+        await self._trip(bus, "192.0.2.22")
+
+        async with db.execute("SELECT source_mac FROM home_alerts") as cur:
+            assert [r["source_mac"] for r in await cur.fetchall()] == [self.NEWCOMER_MAC]
+        [first] = bus.events_of_type("alert.new")
+        [update] = bus.events_of_type("alert.updated")
+        assert first["source_mac"] is None
+        assert update["id"] == first["id"]
+        assert update["source_mac"] == self.NEWCOMER_MAC
+        assert update["device_id"] is not None
+
+    @pytest.mark.asyncio
     async def test_the_scanner_at_its_own_address_is_still_exempt(self, db, bus):
         await self._seed_scanner(db, "192.0.2.20")
         self._handler(db, bus, {"192.0.2.20": self.SCANNER_MAC.lower()})
@@ -1052,14 +1114,30 @@ class TestTrustedScannerIdentity:
         assert connections == []  # no decoy_id in the payload, so no connection row
 
     @pytest.mark.asyncio
-    async def test_without_an_observed_address_the_ip_still_decides(self, db, bus):
+    async def test_without_a_sweep_to_consult_the_ip_still_decides(self, db, bus):
         await self._seed_scanner(db, "192.0.2.20")
-        self._handler(db, bus, {})
+        self._handler(db, bus, None)
 
         await self._trip(bus, "192.0.2.20")
 
         async with db.execute("SELECT COUNT(*) FROM home_alerts") as cur:
             assert (await cur.fetchone())[0] == 0
+
+    @pytest.mark.asyncio
+    async def test_an_address_no_recent_sweep_saw_names_no_device(self, db, bus):
+        """The inventory's address for the scanner is as stale as the sweep.
+
+        No recent sweep saw who was at the address, so the scanner that was
+        last recorded there neither excuses the trip nor names its source.
+        """
+        await self._seed_scanner(db, "192.0.2.20")
+        self._handler(db, bus, {})
+
+        await self._trip(bus, "192.0.2.20")
+
+        async with db.execute("SELECT source_mac, device_id FROM home_alerts") as cur:
+            rows = await cur.fetchall()
+        assert [(r["source_mac"], r["device_id"]) for r in rows] == [(None, None)]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("observed", [SCANNER_MAC, NEWCOMER_MAC])
@@ -1072,7 +1150,7 @@ class TestTrustedScannerIdentity:
         await bus.deliver("decoy.credential_trip", {
             "source_ip": "192.0.2.20", "source_port": 40001, "dest_port": 445,
             "credential_used": "admin:example-only", "timestamp": "2026-10-18T12:00:00Z",
-            "detection_method": "decoy_http",
+            "detection_method": "decoy_http", **self._hardware("192.0.2.20"),
         })
 
         async with db.execute("SELECT severity, source_mac FROM home_alerts") as cur:

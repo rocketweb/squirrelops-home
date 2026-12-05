@@ -1028,6 +1028,9 @@ class _PendingEvent:
     alert_id: int
     source_ip: str | None
     is_new: bool
+    # The event's sequence number once written with its alert row; 0 if a
+    # history clear suppressed it.
+    seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -1298,98 +1301,46 @@ class NetworkIdentityMonitor:
         summary = _summary(kind, difference, claimants)
         title = difference.title
 
-        async with self._bus.serialized():
+        # The alert row and its event commit together, under the ordering
+        # lock Clear History also takes.
+        async with self._bus.transaction(self._db) as transaction:
             existing = await self._open_alert(kind)
-            try:
-                if existing is None:
-                    cursor = await self._db.execute(
-                        """INSERT INTO home_alerts
-                           (alert_type, severity, title, detail, issue_key,
-                            device_count, risk_description, remediation,
-                            source_ip, source_mac, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            alert_type.value,
-                            severity.value,
-                            title,
-                            json.dumps(detail, sort_keys=True),
-                            issue_key,
-                            max(1, len(difference.entries)),
-                            _RISK_DESCRIPTION[kind],
-                            _REMEDIATION[kind],
-                            source_ip,
-                            source_mac,
-                            now_iso,
-                        ),
-                    )
-                    alert_id = cursor.lastrowid
-                    if alert_id is None:
-                        raise RuntimeError("network identity alert insert did not return an id")
-                    await self._db.commit()
-                    return [
-                        _PendingEvent(
-                            event_type="alert.new",
-                            payload=_payload(
-                                alert_id=alert_id,
-                                alert_type=alert_type,
-                                severity=severity.value,
-                                title=title,
-                                source_ip=source_ip,
-                                source_mac=source_mac,
-                                created_at=now_iso,
-                                incident_id=None,
-                                read_at=None,
-                                actioned_at=None,
-                                detail=detail,
-                                summary=summary,
-                                device_count=max(1, len(difference.entries)),
-                                issue_key=issue_key,
-                            ),
-                            issue_key=issue_key,
-                            alert_id=alert_id,
-                            source_ip=source_ip,
-                            is_new=True,
-                        )
-                    ]
-
-                previous = _load_json(existing["detail"])
-                if isinstance(previous, dict) and previous.get("observed") == observed:
-                    # Same claim as last cycle. Nobody is notified again.
-                    return []
-                # A material change: different claimants. Reactivate the
-                # alert even if it was dismissed, because what it describes
-                # is no longer what the operator dismissed.
-                existing_severity = Severity(existing["severity"])
-                new_severity = max(existing_severity, severity)
-                await self._db.execute(
-                    """UPDATE home_alerts
-                       SET title = ?, detail = ?, severity = ?, device_count = ?,
-                           source_ip = ?, source_mac = ?,
-                           read_at = NULL, actioned_at = NULL, action_note = NULL
-                       WHERE id = ?""",
+            if existing is None:
+                cursor = await self._db.execute(
+                    """INSERT INTO home_alerts
+                       (alert_type, severity, title, detail, issue_key,
+                        device_count, risk_description, remediation,
+                        source_ip, source_mac, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
+                        alert_type.value,
+                        severity.value,
                         title,
                         json.dumps(detail, sort_keys=True),
-                        new_severity.value,
+                        issue_key,
                         max(1, len(difference.entries)),
+                        _RISK_DESCRIPTION[kind],
+                        _REMEDIATION[kind],
                         source_ip,
                         source_mac,
-                        existing["id"],
+                        now_iso,
                     ),
                 )
-                await self._db.commit()
-                return [
+                alert_id = cursor.lastrowid
+                if alert_id is None:
+                    raise RuntimeError("network identity alert insert did not return an id")
+                events = [
                     _PendingEvent(
-                        event_type="alert.updated",
+                        event_type="alert.new",
                         payload=_payload(
-                            alert_id=existing["id"],
+                            alert_id=alert_id,
                             alert_type=alert_type,
-                            severity=new_severity.value,
+                            severity=severity.value,
                             title=title,
                             source_ip=source_ip,
                             source_mac=source_mac,
-                            created_at=existing["created_at"],
-                            incident_id=existing["incident_id"],
+                            created_at=now_iso,
+                            incident_id=None,
                             read_at=None,
                             actioned_at=None,
                             detail=detail,
@@ -1398,20 +1349,70 @@ class NetworkIdentityMonitor:
                             issue_key=issue_key,
                         ),
                         issue_key=issue_key,
-                        alert_id=existing["id"],
+                        alert_id=alert_id,
                         source_ip=source_ip,
-                        is_new=False,
+                        is_new=True,
                     )
                 ]
-            except Exception:
-                await self._db.rollback()
-                raise
+                return await self._stage(transaction, events)
+
+            previous = _load_json(existing["detail"])
+            if isinstance(previous, dict) and previous.get("observed") == observed:
+                # Same claim as last cycle. Nobody is notified again.
+                return []
+            # A material change: different claimants. Reactivate the
+            # alert even if it was dismissed, because what it describes
+            # is no longer what the operator dismissed.
+            existing_severity = Severity(existing["severity"])
+            new_severity = max(existing_severity, severity)
+            await self._db.execute(
+                """UPDATE home_alerts
+                   SET title = ?, detail = ?, severity = ?, device_count = ?,
+                       source_ip = ?, source_mac = ?,
+                       read_at = NULL, actioned_at = NULL, action_note = NULL
+                   WHERE id = ?""",
+                (
+                    title,
+                    json.dumps(detail, sort_keys=True),
+                    new_severity.value,
+                    max(1, len(difference.entries)),
+                    source_ip,
+                    source_mac,
+                    existing["id"],
+                ),
+            )
+            events = [
+                _PendingEvent(
+                    event_type="alert.updated",
+                    payload=_payload(
+                        alert_id=existing["id"],
+                        alert_type=alert_type,
+                        severity=new_severity.value,
+                        title=title,
+                        source_ip=source_ip,
+                        source_mac=source_mac,
+                        created_at=existing["created_at"],
+                        incident_id=existing["incident_id"],
+                        read_at=None,
+                        actioned_at=None,
+                        detail=detail,
+                        summary=summary,
+                        device_count=max(1, len(difference.entries)),
+                        issue_key=issue_key,
+                    ),
+                    issue_key=issue_key,
+                    alert_id=existing["id"],
+                    source_ip=source_ip,
+                    is_new=False,
+                )
+            ]
+            return await self._stage(transaction, events)
 
     async def _resolve(self, kind: str, *, note: str) -> list[_PendingEvent]:
         alert_type = ALERT_TYPE_FOR_KIND[kind]
         issue_key = ISSUE_KEY_FOR_KIND[kind]
         now_iso = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        async with self._bus.serialized():
+        async with self._bus.transaction(self._db) as transaction:
             existing = await self._open_alert(kind)
             if existing is None:
                 return []
@@ -1420,52 +1421,48 @@ class NetworkIdentityMonitor:
                 detail = {}
             detail["resolved_at"] = now_iso
             title = f"Resolved: {existing['title']}"
-            try:
-                await self._db.execute(
-                    """UPDATE home_alerts
-                       SET title = ?, detail = ?, device_count = 0,
-                           read_at = COALESCE(read_at, ?),
-                           actioned_at = COALESCE(actioned_at, ?),
-                           action_note = COALESCE(action_note, ?)
-                       WHERE id = ?""",
-                    (
-                        title,
-                        json.dumps(detail, sort_keys=True),
-                        now_iso,
-                        now_iso,
-                        note,
-                        existing["id"],
-                    ),
-                )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-        return [
-            _PendingEvent(
-                event_type="alert.updated",
-                payload=_payload(
-                    alert_id=existing["id"],
-                    alert_type=alert_type,
-                    severity=existing["severity"],
-                    title=title,
-                    source_ip=existing["source_ip"],
-                    source_mac=existing["source_mac"],
-                    created_at=existing["created_at"],
-                    incident_id=existing["incident_id"],
-                    read_at=existing["read_at"] or now_iso,
-                    actioned_at=existing["actioned_at"] or now_iso,
-                    detail=detail,
-                    summary=None,
-                    device_count=0,
-                    issue_key=issue_key,
+            await self._db.execute(
+                """UPDATE home_alerts
+                   SET title = ?, detail = ?, device_count = 0,
+                       read_at = COALESCE(read_at, ?),
+                       actioned_at = COALESCE(actioned_at, ?),
+                       action_note = COALESCE(action_note, ?)
+                   WHERE id = ?""",
+                (
+                    title,
+                    json.dumps(detail, sort_keys=True),
+                    now_iso,
+                    now_iso,
+                    note,
+                    existing["id"],
                 ),
-                issue_key=issue_key,
-                alert_id=existing["id"],
-                source_ip=existing["source_ip"],
-                is_new=False,
             )
-        ]
+            events = [
+                _PendingEvent(
+                    event_type="alert.updated",
+                    payload=_payload(
+                        alert_id=existing["id"],
+                        alert_type=alert_type,
+                        severity=existing["severity"],
+                        title=title,
+                        source_ip=existing["source_ip"],
+                        source_mac=existing["source_mac"],
+                        created_at=existing["created_at"],
+                        incident_id=existing["incident_id"],
+                        read_at=existing["read_at"] or now_iso,
+                        actioned_at=existing["actioned_at"] or now_iso,
+                        detail=detail,
+                        summary=None,
+                        device_count=0,
+                        issue_key=issue_key,
+                    ),
+                    issue_key=issue_key,
+                    alert_id=existing["id"],
+                    source_ip=existing["source_ip"],
+                    is_new=False,
+                )
+            ]
+            return await self._stage(transaction, events)
 
     async def _correlated_partner(
         self,
@@ -1496,13 +1493,23 @@ class NetworkIdentityMonitor:
                 return row
         return None
 
-    async def _emit(self, events: list[_PendingEvent]) -> None:
+    @staticmethod
+    async def _stage(
+        transaction: Any, events: list[_PendingEvent]
+    ) -> list[_PendingEvent]:
+        """Write each event in the alert row's transaction."""
         for event in events:
-            seq = await self._bus.publish(
+            event.seq = await transaction.publish(
                 event.event_type,
                 event.payload,
                 source_id=f"issue:{event.issue_key}",
             )
+        return events
+
+    async def _emit(self, events: list[_PendingEvent]) -> None:
+        """After the commit: group new alerts into incidents."""
+        for event in events:
+            seq = event.seq
             if (
                 event.is_new
                 and event.source_ip

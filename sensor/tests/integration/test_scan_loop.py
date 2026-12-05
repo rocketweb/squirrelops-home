@@ -2141,3 +2141,73 @@ class TestProbeCooldown:
         monkeypatch.setattr(device_manager, "ports_verified_open_since", broken)
         kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
         assert kwargs["deferred"] == {"192.0.2.1": frozenset({3306})}
+
+
+class TestArpAttributionSnapshot:
+    """The address-to-hardware map used to attribute traffic says how old it is."""
+
+    @staticmethod
+    def _loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+              mock_mdns_browser, mock_ssdp_scanner) -> ScanLoop:
+        return ScanLoop(
+            device_manager=device_manager,
+            event_bus=event_bus,
+            privileged_ops=mock_ops,
+            subnet="192.0.2.0/24",
+            scan_interval=300,
+            port_scanner=mock_port_scanner,
+            mdns_browser=mock_mdns_browser,
+            ssdp_scanner=mock_ssdp_scanner,
+        )
+
+    @pytest.mark.parametrize("later_sweep", ["failed", "empty", "without_the_address"])
+    async def test_an_address_not_seen_again_stops_naming_a_device_after_a_bounded_age(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner, later_sweep,
+    ):
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [
+            ("192.0.2.50", "0:0:5e:0:53:50"),
+            ("192.0.2.51", "00:00:5E:00:53:51"),
+        ]
+        await loop.run_single_scan()
+        assert loop.latest_mac_for("192.0.2.50") == "00:00:5E:00:53:50"
+
+        if later_sweep == "failed":
+            mock_ops.arp_scan.side_effect = RuntimeError("helper unavailable")
+        elif later_sweep == "empty":
+            mock_ops.arp_scan.return_value = []
+        else:
+            mock_ops.arp_scan.return_value = [("192.0.2.51", "00:00:5E:00:53:51")]
+        now[0] += 300
+        await loop.run_single_scan()
+        # One missed sweep is tolerated: a quiet device still names itself.
+        assert loop.latest_mac_for("192.0.2.50") == "00:00:5E:00:53:50"
+
+        now[0] += 301
+        await loop.run_single_scan()
+        assert loop.latest_mac_for("192.0.2.50") is None
+        if later_sweep == "without_the_address":
+            # Seen in every sweep, so still trusted.
+            assert loop.latest_mac_for("192.0.2.51") == "00:00:5E:00:53:51"
+        else:
+            assert loop.latest_mac_for("192.0.2.51") is None
+
+    async def test_hardware_seen_at_a_new_address_no_longer_names_the_old_one(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        mock_ops.arp_scan.return_value = [("192.0.2.52", "00:00:5E:00:53:52")]
+        await loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [("192.0.2.53", "00:00:5E:00:53:52")]
+        await loop.run_single_scan()
+
+        assert loop.latest_mac_for("192.0.2.52") is None
+        sighting = loop.arp_sighting("192.0.2.53")
+        assert sighting is not None and sighting.mac == "00:00:5E:00:53:52"
+        assert sighting.seen_at.endswith("Z")

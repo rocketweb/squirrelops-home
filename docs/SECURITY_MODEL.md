@@ -203,12 +203,17 @@ overwrote before they were read, and the sensor counts and logs them.
 ### Trusted scanners
 
 An operator can mark a device as a trusted scanner from its detail view, through
-the paired-client API. The mark is read at event time and matched against the
-most recently seen device holding a connection's source IP. That device's decoy
-connections are recorded and counted but do not create or update Decoy Trip
-alerts. Credential trips always alert. A host that takes over a trusted
-scanner's IP address is suppressed the same way, so mark only devices with
-stable addresses. The mark never changes a decoy's responses.
+the paired-client API. The mark is read at event time. The device it applies to
+is named by the hardware address an ARP sweep saw at the connection's source IP
+within the last two scan intervals, recorded with the event when the connection
+or honey-name lookup arrives, so a sweep that later gives the address to the
+scanner cannot excuse an earlier connection. A failed or empty sweep refreshes
+nothing, so its predecessor's answers age out. With no recent sighting the
+event names no device and nothing is excused. That device's decoy connections
+are recorded and counted but do not create or update Decoy Trip alerts.
+Credential trips always alert. A host that takes over a trusted scanner's IP
+address has a different hardware address and still alerts. The mark never
+changes a decoy's responses.
 
 ### Detection self-test probes
 

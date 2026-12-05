@@ -16,6 +16,9 @@ One alert per device per kind, keyed through ``issue_key``, so a flapping
 device cannot page repeatedly. Device alerts do not join incidents: an
 incident is an attack session against decoys from one source, and a device
 joining the network is not that.
+
+An alert row and its event are written in one transaction, so a stored alert
+is always delivered.
 """
 
 from __future__ import annotations
@@ -41,9 +44,7 @@ _ALERTING_TRUST = frozenset({"unknown", "rejected"})
 
 
 class EventBusProtocol:
-    async def publish(
-        self, event_type: str, payload: dict[str, Any], source_id: str | None = None
-    ) -> int: ...
+    def transaction(self, db: aiosqlite.Connection) -> Any: ...
     def subscribe(self, event_types: list[str], callback: Any) -> Any: ...
 
 
@@ -234,51 +235,51 @@ class DeviceAlertHandler:
         severity: Severity = severity_for_alert_type(alert_type)
         now = _now()
         detail_json = json.dumps(detail, sort_keys=True)
-        # Same guard as the decoy handler: an event that predates a history
-        # clear must not resurrect a row the operator just removed.
-        cursor = await self._db.execute(
-            """INSERT INTO home_alerts
-               (alert_type, severity, title, detail, source_ip, source_mac,
-                device_id, issue_key, device_count, created_at)
-               SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?
-               WHERE NOT EXISTS (
-                   SELECT 1 FROM events
-                   WHERE event_type = 'alerts.history_cleared' AND seq >= ?
-               )""",
-            (
-                alert_type.value, severity.value, title, detail_json,
-                source_ip, source_mac, device_id, issue_key, now, seq,
-            ),
-        )
-        await self._db.commit()
-        if cursor.rowcount != 1:
-            logger.info("Ignored pre-clear %s event at sequence %d", alert_type.value, seq)
-            return
-        alert_id = cursor.lastrowid
-        if alert_id is None:
-            raise RuntimeError("Device alert insert did not return an ID")
-        await self._event_bus.publish(
-            "alert.new",
-            {
-                "id": alert_id,
-                "alert_type": alert_type.value,
-                "severity": severity.value,
-                "title": title,
-                "source_ip": source_ip,
-                "source_mac": source_mac,
-                "device_id": device_id,
-                "created_at": now,
-                "incident_id": None,
-                "read_at": None,
-                "actioned_at": None,
-                "summary": _summary(detail),
-                "issue_key": issue_key,
-                "alert_count": None,
-                "device_count": 1,
-                "source_event_seq": seq,
-            },
-            source_id=f"device:{device_id}",
-        )
+        async with self._event_bus.transaction(self._db) as transaction:
+            # Same guard as the decoy handler: an event that predates a history
+            # clear must not resurrect a row the operator just removed.
+            cursor = await self._db.execute(
+                """INSERT INTO home_alerts
+                   (alert_type, severity, title, detail, source_ip, source_mac,
+                    device_id, issue_key, device_count, created_at)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM events
+                       WHERE event_type = 'alerts.history_cleared' AND seq >= ?
+                   )""",
+                (
+                    alert_type.value, severity.value, title, detail_json,
+                    source_ip, source_mac, device_id, issue_key, now, seq,
+                ),
+            )
+            if cursor.rowcount != 1:
+                logger.info("Ignored pre-clear %s event at sequence %d", alert_type.value, seq)
+                return
+            alert_id = cursor.lastrowid
+            if alert_id is None:
+                raise RuntimeError("Device alert insert did not return an ID")
+            await transaction.publish(
+                "alert.new",
+                {
+                    "id": alert_id,
+                    "alert_type": alert_type.value,
+                    "severity": severity.value,
+                    "title": title,
+                    "source_ip": source_ip,
+                    "source_mac": source_mac,
+                    "device_id": device_id,
+                    "created_at": now,
+                    "incident_id": None,
+                    "read_at": None,
+                    "actioned_at": None,
+                    "summary": _summary(detail),
+                    "issue_key": issue_key,
+                    "alert_count": None,
+                    "device_count": 1,
+                    "source_event_seq": seq,
+                },
+                source_id=f"device:{device_id}",
+            )
 
     async def _reactivate(
         self,
@@ -287,38 +288,38 @@ class DeviceAlertHandler:
         detail: dict[str, Any],
         source_mac: str | None = None,
     ) -> None:
-        detail_json = json.dumps(detail, sort_keys=True)
-        await self._db.execute(
-            """UPDATE home_alerts
-               SET detail = ?,
-                   source_mac = COALESCE(?, source_mac),
-                   read_at = NULL,
-                   actioned_at = NULL
-               WHERE id = ?""",
-            (detail_json, source_mac, existing["id"]),
-        )
-        await self._db.commit()
-        await self._event_bus.publish(
-            "alert.updated",
-            {
-                "id": existing["id"],
-                "alert_type": existing["alert_type"],
-                "severity": existing["severity"],
-                "title": existing["title"],
-                "source_ip": existing["source_ip"],
-                "source_mac": source_mac or existing["source_mac"],
-                "device_id": existing["device_id"],
-                "created_at": existing["created_at"],
-                "incident_id": existing["incident_id"],
-                "read_at": None,
-                "actioned_at": None,
-                "summary": _summary(detail),
-                "issue_key": existing["issue_key"],
-                "alert_count": None,
-                "device_count": 1,
-            },
-            source_id=f"device:{existing['device_id']}",
-        )
+        async with self._event_bus.transaction(self._db) as transaction:
+            detail_json = json.dumps(detail, sort_keys=True)
+            await self._db.execute(
+                """UPDATE home_alerts
+                   SET detail = ?,
+                       source_mac = COALESCE(?, source_mac),
+                       read_at = NULL,
+                       actioned_at = NULL
+                   WHERE id = ?""",
+                (detail_json, source_mac, existing["id"]),
+            )
+            await transaction.publish(
+                "alert.updated",
+                {
+                    "id": existing["id"],
+                    "alert_type": existing["alert_type"],
+                    "severity": existing["severity"],
+                    "title": existing["title"],
+                    "source_ip": existing["source_ip"],
+                    "source_mac": source_mac or existing["source_mac"],
+                    "device_id": existing["device_id"],
+                    "created_at": existing["created_at"],
+                    "incident_id": existing["incident_id"],
+                    "read_at": None,
+                    "actioned_at": None,
+                    "summary": _summary(detail),
+                    "issue_key": existing["issue_key"],
+                    "alert_count": None,
+                    "device_count": 1,
+                },
+                source_id=f"device:{existing['device_id']}",
+            )
 
 
 # -- Helpers -------------------------------------------------------------------

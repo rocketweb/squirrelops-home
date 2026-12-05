@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import asynccontextmanager
 from typing import Any
 
 from squirrelops_home_sensor.alerts.types import AlertType, severity_for_alert_type
@@ -60,14 +59,6 @@ class TripwireAlert:
         self._db = db
         self._bus = event_bus
 
-    @asynccontextmanager
-    async def _serialized(self):
-        serialized = getattr(self._bus, "serialized", None)
-        if serialized is None:
-            yield
-            return
-        async with serialized():
-            yield
 
     async def _open_row(self) -> Any | None:
         cursor = await self._db.execute(
@@ -110,77 +101,76 @@ class TripwireAlert:
         count = max(1, len(failing))
         pending: tuple[str, dict[str, Any]] | None = None
 
-        async with self._serialized():
+        # The alert row and its event commit together, under the ordering
+        # lock Clear History also takes.
+        async with self._bus.transaction(self._db) as transaction:
             existing = await self._open_row()
-            try:
-                if existing is None:
-                    cursor = await self._db.execute(
-                        """INSERT INTO home_alerts
-                           (alert_type, severity, title, detail, issue_key,
-                            device_count, risk_description, remediation, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            if existing is None:
+                cursor = await self._db.execute(
+                    """INSERT INTO home_alerts
+                       (alert_type, severity, title, detail, issue_key,
+                        device_count, risk_description, remediation, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        AlertType.SYSTEM_TRIPWIRE_FAILED.value,
+                        severity,
+                        title,
+                        json.dumps(detail, sort_keys=True),
+                        ISSUE_KEY,
+                        count,
+                        _RISK,
+                        _REMEDIATION,
+                        now,
+                    ),
+                )
+                alert_id = cursor.lastrowid
+                if alert_id is None:
+                    raise RuntimeError("Tripwire alert insert did not return an id")
+                pending = ("alert.new", self._event(alert_id, severity, title, now, detail, count, None, None))
+            else:
+                previous = _decode(existing["detail"])
+                if (
+                    previous.get("reason") == reason
+                    and _identity(previous.get("failing")) == _identity(failing)
+                ):
+                    # Same failure on a later run: refresh evidence quietly.
+                    await self._db.execute(
+                        "UPDATE home_alerts SET detail = ? WHERE id = ?",
+                        (json.dumps(detail, sort_keys=True), existing["id"]),
+                    )
+                elif reason == "not verified" and previous.get("reason") != "not verified":
+                    # A concrete failure already explains the silence.
+                    return
+                else:
+                    await self._db.execute(
+                        """UPDATE home_alerts
+                           SET title = ?, detail = ?, device_count = ?, read_at = NULL
+                           WHERE id = ?""",
                         (
-                            AlertType.SYSTEM_TRIPWIRE_FAILED.value,
-                            severity,
                             title,
                             json.dumps(detail, sort_keys=True),
-                            ISSUE_KEY,
                             count,
-                            _RISK,
-                            _REMEDIATION,
-                            now,
+                            existing["id"],
                         ),
                     )
-                    alert_id = cursor.lastrowid
-                    if alert_id is None:
-                        raise RuntimeError("Tripwire alert insert did not return an id")
-                    pending = ("alert.new", self._event(alert_id, severity, title, now, detail, count, None, None))
-                else:
-                    previous = _decode(existing["detail"])
-                    if (
-                        previous.get("reason") == reason
-                        and _identity(previous.get("failing")) == _identity(failing)
-                    ):
-                        # Same failure on a later run: refresh evidence quietly.
-                        await self._db.execute(
-                            "UPDATE home_alerts SET detail = ? WHERE id = ?",
-                            (json.dumps(detail, sort_keys=True), existing["id"]),
-                        )
-                    elif reason == "not verified" and previous.get("reason") != "not verified":
-                        # A concrete failure already explains the silence.
-                        return
-                    else:
-                        await self._db.execute(
-                            """UPDATE home_alerts
-                               SET title = ?, detail = ?, device_count = ?, read_at = NULL
-                               WHERE id = ?""",
-                            (
-                                title,
-                                json.dumps(detail, sort_keys=True),
-                                count,
-                                existing["id"],
-                            ),
-                        )
-                        pending = (
-                            "alert.updated",
-                            self._event(
-                                existing["id"], existing["severity"], title,
-                                existing["created_at"], detail, count, None,
-                                existing["actioned_at"],
-                            ),
-                        )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
+                    pending = (
+                        "alert.updated",
+                        self._event(
+                            existing["id"], existing["severity"], title,
+                            existing["created_at"], detail, count, None,
+                            existing["actioned_at"],
+                        ),
+                    )
+            if pending is not None:
+                await transaction.publish(
+                    pending[0], pending[1], source_id=f"issue:{ISSUE_KEY}"
+                )
 
         if pending is not None:
-            await self._bus.publish(pending[0], pending[1], source_id=f"issue:{ISSUE_KEY}")
             logger.warning("Tripwire self-test alert: %s", title)
 
     async def resolve(self, *, now: str, run_id: int | None = None) -> None:
-        pending: dict[str, Any] | None = None
-        async with self._serialized():
+        async with self._bus.transaction(self._db) as transaction:
             existing = await self._open_row()
             if existing is None:
                 return
@@ -191,28 +181,26 @@ class TripwireAlert:
             detail["resolved_at"] = now
             detail["resolved_by_run_id"] = run_id
             title = "Resolved: detection self-test passed"
-            try:
-                await self._db.execute(
-                    """UPDATE home_alerts
-                       SET title = ?, detail = ?, device_count = 0,
-                           read_at = COALESCE(read_at, ?),
-                           actioned_at = COALESCE(actioned_at, ?),
-                           action_note = COALESCE(
-                               action_note,
-                               'Automatically resolved by a passing self-test'
-                           )
-                       WHERE id = ?""",
-                    (title, json.dumps(detail, sort_keys=True), now, now, existing["id"]),
-                )
-                await self._db.commit()
-            except Exception:
-                await self._db.rollback()
-                raise
-            pending = self._event(
-                existing["id"], existing["severity"], title, existing["created_at"],
-                detail, 0, existing["read_at"] or now, existing["actioned_at"] or now,
+            await self._db.execute(
+                """UPDATE home_alerts
+                   SET title = ?, detail = ?, device_count = 0,
+                       read_at = COALESCE(read_at, ?),
+                       actioned_at = COALESCE(actioned_at, ?),
+                       action_note = COALESCE(
+                           action_note,
+                           'Automatically resolved by a passing self-test'
+                       )
+                   WHERE id = ?""",
+                (title, json.dumps(detail, sort_keys=True), now, now, existing["id"]),
             )
-        await self._bus.publish("alert.updated", pending, source_id=f"issue:{ISSUE_KEY}")
+            await transaction.publish(
+                "alert.updated",
+                self._event(
+                    existing["id"], existing["severity"], title, existing["created_at"],
+                    detail, 0, existing["read_at"] or now, existing["actioned_at"] or now,
+                ),
+                source_id=f"issue:{ISSUE_KEY}",
+            )
         logger.info("Tripwire self-test alert resolved")
 
     @staticmethod

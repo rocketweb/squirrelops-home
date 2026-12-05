@@ -27,6 +27,7 @@ from squirrelops_home_sensor.decoys.name_listener import (
     parse_mdns_query_names,
     watch_digest,
 )
+from squirrelops_home_sensor.events.attribution import HardwareSighting
 from squirrelops_home_sensor.security.name_wire import encode_dns_name
 
 PEER = "192.0.2.40"
@@ -369,6 +370,9 @@ def vouched(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     return labels
 
 
+SEEN_AT = "2026-12-03T09:58:00.000000Z"
+
+
 class TestMonitor:
     async def started(self, clock: _Clock) -> tuple[HoneyNameMonitor, _Bus, _Listener]:
         bus = _Bus()
@@ -378,7 +382,9 @@ class TestMonitor:
             event_bus=bus,
             listener=listener,
             self_addresses=lambda: {SENSOR},
-            arp_mac=lambda ip: "00:00:5e:00:53:40" if ip == PEER else None,
+            hardware_sighting=lambda ip: (
+                HardwareSighting("00:00:5e:00:53:40", SEEN_AT) if ip == PEER else None
+            ),
             clock=clock,
             refresh_seconds=3600,
         )
@@ -398,6 +404,7 @@ class TestMonitor:
         assert event_type == EVENT_TYPE
         assert payload["credential_id"] == 7
         assert payload["source_mac"] == "00:00:5e:00:53:40"
+        assert payload["source_hardware"] == {"mac": "00:00:5e:00:53:40", "seen_at": SEEN_AT}
         assert payload["planted_location"] == ".env"
         assert listener.stopped
 
@@ -586,7 +593,7 @@ class TestMonitor:
             event_bus=bus,
             listener=listener,
             self_addresses=lambda: {SENSOR},
-            arp_mac=lambda ip: None,
+            hardware_sighting=lambda ip: None,
             clock=_Clock(),
             refresh_seconds=3600,
         )

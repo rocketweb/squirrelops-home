@@ -35,6 +35,7 @@ from squirrelops_home_sensor.decoys.honey_names import (
     normalise,
     vouched_labels,
 )
+from squirrelops_home_sensor.events.attribution import HardwareLookup, source_hardware
 from squirrelops_home_sensor.security.name_wire import (
     MDNS_GROUP,
     MDNS_PORT,
@@ -533,6 +534,10 @@ class HoneyNameMonitor:
     acknowledges it. A listener that fails to start, or an update that fails,
     is retried sooner than the regular refresh, backing off to it.
 
+    Each lookup records, as it arrives, the hardware address a recent ARP
+    sweep saw at its source. Publishing can wait behind other work, and a
+    sweep in between may give the address to another device.
+
     Work is bounded: the repeat memory forgets its oldest entries past
     ``_MAX_RECENT``, and one worker publishes from a queue of at most
     ``_MAX_QUEUED_PUBLISHES`` lookups. A lookup that finds the queue full is
@@ -546,7 +551,7 @@ class HoneyNameMonitor:
         event_bus: EventBus,
         listener: NameQueryListener,
         self_addresses: Callable[[], Iterable[str]],
-        arp_mac: Callable[[str], str | None],
+        hardware_sighting: HardwareLookup,
         refresh_seconds: float = DEFAULT_REFRESH_SECONDS,
         retry_seconds: float = DEFAULT_RETRY_SECONDS,
         repeat_window_seconds: float = DEFAULT_REPEAT_WINDOW_SECONDS,
@@ -556,7 +561,7 @@ class HoneyNameMonitor:
         self._bus = event_bus
         self._listener = listener
         self._self_addresses = self_addresses
-        self._arp_mac = arp_mac
+        self._hardware_sighting = hardware_sighting
         self._refresh_seconds = refresh_seconds
         self._retry_seconds = retry_seconds
         self._repeat_window = repeat_window_seconds
@@ -573,7 +578,9 @@ class HoneyNameMonitor:
         # clock's current reading.
         self._recent: dict[tuple[str, str], float] = {}
         self._yielded: set[int] = set()
-        self._queue: asyncio.Queue[tuple[NameQuery, dict[str, Any]]] = asyncio.Queue(
+        self._queue: asyncio.Queue[
+            tuple[NameQuery, dict[str, Any], dict[str, Any] | None]
+        ] = asyncio.Queue(
             maxsize=_MAX_QUEUED_PUBLISHES
         )
         self._publisher: asyncio.Task[None] | None = None
@@ -712,8 +719,9 @@ class HoneyNameMonitor:
         last = self._recent.get(key)
         if last is not None and now - last < self._repeat_window:
             return
+        hardware = source_hardware(self._hardware_sighting, query.source_ip)
         try:
-            self._queue.put_nowait((query, entry))
+            self._queue.put_nowait((query, entry, hardware))
         except asyncio.QueueFull:
             # Not remembered, so a repeat after the backlog clears is published.
             self.dropped += 1
@@ -738,9 +746,9 @@ class HoneyNameMonitor:
 
     async def _publish_loop(self) -> None:
         while True:
-            query, entry = await self._queue.get()
+            query, entry, hardware = await self._queue.get()
             try:
-                await self._publish(query, entry)
+                await self._publish(query, entry, hardware)
             finally:
                 self._queue.task_done()
             if self._unlogged_drops and self._queue.empty():
@@ -751,23 +759,24 @@ class HoneyNameMonitor:
                 )
                 self._unlogged_drops = 0
 
-    async def _publish(self, query: NameQuery, entry: dict[str, Any]) -> None:
+    async def _publish(
+        self, query: NameQuery, entry: dict[str, Any], hardware: dict[str, Any] | None
+    ) -> None:
+        payload: dict[str, Any] = {
+            "source_ip": query.source_ip,
+            "source_mac": hardware["mac"] if hardware is not None else None,
+            "honey_name": query.name,
+            "credential_id": entry["credential_id"],
+            "planted_location": entry["planted_location"],
+            "decoy_id": entry["decoy_id"],
+            "decoy_name": entry["decoy_name"],
+            "protocol": query.protocol,
+            "timestamp": query.observed_at,
+        }
+        if hardware is not None:
+            payload["source_hardware"] = hardware
         try:
-            await self._bus.publish(
-                EVENT_TYPE,
-                {
-                    "source_ip": query.source_ip,
-                    "source_mac": self._arp_mac(query.source_ip),
-                    "honey_name": query.name,
-                    "credential_id": entry["credential_id"],
-                    "planted_location": entry["planted_location"],
-                    "decoy_id": entry["decoy_id"],
-                    "decoy_name": entry["decoy_name"],
-                    "protocol": query.protocol,
-                    "timestamp": query.observed_at,
-                },
-                source_id=query.source_ip,
-            )
+            await self._bus.publish(EVENT_TYPE, payload, source_id=query.source_ip)
         except Exception:
             logger.exception("Failed to publish a honey-name lookup")
 
