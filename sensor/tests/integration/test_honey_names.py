@@ -451,14 +451,15 @@ async def add_device(db: Any, *, trusted: bool = False) -> int:
 
 
 async def lookup(handler: DecoyAlertHandler, seq: int, credential_id: int, name: str,
-                 timestamp: str = "2026-12-03T10:05:00.000000Z") -> None:
+                 timestamp: str = "2026-12-03T10:05:00.000000Z",
+                 mac: str | None = PEER_MAC) -> None:
     await handler._on_decoy_event(
         {
             "seq": seq,
             "event_type": "decoy.bait_followed",
             "payload": {
                 "source_ip": PEER,
-                "source_mac": PEER_MAC,
+                "source_mac": mac,
                 "honey_name": name,
                 "credential_id": credential_id,
                 "planted_location": ".env",
@@ -552,6 +553,50 @@ class TestAlert:
         handler = DecoyAlertHandler(db=db, event_bus=event_bus)
         await seed_event(db, 301)
         await lookup(handler, 301, credential_id, name)
+        assert await alerts(db) == []
+        assert len(await observations(db)) == 1
+
+    async def test_a_new_device_on_a_trusted_scanners_old_address_still_alerts(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        """The scanner's address moved to another device: its exemption does not move with it."""
+        credential_id, name = await honey_setup(db)
+        await add_device(db, trusted=True)
+        newcomer = "00:00:5e:00:53:41"
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 501)
+        await lookup(handler, 501, credential_id, name, mac=newcomer)
+
+        rows = await alerts(db)
+        assert len(rows) == 1
+        assert rows[0]["source_mac"] == newcomer
+        assert rows[0]["device_id"] is None
+        assert rows[0]["issue_key"] == issue_key_for(credential_id, PEER, newcomer)
+        detail = json.loads(rows[0]["detail"])
+        assert "device_name" not in detail
+        assert [row["queried_by_mac"] for row in await observations(db)] == [newcomer]
+
+    async def test_a_lookup_without_a_hardware_address_uses_the_device_at_its_address(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        credential_id, name = await honey_setup(db)
+        await add_device(db, trusted=True)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 601)
+        await lookup(handler, 601, credential_id, name, mac=None)
+        assert await alerts(db) == []
+        assert [row["queried_by_mac"] for row in await observations(db)] == [PEER_MAC]
+
+    async def test_a_known_device_on_a_new_address_keeps_its_exemption(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        credential_id, name = await honey_setup(db)
+        await add_device(db, trusted=True)
+        await db.execute("UPDATE devices SET ip_address = '192.0.2.99'")
+        await db.commit()
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 701)
+        await lookup(handler, 701, credential_id, name, mac=PEER_MAC.upper())
         assert await alerts(db) == []
         assert len(await observations(db)) == 1
 

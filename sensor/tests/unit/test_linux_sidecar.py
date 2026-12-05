@@ -557,7 +557,8 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
     receiver = _FakeReceiver.instances[0]
     assert receiver.interface_ip == "192.168.50.10"
     assert receiver.started == 1
-    assert again["cursor"] == started["cursor"]
+    assert started["cursor"] == 0
+    assert again == started
 
     collector = server._name_collector
     assert collector is not None
@@ -566,12 +567,13 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
     collector.receive(_mdns_query("printer.local"), "192.168.50.66")
     collector.receive(_mdns_query("CoreDB-Old.local"), "192.168.50.66")
 
-    result = await server.dispatch("get_name_queries", {"cursor": started["cursor"]})
+    result = await server.dispatch("get_name_queries", {"cursor": 0})
     assert [(q["name"], q["source_ip"], q["protocol"]) for q in result["queries"]] == [
         ("coredb-old.local", "192.168.50.66", "mdns")
     ]
+    assert result["listener"] == started["listener"]
     later = await server.dispatch("get_name_queries", {"cursor": result["cursor"]})
-    assert later == {"queries": [], "cursor": result["cursor"]}
+    assert later == {"queries": [], "cursor": result["cursor"], "listener": started["listener"]}
 
     await server.dispatch("stop_name_listener", {})
     assert receiver.stopped == 1
@@ -579,33 +581,158 @@ async def test_name_listener_reports_only_lan_lookups_from_other_hosts() -> None
     assert await server.dispatch("get_name_queries", {"cursor": 0}) == {
         "queries": [],
         "cursor": 0,
+        "listener": None,
     }
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        restarted = await server.dispatch("start_name_listener", {"names": ["pg-01.local"]})
+    assert restarted["listener"] != started["listener"]
 
 
 @pytest.mark.asyncio
 async def test_client_name_listener_refuses_bad_lists_and_malformed_results() -> None:
     client = LinuxNetworkHelperClient("/tmp/test.sock")
-    client._call = AsyncMock(return_value={"cursor": 0})  # type: ignore[method-assign]
+    listener = "0123456789abcdef" * 2
+    client._call = AsyncMock(  # type: ignore[method-assign]
+        return_value={"listener": listener, "cursor": 2}
+    )
     with pytest.raises(ValueError):
         await client.start_name_listener(["db.example.com"])
     client._call.assert_not_awaited()
-    assert await client.start_name_listener(["pg-01.local"]) == 0
+    assert await client.start_name_listener(["pg-01.local"]) == (listener, 2)
+    for bad_start in (
+        {"cursor": 0},
+        {"listener": None, "cursor": 0},
+        {"listener": "x", "cursor": 0},
+        {"listener": 7, "cursor": 0},
+        {"listener": listener},
+        {"listener": listener, "cursor": -1},
+        {"listener": listener, "cursor": True},
+        [],
+    ):
+        client._call = AsyncMock(return_value=bad_start)  # type: ignore[method-assign]
+        with pytest.raises(SidecarProtocolError):
+            await client.start_name_listener(["pg-01.local"])
 
     good = {"name": "pg-01.local", "source_ip": "192.168.50.66", "protocol": "mdns",
             "observed_at": "2026-12-03T10:00:00Z"}
-    client._call = AsyncMock(return_value={"queries": [good], "cursor": 4})  # type: ignore[method-assign]
-    queries, cursor = await client.get_name_queries(3)
-    assert cursor == 4
+    client._call = AsyncMock(  # type: ignore[method-assign]
+        return_value={"queries": [good], "cursor": 4, "listener": listener}
+    )
+    queries, cursor, seen = await client.get_name_queries(3)
+    assert (cursor, seen) == (4, listener)
     assert [(q.name, q.source_ip) for q in queries] == [("pg-01.local", "192.168.50.66")]
+    # A new listener numbers from the start, so its cursor can be below the one asked for.
+    client._call = AsyncMock(  # type: ignore[method-assign]
+        return_value={"queries": [], "cursor": 0, "listener": None}
+    )
+    assert await client.get_name_queries(3) == ([], 0, None)
 
     for bad in (
-        {"queries": [good], "cursor": 2},
-        {"queries": [{**good, "name": "printer.local.example"}], "cursor": 4},
-        {"queries": [{**good, "protocol": "llmnr"}], "cursor": 4},
-        {"queries": [{**good, "source_ip": 5}], "cursor": 4},
-        {"queries": "nope", "cursor": 4},
+        {"queries": [good], "cursor": -1, "listener": listener},
+        {"queries": [good], "cursor": 4, "listener": None},
+        {"queries": [good], "cursor": 4, "listener": "x"},
+        {"queries": [good], "cursor": 4},
+        {"queries": [{**good, "name": "printer.local.example"}], "cursor": 4, "listener": listener},
+        {"queries": [{**good, "protocol": "llmnr"}], "cursor": 4, "listener": listener},
+        {"queries": [{**good, "source_ip": 5}], "cursor": 4, "listener": listener},
+        {"queries": "nope", "cursor": 4, "listener": listener},
         [],
     ):
         client._call = AsyncMock(return_value=bad)  # type: ignore[method-assign]
         with pytest.raises(SidecarProtocolError):
             await client.get_name_queries(3)
+
+
+@pytest.mark.asyncio
+async def test_a_helper_restart_does_not_silently_end_honey_name_detection() -> None:
+    """A helper restarted on its own comes back with no watch list; the sensor reinstalls it."""
+    import asyncio
+
+    from squirrelops_home_sensor.decoys.name_listener import NameQuery, SidecarNameQueryListener
+
+    helper = {"server": _server()}
+
+    async def call(
+        method: str, params: dict[str, object] | None = None, *, timeout: float | None = None
+    ) -> object:
+        return await helper["server"].dispatch(method, params or {})
+
+    client = LinuxNetworkHelperClient("/tmp/test.sock")
+    client._call = call  # type: ignore[method-assign]
+    seen: list[NameQuery] = []
+
+    async def lookups(count: int) -> None:
+        for _ in range(200):
+            if len(seen) >= count:
+                return
+            await asyncio.sleep(0.005)
+
+    def look_up(name: str, source: str) -> None:
+        collector = helper["server"]._name_collector
+        if collector is not None:
+            collector.receive(_mdns_query(name), source)
+
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(LinuxNetworkHelperServer, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        listener = SidecarNameQueryListener(client, poll_seconds=0.005)
+        await listener.start(["pg-01.local"], seen.append)
+        for _ in range(3):
+            look_up("pg-01.local", "192.168.50.66")
+        await lookups(3)
+        assert len(seen) == 3
+
+        helper["server"] = _server()  # the helper container restarts; the sensor does not
+        await asyncio.sleep(0.05)
+        look_up("pg-01.local", "192.168.50.67")
+        await lookups(4)
+        await listener.stop()
+    assert [query.source_ip for query in seen] == ["192.168.50.66"] * 3 + ["192.168.50.67"]
+
+
+@pytest.mark.asyncio
+async def test_a_sensor_restart_does_not_replay_lookups_it_already_read() -> None:
+    import asyncio
+
+    from squirrelops_home_sensor.decoys.name_listener import NameQuery, SidecarNameQueryListener
+
+    server = _server()
+
+    async def call(
+        method: str, params: dict[str, object] | None = None, *, timeout: float | None = None
+    ) -> object:
+        return await server.dispatch(method, params or {})
+
+    client = LinuxNetworkHelperClient("/tmp/test.sock")
+    client._call = call  # type: ignore[method-assign]
+    seen: list[NameQuery] = []
+
+    async def lookups(count: int) -> None:
+        for _ in range(200):
+            if len(seen) >= count:
+                return
+            await asyncio.sleep(0.005)
+
+    with (
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.MdnsReceiver", _FakeReceiver),
+        patch.object(LinuxNetworkHelperServer, "_host_lan_ip", return_value="192.168.50.10"),
+    ):
+        first = SidecarNameQueryListener(client, poll_seconds=0.005)
+        await first.start(["pg-01.local"], seen.append)
+        assert server._name_collector is not None
+        server._name_collector.receive(_mdns_query("pg-01.local"), "192.168.50.66")
+        await lookups(1)
+        assert first._task is not None
+        first._task.cancel()  # the sensor process ends; the helper keeps running
+
+        second = SidecarNameQueryListener(client, poll_seconds=0.005)
+        await second.start(["pg-01.local"], seen.append)
+        server._name_collector.receive(_mdns_query("pg-01.local"), "192.168.50.67")
+        await lookups(2)
+        await asyncio.sleep(0.05)
+        await second.stop()
+    assert [query.source_ip for query in seen] == ["192.168.50.66", "192.168.50.67"]

@@ -11,13 +11,20 @@ import re
 import socket
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from clownpeanuts.services.http import node_transport
 from clownpeanuts.services.http.emulator import Emulator
-from clownpeanuts.services.http.express import ExpressApp, Response, Route, send_headers
+from clownpeanuts.services.http.express import (
+    ExpressApp,
+    Response,
+    Route,
+    StaticFile,
+    send_headers,
+)
 
 BODY = b"# x\n\nAPI_KEY=sk-example-only\nJWT_SECRET=example-only"
 DATE = re.compile(rb"(?m)^Date: [A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT\r$")
@@ -279,6 +286,103 @@ def test_requests_llhttp_rejects_get_a_bare_400(served: Any, raw: bytes) -> None
         assert _read_all(connection) == BAD_REQUEST
     recorder.wait_for(1)
     assert len(recorder.calls) == 1
+
+
+# llhttp holds a Content-Length or chunk size in an unsigned 64-bit field and
+# rejects a value that overflows it, however many leading zeros come first.
+# Captured from Node 26.12.0 on 2026-12-05.
+_U64_OVERFLOW = b"18446744073709551616"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\nabc",
+        b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: " + _U64_OVERFLOW + b"\r\n\r\nabc",
+        b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: " + b"0" * 5000 + _U64_OVERFLOW
+        + b"\r\n\r\nabc",
+        b"POST /login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"10000000000000000\r\nabc",
+    ],
+    ids=["cl-past-int-digits", "cl-u64-overflow", "cl-zero-padded-overflow", "chunk-u64-overflow"],
+)
+def test_a_length_past_64_bits_gets_a_bare_400_and_is_recorded(served: Any, raw: bytes) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(raw)
+        assert _read_all(connection) == BAD_REQUEST
+    recorder.wait_for(1)
+    time.sleep(0.2)
+    assert [call[1:3] for call in recorder.calls] == [("POST", "/login")]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"POST /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: "
+        + b"0" * 5000 + b"2\r\n\r\nok",
+        b"POST /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n"
+        b"\r\n" + b"0" * 40 + b"2\r\nok\r\n0\r\n\r\n",
+    ],
+    ids=["content-length", "chunk-size"],
+)
+def test_leading_zeros_do_not_make_a_length_too_long(served: Any, raw: bytes) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(raw)
+        assert _read_all(connection).startswith(b"HTTP/1.1 200 OK\r\n")
+    recorder.wait_for(1)
+    assert recorder.calls[0][4] == "ok"
+
+
+def test_the_largest_64_bit_length_is_accepted(served: Any) -> None:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(
+            b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\n\r\nab"
+        )
+        assert not _closed(connection, 0.3)
+
+
+def test_a_range_too_long_for_int_is_answered_and_recorded() -> None:
+    recorder = Recorder()
+    app = ExpressApp(
+        routes=[],
+        version="4.22.1",
+        static=StaticFile(".env", BODY, datetime(2026, 12, 4, tzinfo=UTC), "/srv/web"),
+    )
+    emulator = Emulator(on_request=recorder, app=app)
+    emulator.start()
+    try:
+        with _connect(emulator) as connection:
+            connection.sendall(
+                b"GET /.env HTTP/1.1\r\nHost: x\r\nConnection: close\r\nRange: bytes=0-"
+                + b"9" * 5000
+                + b"\r\n\r\n"
+            )
+            response = _read_all(connection)
+    finally:
+        emulator.stop()
+    assert response.startswith(b"HTTP/1.1 206 Partial Content\r\n")
+    assert b"\r\nContent-Range: bytes 0-51/52\r\n" in response
+    assert response.endswith(b"\r\n\r\n" + BODY)
+    assert recorder.paths() == ["/.env"]
+
+
+def test_an_unexpected_failure_still_records_the_request(
+    served: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(_request: object) -> tuple[str, int]:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(node_transport.NodeHandler, "_framing", staticmethod(broken))
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok")
+        connection.settimeout(2)
+        assert _read_all(connection) == b""
+    recorder.wait_for(1)
+    assert [call[1:3] for call in recorder.calls] == [("POST", "/login")]
 
 
 def test_a_tls_hello_is_rejected_without_waiting_for_a_line(served: Any) -> None:

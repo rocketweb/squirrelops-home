@@ -402,3 +402,25 @@ def test_static_unsatisfiable_range_gets_a_416(version: str) -> None:
 )
 def test_parse_range_matches_range_parser(header: str, expected: object) -> None:
     assert parse_range(76, header) == expected
+
+
+# JavaScript reads any number of digits: a value past 2**53 only loses
+# precision, and past about 1.8e308 it is Infinity, which still compares as a
+# number. Express 4.22.1 and 5.2.1 both answered these alike on Node 26.12.0,
+# captured 2026-12-05.
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("bytes=0-" + "9" * 5000, [(0, 75)]),
+        ("bytes=0-" + "9" * 400, [(0, 75)]),
+        ("bytes=0-" + "9" * 20, [(0, 75)]),
+        ("bytes=" + "9" * 5000 + "-", -1),
+        ("bytes=-" + "9" * 5000, -1),
+        ("bytes=" + "0" * 5000 + "2-3", [(2, 3)]),
+        ("bytes=0-" + "0" * 5000 + "3", [(0, 3)]),
+    ],
+    ids=["end", "end-past-double", "end-past-u64", "start", "suffix", "zero-padded-start",
+         "zero-padded-end"],
+)
+def test_parse_range_reads_numbers_of_any_length(header: str, expected: object) -> None:
+    assert parse_range(76, header) == expected

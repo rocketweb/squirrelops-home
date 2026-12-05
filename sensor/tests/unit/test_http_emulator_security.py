@@ -709,3 +709,39 @@ def test_stdlib_transport_keeps_its_ceiling() -> None:
         assert emulator._server.request_queue_size == emulator_module.MAX_CONCURRENT_REQUESTS
     finally:
         emulator.stop()
+
+
+@pytest.mark.parametrize("node", [False, True], ids=["stdlib", "node"])
+def test_a_connection_that_cannot_get_a_worker_is_still_recorded(
+    monkeypatch: pytest.MonkeyPatch, node: bool
+) -> None:
+    """A thread that will not start must not lose the contact that needed it."""
+    import socketserver
+
+    def no_thread(self: Any, request: Any, client_address: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request", no_thread)
+    callbacks: list[tuple[Any, ...]] = []
+    arrived = threading.Event()
+
+    def record(*args: object) -> None:
+        callbacks.append(args)
+        arrived.set()
+
+    if node:
+        emulator = _node_emulator(record)
+    else:
+        emulator = Emulator(
+            routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
+            on_request=record,
+        )
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            port = connection.getsockname()[1]
+            assert arrived.wait(timeout=2)
+        assert [(call[0][1], call[1]) for call in callbacks] == [(port, "UNKNOWN")]
+        assert emulator._server._request_slots._value == emulator._server._request_slots._initial_value
+    finally:
+        emulator.stop()

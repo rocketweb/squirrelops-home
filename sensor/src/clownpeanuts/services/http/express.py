@@ -145,7 +145,7 @@ _ERROR_PAGE = (
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _UP_PATH = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _BYTES_RANGE = re.compile(r"^ *bytes=")
-_JS_INT = re.compile(r"^\s*([+-]?\d+)")
+_JS_INT = re.compile(r"^\s*([+-]?)(\d+)")
 
 
 def _http_date(value: str | None) -> float | None:
@@ -158,9 +158,21 @@ def _http_date(value: str | None) -> float | None:
         return None
 
 
+# A range bound with more significant digits than this is past any file size,
+# and range-parser only compares bounds with the size and with zero. JavaScript
+# reads any number of digits (a large one loses precision or becomes Infinity,
+# and still compares as a number); Python's int refuses a string longer than
+# sys.get_int_max_str_digits().
+_RANGE_DIGITS = 20
+
+
 def _js_parse_int(text: str) -> int | None:
     match = _JS_INT.match(text)
-    return int(match.group(1)) if match else None
+    if match is None:
+        return None
+    sign, digits = match.group(1), match.group(2).lstrip("0") or "0"
+    value = int(digits) if len(digits) <= _RANGE_DIGITS else 10**_RANGE_DIGITS
+    return -value if sign == "-" else value
 
 
 def parse_range(size: int, header: str) -> list[tuple[int, int]] | int:
