@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -93,6 +94,10 @@ class DecoyAlertHandler:
     incident_grouper:
         Groups alerts by source IP into incidents.  May be ``None`` to
         skip incident grouping.
+    arp_mac:
+        The hardware address the latest ARP sweep saw at an IP address, if
+        any. It names the device behind a connection; see ``_source_device``.
+        Without it every source is matched by its IP address alone.
     """
 
     def __init__(
@@ -102,10 +107,12 @@ class DecoyAlertHandler:
         event_bus: EventBusProtocol,
         incident_grouper: IncidentGrouperProtocol | None = None,
         probe_registry: ProbeRegistry | None = None,
+        arp_mac: Callable[[str], str | None] | None = None,
     ) -> None:
         self._db = db
         self._event_bus = event_bus
         self._incident_grouper = incident_grouper
+        self._arp_mac = arp_mac
         self._bait_followed = BaitFollowedRecorder(
             db=db, event_bus=event_bus, incident_grouper=incident_grouper
         )
@@ -333,19 +340,16 @@ class DecoyAlertHandler:
     async def _is_trusted_scanner(self, payload: dict[str, Any]) -> bool:
         """Whether the source is a device the operator marked as their own scanner.
 
-        Read at event time, not cached: flipping the flag in the app takes
-        effect on the next connection, in either direction.
+        The device is the one ``_source_device`` names, so a device that
+        takes a trusted scanner's old address does not inherit its
+        exemption. Read at event time, not cached: flipping the flag in the
+        app takes effect on the next connection, in either direction.
         """
         source_ip = payload.get("source_ip")
         if not isinstance(source_ip, str) or not source_ip:
             return False
-        async with self._db.execute(
-            "SELECT trusted_scanner FROM devices WHERE ip_address = ? "
-            "ORDER BY last_seen DESC LIMIT 1",
-            (source_ip,),
-        ) as cur:
-            row = await cur.fetchone()
-        return bool(row and row["trusted_scanner"])
+        device, _ = await self._source_device(source_ip)
+        return bool(device and device["trusted_scanner"])
 
     @staticmethod
     def _is_discovery_probe(payload: dict[str, Any]) -> bool:
@@ -739,8 +743,7 @@ class DecoyAlertHandler:
             if decoy_id is None:
                 return
             source_ip = payload.get("source_ip", "unknown")
-            device = await self._lookup_device(source_ip)
-            source_mac = device["mac_address"] if device else None
+            _, source_mac = await self._source_device(source_ip)
             credential_id = None
             if credential_used:
                 cred = await get_credential_by_value(self._db, credential_used)
@@ -807,21 +810,35 @@ class DecoyAlertHandler:
             },
         )
 
-    async def _lookup_device(self, source_ip: str) -> dict[str, Any] | None:
-        """Look up a device record by IP address. Returns dict or None."""
+    async def _source_device(self, source_ip: object) -> tuple[aiosqlite.Row | None, str | None]:
+        """The inventory device behind a connection, and its hardware address.
+
+        Decoy connections carry only an IP address, so the hardware address
+        is the one the latest ARP sweep saw there. It names the device: with
+        one in hand and no device that has it, the source is a device the
+        inventory does not know yet, and the device last seen at the address
+        must not lend it a name, a hardware address, or a trusted-scanner
+        exemption. Only when no hardware address was seen does the address
+        decide. The honey-name recorder applies the same rule.
+        """
+        if not isinstance(source_ip, str) or not source_ip:
+            return None, None
+        observed = self._arp_mac(source_ip) if self._arp_mac is not None else None
+        if observed:
+            async with self._db.execute(
+                "SELECT id, mac_address, hostname, vendor, trusted_scanner FROM devices "
+                "WHERE lower(mac_address) = ? ORDER BY last_seen DESC LIMIT 1",
+                (observed.lower(),),
+            ) as cur:
+                device = await cur.fetchone()
+            return device, (device["mac_address"] if device else observed)
         async with self._db.execute(
-            "SELECT id, mac_address, hostname, vendor FROM devices WHERE ip_address = ?",
+            "SELECT id, mac_address, hostname, vendor, trusted_scanner FROM devices "
+            "WHERE ip_address = ? ORDER BY last_seen DESC LIMIT 1",
             (source_ip,),
         ) as cur:
-            row = await cur.fetchone()
-        if row is None:
-            return None
-        return {
-            "device_id": row["id"],
-            "mac_address": row["mac_address"],
-            "hostname": row["hostname"],
-            "vendor": row["vendor"],
-        }
+            device = await cur.fetchone()
+        return device, (device["mac_address"] if device else None)
 
     async def _build_alert(
         self,
@@ -840,10 +857,10 @@ class DecoyAlertHandler:
         decoy_id = payload.get("decoy_id")
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-        # Look up device to enrich with MAC, hostname, vendor
-        device = await self._lookup_device(source_ip)
-        source_mac = device["mac_address"] if device else None
-        device_id = device["device_id"] if device else None
+        # The device behind the connection enriches the alert with its
+        # hardware address, hostname, and vendor.
+        device, source_mac = await self._source_device(source_ip)
+        device_id = device["id"] if device else None
 
         intent = _clean_intent(payload.get("intruder_intent"))
         stage = _clean_stage(payload.get("narrative_stage"))

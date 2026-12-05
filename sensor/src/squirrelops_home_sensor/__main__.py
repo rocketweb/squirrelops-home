@@ -1777,6 +1777,7 @@ async def run_sensor(
             event_bus=event_bus,
             incident_grouper=incident_grouper,
             probe_registry=probe_registry,
+            arp_mac=scan_loop.latest_mac_for,
         )
         decoy_alert_handler.subscribe_to(event_bus)
 

@@ -429,6 +429,294 @@ def test_the_header_limit_is_nodes_byte_sum(served: Any) -> None:
             assert _read_all(connection).startswith(b"HTTP/1.1 " + status)
 
 
+# -- chunked framing -----------------------------------------------------------
+#
+# llhttp reads a chunk-size line byte by byte with no length limit: any number
+# of leading zeros, then extensions whose names and values Node caps at 16 KiB
+# per chunk (413 past it), and trailers that get a fresh 16 KiB header budget
+# and 1000 fields (431 past either). Captured from Node 26.12.0 (llhttp 9.4.3)
+# on 2026-12-05.
+
+TOO_LARGE_EXTENSIONS = b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n"
+TOO_LARGE_HEAD = b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
+CHUNKED_HEAD = (
+    b"POST /login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+)
+
+
+@pytest.fixture(scope="module")
+def shared() -> Any:
+    """One emulator for tests that only look at the bytes sent back."""
+    emulator = Emulator(on_request=Recorder(), app=_app())
+    emulator.start()
+    yield emulator
+    emulator.stop()
+
+
+def _answer(emulator: Emulator, raw: bytes) -> bytes:
+    with _connect(emulator) as connection:
+        connection.sendall(raw)
+        return _read_all(connection)
+
+
+def _chunked_answer(served: Any, body: bytes) -> tuple[bytes, Recorder]:
+    emulator, recorder = served()
+    with _connect(emulator) as connection:
+        connection.sendall(CHUNKED_HEAD + body)
+        data = _read_all(connection)
+    recorder.wait_for(1)
+    return data, recorder
+
+
+@pytest.mark.parametrize(
+    "size_line",
+    [
+        b"0" * 2000 + b"2",
+        b"0" * 1_000_000 + b"2",
+        b"2;" + b"e" * 2000,
+        b"2;" + b"e" * 16384,
+        b"2;e=" + b"v" * 16383,
+        b'2;e="' + b"v" * 16381 + b'"',
+        b'2;e="' + b"\\v" * 8190 + b'v"',
+        b"2;=" + b"v" * 16384,
+        b"2" + b";ab" * 8192,
+    ],
+    ids=["zeros-2000", "zeros-1m", "name-2000", "name-16384", "value-16383", "quoted-16381",
+         "escaped-16384", "empty-name", "many-16384"],
+)
+def test_a_long_chunk_size_line_is_read_like_node(served: Any, size_line: bytes) -> None:
+    data, recorder = _chunked_answer(served, size_line + b"\r\nok\r\n0\r\n\r\n")
+    assert data.startswith(b"HTTP/1.1 200 OK\r\n")
+    assert recorder.calls[0][4] == "ok"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"2;" + b"e" * 16385 + b"\r\nok\r\n0\r\n\r\n",
+        b"2;e=" + b"v" * 16384 + b"\r\nok\r\n0\r\n\r\n",
+        b'2;e="' + b"v" * 16382 + b'"\r\nok\r\n0\r\n\r\n',
+        b"2" + b";ab" * 8193 + b"\r\nok\r\n0\r\n\r\n",
+        b"2;" + b"e" * 16385 + b"@\r\nok\r\n0\r\n\r\n",
+        b'2;e="' + b"v" * 20000 + b"\r\nok\r\n0\r\n\r\n",
+        b"2\r\nok\r\n0;" + b"e" * 16385 + b"\r\n\r\n",
+        b"2;" + b"e" * 16385,
+    ],
+    ids=["name", "value", "quoted", "many", "then-bad-byte", "unterminated", "last-chunk",
+         "unfinished"],
+)
+def test_chunk_extensions_past_16k_get_nodes_413(served: Any, body: bytes) -> None:
+    data, recorder = _chunked_answer(served, body)
+    assert data == TOO_LARGE_EXTENSIONS
+    time.sleep(0.2)
+    assert [call[1:3] for call in recorder.calls] == [("POST", "/login")]
+
+
+def test_the_extension_budget_is_per_chunk(served: Any) -> None:
+    body = b"1;" + b"e" * 10000 + b"\r\no\r\n1;" + b"e" * 10000 + b"\r\nk\r\n0\r\n\r\n"
+    data, recorder = _chunked_answer(served, body)
+    assert data.startswith(b"HTTP/1.1 200 OK\r\n")
+    assert recorder.calls[0][4] == "ok"
+
+
+def test_a_byte_past_the_extension_limit_only_counts_if_valid(served: Any) -> None:
+    data, _ = _chunked_answer(served, b"2;" + b"e" * 16384 + b"@\r\nok\r\n0\r\n\r\n")
+    assert data == BAD_REQUEST
+
+
+@pytest.mark.parametrize(
+    ("size_line", "accepted"),
+    [
+        (b"2", True),
+        (b"02", True),
+        (b"02;x", True),
+        (b"2;x=", True),
+        (b"2;x=y", True),
+        (b"2;x=y;z", True),
+        (b"2;x;y", True),
+        (b"2;;x", True),
+        (b"2;=y", True),
+        (b"2;=", True),
+        (b"2;=;x", True),
+        (b"2;x=;y", True),
+        (b'2;x="a b"', True),
+        (b'2;x="a\\"b"', True),
+        (b'2;x=""', True),
+        (b'2;x="a";y', True),
+        (b'2;x="a\tb"', True),
+        (b'2;x="a\x80b"', True),
+        (b'2;x="\xff"', True),
+        (b'2;x="a\\\x80"', True),
+        (b'2;x="a\\\t"', True),
+        (b'2;x="a\\ b"', True),
+        (b'2;x="a\\\\"', True),
+        (b'2;x=ab"cd"', True),
+        (b"2;!#$%&'*+-.^_`|~09azAZ", True),
+        (b"2;x=!#$%&'*+-.^_`|~", True),
+        (b"2 ", False),
+        (b"2\t", False),
+        (b"2 ;x", False),
+        (b"2\t;x", False),
+        (b"2;", False),
+        (b"2;;", False),
+        (b"2;x;", False),
+        (b"2;x=y;", False),
+        (b"2;x=;", False),
+        (b'2;x="a";', False),
+        (b"2; x", False),
+        (b"2;\tx", False),
+        (b"2;x ", False),
+        (b"2;x\t", False),
+        (b"2;x = y", False),
+        (b"2;x= y", False),
+        (b"2;x =y", False),
+        (b"2;x=y ", False),
+        (b"2;x=y\t", False),
+        (b"2;x=\t", False),
+        (b'2;x="a"b', False),
+        (b'2;x="a" ', False),
+        (b'2;x="a"\t', False),
+        (b'2;x="a"="b"', False),
+        (b'2;x="a""b"', False),
+        (b'2;x=ab"cd"ef', False),
+        (b'2;x=a"b', False),
+        (b'2;x="a\x7fb"', False),
+        (b'2;x="a\x00b"', False),
+        (b'2;x="a\x1fb"', False),
+        (b'2;x="a\\\x7f"', False),
+        (b'2;x="a\\\x1f"', False),
+        (b'2;x="a\\"', False),
+        (b'2;x="', False),
+        (b"2;x=a\x80", False),
+        (b"2;x\x80", False),
+        (b"2;\x80", False),
+        (b"2;x@", False),
+        (b"2;x=@", False),
+        (b"2;x=y=z", False),
+        (b"2;x/y", False),
+        (b"2;x=y/z", False),
+        (b'2;"x"', False),
+        (b"0x2", False),
+        (b"+2", False),
+        (b"-2", False),
+        (b" 2", False),
+        (b"", False),
+        (b"g", False),
+        (b"2\x00", False),
+    ],
+)
+def test_chunk_size_lines_follow_llhttps_grammar(
+    shared: Emulator, size_line: bytes, accepted: bool
+) -> None:
+    data = _answer(shared, CHUNKED_HEAD + size_line + b"\r\nok\r\n0\r\n\r\n")
+    if accepted:
+        assert data.startswith(b"HTTP/1.1 200 OK\r\n")
+    else:
+        assert data == BAD_REQUEST
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"2\nok\r\n0\r\n\r\n",
+        b"2\rok\r\n0\r\n\r\n",
+        b"2;x\nok\r\n0\r\n\r\n",
+        b"2;x=y\nok\r\n0\r\n\r\n",
+        b"2;x=y\r\r\nok\r\n0\r\n\r\n",
+        b"2\r\nok\n0\r\n\r\n",
+        b"2\r\noko\r\n0\r\n\r\n",
+    ],
+    ids=["lf-after-size", "cr-after-size", "lf-after-name", "lf-after-value", "cr-cr",
+         "lf-after-data", "data-too-long"],
+)
+def test_chunk_line_ends_need_crlf(shared: Emulator, body: bytes) -> None:
+    assert _answer(shared, CHUNKED_HEAD + body) == BAD_REQUEST
+
+
+@pytest.mark.parametrize(
+    ("partial", "answer"),
+    [
+        (b"2 ", BAD_REQUEST),
+        (b"10000000000000000", BAD_REQUEST),
+        (b"2;x@", BAD_REQUEST),
+        (b"2\r\nokX", BAD_REQUEST),
+        (b"2;" + b"e" * 16385, TOO_LARGE_EXTENSIONS),
+    ],
+    ids=["space", "overflow", "bad-name-byte", "after-data", "extensions"],
+)
+def test_node_answers_a_bad_chunk_line_without_waiting_for_its_end(
+    shared: Emulator, partial: bytes, answer: bytes
+) -> None:
+    with _connect(shared) as connection:
+        connection.sendall(CHUNKED_HEAD + partial)
+        connection.settimeout(2)
+        assert _read_all(connection) == answer
+
+
+def test_an_endless_run_of_zeros_waits_for_more(served: Any) -> None:
+    emulator, _ = served()
+    with _connect(emulator) as connection:
+        connection.sendall(CHUNKED_HEAD + b"0" * 1_000_000)
+        assert not _closed(connection, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("trailers", "answer"),
+    [
+        (b"X-T: " + b"t" * 16380 + b"\r\n", b"200"),
+        (b"X-T: " + b"t" * 16381 + b"\r\n", TOO_LARGE_HEAD),
+        (b"X-T: " + b"t" * 8189 + b"\r\nX-U: " + b"u" * 8188 + b"\r\n", b"200"),
+        (b"X-T: " + b"t" * 8189 + b"\r\nX-U: " + b"u" * 8189 + b"\r\n", TOO_LARGE_HEAD),
+        (b"X-T: " + b"t" * 16379 + b" \r\n", b"200"),
+        (b"X-T: " + b"t" * 16380 + b" \r\n", TOO_LARGE_HEAD),
+        (b"X-T:" + b" " * 30000 + b"v\r\n", b"200"),
+        (b"X-T: v" + b" " * 30000 + b"\r\n", TOO_LARGE_HEAD),
+        (b"X" * 16383 + b":\r\n", b"200"),
+        (b"X" * 16384 + b":\r\n", TOO_LARGE_HEAD),
+        (b"X-T: " + b"t" * 16381 + b"\x01\r\n", TOO_LARGE_HEAD),
+        (b"X-T: " + b"t" * 16380 + b"\x01\r\n", BAD_REQUEST),
+        (b"".join(b"X-T%d: v\r\n" % index for index in range(1000)), b"200"),
+        (b"".join(b"X-T%d: v\r\n" % index for index in range(1001)), TOO_LARGE_HEAD),
+        (b"X-T:\r\n", b"200"),
+        (b"X-T:   \r\n", b"200"),
+        (b"X-T: a\tb\r\n", b"200"),
+        (b"X-T: \x80\xff\r\n", b"200"),
+        (b"X-T: a\x7fb\r\n", BAD_REQUEST),
+        (b"X T: v\r\n", BAD_REQUEST),
+        (b": v\r\n", BAD_REQUEST),
+        (b"X\x80: v\r\n", BAD_REQUEST),
+        (b"X-T: v\r\n u\r\n", BAD_REQUEST),
+        (b"X-T: v\n", BAD_REQUEST),
+        (b"X-T: v\rx\r\n", BAD_REQUEST),
+        (b"X-T:\n", BAD_REQUEST),
+    ],
+    ids=["value-16380", "value-16381", "two-16383", "two-16384", "trailing-ows-in",
+         "trailing-ows-over", "leading-ows-free", "long-trailing-ows", "name-16383",
+         "name-16384", "over-then-bad-byte", "under-then-bad-byte", "fields-1000",
+         "fields-1001", "empty", "ows-only", "tab", "obs-text", "del", "space-in-name",
+         "empty-name", "name-obs-text", "obs-fold", "lf-only", "cr-then-x", "empty-lf"],
+)
+def test_trailers_get_their_own_header_budget(
+    shared: Emulator, trailers: bytes, answer: bytes
+) -> None:
+    head = (
+        b"POST /login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+        b"X-A: " + b"a" * 16000 + b"\r\n\r\n"
+    )
+    data = _answer(shared, head + b"2\r\nok\r\n0\r\n" + trailers + b"\r\n")
+    if answer == b"200":
+        assert data.startswith(b"HTTP/1.1 200 OK\r\n")
+    else:
+        assert data == answer
+
+
+@pytest.mark.parametrize(
+    "end", [b"\n", b"\rx"], ids=["bare-lf", "cr-then-x"]
+)
+def test_the_trailer_section_ends_with_crlf(shared: Emulator, end: bytes) -> None:
+    assert _answer(shared, CHUNKED_HEAD + b"2\r\nok\r\n0\r\n" + end) == BAD_REQUEST
+
+
 @pytest.mark.parametrize("extra", [b"", b"Connection: keep-alive\r\n"])
 def test_http11_without_host_gets_nodes_400(served: Any, extra: bytes) -> None:
     emulator, recorder = served()

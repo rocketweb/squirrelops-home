@@ -6,6 +6,7 @@ locally on 2026-12-04 against an app with the same routes.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -397,11 +398,39 @@ def test_static_unsatisfiable_range_gets_a_416(version: str) -> None:
         ("bytes=0-1,3-4", [(0, 1), (3, 4)]),
         ("bytes=0-3,2-6", [(0, 6)]),
         ("bytes=10-12,0-3", [(10, 12), (0, 3)]),
-        ("bytes=x-3", [(73, 75)]),  # parseInt("x") is NaN, so a suffix range
     ],
 )
-def test_parse_range_matches_range_parser(header: str, expected: object) -> None:
-    assert parse_range(76, header) == expected
+@pytest.mark.parametrize("major", [4, 5])
+def test_parse_range_matches_range_parser(header: str, expected: object, major: int) -> None:
+    assert parse_range(76, header, major=major) == expected
+
+
+@pytest.mark.parametrize(
+    ("header", "express_4", "express_5"),
+    [
+        # parseInt("x") is NaN, so 1.2.1 reads a suffix range; 1.3.0 refuses it.
+        ("bytes=x-3", [(73, 75)], -2),
+        ("bytes=", -1, -2),
+        ("bytes=-", -1, -2),
+        ("bytes=5", [(5, 75)], -2),
+        ("bytes=0-1,x", [(0, 1)], -2),
+        ("bytes=-" + "9" * 5000 + "-1", -1, -2),
+        ("bytes= 0 - 3 ", [(0, 3)], [(0, 3)]),
+        ("bytes=\x850-3", [(73, 75)], -2),
+    ],
+)
+def test_parse_range_follows_the_express_majors_range_parser(
+    header: str, express_4: object, express_5: object
+) -> None:
+    assert parse_range(76, header, major=4) == express_4
+    assert parse_range(76, header, major=5) == express_5
+
+
+def test_combine_keeps_the_index_of_a_range_only_when_it_grows() -> None:
+    # combineRanges sorts by start; 5-6 merges into 0-10 without growing it,
+    # so the merged range keeps 0-10's index and sorts after 50-60.
+    assert parse_range(76, "bytes=5-6,50-60,0-10", major=4) == [(50, 60), (0, 10)]
+    assert parse_range(76, "bytes=0-10,50-60,5-6", major=5) == [(0, 10), (50, 60)]
 
 
 # JavaScript reads any number of digits: a value past 2**53 only loses
@@ -422,5 +451,142 @@ def test_parse_range_matches_range_parser(header: str, expected: object) -> None
     ids=["end", "end-past-double", "end-past-u64", "start", "suffix", "zero-padded-start",
          "zero-padded-end"],
 )
-def test_parse_range_reads_numbers_of_any_length(header: str, expected: object) -> None:
-    assert parse_range(76, header) == expected
+@pytest.mark.parametrize("major", [4, 5])
+def test_parse_range_reads_numbers_of_any_length(header: str, expected: object, major: int) -> None:
+    assert parse_range(76, header, major=major) == expected
+
+
+# -- Range parsing, by Express major ---------------------------------------------
+#
+# Express 4.22.1 serves files through send 0.19.2 and range-parser 1.2.1, which
+# reads each bound with parseInt; Express 5.2.1 uses send 1.2.1 and
+# range-parser 1.3.0, which trims each bound, accepts only digits, and refuses
+# the whole header when any range is malformed. Each row is what both served
+# for a 76-byte public/.env on Node 26.12.0, captured 2026-12-05: a byte range
+# for a 206, or the status (416 carries "bytes */76"; 200 is the whole file).
+def _range_id(header: str) -> str:
+    return re.sub(r"(.)\1{9,}", lambda run: f"{run.group(1)}*{len(run.group(0))}", ascii(header))
+
+
+_RANGE_MATRIX = [
+    ("bytes=0-3", "0-3", "0-3"),
+    ("bytes=-5", "71-75", "71-75"),
+    ("bytes=70-", "70-75", "70-75"),
+    ("bytes=0-999", "0-75", "0-75"),
+    ("bytes=999-", 416, 416),
+    ("bytes=5-2", 416, 416),
+    ("bytes", 200, 200),
+    ("bytes=", 416, 200),
+    ("bytes=-", 416, 200),
+    ("bytes=--5", 416, 200),
+    ("bytes=0-1,3-4", 200, 200),
+    ("bytes=0-3,2-6", "0-6", "0-6"),
+    ("bytes=10-12,0-3", 200, 200),
+    ("bytes=0-3,4-6", "0-6", "0-6"),
+    ("bytes=5-6,50-60,0-10", 200, 200),
+    ("bytes=0-10,5-6", "0-10", "0-10"),
+    ("bytes=1-2,1-2,1-2", "1-2", "1-2"),
+    ("bytes=5-2,0-1", "0-1", "0-1"),
+    ("bytes=0-0,-1", 200, 200),
+    ("bytes=-1,0-0", 200, 200),
+    ("bytes=-0,0-1", "0-1", "0-1"),
+    ("bytes=0-1,-0", "0-1", "0-1"),
+    ("bytes=x-3", "73-75", 200),
+    ("bytes=3-x", "3-75", 200),
+    ("bytes=x-", 416, 200),
+    ("bytes=x-y", 416, 200),
+    ("bytes=5", "5-75", 200),
+    ("bytes=5-6-7", "5-6", 200),
+    ("bytes=0-5,", "0-5", 200),
+    ("bytes=,0-5", "0-5", 200),
+    ("bytes=0-5,,", "0-5", 200),
+    ("bytes=0-1,x", "0-1", 200),
+    ("bytes=0-1,x-", "0-1", 200),
+    ("bytes=abc-def,0-1", "0-1", 200),
+    ("bytes=-,0-1", "0-1", 200),
+    ("bytes=0-1,-", "0-1", 200),
+    ("bytes=+1-5", "1-5", 200),
+    ("bytes=1-+5", "1-5", 200),
+    ("bytes=-+5", "71-75", 200),
+    ("bytes=1.5-3", "1-3", 200),
+    ("bytes=0x10-20", "0-20", 200),
+    ("bytes=1e1-20", "1-20", 200),
+    ("bytes=0-3;x", "0-3", 200),
+    ("bytes==0-5", "71-75", 200),
+    ("bytes=0=5", "0-75", 200),
+    ("bytes= 0-3", "0-3", "0-3"),
+    ("bytes=0 -3", "0-3", "0-3"),
+    ("bytes=0- 3", "0-3", "0-3"),
+    ("bytes=\t0-3", "0-3", "0-3"),
+    ("bytes=0\t-\t3", "0-3", "0-3"),
+    ("bytes=0-3 ,5-6", 200, 200),
+    ("bytes=0-3, 5-6", 200, 200),
+    ("bytes=0-3\t,\t5-6", 200, 200),
+    # Header bytes are latin-1: U+00A0 is JavaScript whitespace, U+0085 and
+    # U+00FF are not.
+    ("bytes=\xa00-3", "0-3", "0-3"),
+    ("bytes=0-3\xa0", "0-3", "0-3"),
+    ("bytes=0\xa0-3", "0-3", "0-3"),
+    ("bytes=\x850-3", "73-75", 200),
+    ("bytes=\xff0-3", "73-75", 200),
+    ("bytes=0-3\x85,5-6", 200, 200),
+    ("bytes=-0", 416, 416),
+    ("bytes=0-0", "0-0", "0-0"),
+    ("bytes=75-", "75-75", "75-75"),
+    ("bytes=76-", 416, 416),
+    ("bytes=-76", "0-75", "0-75"),
+    ("bytes=-77", 416, 416),
+    ("bytes=0-75", "0-75", "0-75"),
+    ("bytes=0-76", "0-75", "0-75"),
+    ("bytes=75-75", "75-75", "75-75"),
+    ("bytes=0-" + "9" * 20, "0-75", "0-75"),
+    ("bytes=0-" + "9" * 400, "0-75", "0-75"),
+    ("bytes=0-" + "9" * 5000, "0-75", "0-75"),
+    ("bytes=" + "9" * 5000 + "-", 416, 416),
+    ("bytes=-" + "9" * 5000, 416, 416),
+    ("bytes=" + "0" * 5000 + "2-3", "2-3", "2-3"),
+    ("bytes=0-" + "0" * 5000 + "3", "0-3", "0-3"),
+    ("bytes=-" + "9" * 5000 + "-1", 416, 200),
+    ("bytes=-" + "9" * 20 + "-1", 416, 200),
+    ("bytes=-5-1", "71-75", 200),
+    ("bytes=-5-", "71-75", 200),
+    ("bytes=9007199254740993-", 416, 416),
+    ("bytes=0-9007199254740993", "0-75", "0-75"),
+    ("bytes=-9007199254740993", 416, 416),
+    ("Bytes=0-3", 200, 200),
+    ("items=0-3", 200, 200),
+    ("bytesx=0-3", 200, 200),
+    ("bytes =0-3", 200, 200),
+]
+
+
+@pytest.mark.parametrize(("version", "column"), [("4.22.1", 1), ("5.2.1", 2)])
+@pytest.mark.parametrize("row", _RANGE_MATRIX, ids=lambda row: _range_id(row[0]))
+def test_static_range_matrix_matches_each_express_major(
+    row: tuple[str, str | int, str | int], version: str, column: int
+) -> None:
+    header, expected = row[0], row[column]
+    for method in ("GET", "HEAD"):
+        response = _static(version).respond(method, "/.env", {"range": header})
+        content_range = dict(response.headers).get("Content-Range")
+        if isinstance(expected, str):
+            start, end = (int(bound) for bound in expected.split("-"))
+            assert (response.status, content_range) == (206, f"bytes {expected}/76")
+            assert ("Content-Length", str(end - start + 1)) in response.headers
+            assert response.body == (b"" if method == "HEAD" else ENV[start : end + 1])
+        elif expected == 416:
+            assert (response.status, content_range) == (416, "bytes */76")
+        else:
+            assert (response.status, content_range) == (200, None)
+            assert ("Content-Length", "76") in response.headers
+            assert response.body == (b"" if method == "HEAD" else ENV)
+
+
+@pytest.mark.parametrize("version", ["4.22.1", "5.2.1"])
+def test_stale_if_range_ignores_even_an_unsatisfiable_range(version: str) -> None:
+    # send sets the parse result to "malformed" when If-Range does not match.
+    for header in ("bytes=999-", "bytes=0-3", "bytes=x-3"):
+        response = _static(version).respond(
+            "GET", "/.env", {"range": header, "if-range": 'W/"4c-0"'}
+        )
+        assert (response.status, response.body) == (200, ENV)
