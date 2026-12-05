@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from squirrelops_home_sensor.decoys.orchestrator import (
     DecoyHealth,
@@ -144,6 +144,10 @@ async def test_restart_withdraws_and_stops_the_dead_listener_before_starting(db,
     assert log == ["unpublish", "stop", "start", "publish"]
 
 
+def _make_retry_due(orchestrator: DecoyOrchestrator, decoy_id: int = 1) -> None:
+    orchestrator.get_decoy(decoy_id).next_retry_at = datetime(2020, 1, 1, tzinfo=UTC)
+
+
 async def test_degrade_and_recovery_are_persisted_and_pushed_to_the_app(db, event_bus):
     await _insert_row(db)
     orchestrator = DecoyOrchestrator(event_bus=event_bus, db=db)
@@ -152,32 +156,37 @@ async def test_degrade_and_recovery_are_persisted_and_pushed_to_the_app(db, even
 
     decoy.running = False
     decoy.fail_on_start = True
-    for _ in range(3):
-        await orchestrator.check_health()
+    await orchestrator.check_health()
+    for _ in range(2):
+        _make_retry_due(orchestrator)
+        await orchestrator.check_degraded()
 
     row = await (await db.execute("SELECT * FROM decoys WHERE id = 1")).fetchone()
     assert row["status"] == "degraded"
     assert row["failure_count"] == 3
     assert row["last_failure_at"] is not None
-    [degraded] = await _status_events(db)
+    events = await _status_events(db)
+    assert [event["status"] for event in events] == ["degraded"] * 3
+    degraded = events[0]
     assert degraded["id"] == 1
-    assert degraded["status"] == "degraded"
     for key in ("name", "decoy_type", "bind_address", "port", "connection_count",
                 "credential_trip_count", "created_at", "updated_at"):
         assert key in degraded, key
 
     decoy.fail_on_start = False
-    orchestrator.get_decoy(1).last_failure_at = datetime(2020, 1, 1, tzinfo=UTC)
+    _make_retry_due(orchestrator)
     await orchestrator.check_degraded()
 
     row = await (await db.execute("SELECT * FROM decoys WHERE id = 1")).fetchone()
     assert row["status"] == "active"
     assert row["failure_count"] == 0
     assert row["last_failure_at"] is None
-    assert [event["status"] for event in await _status_events(db)] == ["degraded", "active"]
+    assert [event["status"] for event in await _status_events(db)] == (
+        ["degraded"] * 3 + ["active"]
+    )
 
 
-async def test_configured_attempts_decide_when_a_decoy_degrades(db, event_bus):
+async def test_configured_attempts_decide_when_quick_retries_end(db, event_bus):
     orchestrator = DecoyOrchestrator(
         event_bus=event_bus, db=db, restart_max_attempts=2, restart_window_seconds=60
     )
@@ -187,9 +196,15 @@ async def test_configured_attempts_decide_when_a_decoy_degrades(db, event_bus):
     decoy.fail_on_start = True
 
     await orchestrator.check_health()
-    assert orchestrator.get_decoy(1).health == DecoyHealth.ACTIVE
-    await orchestrator.check_health()
-    assert orchestrator.get_decoy(1).health == DecoyHealth.DEGRADED
+    record = orchestrator.get_decoy(1)
+    assert record.health == DecoyHealth.DEGRADED
+    first_wait = record.next_retry_at - record.last_failure_at
+    assert first_wait == timedelta(seconds=30)
+
+    _make_retry_due(orchestrator)
+    await orchestrator.check_degraded()
+    assert record.failure_count == 2
+    assert record.next_retry_at - record.last_failure_at == timedelta(minutes=30)
 
 
 async def test_zero_attempts_marks_a_dead_listener_degraded_without_restarting(db, event_bus):
@@ -215,21 +230,24 @@ async def test_zero_attempts_marks_a_dead_listener_degraded_without_restarting(d
     assert [event["status"] for event in await _status_events(db)] == ["degraded"]
 
     orchestrator.get_decoy(1).last_failure_at = datetime(2020, 1, 1, tzinfo=UTC)
+    assert orchestrator.next_retry_at() is None
     await orchestrator.check_degraded()
 
     assert orchestrator.get_decoy(1).health == DecoyHealth.DEGRADED
     assert decoy.start_count == starts_after_deploy
+    row = await (await db.execute("SELECT * FROM decoys WHERE id = 1")).fetchone()
+    assert row["held_for_operator"] == 1
 
     # The after-scan pass brings back listeners that could not bind while the
     # network was down; it must not restart one the operator chose to leave
     # down after a crash.
     enabled: list[int] = []
 
-    async def spy_enable(decoy_id: int) -> bool:
+    async def spy_enable(decoy_id: int, **_: object) -> bool:
         enabled.append(decoy_id)
         return False
 
-    orchestrator.enable_decoy = spy_enable  # type: ignore[method-assign]
+    orchestrator._enable_decoy = spy_enable  # type: ignore[method-assign]
     await orchestrator.auto_deploy([])
     assert enabled == []
 
@@ -243,11 +261,11 @@ async def test_after_scan_recovery_still_runs_for_other_degraded_listeners(db, e
     orchestrator = DecoyOrchestrator(event_bus=event_bus, db=db, restart_max_attempts=0)
     enabled: list[int] = []
 
-    async def spy_enable(decoy_id: int) -> bool:
+    async def spy_enable(decoy_id: int, **_: object) -> bool:
         enabled.append(decoy_id)
         return False
 
-    orchestrator.enable_decoy = spy_enable  # type: ignore[method-assign]
+    orchestrator._enable_decoy = spy_enable  # type: ignore[method-assign]
     await orchestrator.auto_deploy([])
     assert enabled == [1]
 

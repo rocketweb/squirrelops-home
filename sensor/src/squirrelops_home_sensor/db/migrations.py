@@ -2495,6 +2495,32 @@ async def _apply_v22(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+
+async def _apply_v25(db: aiosqlite.Connection) -> None:
+    """V25: the operator hold on a classic listener, kept in its row.
+
+    With ``decoys.restart_max_attempts: 0`` a listener that fails its health
+    check is degraded and left for the operator. ``decoys.held_for_operator``
+    is 1 while it waits, so startup and the after-scan pass leave it down
+    after a sensor restart too. An operator enable or restart clears it, and
+    so does any path that sets the row active or stopped. It means nothing
+    unless the row is degraded. Existing rows start at 0: a hold set before
+    this version lived only in memory and ended with that process.
+
+    Numbered 25 because 23 and 24 may be claimed by other branches; the
+    runner applies a missing version even when a higher one is recorded, and
+    the column is added only when missing, so the order does not matter.
+    """
+    if not await _column_exists(db, "decoys", "held_for_operator"):
+        await db.execute(
+            "ALTER TABLE decoys ADD COLUMN held_for_operator INTEGER NOT NULL DEFAULT 0"
+        )
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (25, datetime.now(UTC).isoformat()),
+    )
+    await db.commit()
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2519,6 +2545,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (20, _apply_v20),
     (21, _apply_v21),
     (22, _apply_v22),
+    (25, _apply_v25),
 ]
 
 

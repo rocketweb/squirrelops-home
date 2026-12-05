@@ -1223,6 +1223,34 @@ class TestMigrationRunnerGaps:
         await db.close()
 
     @pytest.mark.asyncio
+    async def test_v25_adds_the_decoy_hold_without_holding_existing_rows(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        # Numbered 25 so 23 and 24 stay free for other branches.
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 25])
+        await apply_migrations(db)
+        await db.execute(
+            """INSERT INTO decoys
+               (id, name, decoy_type, bind_address, port, status, created_at, updated_at)
+               VALUES (1, 'Dev Server', 'dev_server', '192.0.2.5', 8080, 'degraded',
+                       '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"""
+        )
+        await db.commit()
+
+        monkeypatch.setattr(migrations, "_MIGRATIONS", real)
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        assert 25 in await self._versions(db)
+        cursor = await db.execute("SELECT held_for_operator FROM decoys WHERE id = 1")
+        assert (await cursor.fetchone())[0] == 0
+        await db.close()
+
+    @pytest.mark.asyncio
     async def test_v14_runs_on_a_database_already_at_v17(self, tmp_path, monkeypatch) -> None:
         # Router Guard (17) shipping before the name-probe tables (14).
         from squirrelops_home_sensor.db import migrations
@@ -1461,7 +1489,11 @@ class TestUpgradeFromV13:
             await apply_migrations(db)
 
             cursor = await db.execute("SELECT version FROM schema_version ORDER BY version")
-            assert [row[0] for row in await cursor.fetchall()] == list(range(1, SCHEMA_VERSION + 1))
+            # Every listed migration, gaps included (other branches may claim
+            # the versions between).
+            assert [row[0] for row in await cursor.fetchall()] == [
+                version for version, _ in real
+            ]
 
             # Every row survives with its original values.
             for table in self._CARRIED_TABLES:
