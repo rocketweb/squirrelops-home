@@ -258,7 +258,7 @@ sensor/src/squirrelops_home_sensor/
 ├── alerts/        Alert dispatch (Slack, webhook, HA events) with a durable delivery queue, decoy/device handlers, incident grouping, retention
 ├── api/           FastAPI HTTP routers, WebSocket, dependency injection
 ├── config/        YAML config with env var overrides
-├── db/            SQLite schema (v22), migrations
+├── db/            SQLite schema (v25), migrations
 ├── decoys/        Classic, mimic, and isolated deep-decoy orchestration, honey-name listener
 ├── devices/       Device manager, classifier, signatures, OUI
 ├── events/        Pub/sub event bus with audit log
