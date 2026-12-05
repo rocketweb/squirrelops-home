@@ -65,6 +65,7 @@ class AlertType(enum.Enum):
     BEHAVIORAL_ANOMALY = "behavioral.anomaly"
     SECURITY_ARP_CONFLICT = "security.arp_conflict"
     SECURITY_PORT_RISK = "security.port_risk"
+    SECURITY_INTERNET_EXPOSURE = "security.internet_exposure"
     SECURITY_VENDOR_ADVISORY = "security.vendor_advisory"
 
 
@@ -85,6 +86,10 @@ ALERT_SEVERITY_MAP: dict[AlertType, Severity] = {
     AlertType.BEHAVIORAL_ANOMALY: Severity.MEDIUM,
     AlertType.SECURITY_ARP_CONFLICT: Severity.HIGH,
     AlertType.SECURITY_PORT_RISK: Severity.MEDIUM,
+    # The base severity. Each exposure alert is graded by what it forwards:
+    # Low for router-wide findings, High for risky services, unapproved
+    # devices, and the sensor itself (security.exposure).
+    AlertType.SECURITY_INTERNET_EXPOSURE: Severity.MEDIUM,
     AlertType.SECURITY_VENDOR_ADVISORY: Severity.MEDIUM,
 }
 

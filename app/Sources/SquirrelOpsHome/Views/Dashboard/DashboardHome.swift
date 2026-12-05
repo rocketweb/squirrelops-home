@@ -9,6 +9,8 @@ struct DashboardHome: View {
             VStack(alignment: .leading, spacing: Spacing.xl) {
                 SystemHealthView(appState: appState)
 
+                InternetExposureCard(appState: appState)
+
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("NETWORK MAP")
                         .font(Typography.caption)

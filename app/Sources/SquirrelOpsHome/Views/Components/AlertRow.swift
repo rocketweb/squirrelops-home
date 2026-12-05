@@ -27,6 +27,7 @@ struct AlertRow: View {
         case "device.service_opened": return "New service"
         case "security.arp_conflict": return "ARP identity conflict"
         case "security.port_risk": return "Port risk"
+        case "security.internet_exposure": return "Internet exposure"
         case "security.vendor_advisory": return "Vendor advisory"
         case "system.sensor_offline": return "Sensor offline"
         case "system.learning_complete": return "Learning complete"

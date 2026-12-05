@@ -544,4 +544,49 @@ struct EndpointTests {
         #expect(request.httpMethod == "POST")
         #expect(request.httpBody == nil)
     }
+
+    // MARK: - Internet exposure
+
+    @Test("InternetExposure produces GET /exposure")
+    func internetExposure() {
+        let endpoint = Endpoint.internetExposure
+        let request = endpoint.urlRequest(baseURL: baseURL)
+
+        #expect(endpoint.path == "/exposure")
+        #expect(request.httpMethod == "GET")
+        #expect(request.httpBody == nil)
+    }
+
+    @Test("MarkMappingExpected produces POST /exposure/mappings/{id}/expected with no body")
+    func markMappingExpected() {
+        let endpoint = Endpoint.markMappingExpected(id: 12)
+        let request = endpoint.urlRequest(baseURL: baseURL)
+
+        #expect(endpoint.path == "/exposure/mappings/12/expected")
+        #expect(request.httpMethod == "POST")
+        #expect(request.httpBody == nil)
+    }
+
+    @Test("The exposure status decodes the sensor's response")
+    func exposureStatusDecodes() throws {
+        let json = Data("""
+        {"established_at": "2026-12-01T08:00:00.000000Z", "last_run_at": null,
+         "last_status": "ok", "last_read_complete": true, "upnp_enabled": true,
+         "natpmp_enabled": false,
+         "mappings": [{"mapping_id": 4, "protocol": "udp", "external_port": 3074,
+           "internal_ip": "192.0.2.30", "internal_port": 3074, "device_id": null,
+           "device_name": "Unknown device", "trust_status": null,
+           "service_name": "Port 3074/udp", "severity": "high",
+           "flags": ["unknown_device"], "description": null,
+           "first_seen": "a", "last_seen": "b", "accepted_at": null,
+           "state": "active", "can_mark_expected": true}]}
+        """.utf8)
+        let status = try JSONDecoder().decode(InternetExposureStatus.self, from: json)
+        #expect(status.upnpEnabled == true)
+        #expect(status.auditNote == nil)
+        #expect(status.mappings.first?.deviceId == nil)
+        #expect(status.mappings.first?.forwardLabel == "Internet 3074 \u{2192} 3074/udp")
+        #expect(InternetExposureStatus(lastStatus: "no_upnp").auditNote?.contains("UPnP") == true)
+    }
 }
+

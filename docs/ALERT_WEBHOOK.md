@@ -60,8 +60,9 @@ Field notes:
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
   `device.new`, `device.verification_needed`, `device.mac_changed`,
-  `device.service_opened`, `security.arp_conflict`, `security.port_risk`, and
-  `security.vendor_advisory`. Automate blocks only on the types you mean to.
+  `device.service_opened`, `security.arp_conflict`, `security.port_risk`,
+  `security.internet_exposure`, and `security.vendor_advisory`. Automate blocks
+  only on the types you mean to.
 - `device.service_opened` means an approved device started offering a service
   it did not offer while the sensor learned it. `source` is that device. Its
   `summary` names the services and ports and never carries a MAC or IP address.
@@ -69,6 +70,13 @@ Field notes:
   firmware updates do this. High (remote shell, remote desktop, file, or
   database service) is worth isolating while you check. It is sent as
   `alert.updated` when another service appears on the same device.
+- `security.internet_exposure` means the router reports forwarding a port from
+  the internet to a device on the LAN, or (Low) that the router lets devices
+  open ports through UPnP, NAT-PMP, or PCP. It is grouped by service and
+  `source` is always empty: one alert can cover several devices. Its `summary`
+  names the service, port, and device count only, never a device name, address,
+  or the text the device gave the router. High includes any forward that
+  reaches the sensor or one of its decoys. Block on the router, not on a device.
 - `source.mac` and `source.device_id` are present only when device identifiers
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;

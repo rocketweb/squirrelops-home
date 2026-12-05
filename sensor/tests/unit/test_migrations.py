@@ -1031,3 +1031,78 @@ class TestMigrationV18:
                 "VALUES (1, 22, 'flapped', '2026-01-01T00:00:00Z')"
             )
         await db.close()
+
+
+class TestMigrationV19:
+    """V19: port_mappings and exposure_audit_state for the internet exposure audit."""
+
+    @pytest.mark.asyncio
+    async def test_v19_creates_the_exposure_tables(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+
+        cursor = await db.execute("PRAGMA table_info(port_mappings)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        assert {
+            "id", "protocol", "external_port", "internal_ip", "internal_port",
+            "device_id", "description", "accepted_at", "accepted_by",
+            "first_seen", "last_seen", "removed_at", "alert_id", "missed_reads",
+        } <= columns
+        cursor = await db.execute("PRAGMA table_info(exposure_audit_state)")
+        assert "established_at" in {row["name"] for row in await cursor.fetchall()}
+        cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v19_applies_to_an_earlier_database_and_is_idempotent(self, tmp_path) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        await db.execute("DELETE FROM schema_version WHERE version >= 19")
+        await db.execute("DROP TABLE port_mappings")
+        await db.execute("DROP TABLE exposure_audit_state")
+        await db.commit()
+
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        cursor = await db.execute("SELECT COUNT(*) FROM port_mappings")
+        assert (await cursor.fetchone())[0] == 0
+        cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v19_rejects_an_unknown_protocol_and_unlinks_deleted_rows(
+        self, tmp_path
+    ) -> None:
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await db.execute("PRAGMA foreign_keys = ON")
+        await apply_migrations(db)
+        with pytest.raises(aiosqlite.IntegrityError):
+            await db.execute(
+                """INSERT INTO port_mappings
+                   (protocol, external_port, internal_ip, internal_port, first_seen, last_seen)
+                   VALUES ('sctp', 1, '192.0.2.20', 1, 'x', 'x')"""
+            )
+        await db.execute(
+            "INSERT INTO devices (id, ip_address, first_seen, last_seen) "
+            "VALUES (1, '192.0.2.20', 'x', 'x')"
+        )
+        await db.execute(
+            "INSERT INTO home_alerts (id, alert_type, severity, title, detail, created_at) "
+            "VALUES (7, 'security.internet_exposure', 'high', 't', '{}', 'x')"
+        )
+        await db.execute(
+            """INSERT INTO port_mappings
+               (protocol, external_port, internal_ip, internal_port, device_id, alert_id,
+                first_seen, last_seen)
+               VALUES ('tcp', 2222, '192.0.2.20', 22, 1, 7, 'x', 'x')"""
+        )
+        await db.execute("DELETE FROM home_alerts")
+        await db.execute("DELETE FROM devices")
+        cursor = await db.execute("SELECT device_id, alert_id FROM port_mappings")
+        assert tuple(await cursor.fetchone()) == (None, None)
+        await db.close()

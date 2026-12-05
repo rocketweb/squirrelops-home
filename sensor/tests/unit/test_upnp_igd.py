@@ -1,0 +1,392 @@
+"""Reading a router's UPnP port mapping table (internet exposure audit).
+
+The client may only read. Every request it sends is a
+GetGenericPortMappingEntry SOAP call to the gateway, and nothing else is ever
+sent: no AddPortMapping, no DeletePortMapping, no GetExternalIPAddress.
+Fixtures use documentation addresses only (RFC 5737).
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from squirrelops_home_sensor.network.upnp_igd import (
+    GET_ENTRY_ACTION,
+    MAX_DESCRIPTION_CHARS,
+    MAX_MAPPING_ENTRIES,
+    MAX_SOAP_BYTES,
+    IGDClient,
+    WanConnectionService,
+    is_gateway_url,
+    parse_igd_description,
+)
+
+GATEWAY = "192.0.2.1"
+WANIP_V1 = "urn:schemas-upnp-org:service:WANIPConnection:1"
+WANIP_V2 = "urn:schemas-upnp-org:service:WANIPConnection:2"
+WANPPP_V1 = "urn:schemas-upnp-org:service:WANPPPConnection:1"
+
+
+def _description(device_type: str, services: list[tuple[str, str]], url_base: str = "") -> str:
+    service_xml = "".join(
+        f"<service><serviceType>{stype}</serviceType>"
+        f"<serviceId>urn:upnp-org:serviceId:X</serviceId>"
+        f"<controlURL>{control}</controlURL></service>"
+        for stype, control in services
+    )
+    base = f"<URLBase>{url_base}</URLBase>" if url_base else ""
+    return f"""<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  {base}
+  <device>
+    <deviceType>{device_type}</deviceType>
+    <friendlyName>Example Router</friendlyName>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>
+        <controlURL>/ctl/L3F</controlURL>
+      </service>
+    </serviceList>
+    <deviceList>
+      <device>
+        <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
+        <deviceList>
+          <device>
+            <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>
+            <serviceList>{service_xml}</serviceList>
+          </device>
+        </deviceList>
+      </device>
+    </deviceList>
+  </device>
+</root>"""
+
+
+IGD_V1 = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+IGD_V2 = "urn:schemas-upnp-org:device:InternetGatewayDevice:2"
+
+
+def _entry_response(
+    service_type: str,
+    *,
+    external_port: int = 2222,
+    protocol: str = "TCP",
+    internal_port: int = 22,
+    client: str = "192.0.2.20",
+    enabled: str = "1",
+    description: str = "nas ssh",
+    lease: str = "0",
+) -> str:
+    return f"""<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+  s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>
+<u:GetGenericPortMappingEntryResponse xmlns:u="{service_type}">
+<NewRemoteHost></NewRemoteHost>
+<NewExternalPort>{external_port}</NewExternalPort>
+<NewProtocol>{protocol}</NewProtocol>
+<NewInternalPort>{internal_port}</NewInternalPort>
+<NewInternalClient>{client}</NewInternalClient>
+<NewEnabled>{enabled}</NewEnabled>
+<NewPortMappingDescription>{description}</NewPortMappingDescription>
+<NewLeaseDuration>{lease}</NewLeaseDuration>
+</u:GetGenericPortMappingEntryResponse></s:Body></s:Envelope>"""
+
+
+def _fault(code: int, text: str = "SpecifiedArrayIndexInvalid") -> str:
+    return f"""<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+  s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>
+<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>
+<detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0">
+<errorCode>{code}</errorCode><errorDescription>{text}</errorDescription>
+</UPnPError></detail></s:Fault></s:Body></s:Envelope>"""
+
+
+class Router:
+    """A fake gateway that records every request it receives."""
+
+    def __init__(self, service_type: str, entries: list[str], *, end: httpx.Response | None = None):
+        self.service_type = service_type
+        self.entries = entries
+        self.end = end or httpx.Response(500, text=_fault(713))
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        body = request.content.decode()
+        start = body.index("<NewPortMappingIndex>") + len("<NewPortMappingIndex>")
+        index = int(body[start:body.index("</NewPortMappingIndex>")])
+        if index < len(self.entries):
+            return httpx.Response(200, text=self.entries[index])
+        return self.end
+
+    def client(self) -> IGDClient:
+        return IGDClient(GATEWAY, transport=httpx.MockTransport(self.handler))
+
+    @property
+    def actions(self) -> list[str]:
+        return [request.headers.get("soapaction", "") for request in self.requests]
+
+
+def _service(service_type: str = WANIP_V1, control: str = f"http://{GATEWAY}:5000/ctl/IPConn"):
+    return WanConnectionService(service_type=service_type, control_url=control)
+
+
+# -- Device description ------------------------------------------------------
+
+
+class TestParseDescription:
+    def test_finds_the_wan_ip_connection_on_igd_v1(self) -> None:
+        xml = _description(IGD_V1, [(WANIP_V1, "/ctl/IPConn")])
+        services = parse_igd_description(xml, f"http://{GATEWAY}:5000/rootDesc.xml")
+        assert services == [_service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn")]
+
+    def test_finds_v2_and_ppp_services_and_honours_url_base(self) -> None:
+        xml = _description(
+            IGD_V2,
+            [(WANIP_V2, "ctl/IP"), (WANPPP_V1, "/ctl/PPP")],
+            url_base=f"http://{GATEWAY}:49000/",
+        )
+        services = parse_igd_description(xml, f"http://{GATEWAY}:1900/desc.xml")
+        assert services == [
+            _service(WANIP_V2, f"http://{GATEWAY}:49000/ctl/IP"),
+            _service(WANPPP_V1, f"http://{GATEWAY}:49000/ctl/PPP"),
+        ]
+
+    def test_ignores_a_device_that_is_not_an_internet_gateway(self) -> None:
+        xml = _description(
+            "urn:schemas-upnp-org:device:MediaServer:1", [(WANIP_V1, "/ctl/IPConn")]
+        )
+        assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") == []
+
+    @pytest.mark.parametrize("xml", ["", "<root", "<!DOCTYPE x [<!ENTITY a 'b'>]><root/>"])
+    def test_malformed_or_hostile_xml_yields_nothing(self, xml: str) -> None:
+        assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") == []
+
+
+class TestGatewayUrl:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f"http://{GATEWAY}:5000/ctl/IPConn",
+            f"https://{GATEWAY}/ctl",
+            f"http://{GATEWAY}/ctl?x=1",
+        ],
+    )
+    def test_accepts_the_gateway_address(self, url: str) -> None:
+        assert is_gateway_url(url, GATEWAY)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://192.0.2.99:5000/ctl/IPConn",
+            "http://198.51.100.7/ctl",
+            "http://router.example/ctl",
+            f"http://user:pw@{GATEWAY}/ctl",
+            f"http://{GATEWAY}/ctl#frag",
+            f"ftp://{GATEWAY}/ctl",
+            f"http://{GATEWAY}:99999/ctl",
+            "http://[::1]/ctl",
+            "",
+        ],
+    )
+    def test_refuses_anything_else(self, url: str) -> None:
+        assert not is_gateway_url(url, GATEWAY)
+
+
+# -- Reading the table -------------------------------------------------------
+
+
+class TestReadPortMappings:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("service_type", [WANIP_V1, WANIP_V2, WANPPP_V1])
+    async def test_reads_every_entry_until_the_out_of_range_fault(self, service_type) -> None:
+        router = Router(
+            service_type,
+            [
+                _entry_response(service_type),
+                _entry_response(
+                    service_type, external_port=3074, protocol="UDP",
+                    internal_port=3074, client="192.0.2.30", description="console",
+                    lease="3600",
+                ),
+            ],
+        )
+        table = await router.client().read_port_mappings(_service(service_type))
+
+        assert table.complete
+        assert [(e.protocol, e.external_port, e.internal_client, e.internal_port) for e in table.entries] == [
+            ("tcp", 2222, "192.0.2.20", 22),
+            ("udp", 3074, "192.0.2.30", 3074),
+        ]
+        assert table.entries[0].description == "nas ssh"
+        assert table.entries[1].lease_duration == 3600
+        assert all(entry.enabled for entry in table.entries)
+        assert router.actions == [f'"{service_type}#{GET_ENTRY_ACTION}"'] * 3
+
+    @pytest.mark.asyncio
+    async def test_the_request_log_contains_only_get_generic_port_mapping_entry(self) -> None:
+        router = Router(WANIP_V1, [_entry_response(WANIP_V1)] * 3)
+        await router.client().read_port_mappings(_service())
+
+        assert router.requests
+        for index, request in enumerate(router.requests):
+            body = request.content.decode()
+            assert request.method == "POST"
+            assert request.url.host == GATEWAY
+            assert request.headers["soapaction"] == f'"{WANIP_V1}#GetGenericPortMappingEntry"'
+            assert f"<u:GetGenericPortMappingEntry xmlns:u=\"{WANIP_V1}\">" in body
+            assert f"<NewPortMappingIndex>{index}</NewPortMappingIndex>" in body
+            for forbidden in ("AddPortMapping", "DeletePortMapping", "GetExternalIPAddress"):
+                assert forbidden not in body
+                assert forbidden not in request.headers["soapaction"]
+
+    @pytest.mark.asyncio
+    async def test_index_out_of_range_on_an_empty_table_is_a_complete_empty_read(self) -> None:
+        router = Router(WANIP_V1, [])
+        table = await router.client().read_port_mappings(_service())
+        assert table.complete
+        assert table.entries == ()
+        assert table.answered
+
+    @pytest.mark.asyncio
+    async def test_no_such_entry_fault_also_ends_the_table(self) -> None:
+        router = Router(
+            WANIP_V1, [_entry_response(WANIP_V1)],
+            end=httpx.Response(500, text=_fault(714, "NoSuchEntryInArray")),
+        )
+        table = await router.client().read_port_mappings(_service())
+        assert table.complete
+        assert len(table.entries) == 1
+
+    @pytest.mark.asyncio
+    async def test_any_other_fault_leaves_the_read_incomplete(self) -> None:
+        router = Router(
+            WANIP_V1, [_entry_response(WANIP_V1)],
+            end=httpx.Response(500, text=_fault(606, "Action not authorized")),
+        )
+        table = await router.client().read_port_mappings(_service())
+        assert not table.complete
+        assert table.answered
+        assert len(table.entries) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_entry_is_skipped_and_marks_the_read_incomplete(self) -> None:
+        router = Router(
+            WANIP_V1,
+            [
+                _entry_response(WANIP_V1, external_port=0),
+                _entry_response(WANIP_V1, protocol="SCTP"),
+                _entry_response(WANIP_V1, client="not-an-address"),
+                "<html>not soap</html>",
+                _entry_response(WANIP_V1, external_port=8443, internal_port=443),
+            ],
+        )
+        table = await router.client().read_port_mappings(_service())
+        assert not table.complete
+        assert [(e.external_port, e.internal_port) for e in table.entries] == [(8443, 443)]
+        assert len(router.requests) == 6
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_response_stops_the_read(self) -> None:
+        huge = _entry_response(WANIP_V1, description="x" * (MAX_SOAP_BYTES + 1))
+        router = Router(WANIP_V1, [_entry_response(WANIP_V1), huge, _entry_response(WANIP_V1)])
+        table = await router.client().read_port_mappings(_service())
+        assert not table.complete
+        assert len(table.entries) == 1
+        assert len(router.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_declared_length_is_refused(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, headers={"content-length": str(MAX_SOAP_BYTES + 1)}, content=b"x"
+            )
+
+        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        table = await client.read_port_mappings(_service())
+        assert not table.complete
+        assert table.entries == ()
+
+    @pytest.mark.asyncio
+    async def test_a_redirect_is_not_followed(self) -> None:
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(str(request.url))
+            return httpx.Response(307, headers={"location": "http://198.51.100.7/ctl"})
+
+        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        table = await client.read_port_mappings(_service())
+        assert not table.complete
+        assert not table.answered
+        assert requests == [f"http://{GATEWAY}:5000/ctl/IPConn"]
+
+    @pytest.mark.asyncio
+    async def test_a_control_url_on_another_host_is_refused_without_a_request(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(500, text=_fault(713))
+
+        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        for control in (
+            "http://192.0.2.99:5000/ctl/IPConn",
+            "http://198.51.100.7/ctl",
+            "http://router.example/ctl",
+        ):
+            table = await client.read_port_mappings(_service(control=control))
+            assert not table.complete
+            assert table.refused
+        assert requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_service_type_outside_the_allow_list_is_refused(self) -> None:
+        router = Router(WANIP_V1, [])
+        table = await router.client().read_port_mappings(
+            _service("urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping")
+        )
+        assert table.refused
+        assert router.requests == []
+
+    @pytest.mark.asyncio
+    async def test_stops_at_the_entry_cap(self) -> None:
+        router = Router(WANIP_V1, [_entry_response(WANIP_V1)] * (MAX_MAPPING_ENTRIES + 5))
+        table = await router.client().read_port_mappings(_service())
+        assert not table.complete
+        assert len(router.requests) == MAX_MAPPING_ENTRIES
+        assert len(table.entries) == MAX_MAPPING_ENTRIES
+
+    @pytest.mark.asyncio
+    async def test_descriptions_are_bounded_and_stripped_of_control_characters(self) -> None:
+        router = Router(
+            WANIP_V1,
+            [_entry_response(WANIP_V1, description="cam\n\u202eevil\tname" + "y" * 500)],
+        )
+        table = await router.client().read_port_mappings(_service())
+        description = table.entries[0].description
+        assert description is not None
+        assert description.startswith("cam evil name")
+        for char in ("\n", "\t", "\u202e"):
+            assert char not in description
+        assert len(description) <= MAX_DESCRIPTION_CHARS
+
+    @pytest.mark.asyncio
+    async def test_disabled_entries_are_reported_as_disabled(self) -> None:
+        router = Router(WANIP_V1, [_entry_response(WANIP_V1, enabled="0")])
+        table = await router.client().read_port_mappings(_service())
+        assert table.complete
+        assert table.entries[0].enabled is False
+
+    @pytest.mark.asyncio
+    async def test_a_connection_error_leaves_the_read_unanswered(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        client = IGDClient(GATEWAY, transport=httpx.MockTransport(handler))
+        table = await client.read_port_mappings(_service())
+        assert not table.complete
+        assert not table.answered

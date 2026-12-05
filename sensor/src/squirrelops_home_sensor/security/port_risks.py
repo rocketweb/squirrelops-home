@@ -253,6 +253,25 @@ def drift_port(port: int) -> DriftPort:
     return DriftPort(port, f"port {port}", DriftClass.OTHER)
 
 
+# Ports that carry a camera's live video stream. Forwarding one to the
+# internet publishes the camera, so the exposure audit grades it High even
+# though RTSP's drift class is OTHER (on the LAN it is expected on cameras).
+CAMERA_STREAM_PORTS: frozenset[int] = frozenset({554, 8554})
+
+
+def is_high_risk_exposure(port: int) -> bool:
+    """Whether forwarding ``port`` (TCP) from the internet is High.
+
+    Remote shell, remote desktop, file, and database services, as the drift
+    classes name them, plus camera streams. The exposure audit and drift use
+    the same classes so the two features agree on what "risky" means.
+    """
+    return (
+        drift_port(port).drift_class in (DriftClass.REMOTE_ACCESS, DriftClass.FILE_OR_DATABASE)
+        or port in CAMERA_STREAM_PORTS
+    )
+
+
 def risk_rule_ports() -> frozenset[int]:
     """Every port a risk rule can fire on, admin interface checks included."""
     return frozenset(

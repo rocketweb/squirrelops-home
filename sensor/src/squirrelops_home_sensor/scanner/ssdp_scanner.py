@@ -18,6 +18,11 @@ import defusedxml.ElementTree as ElementTree
 import httpx
 from defusedxml.common import DefusedXmlException
 
+from squirrelops_home_sensor.network.upnp_igd import (
+    WanConnectionService,
+    parse_igd_description,
+)
+
 logger = logging.getLogger(__name__)
 
 SSDP_ADDR = "239.255.255.250"
@@ -26,6 +31,9 @@ UPNP_NS = "urn:schemas-upnp-org:device-1-0"
 MAX_SSDP_RESPONSES = 256
 MAX_LOCATION_URLS = 64
 MAX_XML_BYTES = 1024 * 1024
+# A gateway usually announces one or two description documents (root and
+# per-service). The exposure audit fetches at most this many from it.
+MAX_GATEWAY_LOCATIONS = 8
 
 M_SEARCH_REQUEST = (
     "M-SEARCH * HTTP/1.1\r\n"
@@ -128,9 +136,12 @@ class SSDPScanner:
         self,
         collect_timeout: float = 3.0,
         xml_fetch_timeout: float = 2.0,
+        *,
+        http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._collect_timeout = collect_timeout
         self._xml_fetch_timeout = xml_fetch_timeout
+        self._http_transport = http_transport
 
     async def scan(self) -> list[SSDPResult]:
         """Send M-SEARCH and return discovered device results."""
@@ -156,15 +167,7 @@ class SSDPScanner:
         results: list[SSDPResult] = []
         xml_cache: dict[str, dict | None] = {}
 
-        # UPnP devices commonly use self-signed certificates. The request sends
-        # no secrets, is pinned to the UDP responder's private IP, and cannot
-        # follow redirects, so PKI identity is not the trust boundary here.
-        async with httpx.AsyncClient(  # nosec B501
-            timeout=self._xml_fetch_timeout,
-            verify=False,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
+        async with self._http_client() as client:
             for resp in parsed:
                 location = resp["location"]
                 if location not in xml_cache:
@@ -197,6 +200,54 @@ class SSDPScanner:
             if existing is None or (r.friendly_name and not existing.friendly_name):
                 by_ip[r.ip] = r
         return list(by_ip.values())
+
+    async def gateway_services(self, gateway_ip: str) -> list[WanConnectionService]:
+        """The UPnP WAN connection services the gateway itself announces.
+
+        Used by the internet exposure audit. Only SSDP answers sent from the
+        gateway address count, and only description documents on that same
+        address are fetched (``_is_safe_location_url`` pins each LOCATION to
+        its responder). Other devices that claim to be an Internet Gateway
+        Device are ignored without a request.
+        """
+        responses = await self._send_msearch()
+        locations: list[str] = []
+        for raw, source_ip in responses:
+            if source_ip != gateway_ip:
+                continue
+            parsed = parse_ssdp_response(raw, source_ip)
+            if (
+                parsed is None
+                or parsed["location"] in locations
+                or not self._is_safe_location_url(parsed["location"], gateway_ip)
+            ):
+                continue
+            locations.append(parsed["location"])
+            if len(locations) >= MAX_GATEWAY_LOCATIONS:
+                break
+
+        services: list[WanConnectionService] = []
+        async with self._http_client() as client:
+            for location in locations:
+                text = await self._fetch_text(client, location, gateway_ip)
+                if text is None:
+                    continue
+                for service in parse_igd_description(text, location):
+                    if service not in services:
+                        services.append(service)
+        return services
+
+    def _http_client(self) -> httpx.AsyncClient:
+        # UPnP devices commonly use self-signed certificates. The request sends
+        # no secrets, is pinned to the UDP responder's private IP, and cannot
+        # follow redirects, so PKI identity is not the trust boundary here.
+        return httpx.AsyncClient(  # nosec B501
+            timeout=self._xml_fetch_timeout,
+            verify=False,
+            follow_redirects=False,
+            trust_env=False,
+            transport=self._http_transport,
+        )
 
     async def _send_msearch(self) -> list[tuple[str, str]]:
         """Send M-SEARCH multicast and collect responses.
@@ -295,6 +346,13 @@ class SSDPScanner:
 
         Validates the URL against SSRF before fetching.
         """
+        text = await self._fetch_text(client, url, source_ip)
+        return parse_upnp_xml(text) if text is not None else None
+
+    async def _fetch_text(
+        self, client: httpx.AsyncClient, url: str, source_ip: str
+    ) -> str | None:
+        """Fetch a bounded description document from a validated LOCATION."""
         if not self._is_safe_location_url(url, source_ip):
             logger.warning("Blocked SSDP LOCATION fetch to non-local URL: %s", url)
             return None
@@ -310,7 +368,7 @@ class SSDPScanner:
                     body.extend(chunk)
                     if len(body) > MAX_XML_BYTES:
                         return None
-            return parse_upnp_xml(body.decode("utf-8", errors="replace"))
+            return body.decode("utf-8", errors="replace")
         except Exception:
             logger.debug("Failed to fetch UPnP XML from %s", url, exc_info=True)
             return None

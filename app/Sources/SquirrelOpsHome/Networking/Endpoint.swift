@@ -85,6 +85,10 @@ public enum Endpoint: Sendable {
     case devicePortEvents(id: Int, limit: Int = 50)
     case acceptDevicePorts(id: Int)
 
+    // Internet exposure audit
+    case internetExposure
+    case markMappingExpected(id: Int)
+
     // Ports (network-wide)
     case networkPorts
     case probePorts(body: ProbeRequest)
@@ -170,6 +174,10 @@ public enum Endpoint: Sendable {
             return "/devices/\(id)/port-events"
         case .acceptDevicePorts(let id):
             return "/devices/\(id)/ports/accept"
+        case .internetExposure:
+            return "/exposure"
+        case .markMappingExpected(let id):
+            return "/exposure/mappings/\(id)/expected"
         case .networkPorts:
             return "/ports/network"
         case .probePorts:
@@ -249,6 +257,7 @@ public enum Endpoint: Sendable {
         switch self {
         case .health, .status, .profile, .learning,
              .devices, .device, .deviceFingerprints, .devicePorts, .devicePortEvents,
+             .internetExposure,
              .alerts, .alert, .incident,
              .exportAlerts,
              .decoys, .decoy, .decoyCredentials, .decoyConnections,
@@ -258,6 +267,7 @@ public enum Endpoint: Sendable {
              .scoutStatus, .scoutProfiles, .scoutProfile, .mimicDecoys:
             return "GET"
         case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice, .acceptDevicePorts,
+             .markMappingExpected,
              .restartDecoy, .enableDecoy, .disableDecoy,
              .probePorts,
              .pairingVerify, .pairingComplete, .confirmLocalEnrollment,

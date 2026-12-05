@@ -244,7 +244,8 @@ struct AlertDetailPresentationTests {
     @Test("No alert type produces an empty card", arguments: [
         "decoy.trip", "decoy.credential_trip", "device.new", "device.verification_needed",
         "device.mac_changed", "device.service_opened", "device.review_reminder", "behavioral.anomaly",
-        "security.arp_conflict", "security.port_risk", "security.vendor_advisory",
+        "security.arp_conflict", "security.port_risk", "security.internet_exposure",
+        "security.vendor_advisory",
         "system.sensor_offline", "system.learning_complete", "unrecognized.type",
     ])
     func noEmptySections(type: String) {
@@ -337,5 +338,110 @@ struct AlertDetailPresentationTests {
             type: "device.service_opened", detail: Self.driftDetail
         ))
         #expect(!presentation.canMarkServicesExpected)
+    }
+
+    // MARK: - Internet exposure
+
+    private static func exposureMapping(
+        id: Int,
+        port: Int,
+        state: String,
+        flags: [String] = [],
+        canMarkExpected: Bool = true
+    ) -> AnyCodableValue {
+        .object([
+            "mapping_id": .int(id),
+            "protocol": .string("tcp"),
+            "external_port": .int(port + 2000),
+            "internal_ip": .string("192.0.2.20"),
+            "internal_port": .int(port),
+            "device_id": flags.isEmpty ? .int(3) : .null,
+            "device_name": .string(flags.isEmpty ? "Family NAS" : "Unknown device"),
+            "trust_status": flags.isEmpty ? .string("approved") : .null,
+            "service_name": .string(port == 22 ? "SSH" : "HTTPS"),
+            "severity": .string(port == 22 ? "high" : "medium"),
+            "flags": .array(flags.map { .string($0) }),
+            "description": .string("device text"),
+            "first_seen": .string("2026-12-01T08:00:00.000000Z"),
+            "last_seen": .string("2026-12-01T09:00:00.000000Z"),
+            "accepted_at": state == "accepted" ? .string("2026-12-01T09:30:00.000000Z") : .null,
+            "removed_at": .null,
+            "state": .string(state),
+            "can_mark_expected": .bool(canMarkExpected),
+        ])
+    }
+
+    @Test("Exposure alerts list each port forward and offer Expected while open")
+    func exposureRouting() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "security.internet_exposure",
+            detail: .object([
+                "issue_key": .string("exposure:review"),
+                "mappings": .array([
+                    Self.exposureMapping(id: 1, port: 22, state: "active"),
+                    Self.exposureMapping(id: 2, port: 443, state: "accepted", canMarkExpected: false),
+                    Self.exposureMapping(
+                        id: 3, port: 443, state: "active", flags: ["unknown_device"]
+                    ),
+                    .object(["mapping_id": .string("bad")]),
+                ]),
+            ]),
+            riskDescription: "Your router forwards this port.",
+            remediation: "Turn off UPnP."
+        ))
+
+        #expect(presentation.sections == [.portForwards, .guidance])
+        #expect(presentation.exposureMappings.map(\.mappingId) == [1, 2, 3])
+        #expect(presentation.exposureIsOpen)
+        #expect(presentation.rows(.portForwards) == [
+            AlertDetailRow(label: "Open Now", value: "2", mono: true),
+        ])
+    }
+
+    @Test("One malformed forward does not hide the others")
+    func exposureMalformedEntry() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "security.internet_exposure",
+            detail: .object([
+                "mappings": .array([
+                    Self.exposureMapping(id: 1, port: 22, state: "active"),
+                    .object(["mapping_id": .int(9), "internal_port": .string("bad")]),
+                    Self.exposureMapping(id: 2, port: 443, state: "removed"),
+                ]),
+            ])
+        ))
+        let mappings = presentation.exposureMappings
+        #expect(mappings.map(\.mappingId) == [1, 2])
+        #expect(mappings.first?.forwardLabel == "Internet 2022 \u{2192} 22/tcp")
+        #expect(mappings.first?.mappingDescription == "device text")
+        #expect(mappings.last?.stateLabel == "Closed")
+    }
+
+    @Test("A resolved exposure alert offers no Expected action")
+    func exposureResolved() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "security.internet_exposure",
+            detail: .object([
+                "resolved_at": .string("2026-12-02T11:00:00.000000Z"),
+                "mappings": .array([Self.exposureMapping(id: 1, port: 22, state: "accepted")]),
+            ]),
+            actionedAt: "2026-12-02T11:00:00.000000Z",
+            actionNote: "Marked as expected"
+        ))
+        #expect(!presentation.exposureIsOpen)
+        #expect(presentation.sections.first == .status)
+    }
+
+    @Test("Flags read as plain language")
+    func exposureFlags() {
+        let mapping = PortMapping(
+            mappingId: 1, externalPort: 8080, internalIp: "192.0.2.10", internalPort: 8080,
+            deviceName: "This sensor or a decoy", serviceName: "HTTP (alternate)",
+            flags: ["sensor_or_decoy", "unapproved_device", "unknown_device"],
+            firstSeen: "x", lastSeen: "x", canMarkExpected: false
+        )
+        #expect(mapping.flagLabels == [
+            "Reaches the sensor or a decoy", "Device not approved", "Unknown device",
+        ])
     }
 }

@@ -162,6 +162,31 @@ SSDP description requests are pinned to the UDP responder address, redirects
 and environment proxies are disabled, and response sizes and deadlines are
 bounded. Probe results are untrusted observations, never authentication input.
 
+### Internet exposure audit
+
+On the Squirrel Scouts interval the sensor reads the gateway's UPnP port
+mapping table. It is control surface and read only. The only SOAP action the
+client can build is `GetGenericPortMappingEntry`; it cannot send
+`AddPortMapping`, `DeletePortMapping`, or `GetExternalIPAddress`. The gateway
+is the address the privileged helper verified (`lan_context`); without one, as
+on the Linux deployment today, the audit sends nothing. Only SSDP answers from
+the gateway address are used, each description is fetched from that same
+address, and a control URL whose host is not the gateway's IPv4 literal is
+refused before any request. Redirects and environment proxies are disabled,
+each answer is capped at 64 KiB and parsed with `defusedxml`, and a read stops
+at 256 entries and two minutes. When Router Guard pins the gateway, the audit
+will also require the pin to be intact.
+
+The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
+creates nothing and its answer carries no external address, and the probe
+never sends NAT-PMP opcode 0, whose answer is the public address.
+
+A mapping's description is chosen by whichever device asked for it. It is
+bounded, stripped of control and format characters, stored locally, and shown
+as plain text in the app. It never enters an alert title or summary, and
+exposure alert payloads carry no source address, MAC, or device id, so outbound
+channels receive services and counts only (#113).
+
 ## Deep-decoy guest boundary
 
 ### macOS virtual-IP forwarding

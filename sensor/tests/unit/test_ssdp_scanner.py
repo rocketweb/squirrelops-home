@@ -219,3 +219,76 @@ class TestSSDPResult:
         assert result.manufacturer is None
         assert result.model_name is None
         assert result.server_header is None
+
+
+# ---------------------------------------------------------------------------
+# Gateway discovery for the internet exposure audit
+# ---------------------------------------------------------------------------
+
+_IGD_XML = """<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+    <deviceList><device>
+      <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
+      <deviceList><device>
+        <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>
+        <serviceList><service>
+          <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+          <controlURL>/ctl/IPConn</controlURL>
+        </service></serviceList>
+      </device></deviceList>
+    </device></deviceList>
+  </device>
+</root>"""
+
+
+def _ssdp_reply(location: str) -> str:
+    return (
+        "HTTP/1.1 200 OK\r\n"
+        f"LOCATION: {location}\r\n"
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    )
+
+
+class TestGatewayServices:
+    @pytest.mark.asyncio
+    async def test_reads_only_the_gateways_own_descriptions(self, monkeypatch) -> None:
+        fetched: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            fetched.append(str(request.url))
+            return httpx.Response(200, text=_IGD_XML)
+
+        scanner = SSDPScanner(http_transport=httpx.MockTransport(handler))
+
+        async def fake_msearch():
+            return [
+                (_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1"),
+                (_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1"),
+                # A second "gateway" elsewhere on the LAN is ignored unfetched.
+                (_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.50"),
+                # The gateway's datagram cannot point the fetch at another host.
+                (_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.1"),
+            ]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        services = await scanner.gateway_services("192.0.2.1")
+
+        assert fetched == ["http://192.0.2.1:5000/rootDesc.xml"]
+        assert [(s.service_type, s.control_url) for s in services] == [
+            (
+                "urn:schemas-upnp-org:service:WANIPConnection:1",
+                "http://192.0.2.1:5000/ctl/IPConn",
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_answer_from_the_gateway_means_no_services(self, monkeypatch) -> None:
+        scanner = SSDPScanner(http_transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+
+        async def fake_msearch():
+            return [(_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.50")]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        assert await scanner.gateway_services("192.0.2.1") == []

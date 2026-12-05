@@ -48,6 +48,7 @@ struct AlertFeedView: View {
             [
                 "security.arp_conflict",
                 "security.port_risk",
+                "security.internet_exposure",
                 "security.vendor_advisory",
             ]
         ),

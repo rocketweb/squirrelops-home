@@ -781,6 +781,46 @@ def create_scouts_subsystem(
     }
 
 
+def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
+    """Build the internet exposure audit (docs/specs/2026-12-02-internet-exposure-audit.md).
+
+    The audit trusts only the gateway the privileged helper verified
+    (``_lan_context``). Without one, as on the Linux deployment today, it
+    records ``no_gateway`` and sends nothing. Router Guard's gateway pin will
+    be passed as ``gateway_pin_intact`` when it lands.
+    """
+    from squirrelops_home_sensor.network.nat_pmp import probe_nat_pmp
+    from squirrelops_home_sensor.network.upnp_igd import IGDClient
+    from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+    from squirrelops_home_sensor.security.exposure import (
+        ExposureLedger,
+        GatewayContext,
+        InternetExposureAudit,
+    )
+
+    def gateway() -> GatewayContext | None:
+        context = config.get("_lan_context")
+        if not context or not context.get("gateway_ip") or not context.get("sensor_ip"):
+            return None
+        return GatewayContext(
+            gateway_ip=context["gateway_ip"], sensor_ip=context["sensor_ip"]
+        )
+
+    verified = gateway()
+    ledger = ExposureLedger(
+        db=db,
+        event_bus=event_bus,
+        sensor_ip=verified.sensor_ip if verified else None,
+    )
+    return InternetExposureAudit(
+        ledger=ledger,
+        gateway=gateway,
+        discover=SSDPScanner().gateway_services,
+        client_factory=IGDClient,
+        nat_pmp_probe=probe_nat_pmp,
+    )
+
+
 class _OrchestratorWrapper:
     """Wraps DecoyOrchestrator to provide simple start()/stop()."""
 
@@ -1256,6 +1296,12 @@ async def run_sensor(
             priv_ops=priv_ops,
         )
         scout_scheduler = scouts["scheduler"] if scouts else None
+        if scout_scheduler is not None:
+            # The internet exposure audit runs on the Scouts interval: a few
+            # requests to one host, too light for its own timer and too
+            # heavy for every scan cycle.
+            exposure_audit = create_exposure_audit(config, db, event_bus)
+            scout_scheduler.add_cycle_hook("internet_exposure", exposure_audit.run)
         mimic_orchestrator = scouts["mimic_orchestrator"] if scouts else None
         ip_manager = scouts["ip_manager"] if scouts else None
         mimic_mdns = scouts["mimic_mdns"] if scouts else None
