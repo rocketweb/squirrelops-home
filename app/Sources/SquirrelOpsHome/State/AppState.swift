@@ -46,6 +46,9 @@ public final class AppState {
     public var incidents: [IncidentDetail] = []
     public var decoys: [DecoySummary] = []
     public var systemStatus: StatusResponse?
+    /// The router audit's latest report: the dashboard card's forwards, and
+    /// the numbering every view uses to name internet connections.
+    public var internetExposure: InternetExposureStatus?
     public var resourceProfile: ResourceProfileResponse?
     public var learningStatus: LearningStatusResponse?
     public var pairedSensor: PairingManager.PairedSensor?
@@ -437,6 +440,13 @@ public final class AppState {
         try await refreshSystemStatus()
     }
 
+    /// Reload the router audit's report. On failure the last report is kept.
+    public func refreshInternetExposure() async throws {
+        let client = try requireSensorClient()
+        let status: InternetExposureStatus = try await client.request(.internetExposure)
+        internetExposure = status
+    }
+
     public func refreshAlerts() async throws {
         guard let client = sensorClient else {
             throw SensorClientError.connectionFailed("Sensor is not connected")
@@ -493,6 +503,7 @@ public final class AppState {
         connectionState = .disconnected
         sensorInfo = nil
         systemStatus = nil
+        internetExposure = nil
         resourceProfile = nil
         learningStatus = nil
         selfTestDetail = nil
