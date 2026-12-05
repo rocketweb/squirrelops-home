@@ -57,6 +57,8 @@ queue survives a sensor restart. Delivery is at least once, within limits:
   this contract, combines a burst of more than five due events into one digest
   message.
 - Turning a method off cancels its waiting events.
+- Upgrading to 2.3.0 starts the queue empty: alerts raised before the upgrade
+  are not sent again.
 - Exactly-once is not promised: a crash between a successful send and recording
   it sends that event again on restart. Deduplicate on `alert.id` plus
   `alert.title` if that matters to your automation.
@@ -119,8 +121,10 @@ Field notes:
   `security.name_poisoning`, `security.port_risk`, `security.internet_exposure`,
   `security.vendor_advisory`, and the four Router Guard types
   `security.router_impersonation`, `security.rogue_dhcp`,
-  `security.dns_changed`, and `security.rogue_ipv6_router`. Automate blocks
-  only on the types you mean to.
+  `security.dns_changed`, and `security.rogue_ipv6_router`, and the sensor's
+  own `system.delivery_failed` and `system.tripwire_failed`. Automate blocks
+  only on the types you mean to; the `system.*` types are never about a
+  device.
 - `security.name_poisoning` is Critical and names a device that answered name
   lookups no device on the network owns, which is how credential-capture tools
   intercept other devices' connections. It is raised only when the operator has
@@ -128,11 +132,11 @@ Field notes:
   automatically on this type is a reasonable policy: a device that does this is
   either compromised or running an attack tool, and devices marked as trusted
   scanners still raise it. Later confirmations from the same device update the
-  existing alert rather than open a new one.
-- `decoy.bait_followed` is High and names a device that tried to reach a host
-  found only in a decoy's planted files. Its summary names the planted file and
-  the decoy, never the host itself. Later attempts from the same device on the
-  same bait update the existing alert.
+  open alert rather than open a new one.
+- `decoy.bait_followed` is High and names a device that looked up a host name
+  found only in a decoy's bait. Its summary names the planted file and the
+  decoy, never the name itself. Later lookups from the same device for the same
+  bait update the open alert.
 - **Do not auto-block on the Router Guard types.** They report that the
   identity of the gateway, DHCP server, DNS resolvers, or an IPv6 router
   changed. When you replace or reset your router, the new hardware is the
@@ -157,7 +161,8 @@ Field notes:
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;
   turn it off if the endpoint is outside your network. Home Assistant Events
-  always includes them, since the event stays on your LAN. With identifiers
+  includes them and the app offers no toggle for it, since the event stays on
+  your LAN. With identifiers
   off, the free text follows the same rule: `title` carries no MAC address, and
   `summary` carries neither a MAC nor an IP address. Each one is replaced by
   `[hidden]`, so never parse an address out of `title` or `summary`; use
