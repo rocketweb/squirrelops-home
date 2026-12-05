@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import SquirrelOpsHome
 
@@ -183,5 +185,127 @@ struct RouterGuardTests {
             .string("192.0.2.1"), .string("fe80::66"),
         ])])) == ["192.0.2.1", "fe80::66"])
         #expect(NetworkIdentityKind.dhcpServer.lines(.null) == [])
+    }
+}
+
+/// The dashboard prompt that asks the operator to check what Router Guard
+/// pinned on first use. Documentation addresses only.
+@Suite("Router Guard first-run prompt")
+@MainActor
+struct RouterGuardFirstRunPromptTests {
+    private static let routerMAC = "00:00:5E:00:53:01"
+
+    private static func pin(
+        _ kind: String,
+        _ value: AnyCodableValue,
+        confirmed: Bool,
+        device: NetworkPinDevice? = nil
+    ) -> NetworkPin {
+        NetworkPin(
+            kind: kind, value: value, acceptedAt: "2026-12-01T10:00:00.000000Z",
+            confirmed: confirmed, device: device
+        )
+    }
+
+    private static let gateway = pin(
+        "gateway",
+        .object(["ip": .string("192.0.2.1"), "mac": .string(routerMAC)]),
+        confirmed: false,
+        device: NetworkPinDevice(
+            deviceId: 3, displayName: "router", vendor: "Example Networks",
+            ipAddress: "192.0.2.1", macAddress: routerMAC
+        )
+    )
+    private static let dns = pin(
+        "dns_resolver", .object(["resolvers": .array([.string("192.0.2.1")])]), confirmed: false
+    )
+    private static let dhcp = pin(
+        "dhcp_server", .object(["servers": .array([.string("192.0.2.1")])]), confirmed: true
+    )
+
+    @Test("Shown while any pin is unconfirmed, naming each unconfirmed pin in display order")
+    func shownForUnconfirmedPins() throws {
+        let prompt = try #require(RouterGuardFirstRunPrompt(pins: [Self.dns, Self.dhcp, Self.gateway]))
+
+        #expect(prompt.unconfirmed.map(\.kind) == [.gateway, .dnsResolver])
+        #expect(prompt.lines == [
+            "Router: Example Networks · 192.0.2.1 · \(Self.routerMAC)",
+            "DNS resolvers: 192.0.2.1",
+        ])
+        #expect(prompt.title.contains("Router Guard"))
+        #expect(prompt.message.contains("check"))
+        #expect(prompt.actionTitle == "Review in Settings")
+    }
+
+    @Test("Hidden once every pin is confirmed or accepted")
+    func hiddenWhenAllConfirmed() {
+        let confirmedGateway = Self.pin("gateway", Self.gateway.value, confirmed: true)
+        #expect(RouterGuardFirstRunPrompt(pins: [confirmedGateway, Self.dhcp]) == nil)
+    }
+
+    @Test("Hidden before anything is pinned")
+    func hiddenWithNoPins() {
+        #expect(RouterGuardFirstRunPrompt(pins: []) == nil)
+    }
+
+    @Test("A pin kind this app does not know does not show the prompt")
+    func unknownKindIgnored() {
+        let printer = Self.pin("printer", .object([:]), confirmed: false)
+        #expect(RouterGuardFirstRunPrompt(pins: [printer, Self.dhcp]) == nil)
+    }
+
+    @Test("Opening Router Guard selects Settings and asks it to scroll to the section once")
+    func opensRouterGuardSettings() {
+        let state = AppState()
+        state.selectedDashboardSection = .dashboard
+
+        state.openRouterGuardSettings()
+
+        #expect(state.selectedDashboardSection == .settings)
+        #expect(state.takePendingSettingsAnchor() == .routerGuard)
+        #expect(state.takePendingSettingsAnchor() == nil)
+    }
+}
+
+@Suite("Router Guard first-run prompt rendering")
+struct RouterGuardFirstRunPromptRenderTests {
+    @MainActor
+    @Test("The prompt card renders its pins in light and dark mode")
+    func promptCardRenders() throws {
+        let prompt = try #require(RouterGuardFirstRunPrompt(pins: [
+            NetworkPin(
+                kind: "gateway",
+                value: .object(["ip": .string("192.0.2.1"), "mac": .string("00:00:5E:00:53:01")]),
+                acceptedAt: "2026-12-01T10:00:00.000000Z", confirmed: false,
+                device: NetworkPinDevice(
+                    deviceId: 3, displayName: "router", vendor: "Example Networks",
+                    ipAddress: "192.0.2.1", macAddress: "00:00:5E:00:53:01"
+                )
+            ),
+            NetworkPin(
+                kind: "dns_resolver", value: .object(["resolvers": .array([.string("192.0.2.1")])]),
+                acceptedAt: "2026-12-01T10:00:00.000000Z", confirmed: false
+            ),
+        ]))
+        for scheme in [ColorScheme.light, .dark] {
+            let size = NSSize(width: 720, height: 200)
+            let host = NSHostingView(rootView: RouterGuardFirstRunPromptCard(prompt: prompt) {}
+                .padding()
+                .background(Theme.background(scheme))
+                .environment(\.colorScheme, scheme)
+                .frame(width: size.width, height: size.height))
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            #expect(png.count > 5_000)
+            if let directory = ProcessInfo.processInfo.environment["SQUIRRELOPS_VISUAL_OUTPUT_DIR"] {
+                try png.write(
+                    to: URL(fileURLWithPath: directory).appendingPathComponent("router-guard-prompt-\(scheme).png"),
+                    options: .atomic
+                )
+            }
+        }
     }
 }

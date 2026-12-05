@@ -22,6 +22,13 @@ public enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
     public var id: Self { self }
 }
 
+// MARK: - SettingsAnchor
+
+/// A Settings section another screen can open directly.
+public enum SettingsAnchor: Hashable, Sendable {
+    case routerGuard
+}
+
 // MARK: - AppState
 
 @MainActor
@@ -47,6 +54,20 @@ public final class AppState {
     /// How "Test from this Mac" binds its probe socket; replaced in tests.
     public var selfTestProbeSockets: any SelfTestProbeSocketFactory = BSDSelfTestProbeSocketFactory()
     public var selectedDashboardSection: DashboardSection? = .dashboard
+    /// The Settings section to scroll to when Settings next appears.
+    public private(set) var pendingSettingsAnchor: SettingsAnchor?
+
+    /// Show Settings scrolled to the Router Guard section.
+    public func openRouterGuardSettings() {
+        pendingSettingsAnchor = .routerGuard
+        selectedDashboardSection = .settings
+    }
+
+    /// The section Settings should reveal, cleared so it is revealed once.
+    public func takePendingSettingsAnchor() -> SettingsAnchor? {
+        defer { pendingSettingsAnchor = nil }
+        return pendingSettingsAnchor
+    }
 
     /// The active sensor client, set after connection. Views use this for actions.
     public var sensorClient: (any SensorClientProtocol)?
