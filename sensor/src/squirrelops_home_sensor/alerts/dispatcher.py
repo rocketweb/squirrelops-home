@@ -565,7 +565,13 @@ class AlertDispatcher:
                 await self.drain_once()
             except Exception:
                 logger.exception("Alert delivery pass failed")
-            timeout = await self._seconds_until_next_due()
+            try:
+                timeout = await self._seconds_until_next_due()
+            except Exception:
+                # The loop must outlive any one bad pass, or every later
+                # alert stays queued until the sensor restarts.
+                logger.exception("Alert delivery could not schedule its next pass")
+                timeout = self._poll_interval
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout)
 
@@ -573,11 +579,11 @@ class AlertDispatcher:
         try:
             async with self._serialized():
                 next_due = await self._outbox.next_due_at()
+            if next_due is None:
+                return self._poll_interval
+            seconds = (parse_iso(next_due) - self._clock()).total_seconds()
         except Exception:
             return self._poll_interval
-        if next_due is None:
-            return self._poll_interval
-        seconds = (parse_iso(next_due) - self._clock()).total_seconds()
         return min(self._poll_interval, max(1.0, seconds))
 
     async def _housekeeping(self) -> None:

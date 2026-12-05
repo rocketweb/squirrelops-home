@@ -27,6 +27,7 @@ from squirrelops_home_sensor.decoys.types.dev_server import DevServerDecoy
 from squirrelops_home_sensor.selftest.registry import ProbeRegistry, TicketError
 from squirrelops_home_sensor.selftest.service import SelfTestService
 from squirrelops_home_sensor.selftest.targets import OrchestratorTargetSource
+from tests.integration.outbox_harness import raise_alert
 
 SEED = b"tripwire-self-test-seed-000000000000000"
 DECOY_ID = 71
@@ -107,9 +108,10 @@ def slack():
 
 
 @pytest.fixture
-def dispatcher(event_bus, slack):
+def dispatcher(db, event_bus, slack):
     instance = AlertDispatcher(
-        methods=[{"name": "slack", "handler": slack, "min_severity": "low"}]
+        methods=[{"name": "slack", "handler": slack, "min_severity": "low"}],
+        db=db,
     )
     instance.subscribe_to(event_bus)
     return instance
@@ -299,8 +301,15 @@ def _free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def _without_date(raw: bytes) -> bytes:
-    return re.sub(rb"(?im)^date: [^\r\n]*\r\n", b"", raw)
+def _without_per_request_values(raw: bytes) -> bytes:
+    """Drop what the imitated server itself changes on every response.
+
+    The Date header, and the request id a development server writes into
+    each page. Both differ between any two clients, so they cannot tell a
+    probe from a stranger; everything else must match byte for byte.
+    """
+    raw = re.sub(rb"(?im)^date: [^\r\n]*\r\n", b"", raw)
+    return re.sub(rb'self\.__next_r="[A-Za-z0-9_-]+"', b'self.__next_r=""', raw)
 
 
 async def test_registered_probe_gets_the_same_bytes_as_any_client(
@@ -322,7 +331,7 @@ async def test_registered_probe_gets_the_same_bytes_as_any_client(
     )
 
     assert probed
-    assert _without_date(probed) == _without_date(stranger)
+    assert _without_per_request_values(probed) == _without_per_request_values(stranger)
 
 
 def test_no_attacker_facing_module_can_reach_the_probe_registry():
@@ -580,6 +589,8 @@ async def test_on_demand_run_sends_one_labelled_test_event_per_method(
     [payload] = slack.received
     assert payload["alert_type"] == "system.tripwire_test"
     assert "test" in payload["title"].lower()
+    # Its own envelope event, so an automation keyed on alert.new never acts.
+    assert payload["event_type"] == "alert.test"
 
 
 async def test_on_demand_delivery_failure_fails_the_run(
@@ -589,7 +600,8 @@ async def test_on_demand_delivery_failure_fails_the_run(
     orchestrator, _decoy = classic
     broken = RecordingMethod(fail=True)
     dispatcher = AlertDispatcher(
-        methods=[{"name": "webhook", "handler": broken, "min_severity": "low"}]
+        methods=[{"name": "webhook", "handler": broken, "min_severity": "low"}],
+        db=db,
     )
     service = SelfTestService(
         db=db,
@@ -616,28 +628,38 @@ async def test_scheduled_run_reports_delivery_health_without_sending(
     orchestrator, _decoy = classic
     broken = RecordingMethod(fail=True)
     dispatcher = AlertDispatcher(
-        methods=[{"name": "webhook", "handler": broken, "min_severity": "low"}]
+        methods=[{"name": "webhook", "handler": broken, "min_severity": "low"}],
+        db=db,
     )
-    await dispatcher.dispatch(
-        {"id": 1, "alert_type": "decoy.trip", "severity": "high", "title": "real"}
+    dispatcher.subscribe_to(event_bus)
+    await raise_alert(db, event_bus)
+    await dispatcher.drain_once()
+    assert len(broken.received) == 1, "the real alert was attempted and refused"
+
+    # A sensor restart: a new dispatcher on the same database. The method's
+    # failure is stored, so the self-test still reports it.
+    restarted = AlertDispatcher(
+        methods=[{"name": "webhook", "handler": broken, "min_severity": "low"}],
+        db=db,
     )
     service = SelfTestService(
         db=db,
         event_bus=event_bus,
         registry=registry,
         targets=OrchestratorTargetSource(classic=orchestrator),
-        dispatcher=dispatcher,
+        dispatcher=restarted,
         sensor_id="test-sensor-001",
         now=clock,
         settle_timeout=1.0,
     )
     result = await service.run(mode="scheduled")
 
-    assert len(broken.received) == 1, "only the real alert was delivered"
+    assert len(broken.received) == 1, "a scheduled run sends nothing"
     assert result.result == "partial"
     assert result.delivery[0].method == "webhook"
     assert result.delivery[0].ok is False
     assert result.delivery[0].source == "health"
+    assert result.delivery[0].error == "RuntimeError"
 
 
 # -- Status -------------------------------------------------------------------

@@ -113,6 +113,21 @@ class TestRetry:
 
         assert await dispatcher._seconds_until_next_due() == pytest.approx(20, abs=0.01)
 
+    async def test_an_unreadable_due_time_does_not_stop_the_delivery_loop(
+        self, db, event_bus, clock
+    ) -> None:
+        """A stored due time that does not parse falls back to the poll interval.
+
+        The loop computes its sleep outside the drain's error guard, so a bad
+        value there would end the task and stop every later delivery.
+        """
+        dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", Endpoint())])
+        await raise_alert(db, event_bus)
+        await db.execute("UPDATE alert_deliveries SET next_attempt_at = 'not a time'")
+        await db.commit()
+
+        assert await dispatcher._seconds_until_next_due() == dispatcher._poll_interval
+
     async def test_backoff_doubles_to_the_cap(self, db, event_bus, clock) -> None:
         dead = Endpoint(failing=True)
         dispatcher = make_dispatcher(

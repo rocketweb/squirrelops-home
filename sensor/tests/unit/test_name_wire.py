@@ -848,9 +848,13 @@ async def test_precise_legs_go_out_in_moment_order_on_their_moments() -> None:
     sent = sorted(socks[0].sent + socks[1].sent)
     assert [packet for _, _, packet in sent] == [b"a", b"aaaa", b"aaaa", b"a"]
     moments = [start + round(offset * 1e9) for offset in (0.02, 0.02003, 0.04, 0.06)]
+    # macOS coalesces timers by several milliseconds (see test_precise_send.py),
+    # and no macOS lookup is timed to a grid, so there the bound only shows
+    # the sender never runs early and keeps moment order.
+    late_bound = 5_000_000 if sys.platform == "linux" else 30_000_000
     for (when, _, _), moment in zip(sent, moments, strict=True):
         # Never early; late only by what this test host's scheduler adds.
-        assert 0 <= when - moment < 5_000_000, when - moment
+        assert 0 <= when - moment < late_bound, when - moment
 
 
 @pytest.mark.asyncio
