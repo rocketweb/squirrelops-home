@@ -27,16 +27,12 @@ class ProbeTarget:
     advertised_port: int
     state: TargetState = "ready"
     reason: str | None = None
-    # The runtime owner whose per-source campaign a probe would advance
-    # (Studio Build Mac). The self-test restores it after the probe.
-    campaign_decoy_id: int | None = None
 
     @classmethod
     def from_mapping(cls, raw: dict[str, Any]) -> ProbeTarget:
         state = str(raw.get("state") or "ready")
         if state not in ("ready", "restarting", "unavailable"):
             state = "unavailable"
-        campaign = raw.get("campaign_decoy_id")
         return cls(
             decoy_id=int(raw["decoy_id"]),
             name=str(raw.get("name") or f"Decoy {raw['decoy_id']}"),
@@ -47,7 +43,6 @@ class ProbeTarget:
             advertised_port=int(raw.get("advertised_port") or raw["connect_port"]),
             state=state,  # type: ignore[arg-type]
             reason=raw.get("reason"),
-            campaign_decoy_id=None if campaign is None else int(campaign),
         )
 
 

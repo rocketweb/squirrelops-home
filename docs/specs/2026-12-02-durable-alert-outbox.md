@@ -1,6 +1,8 @@
 # Spec: Durable alert outbox
 
-Status: draft for review, 2026-12-02. Not scheduled. Control surface.
+Status: built for 2.3.0 (schema V20). Drafted 2026-12-02; owner decisions recorded 2026-12-05
+under "As built" at the end. Control surface. Where the design text below and "As built" differ,
+"As built" is what shipped.
 
 ## Problem
 
@@ -39,7 +41,7 @@ followed.
 
 ### Queue
 
-New table, next schema version:
+New table, schema V20 (as drafted; see "As built" for the shipped columns):
 
 ```sql
 CREATE TABLE alert_deliveries (
@@ -147,7 +149,45 @@ limit.
 ## Open questions
 
 1. Is 24 hours the right age bound for every method, or should it be per method in Settings?
+   Decided: fixed at 24 hours for every method, with no per-method setting for now.
 2. Should a receiver be able to opt out of late events entirely (a per-method "drop if older than"
-   setting), given that the `delivery` field already lets it decide?
+   setting), given that the `delivery` field already lets it decide? Decided: no opt-out for now;
+   the `delivery` field is how a receiver decides.
 3. Should the app-raised Sensor Disconnected Slack message use the same digest rule when the
-   sensor comes back with a backlog?
+   sensor comes back with a backlog? Decided: no; the app's own Sensor Disconnected Slack message
+   is unchanged.
+
+## As built for 2.3.0
+
+Owner decisions of 2026-12-05 are final.
+
+- **Schema.** V20 adds `alert_deliveries`, `alert_delivery_methods` (per-method failures,
+  backoff, failing-since, last delivery, so a restart forgets neither), and
+  `alert_delivery_watermark` (the last enqueued `events.seq`). `alert_deliveries` also has
+  `event_seq`, a `cancelled` state for a method that was turned off, `last_attempt_at`,
+  `finished_at`, and the `notified_severity` and `notified_title` baseline for the
+  `alert.updated` rate limit. The tripwire self-test is V21.
+- **Rendered from the event log, not the alert row.** A delivery row points at the alert's
+  latest `events.seq`, and the send renders that event. The log carries every field the
+  producer published (decoy name, campaign stage, summary), which the `home_alerts` row does
+  not. A pending row is moved to the newer event when the alert changes, so one pending row per
+  alert and method still sends the latest state. The row still stores no payload, URL, or
+  secret.
+- **The `delivery` field** appears when the first attempt failed and also on any send 60
+  seconds or more after the row was queued, for example an update held by the five-minute
+  limit.
+- **Slack digests any burst** of more than five due rows, not only a backlog after an outage.
+  The webhook and Home Assistant methods always send each event.
+- **Age limit** is fixed at 24 hours for every method, with no per-method setting and no
+  receiver opt-out for now.
+- **Sensor Disconnected.** The app's own Sensor Disconnected Slack message is unchanged.
+- **Test events** from the tripwire self-test bypass the queue: one send straight to the method
+  under the envelope event `alert.test`, never retried or digested. A success clears the
+  method's backoff; a failure changes nothing.
+- **Regression evidence.** The backoff-drop scenario was run against the pre-outbox dispatcher
+  from `main` (c8896c0): with the method in backoff, an alert raised five seconds after the
+  first failure was never attempted, and after recovery neither alert was ever delivered.
+  `test_alert_raised_during_backoff_is_delivered_after_recovery` covers it on the outbox.
+- **Housekeeping.** Delivery rows are removed with their alerts by the foreign key cascade. Tests
+  drive `clear_alert_history` and `AlertRetentionService` (and the daily scheduler on a database
+  file) through their own connections, each of which turns on `PRAGMA foreign_keys`.

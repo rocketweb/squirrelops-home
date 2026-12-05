@@ -27,6 +27,8 @@ severity to High until you change it; a hand-edited configuration with no
   port scan, or a campaign reaching write activity). Connection-count bumps alone
   do not produce an event. Re-notifications are rate limited to one per five
   minutes per alert; a change inside that window is held and sent when it ends.
+- `alert.test`: a labelled test message, sent only when the operator runs the
+  detection self-test (see Test messages below). It is never an alert.
 
 ### Delivery and retries
 
@@ -50,6 +52,10 @@ queue survives a sensor restart. Delivery is at least once, within limits:
 - A late event says so (see `delivery` below). `sent_at` and the signature
   timestamp are always the real send time, so a receiver that rejects old
   signatures keeps working.
+- The Automation Webhook and Home Assistant Events always send each event on
+  its own, because an automation needs each one. Only Slack, which is outside
+  this contract, combines a burst of more than five due events into one digest
+  message.
 - Turning a method off cancels its waiting events.
 - Exactly-once is not promised: a crash between a successful send and recording
   it sends that event again on restart. Deduplicate on `alert.id` plus
@@ -60,11 +66,21 @@ for more than ten minutes, and a Delivery card on each alert) and in
 `GET /system/status` under `alert_delivery`.
 
 **Test messages.** When the operator clicks **Run self-test**, every enabled
-method receives one event with `alert.type` set to `system.tripwire_test`,
-severity `low`, `alert.id` set to `null`, and a title that says it is a test.
-It carries no source address, MAC, device, or decoy, so an automation that acts
-on those fields has nothing to act on. The envelope `event` is `alert.new`. Drop
-or log `system.tripwire_test` if your receiver should not page anyone for it.
+method receives one event whose envelope `event` (and `X-SquirrelOps-Event`
+header) is `alert.test`, with `alert.type` set to `system.tripwire_test`,
+severity `low`, `alert.id` set to `null`, and a title that says it is a test. A
+receiver keyed on `alert.new` never sees one. It carries no source address,
+MAC, device, or decoy, so an automation that acts on those fields has nothing
+to act on. Drop or log `alert.test` if your receiver should not page anyone
+for it.
+
+A test message is not part of the queue described above. It is sent once, at
+the moment of the run, straight to the method, and never retried, digested, or
+labelled with `delivery`. Whether the endpoint accepted it is the self-test's
+answer for that method. A refusal changes nothing about queued alerts; an
+acceptance ends the method's backoff, since the endpoint is evidently back. The
+daily self-test sends no test message and reads each method's queue state
+instead.
 
 A failing detection self-test raises an ordinary `system.tripwire_failed` alert
 (severity `high`) through the same path.

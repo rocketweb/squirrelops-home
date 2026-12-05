@@ -1,10 +1,11 @@
 """Tripwire self-test against a Studio Build Mac synthetic API listener.
 
 The AI workbench grades every request into a per-source campaign before the
-alert handler ever sees the event, and the decoy must not branch on the probe
-registry. The self-test therefore restores the probe source's campaign from
-the control surface once the probe is over, so a self-test leaves no
-narrative behind.
+alert handler ever sees the event. Grading leaves a self-test probe out: the
+campaign store is given an exclusion (in production, the probe registry's
+read-only ``expects``) and skips saving an observation it claims, after
+computing the same advanced state any client would get. Nothing is advanced,
+so nothing has to be put back.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import pytest
 
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.decoys.deep.ai_workbench import AIWorkbenchDecoy
+from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
 from squirrelops_home_sensor.selftest.registry import ProbeRegistry
 from squirrelops_home_sensor.selftest.service import SelfTestService
 from squirrelops_home_sensor.selftest.targets import ProbeTarget, StaticTargetSource
@@ -26,7 +28,12 @@ SERVICE_ID = 42
 
 
 @pytest.fixture
-async def workbench(db, event_bus):
+def registry():
+    return ProbeRegistry()
+
+
+@pytest.fixture
+async def workbench(db, event_bus, registry):
     now = "2026-12-01T00:00:00Z"
     for decoy_id, port in ((PRIMARY_ID, 22), (SERVICE_ID, 11434)):
         await db.execute(
@@ -46,6 +53,8 @@ async def workbench(db, event_bus):
         db=db,
         deployment_secret=b"unit-test-deployment-secret-with-32-bytes",
         persona_created_at=datetime(2026, 8, 31, 14, 0, tzinfo=UTC),
+        # As DeepDecoyOrchestrator builds it from the production wiring.
+        campaign_store=NarrativeStore(db, exclude_from_grading=registry.expects),
     )
     loop = asyncio.get_running_loop()
 
@@ -77,6 +86,18 @@ async def workbench(db, event_bus):
     await decoy.stop()
 
 
+def _target(workbench) -> ProbeTarget:
+    return ProbeTarget(
+        decoy_id=SERVICE_ID,
+        name="Studio Build Mac",
+        decoy_type="deep",
+        connect_host="127.0.0.1",
+        connect_port=workbench.port,
+        advertised_host="127.0.0.1",
+        advertised_port=11434,
+    )
+
+
 async def _campaign(db, source_ip: str):
     cursor = await db.execute(
         """SELECT intent, stage, scores_json, observation_count, last_seen_at
@@ -87,8 +108,7 @@ async def _campaign(db, source_ip: str):
     return None if row is None else tuple(row)
 
 
-async def test_probe_leaves_no_campaign_for_a_new_source(db, event_bus, workbench):
-    registry = ProbeRegistry()
+async def test_probe_leaves_no_campaign_for_a_new_source(db, event_bus, workbench, registry):
     handler = DecoyAlertHandler(
         db=db, event_bus=event_bus, incident_grouper=AsyncMock(), probe_registry=registry
     )
@@ -101,7 +121,6 @@ async def test_probe_leaves_no_campaign_for_a_new_source(db, event_bus, workbenc
         connect_port=workbench.port,
         advertised_host="127.0.0.1",
         advertised_port=11434,
-        campaign_decoy_id=PRIMARY_ID,
     )
     service = SelfTestService(
         db=db,
@@ -120,7 +139,9 @@ async def test_probe_leaves_no_campaign_for_a_new_source(db, event_bus, workbenc
     assert list(rows) == []
 
 
-async def test_probe_restores_an_existing_campaign_exactly(db, event_bus, workbench):
+async def test_probe_leaves_an_existing_campaign_exactly_as_it_was(
+    db, event_bus, workbench, registry,
+):
     """A source that already has a narrative keeps it unchanged."""
     import httpx
 
@@ -133,7 +154,6 @@ async def test_probe_restores_an_existing_campaign_exactly(db, event_bus, workbe
     before = await _campaign(db, "127.0.0.1")
     assert before is not None
 
-    registry = ProbeRegistry()
     handler = DecoyAlertHandler(
         db=db, event_bus=event_bus, incident_grouper=AsyncMock(), probe_registry=registry
     )
@@ -152,7 +172,6 @@ async def test_probe_restores_an_existing_campaign_exactly(db, event_bus, workbe
                     connect_port=workbench.port,
                     advertised_host="127.0.0.1",
                     advertised_port=11434,
-                    campaign_decoy_id=PRIMARY_ID,
                 )
             ]
         ),
@@ -164,3 +183,41 @@ async def test_probe_restores_an_existing_campaign_exactly(db, event_bus, workbe
 
     assert result.result == "passed", result.decoys
     assert await _campaign(db, "127.0.0.1") == before
+
+
+async def test_real_observation_during_a_probe_is_graded_and_the_probe_is_not(
+    db, event_bus, workbench, registry,
+):
+    """Grading leaves the probe out; a real request in the same window counts."""
+    import httpx
+
+    handler = DecoyAlertHandler(
+        db=db, event_bus=event_bus, incident_grouper=AsyncMock(), probe_registry=registry
+    )
+    handler.subscribe_to(event_bus)
+    service = SelfTestService(
+        db=db,
+        event_bus=event_bus,
+        registry=registry,
+        targets=StaticTargetSource([_target(workbench)]),
+        dispatcher=None,
+        sensor_id="test-sensor-001",
+    )
+    probe_exchange = service._exchange
+
+    async def probe_then_real_request(sock, target):
+        await probe_exchange(sock, target)
+        # Someone on the sensor host itself talks to the Studio Build Mac
+        # while the probe is still being matched.
+        async with httpx.AsyncClient() as client:
+            await client.get(f"http://127.0.0.1:{workbench.port}/api/tags")
+
+    service._exchange = probe_then_real_request
+
+    result = await service.run(mode="scheduled")
+
+    assert result.result == "passed", result.decoys
+    campaign = await _campaign(db, "127.0.0.1")
+    assert campaign is not None, "the real request is graded"
+    _intent, _stage, _scores, observation_count, _last_seen = campaign
+    assert observation_count == 1, "only the real request is graded, not the probe"

@@ -53,6 +53,8 @@ public final class AppState {
     public var selfTestDetail: SelfTestDetail?
     /// How "Test from this Mac" binds its probe socket; replaced in tests.
     public var selfTestProbeSockets: any SelfTestProbeSocketFactory = BSDSelfTestProbeSocketFactory()
+    /// True while a "Test from this Mac" run is in flight. One run at a time.
+    public private(set) var isTestingFromThisMac = false
     public var selectedDashboardSection: DashboardSection? = .dashboard
     /// The Settings section to scroll to when Settings next appears.
     public private(set) var pendingSettingsAnchor: SettingsAnchor?
@@ -376,12 +378,21 @@ public final class AppState {
         return result
     }
 
-    /// Prove the LAN path: connect to each fake host from this Mac, through
-    /// proxy ARP and port forwarding, as a device on the network would.
+    /// Prove the LAN path to one fake host: connect to it from this Mac,
+    /// through proxy ARP and port forwarding, as a device on the network
+    /// would.
     ///
-    /// One service per fake host address is enough to prove the path to that
-    /// address. Without fake hosts, the first decoy is tested.
-    public func testFromThisMac() async throws -> [SelfTestRunResult] {
+    /// One run probes exactly one fake host, and the sensor draws it with a
+    /// CSPRNG; the ticket request names only this Mac's source port.
+    /// Connecting to every fake host in turn would show anyone watching the
+    /// LAN which hosts are decoys. Coverage builds up over several runs and
+    /// shows per host as its `lanVerifiedAt`. A second run while one is in
+    /// flight is refused before it asks for a ticket.
+    public func testFromThisMac() async throws -> SelfTestRunResult {
+        guard !isTestingFromThisMac else { throw SelfTestProbeError.runInProgress }
+        isTestingFromThisMac = true
+        defer { isTestingFromThisMac = false }
+
         let client = try requireSensorClient()
         if selfTestDetail == nil {
             try await refreshSelfTest()
@@ -391,31 +402,19 @@ public final class AppState {
                 "Test from this Mac needs the app on a different machine than the sensor."
             )
         }
-        var seen = Set<String>()
-        var targets = detail.decoys.filter { $0.isFakeHost && seen.insert($0.address).inserted }
-        if targets.isEmpty, let first = detail.decoys.first {
-            targets = [first]
-        }
-        var results: [SelfTestRunResult] = []
-        for target in targets {
-            let socket = try selfTestProbeSockets.makeSocket()
-            defer { socket.close() }
-            let ticket: SelfTestTicket = try await client.request(
-                .selfTestTicket(body: SelfTestTicketRequest(
-                    sourcePort: socket.localPort,
-                    decoyId: target.decoyId
-                ))
-            )
-            // A failed connection is the finding, reported by the sensor as
-            // stage 1; it is not an error of the test itself.
-            try? await socket.exchange(host: ticket.address, port: ticket.port)
-            let result: SelfTestRunResult = try await client.request(
-                .selfTestTicketResult(nonce: ticket.nonce)
-            )
-            results.append(result)
-        }
+        let socket = try selfTestProbeSockets.makeSocket()
+        defer { socket.close() }
+        let ticket: SelfTestTicket = try await client.request(
+            .selfTestTicket(body: SelfTestTicketRequest(sourcePort: socket.localPort))
+        )
+        // A failed connection is the finding, reported by the sensor as
+        // stage 1; it is not an error of the test itself.
+        try? await socket.exchange(host: ticket.address, port: ticket.port)
+        let result: SelfTestRunResult = try await client.request(
+            .selfTestTicketResult(nonce: ticket.nonce)
+        )
         try? await refreshSelfTest()
-        return results
+        return result
     }
 
     public func refreshSystemStatus() async throws {

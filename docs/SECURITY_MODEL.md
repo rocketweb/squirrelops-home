@@ -160,28 +160,39 @@ stable addresses. The mark never changes a decoy's responses.
 The tripwire self-test connects to each decoy from the sensor host and must not
 become an alert. Before connecting, a run binds its source port and registers
 `(source address, source port, decoy)` in an in-memory table with a ten-second
-expiry. Only the decoy alert handler reads that table, and only after the decoy
-has answered and the event is recorded. No decoy listener, emulator, guest, or
-Scout imports it; a test enforces that. A match is marked as self-test evidence
-and stops before an alert row exists. Each entry matches one connection.
+expiry. The decoy alert handler claims an entry only after the decoy has
+answered and the event is recorded. No decoy listener, emulator, guest, or
+Scout imports the table; a test enforces that. A match is marked as self-test
+evidence and stops before an alert row exists. Each entry matches one
+connection. A snapshot test checks, for every classic decoy type, a fake host's
+HTTP and banner listeners, and the Studio Build Mac's API listener, that a
+registered probe receives the same bytes as an unregistered client.
 
 The table has no API. The one way in is a probe ticket for **Test from this
 Mac**: `POST /system/self-test/ticket` requires a verified client certificate,
 refuses callers on the sensor host, and binds the entry to the address the
 certificate called from and to a port of 1024 or above that the caller names.
-A paired client can hold at most four tickets, and a nonce is redeemable once,
-by the certificate it was issued to, within ten seconds. A LAN client without a
-paired certificate cannot mark its own connection as a test.
+The caller cannot name a decoy. Each ticket is one run and probes one fake host,
+which the sensor draws with a CSPRNG (a host first, then one of its services),
+so a run never connects to every decoy in turn where a LAN observer could list
+them. A paired client holds at most one ticket at a time, and the app refuses a
+second run while one is in flight. A nonce is redeemable once, by the
+certificate it was issued to, within ten seconds. A LAN client without a paired
+certificate cannot mark its own connection as a test. Runs from the app happen
+only on demand; nothing schedules them.
 
 Even a matched connection never hides credential use: only a plain
 `decoy.trip` can match, so a `decoy.credential_trip` always raises its Critical
 alert.
 
 On the Studio Build Mac, the AI listeners grade each request into a per-source
-campaign before the alert handler sees it. The self-test snapshots the probe
-source's campaign and puts it back afterwards, only when exactly the probe's
-observation was added, so a test leaves no narrative behind and real activity
-from the same address in that window is kept.
+campaign before the alert handler sees it. Grading leaves self-test probes out.
+The composition root hands the campaign store a callable backed by the table's
+read-only `expects` lookup; the decoy package never imports the table. The
+store advances an observation exactly as for any client and builds the response
+from that state, then skips saving it when the callable claims the connection.
+The campaign is never changed, so nothing has to be put back, and real activity
+from the same address in that window is graded normally.
 
 SSDP and Scout probes may connect to self-signed HTTPS services. Certificate
 verification is intentionally disabled only for these credential-free

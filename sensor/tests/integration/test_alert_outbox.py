@@ -41,6 +41,48 @@ def clock() -> Clock:
     return Clock()
 
 
+async def _sensor_database(tmp_path):
+    """A database file opened and migrated the way the sensor opens its own."""
+    from squirrelops_home_sensor.__main__ import open_db, run_migrations
+
+    db = await open_db(tmp_path / "squirrelops.db")
+    await run_migrations(db)
+    return db, EventBus(EventLog(db))
+
+
+def _recent() -> str:
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+async def _raise_at(db, event_bus, created_at: str, title: str) -> int:
+    cursor = await db.execute(
+        """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip, created_at)
+           VALUES ('decoy.trip', 'high', ?, '{}', '192.0.2.50', ?)""",
+        (title, created_at),
+    )
+    await db.commit()
+    alert_id = cursor.lastrowid
+    await event_bus.publish(
+        "alert.new", {**_payload(alert_id, "high", title, "decoy.trip"), "created_at": created_at}
+    )
+    await settle()
+    return alert_id
+
+
+async def _delivery_alert_ids(db) -> set[int]:
+    return {row["alert_id"] for row in await deliveries(db)}
+
+
+async def _until(read, expected, timeout: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if await read() == expected:
+            return
+        await asyncio.sleep(0.05)
+
+
 # ---------------------------------------------------------------------------
 # Retry and recovery
 # ---------------------------------------------------------------------------
@@ -553,16 +595,93 @@ class TestPrivacyAndHousekeeping:
         assert "RuntimeError" in stored
         assert "SECRET-TOKEN" not in caplog.text
 
-    async def test_history_clear_removes_delivery_rows(self, db, event_bus, clock) -> None:
+    async def test_history_clear_removes_delivery_rows(
+        self, db, event_bus, clock, tmp_path
+    ) -> None:
+        """Clear history through the route's own function, not raw SQL."""
+        from squirrelops_home_sensor.alerts.history import clear_alert_history
+
         down = Endpoint(failing=True)
-        dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", down)])
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("webhook", down), ("slack", Endpoint())]
+        )
         await raise_alert(db, event_bus)
         await dispatcher.drain_once()
+        assert {row["state"] for row in await deliveries(db)} == {"pending", "delivered"}
 
-        await db.execute("DELETE FROM home_alerts")
-        await db.commit()
+        await clear_alert_history(db, backup_dir=tmp_path / "backups")
 
         assert await deliveries(db) == []
+
+    async def test_history_clear_of_a_database_file_removes_delivery_rows(
+        self, clock, tmp_path
+    ) -> None:
+        """The production path: a file database, cleared on its own connection."""
+        from squirrelops_home_sensor.alerts.history import clear_alert_history
+
+        db, event_bus = await _sensor_database(tmp_path)
+        try:
+            dispatcher = make_dispatcher(
+                db, event_bus, clock,
+                [("webhook", Endpoint(failing=True)), ("slack", Endpoint())],
+            )
+            await raise_alert(db, event_bus)
+            await dispatcher.drain_once()
+            assert len(await deliveries(db)) == 2
+
+            await clear_alert_history(db, backup_dir=tmp_path / "backups")
+
+            assert await deliveries(db) == []
+        finally:
+            await db.close()
+
+    async def test_retention_purge_removes_delivery_rows_of_purged_alerts(
+        self, db, event_bus, clock
+    ) -> None:
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        dispatcher = make_dispatcher(
+            db, event_bus, clock,
+            [("webhook", Endpoint(failing=True)), ("slack", Endpoint())],
+        )
+        old = await _raise_at(db, event_bus, "2026-01-02T10:00:00Z", "old")
+        recent = await _raise_at(db, event_bus, _recent(), "recent")
+        await dispatcher.drain_once()
+        assert {row["alert_id"] for row in await deliveries(db)} == {old, recent}
+
+        result = await AlertRetentionService(db=db, retention_days=30).purge()
+
+        assert result.alerts_purged == 1
+        assert {row["alert_id"] for row in await deliveries(db)} == {recent}
+
+    async def test_scheduled_retention_removes_delivery_rows_from_a_database_file(
+        self, clock, tmp_path
+    ) -> None:
+        """The production path: the daily scheduler's own connection."""
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionScheduler
+
+        db, event_bus = await _sensor_database(tmp_path)
+        try:
+            dispatcher = make_dispatcher(
+                db, event_bus, clock,
+                [("webhook", Endpoint(failing=True)), ("slack", Endpoint())],
+            )
+            old = await _raise_at(db, event_bus, "2026-01-02T10:00:00Z", "old")
+            recent = await _raise_at(db, event_bus, _recent(), "recent")
+            await dispatcher.drain_once()
+            assert len(await deliveries(db)) == 4
+
+            scheduler = AlertRetentionScheduler(
+                db_path=tmp_path / "squirrelops.db", retention_days=30
+            )
+            await scheduler.start()
+            await _until(lambda: _delivery_alert_ids(db), {recent})
+            await scheduler.stop()
+
+            assert old not in {row["alert_id"] for row in await deliveries(db)}
+            assert {row["alert_id"] for row in await deliveries(db)} == {recent}
+        finally:
+            await db.close()
 
     async def test_finished_rows_older_than_seven_days_are_pruned(
         self, db, event_bus, clock

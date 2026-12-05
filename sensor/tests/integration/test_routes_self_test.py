@@ -47,14 +47,14 @@ class FakeService:
     async def detailed_status(self):
         return {**TRIPWIRE, "decoys": [], "delivery": [], "last_run": None}
 
-    async def issue_ticket(self, *, client_host, fingerprint, source_port, decoy_id=None):
-        self.calls.append(("ticket", client_host, fingerprint, source_port, decoy_id))
+    async def issue_ticket(self, *, client_host, fingerprint, source_port):
+        self.calls.append(("ticket", client_host, fingerprint, source_port))
         if self.ticket_error is not None:
             raise self.ticket_error
         return SimpleNamespace(
             to_dict=lambda: {
                 "nonce": "n" * 43,
-                "decoy_id": decoy_id or 5,
+                "decoy_id": 5,
                 "address": "192.0.2.200",
                 "port": 8080,
                 "expires_at": "2026-12-02T04:12:10+00:00",
@@ -141,12 +141,19 @@ def test_same_host_on_its_lan_address_is_the_sensor_host():
 
 
 def test_ticket_is_bound_to_the_caller_address_and_certificate(lan_client, fake_service):
+    response = lan_client.post("/system/self-test/ticket", json={"source_port": 50123})
+    assert response.status_code == 200
+    assert response.json()["address"] == "192.0.2.200"
+    assert fake_service.calls == [("ticket", "192.0.2.10", "sha256:testfp", 50123)]
+
+
+def test_ticket_cannot_name_the_decoy_it_probes(lan_client, fake_service):
+    """The sensor draws the fake host; a client cannot pick or sweep them."""
     response = lan_client.post(
         "/system/self-test/ticket", json={"source_port": 50123, "decoy_id": 5}
     )
-    assert response.status_code == 200
-    assert response.json()["address"] == "192.0.2.200"
-    assert fake_service.calls == [("ticket", "192.0.2.10", "sha256:testfp", 50123, 5)]
+    assert response.status_code == 422
+    assert fake_service.calls == []
 
 
 def test_ticket_refused_for_a_client_on_the_sensor_host(client, fake_service):
@@ -172,6 +179,7 @@ def test_ticket_rejects_privileged_or_invalid_source_ports(
         ("unknown_decoy", 404),
         ("too_many", 429),
         ("in_use", 409),
+        ("in_progress", 409),
     ],
 )
 def test_ticket_errors_map_to_http(lan_client, fake_service, code, status):

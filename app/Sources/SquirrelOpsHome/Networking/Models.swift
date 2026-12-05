@@ -2727,18 +2727,17 @@ public struct SelfTestDetail: Codable, Sendable, Equatable {
     }
 }
 
+/// `POST /system/self-test/ticket`. It names only the port this Mac bound;
+/// the sensor draws which fake host the run probes.
 public struct SelfTestTicketRequest: Encodable, Sendable {
     public let sourcePort: Int
-    public let decoyId: Int?
 
-    public init(sourcePort: Int, decoyId: Int?) {
+    public init(sourcePort: Int) {
         self.sourcePort = sourcePort
-        self.decoyId = decoyId
     }
 
     enum CodingKeys: String, CodingKey {
         case sourcePort = "source_port"
-        case decoyId = "decoy_id"
     }
 }
 

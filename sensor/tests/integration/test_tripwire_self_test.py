@@ -10,7 +10,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import re
 import socket
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +25,11 @@ from squirrelops_home_sensor.decoys.profile import compile_profile
 from squirrelops_home_sensor.decoys.types.dev_server import DevServerDecoy
 from squirrelops_home_sensor.selftest.registry import ProbeRegistry, TicketError
 from squirrelops_home_sensor.selftest.service import SelfTestService
-from squirrelops_home_sensor.selftest.targets import OrchestratorTargetSource
+from squirrelops_home_sensor.selftest.targets import (
+    OrchestratorTargetSource,
+    ProbeTarget,
+    StaticTargetSource,
+)
 from tests.integration.outbox_harness import raise_alert
 
 SEED = b"tripwire-self-test-seed-000000000000000"
@@ -301,37 +304,8 @@ def _free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def _without_per_request_values(raw: bytes) -> bytes:
-    """Drop what the imitated server itself changes on every response.
-
-    The Date header, and the request id a development server writes into
-    each page. Both differ between any two clients, so they cannot tell a
-    probe from a stranger; everything else must match byte for byte.
-    """
-    raw = re.sub(rb"(?im)^date: [^\r\n]*\r\n", b"", raw)
-    return re.sub(rb'self\.__next_r="[A-Za-z0-9_-]+"', b'self.__next_r=""', raw)
-
-
-async def test_registered_probe_gets_the_same_bytes_as_any_client(
-    db, handler, event_bus, registry, classic,
-):
-    """Snapshot: the decoy cannot tell a self-test probe from a stranger."""
-    handler.subscribe_to(event_bus)
-    _orchestrator, decoy = classic
-
-    probe_port = _free_port(decoy.bind_address)
-    registry.register(
-        source_ip=decoy.bind_address, source_port=probe_port, decoy_id=DECOY_ID
-    )
-    probed = await asyncio.to_thread(
-        _raw_request, decoy.bind_address, decoy.port, probe_port
-    )
-    stranger = await asyncio.to_thread(
-        _raw_request, decoy.bind_address, decoy.port, None
-    )
-
-    assert probed
-    assert _without_per_request_values(probed) == _without_per_request_values(stranger)
+# The snapshot that a probe gets the same bytes as any client, for every
+# decoy type, is in test_tripwire_snapshot.py.
 
 
 def test_no_attacker_facing_module_can_reach_the_probe_registry():
@@ -432,15 +406,142 @@ async def test_ticketed_source_cannot_hide_a_credential_trip(
     assert [row["alert_type"] for row in alerts] == ["decoy.credential_trip"]
 
 
-async def test_service_refuses_a_ticket_for_an_unknown_decoy(service):
+async def test_service_refuses_a_ticket_when_no_decoy_is_ready(service, classic):
+    orchestrator, _decoy = classic
+    orchestrator.get_decoy(DECOY_ID).health = DecoyHealth.RESTARTING
     with pytest.raises(TicketError) as excinfo:
         await service.issue_ticket(
             client_host="192.0.2.10",
             fingerprint="sha256:a",
             source_port=50129,
-            decoy_id=9999,
         )
     assert excinfo.value.code == "unknown_decoy"
+
+
+def _fake_host_targets() -> list[ProbeTarget]:
+    def target(decoy_id, decoy_type, host, port, state="ready"):
+        return ProbeTarget(
+            decoy_id=decoy_id,
+            name=f"host {host}",
+            decoy_type=decoy_type,
+            connect_host="127.0.0.1",
+            connect_port=40000 + decoy_id,
+            advertised_host=host,
+            advertised_port=port,
+            state=state,
+        )
+
+    return [
+        target(1, "dev_server", "192.0.2.5", 3000),
+        # Fake host A has three services, B one: hosts are drawn evenly, not
+        # services, so A is not three times as likely.
+        target(11, "mimic", "192.0.2.200", 80),
+        target(12, "mimic", "192.0.2.200", 443),
+        target(13, "mimic", "192.0.2.200", 554),
+        target(21, "mimic", "192.0.2.201", 22),
+        target(31, "deep", "192.0.2.202", 11434),
+        target(41, "mimic", "192.0.2.203", 80, state="restarting"),
+    ]
+
+
+class RecordingRandom:
+    """Stands in for the CSPRNG and records what it was asked to choose from."""
+
+    def __init__(self, picks: list[int]) -> None:
+        self.picks = list(picks)
+        self.asked: list[list[Any]] = []
+
+    def choice(self, seq):
+        self.asked.append(list(seq))
+        return seq[self.picks.pop(0)]
+
+
+def _ticket_service(db, event_bus, targets, rng=None) -> SelfTestService:
+    kwargs = {} if rng is None else {"rng": rng}
+    return SelfTestService(
+        db=db,
+        event_bus=event_bus,
+        registry=ProbeRegistry(),
+        targets=StaticTargetSource(targets),
+        dispatcher=None,
+        sensor_id="test-sensor-001",
+        **kwargs,
+    )
+
+
+def test_ticket_choice_defaults_to_the_system_csprng(db, event_bus):
+    import random
+    import secrets
+
+    service = _ticket_service(db, event_bus, [])
+    assert isinstance(service._rng, random.SystemRandom)
+    assert isinstance(service._rng, secrets.SystemRandom)
+
+
+async def test_ticket_probes_one_ready_fake_host_chosen_at_random(db, event_bus):
+    """One fake host per run: a host first, then one of its services."""
+    rng = RecordingRandom([1, 0])
+    service = _ticket_service(db, event_bus, _fake_host_targets(), rng)
+
+    grant = await service.issue_ticket(
+        client_host="192.0.2.10", fingerprint="sha256:a", source_port=50140
+    )
+
+    hosts, services = rng.asked
+    # Only ready fake hosts (mimic or Studio), each host once; never the
+    # classic listener on the sensor's own address or a restarting host.
+    assert hosts == ["192.0.2.200", "192.0.2.201", "192.0.2.202"]
+    assert [target.decoy_id for target in services] == [21]
+    assert (grant.decoy_id, grant.address, grant.port) == (21, "192.0.2.201", 22)
+
+
+async def test_ticket_choice_covers_every_fake_host_over_many_runs(db, event_bus):
+    service = _ticket_service(db, event_bus, _fake_host_targets())
+    chosen = set()
+    for port in range(50200, 50260):
+        grant = await service.issue_ticket(
+            client_host="192.0.2.10", fingerprint="sha256:a", source_port=port
+        )
+        chosen.add(grant.address)
+        # Spend the ticket so the next run may start.
+        await service.complete_ticket(grant.nonce, fingerprint="sha256:a", wait_seconds=0)
+    assert chosen == {"192.0.2.200", "192.0.2.201", "192.0.2.202"}
+
+
+async def test_ticket_without_fake_hosts_probes_one_classic_decoy(db, event_bus):
+    rng = RecordingRandom([0, 0])
+    targets = [t for t in _fake_host_targets() if t.decoy_type == "dev_server"]
+    service = _ticket_service(db, event_bus, targets, rng)
+
+    grant = await service.issue_ticket(
+        client_host="192.0.2.10", fingerprint="sha256:a", source_port=50141
+    )
+
+    assert grant.decoy_id == 1
+    assert rng.asked == [["192.0.2.5"], targets]
+
+
+async def test_one_test_from_this_mac_run_at_a_time_per_client(db, event_bus):
+    """A second ticket before the first is redeemed would be a sweep."""
+    service = _ticket_service(db, event_bus, _fake_host_targets())
+    first = await service.issue_ticket(
+        client_host="192.0.2.10", fingerprint="sha256:a", source_port=50150
+    )
+    with pytest.raises(TicketError) as excinfo:
+        await service.issue_ticket(
+            client_host="192.0.2.10", fingerprint="sha256:a", source_port=50151
+        )
+    assert excinfo.value.code == "in_progress"
+
+    # Another paired Mac has its own run.
+    await service.issue_ticket(
+        client_host="192.0.2.11", fingerprint="sha256:b", source_port=50152
+    )
+
+    await service.complete_ticket(first.nonce, fingerprint="sha256:a", wait_seconds=0)
+    await service.issue_ticket(
+        client_host="192.0.2.10", fingerprint="sha256:a", source_port=50153
+    )
 
 
 async def test_from_app_ticket_runs_the_same_four_stages(
@@ -454,7 +555,6 @@ async def test_from_app_ticket_runs_the_same_four_stages(
         client_host=decoy.bind_address,
         fingerprint="sha256:a",
         source_port=source_port,
-        decoy_id=DECOY_ID,
     )
     assert (grant.address, grant.port) == (decoy.bind_address, decoy.port)
 
@@ -477,7 +577,6 @@ async def test_from_app_ticket_that_never_connects_fails_at_stage_one(
         client_host=decoy.bind_address,
         fingerprint="sha256:a",
         source_port=_free_port(decoy.bind_address),
-        decoy_id=DECOY_ID,
     )
     result = await service.complete_ticket(
         grant.nonce, fingerprint="sha256:a", wait_seconds=0.2
@@ -506,7 +605,6 @@ async def test_expired_app_ticket_still_reports_its_stages_once(
         client_host="192.0.2.10",
         fingerprint="sha256:a",
         source_port=50130,
-        decoy_id=DECOY_ID,
     )
     monotonic[0] += 11
 
@@ -536,6 +634,81 @@ async def test_restarting_decoy_is_skipped_not_failed(handler, event_bus, servic
     assert result.result == "skipped"
     assert result.decoys[0].status == "skipped"
     assert result.decoys[0].reason == "decoy restarting"
+
+
+async def test_decoy_skipped_in_two_consecutive_runs_fails_the_second(
+    db, handler, event_bus, service, classic,
+):
+    """A decoy that is always restarting must not pass forever by being skipped."""
+    handler.subscribe_to(event_bus)
+    orchestrator, _decoy = classic
+    orchestrator.get_decoy(DECOY_ID).health = DecoyHealth.RESTARTING
+
+    first = await service.run(mode="scheduled")
+    assert first.result == "skipped"
+    assert await _rows(db, "SELECT * FROM home_alerts") == []
+
+    second = await service.run(mode="on_demand", delivery_methods=[])
+    assert second.result == "failed"
+    [decoy] = second.decoys
+    assert decoy.status == "failed"
+    assert decoy.failed_stage == 1
+    assert decoy.last_stage_passed == 0
+    assert decoy.reason == "skipped twice: decoy restarting"
+    [alert] = await _rows(
+        db, "SELECT * FROM home_alerts WHERE alert_type = 'system.tripwire_failed'"
+    )
+    detail = json.loads(alert["detail"])
+    assert detail["failing"][0]["decoy_id"] == DECOY_ID
+    assert detail["failing"][0]["stage"] == 1
+    assert detail["failing"][0]["reason"] == "skipped twice: decoy restarting"
+
+    # Still restarting on the third run: still failed, the same one alert.
+    third = await service.run(mode="scheduled")
+    assert third.result == "failed"
+    assert third.decoys[0].reason == "skipped twice: decoy restarting"
+    alerts = await _rows(
+        db, "SELECT * FROM home_alerts WHERE alert_type = 'system.tripwire_failed'"
+    )
+    assert len(alerts) == 1
+
+    orchestrator.get_decoy(DECOY_ID).health = DecoyHealth.ACTIVE
+    recovered = await service.run(mode="scheduled")
+    assert recovered.result == "passed"
+    [alert] = await _rows(
+        db, "SELECT * FROM home_alerts WHERE alert_type = 'system.tripwire_failed'"
+    )
+    assert alert["device_count"] == 0
+
+
+async def test_skips_separated_by_a_pass_or_an_app_probe_are_not_consecutive(
+    db, handler, event_bus, service, classic,
+):
+    handler.subscribe_to(event_bus)
+    orchestrator, decoy = classic
+    record = orchestrator.get_decoy(DECOY_ID)
+
+    record.health = DecoyHealth.RESTARTING
+    assert (await service.run(mode="scheduled")).result == "skipped"
+    record.health = DecoyHealth.ACTIVE
+    assert (await service.run(mode="scheduled")).result == "passed"
+    record.health = DecoyHealth.RESTARTING
+    assert (await service.run(mode="scheduled")).result == "skipped"
+
+    # An app probe covers one decoy over the LAN; it is not a local run and
+    # does not break or extend a run of skips.
+    record.health = DecoyHealth.ACTIVE
+    source_port = _free_port(decoy.bind_address)
+    grant = await service.issue_ticket(
+        client_host=decoy.bind_address, fingerprint="sha256:a", source_port=source_port,
+    )
+    await asyncio.to_thread(_raw_request, grant.address, grant.port, source_port)
+    assert (await service.complete_ticket(grant.nonce, fingerprint="sha256:a")).result == "passed"
+
+    record.health = DecoyHealth.RESTARTING
+    result = await service.run(mode="scheduled")
+    assert result.result == "failed"
+    assert result.decoys[0].reason == "skipped twice: decoy restarting"
 
 
 async def test_stopped_listener_fails_at_stage_one(db, handler, event_bus, service, classic):

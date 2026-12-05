@@ -121,6 +121,7 @@ class _AI:
 
     def __init__(self, calls: list[str], **kwargs: Any) -> None:
         self.calls = calls
+        self.kwargs = kwargs
         self.surface = kwargs["surface"]
         self.port = 0
         self.on_connection = None
@@ -150,6 +151,8 @@ async def _orchestrator(
     calls: list[str],
     *,
     guest_factory: Any | None = None,
+    ai_factory: Any | None = None,
+    grading_exclusion: Any | None = None,
 ) -> tuple[DeepDecoyOrchestrator, _Events]:
     events = _Events()
     ip_manager = _IPManager(calls)
@@ -165,7 +168,8 @@ async def _orchestrator(
             runtime_path=Path("/trusted/runtime"),
             guest_bundle=Path("/trusted/bundle"),
             guest_factory=guest_factory or (lambda **kwargs: _Guest(calls, **kwargs)),
-            ai_factory=lambda **kwargs: _AI(calls, **kwargs),
+            ai_factory=ai_factory or (lambda **kwargs: _AI(calls, **kwargs)),
+            grading_exclusion=grading_exclusion,
         ),
         events,
     )
@@ -798,11 +802,67 @@ async def test_self_test_targets_cover_only_the_synthetic_api_listeners(tmp_path
             assert target["advertised_host"] == "192.0.2.240"
             assert target["connect_host"] == "192.0.2.240"
             assert target["connect_port"] > 0
-            assert target["campaign_decoy_id"] == primary_id
             assert target["state"] == "ready"
+            # Grading leaves probes out; there is no campaign to put back.
+            assert "campaign_decoy_id" not in target
+        assert primary_id not in {target["decoy_id"] for target in targets}
 
         async with orchestrator._lifecycle_lock:
             busy = await orchestrator.self_test_targets()
         assert {t["state"] for t in busy} == {"restarting"}
         await orchestrator.stop_all()
         assert await orchestrator.self_test_targets() == []
+
+
+@pytest.mark.asyncio
+async def test_grading_exclusion_reaches_the_shared_campaign_store(tmp_path) -> None:
+    """The exclusion __main__ wires in keeps a probe out of the campaign."""
+    from squirrelops_home_sensor.decoys.deep.narrative import InteractionEvidence
+
+    calls: list[str] = []
+    services: list[_AI] = []
+    asked: list[tuple[str, int]] = []
+
+    def ai_factory(**kwargs: Any) -> _AI:
+        service = _AI(calls, **kwargs)
+        services.append(service)
+        return service
+
+    def exclusion(source_ip: str, source_port: int) -> bool:
+        asked.append((source_ip, source_port))
+        return source_port == 50001
+
+    async with aiosqlite.connect(tmp_path / "grading.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        orchestrator, _ = await _orchestrator(
+            db, calls, ai_factory=ai_factory, grading_exclusion=exclusion
+        )
+        assert await orchestrator.start() is True
+        stores = {id(service.kwargs["campaign_store"]) for service in services}
+        assert len(services) == 3 and len(stores) == 1
+        store = services[0].kwargs["campaign_store"]
+        primary_id = services[0].kwargs["decoy_id"]
+
+        probe = await store.observe(
+            decoy_id=primary_id,
+            source_ip="192.0.2.10",
+            source_port=50001,
+            persona_id="studio-mini-v1",
+            evidence=InteractionEvidence(method="GET", path="/"),
+        )
+        assert probe.observation_count == 1, "advanced like any client"
+        assert await store.get(primary_id, "192.0.2.10") is None, "but not saved"
+
+        real = await store.observe(
+            decoy_id=primary_id,
+            source_ip="192.0.2.10",
+            source_port=50002,
+            persona_id="studio-mini-v1",
+            evidence=InteractionEvidence(method="GET", path="/"),
+        )
+        assert real.observation_count == 1
+        saved = await store.get(primary_id, "192.0.2.10")
+        assert saved is not None and saved.observation_count == 1
+        assert asked == [("192.0.2.10", 50001), ("192.0.2.10", 50002)]
+        await orchestrator.stop_all()

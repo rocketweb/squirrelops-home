@@ -77,6 +77,46 @@ private struct FakeProbeFactory: SelfTestProbeSocketFactory {
     }
 }
 
+/// Holds a probe's exchange open so a test can act while a run is in flight.
+private actor ProbeGate {
+    private var connecting = false
+    private var released = false
+    private var connectWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func arrive() async {
+        connecting = true
+        connectWaiters.forEach { $0.resume() }
+        connectWaiters.removeAll()
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilConnecting() async {
+        if connecting { return }
+        await withCheckedContinuation { connectWaiters.append($0) }
+    }
+
+    func open() {
+        released = true
+        releaseWaiters.forEach { $0.resume() }
+        releaseWaiters.removeAll()
+    }
+}
+
+private final class GatedProbeSocket: SelfTestProbeSocket, @unchecked Sendable {
+    let localPort = 50001
+    let gate: ProbeGate
+    init(gate: ProbeGate) { self.gate = gate }
+    func exchange(host: String, port: Int) async throws { await gate.arrive() }
+    func close() {}
+}
+
+private struct GatedProbeFactory: SelfTestProbeSocketFactory {
+    let gate: ProbeGate
+    func makeSocket() throws -> any SelfTestProbeSocket { GatedProbeSocket(gate: gate) }
+}
+
 private let detailJSON = """
 {
   "last_passed_at": "2026-12-02T04:12:01+00:00",
@@ -271,6 +311,113 @@ struct TripwirePresentationTests {
     }
 }
 
+// MARK: - Network path
+
+@Suite("Network path line")
+struct NetworkPathPresentationTests {
+    let now = date("2026-12-02T10:00:00Z")
+
+    private func detail(
+        lanTestAvailable: Bool,
+        result: String? = "passed",
+        lastPassedAt: String? = "2026-12-02T04:12:01+00:00",
+        decoys: [SelfTestDecoyVerification]
+    ) -> SelfTestDetail {
+        SelfTestDetail(
+            summary: TripwireStatus(lastPassedAt: lastPassedAt, result: result),
+            decoys: decoys,
+            lanTestAvailable: lanTestAvailable
+        )
+    }
+
+    private func service(
+        _ id: Int, _ type: String, _ address: String, name: String = "files",
+        lan: String? = nil
+    ) -> SelfTestDecoyVerification {
+        SelfTestDecoyVerification(
+            decoyId: id, name: name, decoyType: type, address: address, port: 80 + id,
+            lastVerifiedAt: "2026-12-02T04:12:01+00:00", lanVerifiedAt: lan,
+            lastResult: "passed"
+        )
+    }
+
+    @Test("On the sensor's own Mac a local pass says the network path is not verified")
+    func singleMacSaysNetworkPathNotVerified() {
+        let line = NetworkPathPresentation.make(
+            detail(lanTestAvailable: false, decoys: [service(5, "mimic", "192.0.2.200")]),
+            now: now, timeZone: utc
+        )
+        #expect(line?.summary == "Local path verified; network path not verified")
+        #expect(line?.detail?.contains("different Mac") == true)
+        #expect(line?.hosts == [])
+    }
+
+    @Test("Nothing is claimed about the local path when it is not verified")
+    func singleMacWithoutLocalPass() {
+        let failed = NetworkPathPresentation.make(
+            detail(lanTestAvailable: false, result: "failed",
+                   decoys: [service(5, "mimic", "192.0.2.200")]),
+            now: now, timeZone: utc
+        )
+        #expect(failed?.summary == "Network path not verified")
+        let never = NetworkPathPresentation.make(
+            detail(lanTestAvailable: false, result: nil, lastPassedAt: nil,
+                   decoys: [service(5, "mimic", "192.0.2.200")]),
+            now: now, timeZone: utc
+        )
+        #expect(never?.summary == "Network path not verified")
+        #expect(NetworkPathPresentation.make(nil, now: now) == nil)
+    }
+
+    @Test("Each fake host shows when its network path was last proven")
+    func perFakeHost() {
+        let line = NetworkPathPresentation.make(
+            detail(lanTestAvailable: true, decoys: [
+                service(5, "mimic", "192.0.2.200", name: "camera-a", lan: "2026-12-01T09:00:00+00:00"),
+                service(6, "mimic", "192.0.2.200", name: "camera-a", lan: "2026-12-02T04:12:01+00:00"),
+                service(9, "deep", "192.0.2.201", name: "Studio Build Mac"),
+                service(2, "dev_server", "192.0.2.5", name: "Dev Server"),
+            ]),
+            now: now, timeZone: utc
+        )
+        #expect(line?.summary == nil)
+        // Fake hosts only, one line per address, with the latest proof among
+        // its services. The classic listener is not drawn while fake hosts exist.
+        #expect(line?.hosts.map(\.address) == ["192.0.2.200", "192.0.2.201"])
+        #expect(line?.hosts.map(\.text) == [
+            "Network path verified today 04:12",
+            "Network path not verified yet",
+        ])
+        #expect(line?.hosts.map(\.isVerified) == [true, false])
+        #expect(line?.hosts.first?.name == "camera-a")
+    }
+
+    @Test("Coverage proven from another Mac still shows on the sensor's own Mac")
+    func earlierProofIsShown() {
+        let line = NetworkPathPresentation.make(
+            detail(lanTestAvailable: false, decoys: [
+                service(5, "mimic", "192.0.2.200", lan: "2026-12-02T04:12:01+00:00"),
+                service(7, "mimic", "192.0.2.202", name: "nas"),
+            ]),
+            now: now, timeZone: utc
+        )
+        #expect(line?.summary == nil)
+        #expect(line?.hosts.map(\.isVerified) == [true, false])
+    }
+
+    @Test("Without fake hosts the classic listeners stand in, grouped by address")
+    func classicOnly() {
+        let line = NetworkPathPresentation.make(
+            detail(lanTestAvailable: true, decoys: [
+                service(1, "dev_server", "192.0.2.5", name: "Dev Server"),
+                service(2, "file_share", "192.0.2.5", name: "Files"),
+            ]),
+            now: now, timeZone: utc
+        )
+        #expect(line?.hosts.map(\.address) == ["192.0.2.5"])
+    }
+}
+
 // MARK: - Endpoints
 
 @Suite("Self-test endpoints")
@@ -284,11 +431,12 @@ struct SelfTestEndpointTests {
         #expect(Endpoint.runSelfTest.timeoutInterval == 300)
         #expect(Endpoint.selfTestTicketResult(nonce: "abc").path == "/system/self-test/ticket/abc/result")
 
-        let ticket = Endpoint.selfTestTicket(body: SelfTestTicketRequest(sourcePort: 50123, decoyId: 5))
+        // The sensor draws the fake host; the app never names one.
+        let ticket = Endpoint.selfTestTicket(body: SelfTestTicketRequest(sourcePort: 50123))
         #expect(ticket.path == "/system/self-test/ticket")
         #expect(ticket.method == "POST")
         let body = try JSONSerialization.jsonObject(with: ticket.body!) as? [String: Int]
-        #expect(body == ["source_port": 50123, "decoy_id": 5])
+        #expect(body == ["source_port": 50123])
     }
 }
 
@@ -297,33 +445,72 @@ struct SelfTestEndpointTests {
 @Suite("Test from this Mac")
 @MainActor
 struct TestFromThisMacTests {
-    @Test("Binds first, asks for a ticket naming that port, connects, then reads the result")
-    func onePerFakeHost() async throws {
+    @Test("One run is one ticket: binds, asks naming only that port, connects once, reads the result")
+    func oneFakeHostPerRun() async throws {
         let client = ScriptedClient([
             "/system/self-test": [detailJSON, detailJSON],
             "/system/self-test/ticket": [
-                ticketJSON(nonce: "n1", decoyId: 5, address: "192.0.2.200", port: 80),
-                ticketJSON(nonce: "n2", decoyId: 9, address: "192.0.2.201", port: 11434),
+                ticketJSON(nonce: "n1", decoyId: 9, address: "192.0.2.201", port: 11434),
+                ticketJSON(nonce: "n2", decoyId: 5, address: "192.0.2.200", port: 80),
             ],
-            "/system/self-test/ticket/n1/result": [runJSON(result: "passed", decoyId: 5, address: "192.0.2.200")],
-            "/system/self-test/ticket/n2/result": [runJSON(result: "failed", decoyId: 9, address: "192.0.2.201")],
+            "/system/self-test/ticket/n1/result": [runJSON(result: "passed", decoyId: 9, address: "192.0.2.201")],
         ])
         let log = ProbeLog()
         let state = AppState()
         state.sensorClient = client
         state.selfTestProbeSockets = FakeProbeFactory(log: log, ports: [50001, 50002])
 
-        let results = try await state.testFromThisMac()
+        let result = try await state.testFromThisMac()
 
-        #expect(results.map(\.result) == ["passed", "failed"])
-        // One service per fake host address; the classic listener is skipped.
+        #expect(result.result == "passed")
+        #expect(result.decoys.map(\.address) == ["192.0.2.201"])
         let ticketBodies = client.requests.compactMap { endpoint -> SelfTestTicketRequest? in
             if case .selfTestTicket(let body) = endpoint { return body }
             return nil
         }
-        #expect(ticketBodies.map(\.sourcePort) == [50001, 50002])
-        #expect(ticketBodies.map(\.decoyId) == [5, 9])
-        #expect(log.entries == ["exchange 50001->192.0.2.200:80", "exchange 50002->192.0.2.201:11434"])
+        // Exactly one ticket, naming only the bound port: the sensor chose
+        // the host, and the other fake hosts were not touched.
+        #expect(ticketBodies.map(\.sourcePort) == [50001])
+        #expect(log.entries == ["exchange 50001->192.0.2.201:11434"])
+    }
+
+    @Test("A second run while one is in progress is refused before any ticket")
+    func oneRunAtATime() async throws {
+        let client = ScriptedClient([
+            "/system/self-test": [detailJSON, detailJSON],
+            "/system/self-test/ticket": [
+                ticketJSON(nonce: "n1", decoyId: 5, address: "192.0.2.200", port: 80),
+            ],
+            "/system/self-test/ticket/n1/result": [runJSON(result: "passed", decoyId: 5, address: "192.0.2.200")],
+        ])
+        let gate = ProbeGate()
+        let state = AppState()
+        state.sensorClient = client
+        state.selfTestProbeSockets = GatedProbeFactory(gate: gate)
+
+        let first = Task { try await state.testFromThisMac() }
+        await gate.waitUntilConnecting()
+
+        await #expect(throws: SelfTestProbeError.runInProgress) {
+            _ = try await state.testFromThisMac()
+        }
+        let tickets = client.requests.filter { if case .selfTestTicket = $0 { return true }; return false }
+        #expect(tickets.count == 1)
+
+        await gate.open()
+        let result = try await first.value
+        #expect(result.result == "passed")
+        #expect(state.isTestingFromThisMac == false)
+    }
+
+    @Test("The outcome names the one host the run reached")
+    func outcomeText() throws {
+        let passed = try JSONDecoder().decode(
+            SelfTestRunResult.self,
+            from: Data(runJSON(result: "passed", decoyId: 5, address: "192.0.2.200").utf8)
+        )
+        #expect(SelfTestOutcomeText.fromThisMac(passed)
+            == "Reached x (192.0.2.200) across the network, and it raised an alert.")
     }
 
     @Test("Refused when the sensor says this Mac is the sensor host")

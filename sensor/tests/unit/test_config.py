@@ -62,6 +62,20 @@ class TestSettingsModels:
         assert cfg.restart_max_attempts == 3
         assert cfg.restart_window_seconds == 300
 
+    def test_restart_max_attempts_zero_is_rejected_with_a_clear_message(self) -> None:
+        """Zero used to be accepted here and silently turned into one at startup."""
+        with pytest.raises(ValueError) as excinfo:
+            DecoyConfig(restart_max_attempts=0)
+        message = str(excinfo.value)
+        assert "restart_max_attempts must be at least 1" in message
+        assert DecoyConfig(restart_max_attempts=1).restart_max_attempts == 1
+
+    def test_restart_max_attempts_zero_in_a_config_file_fails_to_load(self, tmp_path) -> None:
+        path = tmp_path / "config.yaml"
+        path.write_text("decoys:\n  restart_max_attempts: 0\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="restart_max_attempts must be at least 1"):
+            load_settings(config_path=path)
+
     def test_nested_models_reject_unknown_fields(self) -> None:
         with pytest.raises(ValueError):
             HomeAssistantConfig(
@@ -345,3 +359,24 @@ class TestFlatKeyNormalization:
         config.write_text(yaml.dump({"subnet": "10.0.0.0/24"}))
         settings = load_settings(config_path=config)
         assert settings.network.subnet == "10.0.0.0/24"
+
+
+@pytest.mark.parametrize("attempts", [0, 2])
+def test_classic_orchestrator_gets_restart_max_attempts_unchanged(attempts: int) -> None:
+    """No silent coercion between validated config and the orchestrator."""
+    from unittest.mock import MagicMock
+
+    from squirrelops_home_sensor.__main__ import create_orchestrator
+
+    config = {
+        "decoys": {"max_decoys": 3, "restart_max_attempts": attempts},
+        "network": {"interface": "en0"},
+        "scouts": {},
+    }
+    with (
+        patch("squirrelops_home_sensor.decoys.orchestrator.DecoyOrchestrator") as orchestrator,
+        patch("squirrelops_home_sensor.__main__._detect_sensor_ip", return_value="192.0.2.5"),
+    ):
+        create_orchestrator(config, MagicMock(), MagicMock())
+
+    assert orchestrator.call_args.kwargs["restart_max_attempts"] == attempts

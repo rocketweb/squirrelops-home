@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// "Detection last verified" with the self-test actions.
+/// "Detection last verified" with the self-test actions, and what is known
+/// about the network path to the fake hosts.
 ///
 /// The line re-evaluates every minute against this Mac's clock, so it turns
 /// amber after 36 hours even when the sensor has stopped sending anything new.
@@ -19,7 +20,7 @@ struct DetectionVerificationView: View {
                 appState.systemStatus?.tripwire,
                 now: context.date
             ) {
-                content(presentation)
+                content(presentation, now: context.date)
             }
         }
         .task {
@@ -27,7 +28,7 @@ struct DetectionVerificationView: View {
         }
     }
 
-    private func content(_ presentation: TripwirePresentation) -> some View {
+    private func content(_ presentation: TripwirePresentation, now: Date) -> some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
             Text("DETECTION")
                 .font(Typography.caption)
@@ -57,6 +58,10 @@ struct DetectionVerificationView: View {
             }
             .accessibilityElement(children: .combine)
 
+            if let network = NetworkPathPresentation.make(appState.selfTestDetail, now: now) {
+                networkPath(network)
+            }
+
             HStack(spacing: Spacing.md) {
                 Button {
                     Task { await runSelfTest() }
@@ -80,8 +85,8 @@ struct DetectionVerificationView: View {
                             Text("Test from this Mac")
                         }
                     }
-                    .disabled(isRunning || isTestingLAN)
-                    .help("Connect to each fake host from this Mac, across the network, as an intruder would")
+                    .disabled(isRunning || isTestingLAN || appState.isTestingFromThisMac)
+                    .help("Connect to one fake host, chosen at random by the sensor, from this Mac across the network, as an intruder would")
                 }
             }
             .font(Typography.bodySmall)
@@ -119,13 +124,52 @@ struct DetectionVerificationView: View {
         isTestingLAN = true
         defer { isTestingLAN = false }
         do {
-            let results = try await appState.testFromThisMac()
-            outcome = SelfTestOutcomeText.fromThisMac(results)
-            outcomeIsFailure = results.contains { $0.result == "failed" }
+            let result = try await appState.testFromThisMac()
+            outcome = SelfTestOutcomeText.fromThisMac(result)
+            outcomeIsFailure = result.result == "failed"
         } catch {
             outcome = "Could not test from this Mac: \(error.localizedDescription)"
             outcomeIsFailure = true
         }
+    }
+
+    private func networkPath(_ network: NetworkPathPresentation) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            if let summary = network.summary {
+                Label(summary, systemImage: "network")
+                    .font(Typography.bodySmall)
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
+                if let detail = network.detail {
+                    Text(detail)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            ForEach(network.hosts) { host in
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
+                    Image(systemName: host.isVerified ? "checkmark.circle" : "circle.dashed")
+                        .foregroundStyle(
+                            host.isVerified
+                                ? Theme.statusSuccess(colorScheme)
+                                : Theme.textTertiary(colorScheme)
+                        )
+                        .accessibilityHidden(true)
+                    Text(host.name)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textPrimary(colorScheme))
+                    Text(host.address)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                    Spacer()
+                    Text(host.text)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textSecondary(colorScheme))
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .help("Each Test from this Mac run proves the network path to one fake host")
     }
 
     private func icon(_ level: TripwirePresentation.Level) -> String {
@@ -170,16 +214,13 @@ enum SelfTestOutcomeText {
         }
     }
 
-    static func fromThisMac(_ results: [SelfTestRunResult]) -> String {
-        guard !results.isEmpty else { return "No decoys to test from this Mac." }
-        let failed = results.filter { $0.result == "failed" }
-        if failed.isEmpty {
-            let hosts = results.flatMap(\.decoys).map(\.address)
-            return "Reached \(hosts.joined(separator: ", ")) across the network, and each raised an alert."
+    /// One run proves one fake host, drawn by the sensor.
+    static func fromThisMac(_ result: SelfTestRunResult) -> String {
+        guard let decoy = result.decoys.first else { return "No decoys to test from this Mac." }
+        if result.result != "failed" {
+            return "Reached \(decoy.name) (\(decoy.address)) across the network, and it raised an alert."
         }
-        return failed.flatMap(\.decoys).map { decoy in
-            "\(decoy.address): stage \(decoy.failedStage ?? 1) failed"
-                + (decoy.reason.map { " (\($0))" } ?? "")
-        }.joined(separator: "; ")
+        return "\(decoy.name) (\(decoy.address)): stage \(decoy.failedStage ?? 1) failed"
+            + (decoy.reason.map { " (\($0))" } ?? "")
     }
 }

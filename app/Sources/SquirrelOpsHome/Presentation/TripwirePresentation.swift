@@ -140,3 +140,77 @@ public enum DecoyVerificationPresentation {
         return (text, now.timeIntervalSince(date) > TripwirePresentation.warnAfter)
     }
 }
+
+/// What the detection card says about the network path: the path a device
+/// on the LAN takes to a fake host, through proxy ARP and port forwarding.
+/// A probe from the sensor's own Mac never crosses it, so a local pass
+/// proves the local path only.
+///
+/// Each "Test from this Mac" run proves one fake host, drawn by the sensor,
+/// so coverage builds up over several runs. Hosts are listed one per
+/// address, with the latest proof among that host's services.
+public struct NetworkPathPresentation: Equatable, Sendable {
+    public struct Host: Equatable, Sendable, Identifiable {
+        public let name: String
+        public let address: String
+        public let text: String
+        public let isVerified: Bool
+
+        public var id: String { address }
+    }
+
+    /// One plain line when no network path has been proven and this Mac
+    /// cannot prove one: "Local path verified; network path not verified".
+    public let summary: String?
+    public let detail: String?
+    public let hosts: [Host]
+
+    public static func make(
+        _ selfTest: SelfTestDetail?,
+        now: Date,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> NetworkPathPresentation? {
+        guard let selfTest, !selfTest.decoys.isEmpty else { return nil }
+        let everProven = selfTest.decoys.contains { $0.lanVerifiedAt != nil }
+
+        if !selfTest.lanTestAvailable && !everProven {
+            let local = selfTest.summary
+            let localVerified = local.lastPassedAt != nil && local.result != "failed"
+            return NetworkPathPresentation(
+                summary: localVerified
+                    ? "Local path verified; network path not verified"
+                    : "Network path not verified",
+                detail: "Test from this Mac proves it, from the app on a different Mac "
+                    + "than the sensor.",
+                hosts: []
+            )
+        }
+
+        // The pool the sensor draws from: fake hosts while any exist,
+        // otherwise the classic listeners.
+        let fakeHosts = selfTest.decoys.filter(\.isFakeHost)
+        let pool = fakeHosts.isEmpty ? selfTest.decoys : fakeHosts
+        var order: [String] = []
+        var byAddress: [String: [SelfTestDecoyVerification]] = [:]
+        for service in pool {
+            if byAddress[service.address] == nil { order.append(service.address) }
+            byAddress[service.address, default: []].append(service)
+        }
+        let hosts = order.map { address -> Host in
+            let services = byAddress[address] ?? []
+            let latest = services
+                .compactMap { $0.lanVerifiedAt.flatMap(TripwirePresentation.parse) }
+                .max()
+            let text = latest.map {
+                "Network path verified \(TripwirePresentation.relative($0, now: now, timeZone: timeZone))"
+            } ?? "Network path not verified yet"
+            return Host(
+                name: services.first?.name ?? address,
+                address: address,
+                text: text,
+                isVerified: latest != nil
+            )
+        }
+        return NetworkPathPresentation(summary: nil, detail: nil, hosts: hosts)
+    }
+}
