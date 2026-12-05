@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import random
+import sqlite3
 import statistics
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -456,6 +457,65 @@ async def test_held_evidence_expires(db, event_bus) -> None:
 
     assert await probe.run_round(follow_up=False) == []
     assert await _alerts(db) == []
+
+
+async def _fail_alert_writes(db) -> None:
+    """Make the next alert write fail inside SQLite, as a full disk would."""
+    await db.execute(
+        "CREATE TRIGGER fail_alert_write BEFORE INSERT ON home_alerts "
+        "BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+    )
+    await db.commit()
+
+
+async def _restore_alert_writes(db) -> None:
+    await db.execute("DROP TRIGGER fail_alert_write")
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_evidence_stays_held_when_the_alert_cannot_be_written(db, event_bus) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP), rng=random.Random(4))
+    await _fail_alert_writes(db)
+
+    with pytest.raises(sqlite3.IntegrityError, match="disk is full"):
+        await probe.run_round(follow_up=True)
+
+    # The confirmation did not happen, so none of its evidence is used up.
+    assert await _alerts(db) == []
+    failed = await _observations(db)
+    assert failed and all(row["confirmed"] == 0 for row in failed)
+
+    await _restore_alert_writes(db)
+    [finding] = await probe.run_round(follow_up=False)
+
+    assert finding.first_answered_at == failed[0]["probed_at"]
+    [alert] = await _alerts(db)
+    assert json.loads(alert["detail"])["confirmation_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_evidence_stays_held_when_the_confirmation_is_interrupted(
+    db, event_bus, monkeypatch
+) -> None:
+    await _device(db, POISONER_IP, POISONER_MAC)
+    probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP), rng=random.Random(4))
+    original = NamePoisoningAlertRecorder._device
+
+    async def interrupted(self, source_ip, source_mac):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(NamePoisoningAlertRecorder, "_device", interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await probe.run_round(follow_up=True)
+
+    assert await _alerts(db) == []
+    assert all(row["confirmed"] == 0 for row in await _observations(db))
+
+    monkeypatch.setattr(NamePoisoningAlertRecorder, "_device", original)
+    assert len(await probe.run_round(follow_up=False)) == 1
+    assert len(await _alerts(db)) == 1
 
 
 @pytest.mark.asyncio

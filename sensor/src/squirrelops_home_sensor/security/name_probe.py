@@ -42,6 +42,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, Protocol
 
 import aiosqlite
@@ -324,7 +325,18 @@ class PoisoningFinding:
 
 
 class FindingRecorder(Protocol):
-    async def record(self, finding: PoisoningFinding) -> None: ...
+    async def record(
+        self,
+        finding: PoisoningFinding,
+        *,
+        consume: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Store the finding's alert, running ``consume`` in the same transaction.
+
+        Either the alert and everything ``consume`` writes are stored, or
+        neither is.
+        """
+        ...
 
 
 @dataclass(frozen=True)
@@ -603,8 +615,12 @@ class NameProbe:
         await self._record(round_id, stage, probed_at, name, protocols, positives)
         findings = self._match(held, positives, probed_at, round_id)
         for finding, held_ids in findings:
-            await self._mark_confirmed(round_id, finding.source_ip, held_ids)
-            await self._recorder.record(finding)
+            # The evidence is used up only if the alert is stored with it, so
+            # a failed or interrupted write leaves it to confirm again.
+            await self._recorder.record(
+                finding,
+                consume=partial(self._mark_confirmed, round_id, finding.source_ip, held_ids),
+            )
         if positives and not findings:
             logger.info("Name-probe: an unexpected answer is held as evidence pending confirmation")
         return [finding for finding, _ in findings]
@@ -943,7 +959,10 @@ class NameProbe:
 
     async def _mark_confirmed(self, round_id: str, source_ip: str, held_ids: list[int]) -> None:
         """Mark this lookup's answers from the source, and the held evidence it
-        confirmed, so neither confirms anything again."""
+        confirmed, so neither confirms anything again.
+
+        Runs inside the recorder's alert transaction and does not commit.
+        """
         await self._db.execute(
             "UPDATE name_probe_observations SET confirmed = 1 "
             "WHERE probe_round = ? AND answered_by_ip = ?",
@@ -953,7 +972,6 @@ class NameProbe:
             "UPDATE name_probe_observations SET confirmed = 1 WHERE id = ?",
             [(row_id,) for row_id in held_ids],
         )
-        await self._db.commit()
 
 
 def _parts(name: str) -> set[str]:
