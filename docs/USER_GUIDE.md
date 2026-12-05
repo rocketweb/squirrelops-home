@@ -358,6 +358,7 @@ When the app is running, a menu bar icon indicates system status:
 | Yellow dot | Sensor connected, unread alerts present |
 | Red dot | Active critical or high alert |
 | Gray dot | Sensor disconnected or not configured |
+| Lock | The app lock is engaged; the menu shows only **Unlock** (see [App Lock](#app-lock)) |
 
 ---
 
@@ -1459,6 +1460,74 @@ The Settings tab contains the following configuration sections.
 
 Choose between **System** (follows macOS setting), **Light**, and **Dark** appearance modes. Default is System.
 
+### App Lock
+
+An optional lock for this Mac's copy of the app. When **Require Touch ID or a
+security key to open SquirrelOps Home** is on, nobody can see the app without
+Touch ID or one of your security keys, at every launch and again after the Mac
+sleeps or the screen locks.
+
+**Set it up.** In Settings, under **App Lock**:
+
+1. Click **Set Up** next to Touch ID and touch the sensor, or click **Add
+   Security Key**, give the key a name, and touch it twice when asked (once to
+   create its credential, once to prove it unlocks). If the key has a PIN, you
+   enter it first. Any FIDO2 key works, for example a YubiKey 5.
+2. Turn on **Require Touch ID or a security key to open SquirrelOps Home**.
+
+Enrol more than one method if you can, for example Touch ID and a key, or two
+keys. There is no password fallback. Touch ID needs a Mac or Magic Keyboard with
+Touch ID; if you only use a keyboard without it, use a security key.
+
+**Unlock.** The lock screen shows **Unlock with Touch ID** and **Use security
+key** for the methods you set up. With a key: insert it, enter its PIN if it has
+one, and touch it. If several keys are plugged in, touch the one you want. The
+menu bar's **Unlock** brings the lock screen forward.
+
+**When it locks.** At every launch, when the Mac sleeps, when the screen locks,
+and when you switch to another user or the login window.
+
+**What is hidden while locked.**
+
+- The window shows only the lock screen: no devices, alerts, decoys, or settings.
+- The menu bar shows a lock icon and "SquirrelOps Home is locked", nothing about
+  alerts.
+- Notifications say only "SquirrelOps Home: alert received. Unlock to view.",
+  with no title, device, address, or severity. Detailed notifications already in
+  Notification Center are withdrawn when the app locks.
+- The High and Critical alert prompt is replaced by the same notice on the lock
+  screen.
+
+**What is not affected.** Monitoring continues while the app is locked: the app
+stays connected to the sensor and alerts keep arriving. Slack, the Automation
+Webhook, Home Assistant, and other paired Macs receive exactly what they did
+before; the lock only covers this app on this Mac.
+
+**Changing it.** Turning the lock off, and adding or removing Touch ID or a key,
+asks you to confirm with Touch ID or a key first. You cannot remove the last
+method while the lock is on. If the fingerprints on the Mac change, Touch ID
+stops unlocking SquirrelOps Home until you unlock with a key and set Touch ID up
+again; this stops someone who knows the login password from adding their own
+finger.
+
+**If you lose your key or Touch ID stops working.** Choose **Reset This Mac** on
+the lock screen. It deletes this Mac's pairing with the sensor and its lock
+settings, and the app returns to pairing. Pairing with a sensor on another
+machine needs its setup key (see [Finding Your Setup Key](#finding-your-setup-key));
+pairing with a sensor on this Mac is automatic. Nothing on the sensor is lost.
+
+**If the app says it cannot verify its lock.** The lock settings are signed by
+this Mac's pairing key and the pairing remembers that the lock was set up. If the
+lock settings were deleted or changed, the app does not open unlocked and does not
+connect to the sensor. Reset this Mac and pair again, then set the lock up again.
+
+**Limits.** The lock is a privacy screen against someone using the Mac while you
+are away from it. It does not protect against someone who knows this Mac's login
+password or has an administrator account. On the Mac that runs the sensor,
+someone at the unlocked Mac can reset the app and pair it again without a setup
+key; you would notice because the app is unpaired or the lock is gone, and the
+sensor shows an extra pairing.
+
 ### Resource Profile
 
 Switch between **Lite**, **Standard**, and **Full** profiles. Each profile shows
@@ -1975,6 +2044,12 @@ After pairing, app management traffic uses mutual TLS over your local network.
 
 With LM Studio or Ollama on the local network, classification and naming data
 stay on that network.
+
+### App Lock on This Mac
+
+The optional [App Lock](#app-lock) hides the app on this Mac behind Touch ID or a
+security key. Its settings stay in this Mac's Keychain, signed with the pairing
+key; nothing about the lock is sent to the sensor or anywhere else.
 
 ### Certificate Pinning
 

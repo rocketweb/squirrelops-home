@@ -1,0 +1,405 @@
+import Foundation
+import Testing
+
+@testable import SquirrelOpsHome
+
+final class FakeBiometrics: BiometricAuthenticating, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _domainState = Data([0xD1])
+    private var _result: Result<Void, BiometricError> = .success(())
+    private var _prompts = 0
+    var delay: Duration?
+    var availabilityValue: BiometricAvailability = .available
+
+    var domainState: Data {
+        get { lock.withLock { _domainState } }
+        set { lock.withLock { _domainState = newValue } }
+    }
+    var result: Result<Void, BiometricError> {
+        get { lock.withLock { _result } }
+        set { lock.withLock { _result = newValue } }
+    }
+    var prompts: Int { lock.withLock { _prompts } }
+
+    func availability() -> BiometricAvailability { availabilityValue }
+
+    func currentDomainState() -> Data? { domainState }
+
+    func authenticate(reason: String) async throws -> Data {
+        lock.withLock { _prompts += 1 }
+        if let delay { try await Task.sleep(for: delay) }
+        try result.get()
+        return domainState
+    }
+}
+
+@Suite("App lock state machine", .serialized)
+@MainActor
+struct AppLockControllerTests {
+    let keychain = InMemoryAppLockKeychain()
+    let identity = SoftwareIdentity()
+    let biometrics = FakeBiometrics()
+    let sensor = AppLockFixtures.sensor
+
+    private func makeStore() -> AppLockStore {
+        let keychain = self.keychain
+        let identity = self.identity
+        return AppLockStore(
+            keychain: keychain,
+            identityProvider: { _ in identity },
+            deletePairingCredentials: { _ in try keychain.deletePairingRecord() }
+        )
+    }
+
+    private func makeController(keys: [SoftwareAuthenticator] = [], clock: TestClock = TestClock()) -> AppLockController {
+        AppLockController(
+            store: makeStore(),
+            biometrics: biometrics,
+            securityKeys: SecurityKeyAuthenticator(source: FakeDeviceSource(keys), keyWaitTimeout: .milliseconds(300)),
+            now: { clock.now }
+        )
+    }
+
+    /// Pair, enrol Touch ID, and turn the lock on, as a user would.
+    private func lockedWithTouchID() async throws -> AppLockController {
+        try makeStore().sealNewPairing(sensor)
+        let setup = makeController()
+        setup.evaluate()
+        try await setup.enrollTouchID()
+        try await setup.setEnabled(true)
+        let controller = makeController()
+        controller.evaluate()
+        return controller
+    }
+
+    // MARK: Launch
+
+    @Test("Before evaluation nothing is visible")
+    func startsHidden() {
+        let controller = makeController()
+        #expect(controller.state == .evaluating)
+        #expect(!controller.contentVisible)
+        #expect(controller.sensorToConnect == nil)
+    }
+
+    @Test("Without a lock the content is visible and the sensor connects")
+    func openLaunch() throws {
+        try makeStore().sealNewPairing(sensor)
+        let controller = makeController()
+        controller.evaluate()
+        #expect(controller.state == .open)
+        #expect(controller.contentVisible)
+        #expect(controller.sensorToConnect == sensor)
+    }
+
+    @Test("With the lock on, launch is locked but the sensor still connects")
+    func lockedLaunch() async throws {
+        let controller = try await lockedWithTouchID()
+        #expect(controller.state == .locked)
+        #expect(!controller.contentVisible)
+        #expect(controller.sensorToConnect == sensor)
+        #expect(controller.unlockMethods == [.touchID])
+    }
+
+    @Test("Tampering hides everything and does not connect")
+    func tamperedLaunch() async throws {
+        _ = try await lockedWithTouchID()
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        let controller = makeController()
+        controller.evaluate()
+        #expect(controller.state == .tampered(.lockRecordMissing))
+        #expect(!controller.contentVisible)
+        #expect(controller.sensorToConnect == nil)
+    }
+
+    @Test("The window shows the lock screen for every hidden state, whatever the data")
+    func rootContentGate() async throws {
+        let appState = AppState()
+        appState.pairedSensor = sensor
+        appState.alerts = [AlertSummary(
+            id: 1, alertType: "decoy.trip", severity: "critical", title: "Decoy tripped",
+            sourceIp: "192.0.2.9", createdAt: "2026-12-05T00:00:00Z"
+        )]
+        let fresh = makeController()
+        #expect(RootContent.select(lock: fresh, appState: appState) == .lockScreen)
+
+        let controller = try await lockedWithTouchID()
+        #expect(RootContent.select(lock: controller, appState: appState) == .lockScreen)
+        await controller.unlockWithTouchID()
+        #expect(RootContent.select(lock: controller, appState: appState) == .dashboard(showCriticalPrompt: true))
+        controller.lock(.sleep)
+        #expect(RootContent.select(lock: controller, appState: appState) == .lockScreen)
+
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        controller.evaluate()
+        #expect(RootContent.select(lock: controller, appState: appState) == .lockScreen)
+    }
+
+    // MARK: Unlock
+
+    @Test("Touch ID unlocks when the biometry set is unchanged")
+    func touchIDUnlock() async throws {
+        let controller = try await lockedWithTouchID()
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .unlocked)
+        #expect(controller.contentVisible)
+        #expect(controller.lastError == nil)
+    }
+
+    @Test("A failed or cancelled Touch ID prompt leaves the app locked")
+    func touchIDFailure() async throws {
+        let controller = try await lockedWithTouchID()
+        biometrics.result = .failure(.failed("no match"))
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .locked)
+        #expect(controller.lastError != nil)
+        biometrics.result = .failure(.cancelled)
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .locked)
+    }
+
+    @Test("Changed fingerprints stop Touch ID without prompting")
+    func biometryChanged() async throws {
+        let controller = try await lockedWithTouchID()
+        let promptsBefore = biometrics.prompts
+        biometrics.domainState = Data([0xD2])
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .locked)
+        #expect(controller.touchIDInvalidated)
+        #expect(biometrics.prompts == promptsBefore)
+        #expect(controller.unlockMethods.isEmpty)
+    }
+
+    @Test("Sleep, screen lock, and session switch lock an unlocked app", arguments: [
+        AppLockTrigger.sleep, .screenLocked, .sessionResignedActive, .manual,
+    ])
+    func lockTriggers(trigger: AppLockTrigger) async throws {
+        let controller = try await lockedWithTouchID()
+        var lockedCount = 0
+        controller.onLocked = { lockedCount += 1 }
+        await controller.unlockWithTouchID()
+        controller.lock(trigger)
+        #expect(controller.state == .locked)
+        #expect(lockedCount == 1)
+    }
+
+    @Test("A lock trigger during an unlock attempt wins")
+    func lockDuringUnlock() async throws {
+        let controller = try await lockedWithTouchID()
+        biometrics.delay = .milliseconds(200)
+        let attempt = Task { await controller.unlockWithTouchID() }
+        try await Task.sleep(for: .milliseconds(50))
+        controller.lock(.sleep)
+        await attempt.value
+        #expect(controller.state == .locked)
+        #expect(controller.lastError != nil)
+    }
+
+    @Test("A lock during enrolment stops the change from being saved")
+    func lockDuringEnrolment() async throws {
+        try makeStore().sealNewPairing(sensor)
+        let controller = makeController()
+        controller.evaluate()
+        biometrics.delay = .milliseconds(200)
+        let attempt = Task { try await controller.enrollTouchID() }
+        try await Task.sleep(for: .milliseconds(50))
+        controller.lock(.screenLocked)
+        await #expect(throws: AppLockControllerError.confirmationRequired) {
+            try await attempt.value
+        }
+        #expect(controller.configuration?.touchID == nil)
+    }
+
+    @Test("Lock triggers do nothing when the lock is off")
+    func triggersWithoutLock() throws {
+        try makeStore().sealNewPairing(sensor)
+        let controller = makeController()
+        controller.evaluate()
+        controller.lock(.sleep)
+        #expect(controller.state == .open)
+    }
+
+    @Test("A security key unlock verifies the assertion and stores the new counter")
+    func securityKeyUnlock() async throws {
+        try makeStore().sealNewPairing(sensor)
+        let key = SoftwareAuthenticator()
+        let setup = makeController(keys: [key])
+        setup.evaluate()
+        try await setup.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
+        try await setup.setEnabled(true)
+        #expect(setup.configuration?.securityKeys.first?.signCount == 2)
+
+        let controller = makeController(keys: [key])
+        controller.evaluate()
+        #expect(controller.state == .locked)
+        await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
+        #expect(controller.state == .unlocked)
+        #expect(try makeStore().loadConfiguration(for: sensor)?.securityKeys.first?.signCount == 3)
+    }
+
+    @Test("A security key that is not enrolled does not unlock")
+    func strangerKey() async throws {
+        try makeStore().sealNewPairing(sensor)
+        let setup = makeController(keys: [SoftwareAuthenticator()])
+        setup.evaluate()
+        try await setup.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
+        try await setup.setEnabled(true)
+
+        let controller = makeController(keys: [SoftwareAuthenticator()])
+        controller.evaluate()
+        await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
+        #expect(controller.state == .locked)
+        #expect(controller.lastError == SecurityKeyError.notEnrolledOnThisKey.errorDescription)
+    }
+
+    // MARK: Protected changes
+
+    @Test("The lock cannot be turned on without an enrolled method")
+    func enableNeedsMethod() async throws {
+        try makeStore().sealNewPairing(sensor)
+        let controller = makeController()
+        controller.evaluate()
+        await #expect(throws: AppLockControllerError.noEnrolledMethod) {
+            try await controller.setEnabled(true)
+        }
+    }
+
+    @Test("Turning the lock off needs a fresh confirmation")
+    func disableNeedsConfirmation() async throws {
+        let clock = TestClock()
+        try makeStore().sealNewPairing(sensor)
+        let controller = makeController(clock: clock)
+        controller.evaluate()
+        try await controller.enrollTouchID()
+        try await controller.setEnabled(true)
+        clock.advance(by: 600)
+        await #expect(throws: AppLockControllerError.confirmationRequired) {
+            try await controller.setEnabled(false)
+        }
+        #expect(controller.configuration?.enabled == true)
+
+        biometrics.result = .failure(.cancelled)
+        await #expect(throws: (any Error).self) {
+            try await controller.confirmIdentity(with: .touchID, interaction: nil)
+        }
+        await #expect(throws: AppLockControllerError.confirmationRequired) {
+            try await controller.setEnabled(false)
+        }
+
+        biometrics.result = .success(())
+        try await controller.confirmIdentity(with: .touchID, interaction: nil)
+        try await controller.setEnabled(false)
+        #expect(controller.state == .open)
+        #expect(controller.configuration?.enabled == false)
+    }
+
+    @Test("Locking discards an earlier confirmation")
+    func lockClearsConfirmation() async throws {
+        let controller = try await lockedWithTouchID()
+        await controller.unlockWithTouchID()
+        try await controller.confirmIdentity(with: .touchID, interaction: nil)
+        controller.lock(.screenLocked)
+        await controller.unlockWithTouchID()
+        await #expect(throws: AppLockControllerError.confirmationRequired) {
+            try await controller.setEnabled(false)
+        }
+    }
+
+    @Test("Adding a second method needs confirmation with the first")
+    func addNeedsConfirmation() async throws {
+        let clock = TestClock()
+        try makeStore().sealNewPairing(sensor)
+        let key = SoftwareAuthenticator()
+        let controller = makeController(keys: [key], clock: clock)
+        controller.evaluate()
+        try await controller.enrollTouchID()
+        clock.advance(by: 600)
+        await #expect(throws: AppLockControllerError.confirmationRequired) {
+            try await controller.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
+        }
+        #expect(key.credentialCount == 0)
+        try await controller.confirmIdentity(with: .touchID, interaction: nil)
+        try await controller.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
+        #expect(controller.configuration?.securityKeys.map(\.name) == ["Desk key"])
+    }
+
+    @Test("Removing the last method while the lock is on is refused")
+    func removeLastMethod() async throws {
+        let controller = try await lockedWithTouchID()
+        await controller.unlockWithTouchID()
+        try await controller.confirmIdentity(with: .touchID, interaction: nil)
+        await #expect(throws: AppLockControllerError.lastMethod) {
+            try await controller.removeTouchID()
+        }
+    }
+
+    @Test("Re-enrolling Touch ID after a fingerprint change restores it")
+    func reenrollTouchID() async throws {
+        try makeStore().sealNewPairing(sensor)
+        let key = SoftwareAuthenticator()
+        let setup = makeController(keys: [key])
+        setup.evaluate()
+        try await setup.enrollTouchID()
+        try await setup.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
+        try await setup.setEnabled(true)
+
+        biometrics.domainState = Data([0xD9])
+        let controller = makeController(keys: [key])
+        controller.evaluate()
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .locked)
+        #expect(controller.unlockMethods == [.securityKey])
+        await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
+        #expect(controller.state == .unlocked)
+        try await controller.confirmIdentity(with: .securityKey, interaction: ScriptedInteraction())
+        try await controller.enrollTouchID()
+        #expect(!controller.touchIDInvalidated)
+        controller.lock(.manual)
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .unlocked)
+    }
+
+    // MARK: Reset
+
+    @Test("Reset deletes the pairing and the lock and reports it")
+    func reset() async throws {
+        let controller = try await lockedWithTouchID()
+        var resets = 0
+        controller.onReset = { resets += 1 }
+        try controller.resetThisMac()
+        #expect(resets == 1)
+        #expect(controller.state == .open)
+        #expect(controller.sensorToConnect == nil)
+        #expect(keychain.pairingRecord == nil)
+        #expect(keychain.lockRecord(sensor.credentialIdentifier) == nil)
+    }
+
+    @Test("Reset is available from the tamper screen")
+    func resetFromTamper() async throws {
+        _ = try await lockedWithTouchID()
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        let controller = makeController()
+        controller.evaluate()
+        try controller.resetThisMac()
+        #expect(controller.state == .open)
+        #expect(keychain.pairingRecord == nil)
+    }
+
+    @Test("A new pairing after reset starts unlocked with no lock")
+    func pairAfterReset() async throws {
+        let controller = try await lockedWithTouchID()
+        try controller.resetThisMac()
+        try makeStore().sealNewPairing(sensor)
+        controller.didPair(sensor)
+        #expect(controller.state == .open)
+        #expect(controller.sensorToConnect == sensor)
+        #expect(controller.configuration == nil)
+    }
+}
+
+final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _now = Date(timeIntervalSince1970: 1_800_000_500)
+    var now: Date { lock.withLock { _now } }
+    func advance(by seconds: TimeInterval) { lock.withLock { _now = _now.addingTimeInterval(seconds) } }
+}

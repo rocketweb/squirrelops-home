@@ -94,33 +94,90 @@ final class MacNotificationService {
         _ = try? await center.requestAuthorization(options: [.alert, .sound])
     }
 
-    func deliver(_ alerts: [AlertSummary], isSilenced: Bool) async {
+    /// Post one notification per new alert. While the app lock is engaged
+    /// every notification carries only the fixed notice (see
+    /// `MacNotificationContent`), and they share one identifier so a burst of
+    /// alerts leaves a single notice rather than a count.
+    ///
+    /// `isLocked` is read for each alert, right before it is posted, and
+    /// again afterwards: if the app locked while a detailed notification was
+    /// being posted, the detailed ones are withdrawn.
+    func deliver(_ alerts: [AlertSummary], isSilenced: Bool, isLocked: @MainActor () -> Bool) async {
         for alert in alerts where MacNotificationPolicy.shouldNotify(
             alert,
             enabled: isEnabled,
             minimumSeverity: minimumSeverity,
             isSilenced: isSilenced
         ) {
+            let lockedNow = isLocked()
+            let built = MacNotificationContent.make(for: alert, locked: lockedNow)
             let content = UNMutableNotificationContent()
-            content.title = notificationTitle(for: alert)
-            content.body = notificationBody(for: alert)
+            content.title = built.title
+            content.subtitle = built.subtitle
+            content.body = built.body
             content.sound = .default
-            content.userInfo = ["alert_id": alert.id]
+            content.userInfo = built.userInfo
 
             let request = UNNotificationRequest(
-                identifier: "squirrelops.alert.\(alert.id).\(alert.alertCount ?? 1)",
+                identifier: built.identifier,
                 content: content,
                 trigger: nil
             )
             try? await center.add(request)
+            if !lockedNow && isLocked() {
+                removeDetailedAlertNotifications()
+            }
         }
     }
 
-    private func notificationTitle(for alert: AlertSummary) -> String {
-        "SquirrelOps \(alert.severity.capitalized) Alert"
+    /// Withdraw delivered alert notifications that carry alert detail, so
+    /// Notification Center does not keep showing them after the app locks.
+    func removeDetailedAlertNotifications() {
+        center.getDeliveredNotifications { [center] notifications in
+            let identifiers = notifications
+                .map(\.request.identifier)
+                .filter {
+                    $0.hasPrefix(MacNotificationContent.detailedIdentifierPrefix)
+                        && $0 != MacNotificationContent.lockedIdentifier
+                }
+            guard !identifiers.isEmpty else { return }
+            center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        }
+    }
+}
+
+/// What a macOS notification for one alert contains.
+struct MacNotificationContent {
+    static let detailedIdentifierPrefix = "squirrelops.alert."
+    static let lockedIdentifier = "squirrelops.alert.locked"
+
+    let identifier: String
+    let title: String
+    let subtitle: String
+    let body: String
+    let userInfo: [String: Any]
+
+    static func make(for alert: AlertSummary, locked: Bool) -> MacNotificationContent {
+        if locked {
+            // No title, device, address, severity, type, or alert ID.
+            return MacNotificationContent(
+                identifier: lockedIdentifier,
+                title: "",
+                subtitle: "",
+                body: LockedPresentation.alertNotice,
+                userInfo: [:]
+            )
+        }
+        return MacNotificationContent(
+            identifier: "\(detailedIdentifierPrefix)\(alert.id).\(alert.alertCount ?? 1)",
+            title: "SquirrelOps \(alert.severity.capitalized) Alert",
+            subtitle: "",
+            body: detailedBody(for: alert),
+            userInfo: ["alert_id": alert.id]
+        )
     }
 
-    private func notificationBody(for alert: AlertSummary) -> String {
+    private static func detailedBody(for alert: AlertSummary) -> String {
         if let activitySummary = alert.decoyActivitySummary {
             return "\(alert.title) • \(activitySummary)"
         }

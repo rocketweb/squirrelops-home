@@ -13,6 +13,7 @@ public enum AppearanceMode {
 /// Settings view with resource profile, sensor info, and alert methods.
 struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppLockController.self) private var lockController: AppLockController?
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     let appState: AppState
 
@@ -117,6 +118,9 @@ struct SettingsView: View {
             }
 
             appearanceSection
+            if let lockController {
+                AppLockSettingsSection(lock: lockController)
+            }
             profileSection
             alertMethodsSection
             RouterGuardSettingsSection(appState: appState)

@@ -427,6 +427,72 @@ and deadlines, return only synthetic data, and persist only source address,
 classified intent, narrative stage, and decoy evidence. They do not invoke a
 model, tool, repository, command, or external service.
 
+## App lock
+
+The optional app lock (2.3.0) is a privacy screen for the macOS app against
+someone using the Mac while it is unlocked and unattended. Design detail is in
+`docs/specs/2026-12-05-app-lock.md`.
+
+### Threat model
+
+In scope: a person at the unlocked Mac who does not know the macOS login
+password. They may open the app, read notifications or the menu bar, and use
+`security` or Keychain Access to delete or add Keychain items and read item
+attributes and certificates.
+
+Out of scope: anyone with the login password or an administrator account (they
+can use the login keychain, run code as the user, or replace the app), what
+other paired Macs and alert channels receive, and data the operating system
+captured while the app was unlocked. On a Mac that runs the sensor, local
+enrollment re-pairs a reset app without a setup key, so there the lock is
+tamper-evident rather than a barrier to a deliberate reset.
+
+While locked, the window and menu bar render no sensor data, notifications
+carry only a fixed notice, and the sensor connection continues. A locked app
+that detects tampering, or cannot read the Keychain, does not connect at all.
+
+### Authenticators
+
+Touch ID uses the biometrics-only policy with no password fallback and is bound
+to the biometry domain state captured at enrolment, so a fingerprint added later
+does not unlock the app. Security keys speak CTAP2 over CTAPHID directly through
+IOKit, with no AuthenticationServices or associated domain. Credentials are
+non-discoverable ES256 credentials for the fixed, never-resolved RP ID
+`squirrelops-home.local`. A key with a PIN always requires it, through PIN/UV
+auth protocol two where the key supports it. Each unlock checks the RP ID hash,
+user presence, user verification where required, the ES256 signature over
+freshly random client data, and that a reported sign counter advanced; the new
+counter is stored before the app unlocks.
+
+### Storage binding
+
+The lock configuration is a Keychain item per pairing, signed with the pairing
+identity's private key, the same key that authenticates the Mac to the sensor
+over mutual TLS. The signature covers the pairing's credential identifier and
+client certificate digest, so the record cannot be edited, forged, or moved
+from another pairing without using that key, which another process cannot do
+without the login keychain password.
+
+Deletion is detected through the pairing record, which carries a seal by the
+same key over the pairing fields, the CA and client certificate digests, and a
+`lockEverEnabled` marker written before the first lock record. With the marker
+set, a missing or unverifiable lock record is treated as tampering: the app
+shows only Reset This Mac and does not connect. Deleting the pairing record
+itself unpairs the app, which then holds no sensor data and must pair again.
+Pairing records from earlier versions are sealed on first launch only if no
+lock record exists and the record was written within an hour of the client
+certificate's notBefore; an unsealed record written later is refused. That
+rule relies on the Keychain modification date, which is the residual risk
+recorded in the spec.
+
+Both records are written by deleting and re-adding the Keychain item, never by
+updating it, so an item planted in advance with an open access list cannot
+collect copies of what the app writes. The seal also records the newest lock
+record generation, and an older lock record is refused as a replay.
+
+Reset This Mac deletes the lock record, the pairing identity, and the pairing
+record. It does not revoke the pairing on the sensor.
+
 ## Secrets and executable integrity
 
 ### AI setup diagnostics

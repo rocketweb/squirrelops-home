@@ -150,6 +150,19 @@ public enum WSEventProcessor {
         flushAll(into: state)
     }
 
+    /// Drop every queued event, for example when this Mac's pairing is reset
+    /// and nothing from the old sensor session may reach the state again.
+    public static func discardAllPending() {
+        flushTask?.cancel()
+        flushTask = nil
+        pendingDeviceUpdates.removeAll()
+        pendingOnlineChanges.removeAll()
+        pendingAlerts.removeAll()
+        pendingAlertUpdates.removeAll()
+        pendingDecoys.removeAll()
+        pendingSystemStatus = nil
+    }
+
     /// Drop alert events covered by an authoritative history-clear marker.
     ///
     /// A nil sequence is used for a local REST clear, where all queued alert

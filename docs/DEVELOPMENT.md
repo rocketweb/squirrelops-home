@@ -165,6 +165,17 @@ test seed; a changed hash is a deception review, not a value to update.
 uv run pytest tests/unit/test_decoy_profile.py tests/unit/test_decoy_entropy_properties.py -q
 ```
 
+App lock security-key tests use in-memory CTAPHID devices and software
+authenticators, so they need no hardware. To check a real FIDO2 key, attach it
+and run the opt-in diagnostic, which lists FIDO HID devices and reads
+`authenticatorGetInfo` and the PIN retry count. It needs no touch and never
+creates credentials:
+
+```bash
+cd app
+SQUIRRELOPS_FIDO_DIAGNOSTIC=1 swift test --filter FIDOHardwareDiagnostic
+```
+
 AI setup checks are covered by
 `sensor/tests/integration/test_ai_diagnostics.py` and
 `app/Tests/SquirrelOpsHomeTests/AIConnectionStateTests.swift`. The sensor tests
