@@ -187,6 +187,19 @@ only honey-name-shaped names, the other returns matching queries. The helper
 drops queries from the host, its decoy aliases, and outside the configured
 LAN.
 
+The sensor changes its record of what is watched only when the listener
+acknowledges a new watch list. Each refresh, and on Linux each poll of the
+helper, compares a digest of the list the listener holds with the one the
+sensor wants and installs it again when they differ, so a failed or lost
+update, or a listener that failed to start, is retried rather than left
+stale. Work after a match is bounded at each step: the sensor's publishing
+queue and the alert handler's honey-name queue each hold at most 256
+lookups, and a lookup arriving at a full queue is dropped, counted, and
+logged. One dropped by the alert handler stays in the event log without an
+alert. The
+helper buffers at most 256 matches between polls; it reports how many it
+overwrote before they were read, and the sensor counts and logs them.
+
 ### Trusted scanners
 
 An operator can mark a device as a trusted scanner from its detail view, through

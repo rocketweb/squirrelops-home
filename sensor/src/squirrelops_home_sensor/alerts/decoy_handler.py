@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 
 _IPP_DISCOVERY_PATHS = frozenset({"/ipp/print"})
 _MAX_RECENT_CONNECTIONS = 50
+# Honey-name lookups waiting to be recorded. One worker records them in order;
+# past this a new one is dropped and counted. Its event stays in the event log.
+_MAX_QUEUED_BAIT_EVENTS = 256
 
 
 # -- Protocols for dependency injection ------------------------------------
@@ -121,13 +124,79 @@ class DecoyAlertHandler:
         # read-modify-write alert path so a fast port scan cannot race several
         # "first" alerts into the database.
         self._event_lock = asyncio.Lock()
+        # Honey-name lookups arrive at the rate a LAN device chooses to send
+        # them, so they wait in a bounded queue for one worker rather than as
+        # a task each behind ``_event_lock``.
+        self._bait_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=_MAX_QUEUED_BAIT_EVENTS
+        )
+        self._bait_worker: asyncio.Task[None] | None = None
+        self._bait_closed = False
+        self._unlogged_bait_drops = 0
+        # Honey-name lookups dropped because the queue was full.
+        self.dropped_lookups = 0
 
     def subscribe_to(self, event_bus: EventBusProtocol) -> None:
         """Subscribe to decoy events on the given event bus."""
         event_bus.subscribe(
-            ["decoy.trip", "decoy.credential_trip", "decoy.bait_followed"],
+            ["decoy.trip", "decoy.credential_trip"],
             self._on_decoy_event,
         )
+        event_bus.subscribe(["decoy.bait_followed"], self._enqueue_bait_followed)
+
+    async def stop(self) -> None:
+        """Record the honey-name lookups already queued, then end the worker."""
+        self._bait_closed = True
+        worker = self._bait_worker
+        if worker is None:
+            return
+        if not worker.done():
+            await self._bait_queue.join()
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+        self._bait_worker = None
+
+    async def _enqueue_bait_followed(self, event: dict[str, Any]) -> None:
+        """Event bus callback for honey-name lookups: queue, never wait."""
+        if self._bait_closed:
+            logger.info("Ignored a honey-name lookup published during shutdown")
+            return
+        try:
+            self._bait_queue.put_nowait(event)
+        except asyncio.QueueFull:
+            self.dropped_lookups += 1
+            self._unlogged_bait_drops += 1
+            if self._unlogged_bait_drops == 1:
+                logger.warning(
+                    "Honey-name lookups are arriving faster than their alerts can be "
+                    "recorded; dropping new ones until the backlog clears"
+                )
+            return
+        if self._bait_worker is None or self._bait_worker.done():
+            self._bait_worker = asyncio.create_task(
+                self._bait_loop(), name="decoy-alert-honey-names"
+            )
+
+    async def _bait_loop(self) -> None:
+        while True:
+            event = await self._bait_queue.get()
+            try:
+                await self._on_decoy_event(event)
+            except Exception:
+                logger.exception("Failed to handle a honey-name lookup")
+            finally:
+                self._bait_queue.task_done()
+            if self._unlogged_bait_drops and self._bait_queue.empty():
+                logger.warning(
+                    "Dropped %d honey-name lookups before their alerts were recorded "
+                    "(%d since start); each is still in the event log",
+                    self._unlogged_bait_drops,
+                    self.dropped_lookups,
+                )
+                self._unlogged_bait_drops = 0
 
     async def _on_decoy_event(self, event: dict[str, Any]) -> None:
         """Event bus callback for decoy trip events."""
