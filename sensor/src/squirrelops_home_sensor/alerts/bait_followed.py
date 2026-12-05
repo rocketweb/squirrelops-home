@@ -29,6 +29,7 @@ from typing import Any, Protocol
 import aiosqlite
 
 from squirrelops_home_sensor.alerts.types import AlertType, severity_for_alert_type
+from squirrelops_home_sensor.events.attribution import observed_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +97,12 @@ class BaitFollowedRecorder:
             logger.warning("Ignored a lookup for a honey name with no planted credential")
             return None
 
-        device = await self._device(source_ip, _mac(payload.get("source_mac")))
-        source_mac = _mac(payload.get("source_mac")) or (
+        # The hardware address recorded when the lookup arrived. A lookup
+        # published before that was recorded carries only ``source_mac``.
+        hardware = observed_hardware(payload)
+        observed_mac = _mac(hardware.mac) if hardware.checked else _mac(payload.get("source_mac"))
+        device = await self._device(source_ip, observed_mac, unseen=hardware.checked)
+        source_mac = observed_mac or (
             str(device["mac_address"]).lower() if device and device["mac_address"] else None
         )
         observed_at = _bounded(payload.get("timestamp"), 64) or _now()
@@ -220,14 +225,18 @@ class BaitFollowedRecorder:
             "decoy_exists": bool(row["decoy_exists"]),
         }
 
-    async def _device(self, source_ip: str, source_mac: str | None) -> aiosqlite.Row | None:
+    async def _device(
+        self, source_ip: str, source_mac: str | None, *, unseen: bool = False
+    ) -> aiosqlite.Row | None:
         """The inventory device that made the lookup, if it can be told.
 
         A hardware address names the device. With one in hand and no device
         that has it, the source is a device the inventory does not know yet;
         the row last seen at the address belongs to another device and must
-        not lend it a name or a trusted-scanner exemption. Only a lookup with
-        no hardware address falls back to the address.
+        not lend it a name or a trusted-scanner exemption. With none because
+        no recent sweep had seen the address (``unseen``), nothing names the
+        device. Only a lookup whose producer had no sweep to consult falls
+        back to the address.
         """
         if source_mac:
             async with self._db.execute(
@@ -236,6 +245,8 @@ class BaitFollowedRecorder:
                 (source_mac,),
             ) as cursor:
                 return await cursor.fetchone()
+        if unseen:
+            return None
         async with self._db.execute(
             "SELECT * FROM devices WHERE ip_address = ? ORDER BY last_seen DESC LIMIT 1",
             (source_ip,),

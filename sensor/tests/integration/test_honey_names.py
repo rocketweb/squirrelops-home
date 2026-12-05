@@ -27,6 +27,7 @@ from squirrelops_home_sensor.decoys.honey_names import (
 from squirrelops_home_sensor.decoys.name_listener import HoneyNameMonitor, QueryCollector
 from squirrelops_home_sensor.decoys.orchestrator import DecoyOrchestrator
 from squirrelops_home_sensor.decoys.profile import compile_env_template
+from squirrelops_home_sensor.events.attribution import HardwareSighting
 from squirrelops_home_sensor.security.name_wire import encode_dns_name
 
 SEED = hashlib.sha256(b"honey-integration-seed").digest()
@@ -452,12 +453,13 @@ async def add_device(db: Any, *, trusted: bool = False) -> int:
 
 async def lookup(handler: DecoyAlertHandler, seq: int, credential_id: int, name: str,
                  timestamp: str = "2026-12-03T10:05:00.000000Z",
-                 mac: str | None = PEER_MAC) -> None:
+                 mac: str | None = PEER_MAC, **extra: Any) -> None:
     await handler._on_decoy_event(
         {
             "seq": seq,
             "event_type": "decoy.bait_followed",
             "payload": {
+                **extra,
                 "source_ip": PEER,
                 "source_mac": mac,
                 "honey_name": name,
@@ -587,6 +589,39 @@ class TestAlert:
         assert await alerts(db) == []
         assert [row["queried_by_mac"] for row in await observations(db)] == [PEER_MAC]
 
+    async def test_an_address_no_recent_sweep_saw_lends_no_exemption(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        """The scanner was last recorded at the address, but no recent sweep saw who is there."""
+        credential_id, name = await honey_setup(db)
+        await add_device(db, trusted=True)
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 651)
+        await lookup(
+            handler, 651, credential_id, name, mac=None,
+            source_hardware={"mac": None, "seen_at": None},
+        )
+
+        [row] = await alerts(db)
+        assert (row["source_mac"], row["device_id"]) == (None, None)
+        assert row["issue_key"] == issue_key_for(credential_id, PEER, None)
+        assert [o["queried_by_mac"] for o in await observations(db)] == [None]
+
+    async def test_the_recorded_sighting_outranks_a_stale_source_mac(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        credential_id, name = await honey_setup(db)
+        await add_device(db, trusted=True)
+        newcomer = "00:00:5e:00:53:42"
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        await seed_event(db, 661)
+        await lookup(
+            handler, 661, credential_id, name, mac=PEER_MAC,
+            source_hardware={"mac": newcomer, "seen_at": NOW},
+        )
+        [row] = await alerts(db)
+        assert row["source_mac"] == newcomer
+
     async def test_a_known_device_on_a_new_address_keeps_its_exemption(
         self, db: Any, event_bus: Any
     ) -> None:
@@ -659,7 +694,7 @@ class TestEndToEnd:
             event_bus=event_bus,
             listener=listener,
             self_addresses=lambda: {SENSOR},
-            arp_mac=lambda ip: PEER_MAC if ip == PEER else None,
+            hardware_sighting=lambda ip: HardwareSighting(PEER_MAC, NOW) if ip == PEER else None,
             refresh_seconds=3600,
         )
         await monitor.start()
@@ -682,6 +717,53 @@ class TestEndToEnd:
         rows = await alerts(db)
         assert len(rows) == 1
         assert len(await observations(db)) == 1
+
+
+    async def test_a_lookup_keeps_the_device_seen_when_it_was_made(
+        self, db: Any, event_bus: Any
+    ) -> None:
+        """The address passes to a trusted scanner while the lookup waits to publish.
+
+        The lookup must be attributed to the device the ARP sweep had seen at
+        the address when the lookup arrived, not the scanner a later sweep
+        found there.
+        """
+        _credential_id, name = await honey_setup(db)
+        await add_device(db)
+        scanner_mac = "00:00:5e:00:53:41"
+        await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen,
+               trusted_scanner) VALUES ('192.0.2.41', ?, 'test-scanner', ?, ?, 1)""",
+            (scanner_mac, NOW, NOW),
+        )
+        await db.commit()
+        handler = DecoyAlertHandler(db=db, event_bus=event_bus)
+        handler.subscribe_to(event_bus)
+        listener = _CollectorListener()
+        arp = {PEER: PEER_MAC}
+        monitor = HoneyNameMonitor(
+            db=db,
+            event_bus=event_bus,
+            listener=listener,
+            self_addresses=lambda: {SENSOR},
+            hardware_sighting=lambda ip: HardwareSighting(arp[ip], NOW) if ip in arp else None,
+            refresh_seconds=3600,
+        )
+        await monitor.start()
+        assert listener.collector is not None
+        listener.collector.receive(mdns_query(name), PEER)
+        # Before the queued lookup is published, a sweep sees the scanner there.
+        arp[PEER] = scanner_mac
+
+        async def raised() -> bool:
+            return len(await alerts(db)) == 1
+
+        await self.wait_for(raised)
+        await monitor.stop()
+        [alert] = await alerts(db)
+        assert alert["source_mac"] == PEER_MAC
+        [observation] = await observations(db)
+        assert observation["queried_by_mac"] == PEER_MAC
 
 
 @pytest.fixture(autouse=True)

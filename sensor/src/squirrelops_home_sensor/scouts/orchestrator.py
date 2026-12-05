@@ -32,6 +32,7 @@ from squirrelops_home_sensor.decoys.identity import (
 from squirrelops_home_sensor.decoys.tls_identity import generate_host_tls_identity
 from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
 from squirrelops_home_sensor.decoys.types.mimic import MimicDecoy
+from squirrelops_home_sensor.events.attribution import HardwareLookup, source_hardware
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.network.port_forward import PortForwardManager
 from squirrelops_home_sensor.network.virtual_ip import VirtualIPManager
@@ -197,7 +198,11 @@ class MimicOrchestrator:
         canary_domain: str = "canary.local",
         backend_bind_address_for: Callable[[str], str] | None = None,
         hostname_advisor: Any | None = None,
+        hardware_sighting: HardwareLookup | None = None,
     ) -> None:
+        # Which hardware a recent ARP sweep saw at a connecting address,
+        # recorded with each trip as the connection arrives.
+        self._hardware_sighting = hardware_sighting
         self._engine = scout_engine
         self._template_gen = template_generator
         self._ip_manager = ip_manager
@@ -4083,10 +4088,24 @@ class MimicOrchestrator:
 
     def _handle_connection(self, event: DecoyConnectionEvent, *, decoy_id: int | None = None, decoy_name: str | None = None) -> None:
         """Connection callback for mimic decoys."""
-        asyncio.get_event_loop().create_task(self._async_handle_connection(event, decoy_id=decoy_id, decoy_name=decoy_name))
+        # Who was behind the address now, before the trip waits its turn.
+        hardware = source_hardware(self._hardware_sighting, event.source_ip)
+        asyncio.get_event_loop().create_task(
+            self._async_handle_connection(
+                event, decoy_id=decoy_id, decoy_name=decoy_name, hardware=hardware
+            )
+        )
 
-    async def _async_handle_connection(self, event: DecoyConnectionEvent, *, decoy_id: int | None = None, decoy_name: str | None = None) -> None:
+    async def _async_handle_connection(
+        self,
+        event: DecoyConnectionEvent,
+        *,
+        decoy_id: int | None = None,
+        decoy_name: str | None = None,
+        hardware: dict[str, Any] | None = None,
+    ) -> None:
         """Async handler for connection events from mimic decoys."""
+        attribution = {"source_hardware": hardware} if hardware is not None else {}
         if decoy_id is not None:
             primary_id = await self._resolve_primary_id(decoy_id)
             service_cursor = await self._db.execute(
@@ -4129,6 +4148,7 @@ class MimicOrchestrator:
                 "timestamp": event.timestamp.isoformat(),
                 "decoy_id": decoy_id,
                 "decoy_name": decoy_name,
+                **attribution,
             },
         )
 
@@ -4148,5 +4168,6 @@ class MimicOrchestrator:
                     "detection_method": "mimic_decoy",
                     "decoy_id": decoy_id,
                     "decoy_name": decoy_name,
+                    **attribution,
                 },
             )

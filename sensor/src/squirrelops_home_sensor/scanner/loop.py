@@ -14,12 +14,14 @@ import asyncio
 import ipaddress
 import logging
 import socket
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from squirrelops_home_sensor.devices.manager import DeviceManager, ScanResult
+from squirrelops_home_sensor.events.attribution import HardwareSighting
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
@@ -272,18 +274,72 @@ class ScanLoop:
         self._ip_conflict_handler: (
             Callable[[list[tuple[str, str]]], Awaitable[Any]] | None
         ) = None
-        # The last raw ARP snapshot, unfiltered: an address-to-hardware map
-        # for attributing traffic from hosts that are not in inventory yet.
-        self._latest_arp: dict[str, str] = {}
+        # Raw ARP sightings, unfiltered: an address-to-hardware map for
+        # attributing traffic, including from hosts not in inventory yet.
+        # Each entry keeps when a successful sweep last saw it (monotonic
+        # clock, and UTC for the record), so a sweep that fails or comes back
+        # empty cannot keep an old answer authoritative.
+        self._arp_sightings: dict[str, tuple[str, float, str]] = {}
+        self._monotonic: Callable[[], float] = time.monotonic
 
     @property
     def subnet(self) -> str:
         """The resolved LAN CIDR this loop scans."""
         return self._subnet
 
+    @property
+    def arp_sighting_max_age(self) -> float:
+        """How long, in seconds, an ARP sighting may name the device at its address.
+
+        Two scan intervals: a device that misses one sweep (asleep, slow to
+        answer) still names itself, and an address no sweep has seen for
+        longer names nobody.
+        """
+        return 2.0 * self._scan_interval
+
+    def arp_sighting(self, ip: str) -> HardwareSighting | None:
+        """The hardware address ARP saw at ``ip``, if a sweep saw it recently.
+
+        Recent means within ``arp_sighting_max_age`` of now. Older sightings,
+        including every sighting once sweeps keep failing, return None.
+        """
+        entry = self._arp_sightings.get(ip)
+        if entry is None:
+            return None
+        mac, seen, seen_at = entry
+        if self._monotonic() - seen > self.arp_sighting_max_age:
+            return None
+        return HardwareSighting(mac=mac, seen_at=seen_at)
+
     def latest_mac_for(self, ip: str) -> str | None:
-        """The hardware address the last ARP sweep saw at ``ip``, if any."""
-        return self._latest_arp.get(ip)
+        """The hardware address a recent ARP sweep saw at ``ip``, if any."""
+        sighting = self.arp_sighting(ip)
+        return sighting.mac if sighting is not None else None
+
+    def _record_arp_sightings(self, arp_results: list[tuple[str, str]]) -> None:
+        """Remember one successful sweep's answers and forget what has aged out.
+
+        A hardware address this sweep found at a new address no longer
+        speaks for an address it was seen at before and that did not answer
+        now: the sweep shows it has moved.
+        """
+        now = self._monotonic()
+        seen_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        current: dict[str, str] = {}
+        for ip, mac in arp_results:
+            try:
+                current[ip] = normalize_mac(mac)
+            except (TypeError, ValueError):
+                continue
+        moved = set(current.values())
+        max_age = self.arp_sighting_max_age
+        self._arp_sightings = {
+            ip: entry
+            for ip, entry in self._arp_sightings.items()
+            if ip not in current and entry[0] not in moved and now - entry[1] <= max_age
+        }
+        for ip, mac in current.items():
+            self._arp_sightings[ip] = (mac, now, seen_at)
 
     @property
     def scan_interval(self) -> int:
@@ -403,13 +459,7 @@ class ScanLoop:
             arp_results = await self._ops.arp_scan(self._subnet)
             logger.info("ARP scan found %d hosts", len(arp_results))
             if arp_results:
-                snapshot: dict[str, str] = {}
-                for ip, mac in arp_results:
-                    try:
-                        snapshot[ip] = normalize_mac(mac)
-                    except (TypeError, ValueError):
-                        continue
-                self._latest_arp = snapshot
+                self._record_arp_sightings(arp_results)
         except Exception:
             logger.exception("ARP scan failed")
 

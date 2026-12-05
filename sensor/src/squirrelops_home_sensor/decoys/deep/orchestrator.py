@@ -32,6 +32,7 @@ from squirrelops_home_sensor.decoys.deep.persona import (
     build_studio_mini_persona,
 )
 from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
+from squirrelops_home_sensor.events.attribution import HardwareLookup, source_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,7 @@ class DeepDecoyOrchestrator:
         guest_factory: Callable[..., Any] = GuestRuntimeController,
         ai_factory: Callable[..., AIWorkbenchDecoy] = AIWorkbenchDecoy,
         grading_exclusion: GradingExclusion | None = None,
+        hardware_sighting: HardwareLookup | None = None,
     ) -> None:
         if len(deployment_secret) < 32:
             raise ValueError("Deep-decoy deployment secret must be at least 32 bytes")
@@ -128,6 +130,9 @@ class DeepDecoyOrchestrator:
         # only decides whether the advanced state is saved, never the state a
         # response is built from; see NarrativeStore.
         self._grading_exclusion = grading_exclusion
+        # Which hardware a recent ARP sweep saw at a connecting address,
+        # recorded with each trip as its telemetry arrives.
+        self._hardware_sighting = hardware_sighting
         self._runtime_path = runtime_path
         self._guest_bundle = guest_bundle
         self._state_dir = state_dir or (
@@ -717,6 +722,8 @@ class DeepDecoyOrchestrator:
                 event.dest_port,
             )
             return
+        hardware = source_hardware(self._hardware_sighting, event.source_ip)
+        attribution = {"source_hardware": hardware} if hardware is not None else {}
         await self._event_bus.publish(
             "decoy.trip",
             {
@@ -733,6 +740,7 @@ class DeepDecoyOrchestrator:
                 "decoy_id": service_id,
                 "decoy_name": "Studio Build Mac",
                 **(extra or {}),
+                **attribution,
             },
         )
         if event.credential_used is not None:
@@ -752,6 +760,7 @@ class DeepDecoyOrchestrator:
                     "decoy_id": service_id,
                     "decoy_name": "Studio Build Mac",
                     **(extra or {}),
+                    **attribution,
                 },
             )
 

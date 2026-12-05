@@ -590,6 +590,61 @@ class TestConnectionHandler:
         assert len(trip_calls) >= 1
 
     @pytest.mark.asyncio
+    async def test_trips_record_the_hardware_seen_when_the_connection_arrived(self):
+        """The sighting is taken as the connection arrives, not when it is published.
+
+        A sweep that gives the address to another device before the trip is
+        handled must not change who the trip says connected.
+        """
+        from squirrelops_home_sensor.events.attribution import HardwareSighting
+
+        event_bus = AsyncMock()
+        event_bus.publish = AsyncMock(return_value=1)
+        arp = {"192.0.2.99": HardwareSighting("00:00:5E:00:53:99", "2026-12-05T09:58:00.000000Z")}
+        orchestrator = DecoyOrchestrator(
+            event_bus=event_bus, db=AsyncMock(), max_decoys=8, hardware_sighting=arp.get
+        )
+        decoy = FakeDecoy(decoy_id=1, name="test", port=9999)
+        await orchestrator.deploy_decoy(decoy)
+
+        decoy._notify_connection(
+            DecoyConnectionEvent(
+                source_ip="192.0.2.99",
+                source_port=54321,
+                dest_port=9999,
+                protocol="tcp",
+                timestamp=datetime.now(UTC),
+                credential_used="admin:example-only",
+            )
+        )
+        arp["192.0.2.99"] = HardwareSighting("00:00:5E:00:53:10", "2026-12-05T10:00:00.000000Z")
+        await asyncio.sleep(0.1)
+
+        published = {c[0][0]: c[0][1] for c in event_bus.publish.call_args_list}
+        expected = {"mac": "00:00:5E:00:53:99", "seen_at": "2026-12-05T09:58:00.000000Z"}
+        assert published["decoy.trip"]["source_hardware"] == expected
+        assert published["decoy.credential_trip"]["source_hardware"] == expected
+
+    @pytest.mark.asyncio
+    async def test_a_trip_says_when_no_recent_sweep_saw_the_address(self):
+        event_bus = AsyncMock()
+        event_bus.publish = AsyncMock(return_value=1)
+        orchestrator = DecoyOrchestrator(
+            event_bus=event_bus, db=AsyncMock(), max_decoys=8, hardware_sighting=lambda ip: None
+        )
+        decoy = FakeDecoy(decoy_id=1, name="test", port=9999)
+        await orchestrator.deploy_decoy(decoy)
+        decoy._notify_connection(
+            DecoyConnectionEvent(
+                source_ip="192.0.2.98", source_port=54321, dest_port=9999,
+                protocol="tcp", timestamp=datetime.now(UTC),
+            )
+        )
+        await asyncio.sleep(0.1)
+        [trip] = [c[0][1] for c in event_bus.publish.call_args_list if c[0][0] == "decoy.trip"]
+        assert trip["source_hardware"] == {"mac": None, "seen_at": None}
+
+    @pytest.mark.asyncio
     async def test_connection_from_worker_thread_publishes_trip_event(self, orchestrator):
         """A connection raised on a non-event-loop thread (as the HTTP-emulator
         decoys do via ThreadingHTTPServer) must still publish decoy.trip.

@@ -44,6 +44,7 @@ from squirrelops_home_sensor.decoys.profile import (
     compile_profile,
 )
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
+from squirrelops_home_sensor.events.attribution import HardwareLookup, source_hardware
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.subprocess_security import (
     UntrustedExecutableError,
@@ -380,7 +381,11 @@ class DecoyOrchestrator:
         deployment_secret: bytes | None = None,
         restart_max_attempts: int = _MAX_FAILURES_BEFORE_DEGRADED,
         restart_window_seconds: int = int(_FAILURE_WINDOW.total_seconds()),
+        hardware_sighting: HardwareLookup | None = None,
     ) -> None:
+        # Which hardware a recent ARP sweep saw at a connecting address,
+        # recorded with each trip as the connection arrives.
+        self._hardware_sighting = hardware_sighting
         # 0 means the operator wants no automatic restarts: a dead listener
         # is marked degraded at its first failed check and left for an
         # operator restart.
@@ -1621,13 +1626,25 @@ class DecoyOrchestrator:
                 decoy_name,
             )
             return
+        # Who was behind the address now, before the trip waits for the loop.
+        hardware = source_hardware(self._hardware_sighting, event.source_ip)
         asyncio.run_coroutine_threadsafe(
-            self._async_handle_connection(event, decoy_id=decoy_id, decoy_name=decoy_name),
+            self._async_handle_connection(
+                event, decoy_id=decoy_id, decoy_name=decoy_name, hardware=hardware
+            ),
             loop,
         )
 
-    async def _async_handle_connection(self, event: DecoyConnectionEvent, *, decoy_id: int | None = None, decoy_name: str | None = None) -> None:
+    async def _async_handle_connection(
+        self,
+        event: DecoyConnectionEvent,
+        *,
+        decoy_id: int | None = None,
+        decoy_name: str | None = None,
+        hardware: dict[str, Any] | None = None,
+    ) -> None:
         """Async handler for connection events."""
+        attribution = {"source_hardware": hardware} if hardware is not None else {}
         # Publish decoy.trip for every connection
         await self._event_bus.publish(
             "decoy.trip",
@@ -1644,6 +1661,7 @@ class DecoyOrchestrator:
                 "timestamp": event.timestamp.isoformat(),
                 "decoy_id": decoy_id,
                 "decoy_name": decoy_name,
+                **attribution,
             },
         )
 
@@ -1664,6 +1682,7 @@ class DecoyOrchestrator:
                     "detection_method": "decoy_http",
                     "decoy_id": decoy_id,
                     "decoy_name": decoy_name,
+                    **attribution,
                 },
             )
 
