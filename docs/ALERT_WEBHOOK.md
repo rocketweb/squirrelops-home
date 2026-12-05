@@ -92,7 +92,7 @@ A failing detection self-test raises an ordinary `system.tripwire_failed` alert
   "schema": "squirrelops.alert/1",
   "event": "alert.updated",
   "sent_at": "2026-10-19T03:00:04Z",
-  "sensor": {"id": "6b1f3c2e-...", "version": "2.2.1"},
+  "sensor": {"id": "6b1f3c2e-...", "version": "2.3.0"},
   "alert": {
     "id": 42,
     "type": "decoy.trip",
@@ -182,7 +182,7 @@ Field notes:
 ```
 POST <your endpoint>
 Content-Type: application/json
-User-Agent: squirrelops-home-sensor/2.2.1
+User-Agent: squirrelops-home-sensor/2.3.0
 X-SquirrelOps-Schema: squirrelops.alert/1
 X-SquirrelOps-Event: alert.updated
 X-SquirrelOps-Signature: t=1760000000,v1=<hex>
