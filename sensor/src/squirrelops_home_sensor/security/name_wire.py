@@ -8,7 +8,8 @@ group are discarded by the parsers; deciding what an answer means is the
 caller's job.
 
 Everything here is passive except the queries themselves, which carry exactly
-what a resolver on this platform sends. The per-platform shape (questions,
+what a resolver on this platform sends, and, when a lookup's plan asks for it,
+the one connection to the host that answered (``name_connect``). The per-platform shape (questions,
 ports, retransmission timing) is data in ``WireProfile`` so a capture review
 can compare and adjust it without touching the codec.
 """
@@ -24,10 +25,17 @@ import socket
 import struct
 import threading
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
+from squirrelops_home_sensor.security.name_connect import (
+    LINUX_CLIENTS,
+    MACOS_CLIENTS,
+    ConnectBack,
+    ConnectBackProfile,
+    ConnectPlan,
+)
 from squirrelops_home_sensor.security.precise_send import PreciseSendProcess
 from squirrelops_home_sensor.security.resolved_timing import (
     SYSTEMD_V255_LLMNR,
@@ -164,6 +172,9 @@ class WireProfile:
     resolved keeps the port and every datagram sent to it. Without it, LLMNR
     leaves from an ephemeral port. ``llmnr_ipv4_pmtu_discovery`` False clears
     the IPv4 don't-fragment bit, as resolved's LLMNR sockets do.
+
+    ``connect_back`` is what the platform's clients send once a lookup is
+    answered and the lookup's plan says to connect (``name_connect``).
     """
 
     mdns_qtypes: tuple[int, ...]
@@ -184,6 +195,7 @@ class WireProfile:
     # True where a real lookup uses one protocol: a name is either looked up
     # bare (LLMNR) or as NAME.local (mDNS), never both at once.
     one_protocol_per_lookup: bool
+    connect_back: ConnectBackProfile
 
     def __post_init__(self) -> None:
         if self.llmnr_qtypes and bool(self.llmnr_retransmit) == (self.llmnr_loop is not None):
@@ -219,6 +231,7 @@ MACOS_WIRE = WireProfile(
     nbns_retransmit=fixed_schedule(0.0, 0.75, 1.5),
     window_seconds=4.0,
     one_protocol_per_lookup=False,
+    connect_back=MACOS_CLIENTS,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's
 # mdns4_minimal, which asks one question per packet, A only. On a link with
@@ -244,6 +257,7 @@ LINUX_WIRE = WireProfile(
     nbns_retransmit=fixed_schedule(),
     window_seconds=4.0,
     one_protocol_per_lookup=True,
+    connect_back=LINUX_CLIENTS,
 )
 
 
@@ -646,6 +660,10 @@ class _Channel:
     unwrap: Callable[[bytes], bytes | None] | None = None
 
 
+# Told of each reported answer the moment it is parsed.
+AnswerCallback = Callable[[NameAnswer], None]
+
+
 class _Collector:
     """Parses what one channel's socket receives.
 
@@ -653,8 +671,9 @@ class _Collector:
     resends stop as a resolver's would, but keeps no answers.
     """
 
-    def __init__(self, channel: _Channel) -> None:
+    def __init__(self, channel: _Channel, on_answer: AnswerCallback | None = None) -> None:
         self._channel = channel
+        self._on_answer = on_answer
         self.answers: list[NameAnswer] = []
 
     def readable(self) -> None:
@@ -682,6 +701,9 @@ class _Collector:
         if found:
             if channel.report:
                 self.answers.extend(found)
+                if self._on_answer is not None:
+                    for answer in found:
+                        self._on_answer(answer)
             channel.answered.set()
 
 
@@ -877,17 +899,49 @@ class LocalNameProbeTransport:
     ipv6_protocols: frozenset[str] = frozenset()
     llmnr_host: ResolvedLlmnrHost | None = None
     llmnr_answer_ends_both: bool = False
+    lan: str | None = None
+    # Builds a lookup's connection; tests replace it to keep it off the network.
+    connect_factory: Callable[[ConnectPlan, ConnectBackProfile, str | None], ConnectBack] | None = (
+        None
+    )
 
-    async def probe(self, name: str, protocols: Iterable[str]) -> list[NameAnswer]:
+    async def probe(
+        self, name: str, protocols: Iterable[str], connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]:
+        """Look ``name`` up and collect the answers.
+
+        With a ``connect`` plan, the first answer that names its own sender
+        inside ``lan`` is connected to as the plan says, while the lookup
+        runs; the lookup returns once that connection has ended too.
+        """
+        follow: ConnectBack | None = None
+        if connect is not None and self.interface_ip:
+            connect = replace(connect, own=connect.own | {self.interface_ip})
+        if connect is not None:
+            if self.connect_factory is not None:
+                follow = self.connect_factory(connect, self.wire.connect_back, self.lan)
+            else:
+                follow = ConnectBack(connect, self.wire.connect_back, lan=self.lan)
+        on_answer = (
+            (lambda answer: follow.offer(answer.source_ip, answer.address))
+            if follow is not None
+            else None
+        )
         tasks = []
         for protocol in sorted(set(protocols) & ALL_PROTOCOLS):
             if protocol == PROTOCOL_MDNS and self.wire.mdns_qtypes:
-                tasks.append(self._probe_mdns(name))
+                tasks.append(self._probe_mdns(name, on_answer))
             elif protocol == PROTOCOL_LLMNR and self.wire.llmnr_qtypes:
-                tasks.append(self._probe_llmnr(name))
+                tasks.append(self._probe_llmnr(name, on_answer))
             elif protocol == PROTOCOL_NBNS and self.destinations.nbns is not None:
-                tasks.append(self._probe_nbns(name))
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+                tasks.append(self._probe_nbns(name, on_answer))
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            if follow is not None:
+                await follow.finish()
+        finally:
+            if follow is not None:
+                follow.cancel()
         answers: list[NameAnswer] = []
         for result in results:
             if isinstance(result, BaseException):
@@ -909,6 +963,7 @@ class LocalNameProbeTransport:
         self,
         channels: list[_Channel],
         legs: list[_Leg] | Callable[[int], list[_Leg]],
+        on_answer: AnswerCallback | None = None,
     ) -> list[NameAnswer]:
         """Open the channels, run the legs, and collect answers for the window.
 
@@ -918,7 +973,7 @@ class LocalNameProbeTransport:
         """
         loop = asyncio.get_running_loop()
         socks = [channel.sock for channel in channels]
-        collectors = [_Collector(channel) for channel in channels]
+        collectors = [_Collector(channel, on_answer) for channel in channels]
         watched: list[socket.socket] = []
         process: PreciseSendProcess | None = None
         try:
@@ -1015,7 +1070,9 @@ class LocalNameProbeTransport:
     def _optional_v6_socket(self, **options: Any) -> socket.socket | None:
         return _optional_v6(lambda: self._multicast_socket_v6(**options))
 
-    async def _probe_mdns(self, name: str) -> list[NameAnswer]:
+    async def _probe_mdns(
+        self, name: str, on_answer: AnswerCallback | None = None
+    ) -> list[NameAnswer]:
         port = self.destinations.mdns_listen_port if self.wire.mdns_from_responder_port else 0
         sock = self._multicast_socket(port=port, reuse_port=True, ttl=255)
         if self.destinations.join_groups:
@@ -1060,7 +1117,7 @@ class LocalNameProbeTransport:
                 ),
             )
         leg = _Leg(self.wire.mdns_retransmit.draw(), sends, answered)
-        return await self._exchange(channels, [leg])
+        return await self._exchange(channels, [leg], on_answer)
 
     def _llmnr_ipv4(self) -> _LlmnrSocket:
         """The IPv4 LLMNR socket, and how its queries go out and answers come in."""
@@ -1160,7 +1217,9 @@ class LocalNameProbeTransport:
         v6 = bool(self.wire.llmnr_qtypes_v6) and self.ipv6_scope_id is not None and v6_wanted
         return v4, v6
 
-    async def _probe_llmnr(self, name: str) -> list[NameAnswer]:
+    async def _probe_llmnr(
+        self, name: str, on_answer: AnswerCallback | None = None
+    ) -> list[NameAnswer]:
         send_v4, send_v6 = self._llmnr_families()
         channels: list[_Channel] = []
         sends: list[tuple[int, list[bytes], tuple[Any, ...]]] = []
@@ -1196,6 +1255,7 @@ class LocalNameProbeTransport:
                     _Leg(offsets, [send], channel.answered)
                     for channel, send in zip(channels, sends, strict=True)
                 ],
+                on_answer,
             )
 
         host = self.llmnr_host
@@ -1219,9 +1279,11 @@ class LocalNameProbeTransport:
                 for index, channel, send in zip(ours, channels, sends, strict=True)
             ]
 
-        return await self._exchange(channels, legs)
+        return await self._exchange(channels, legs, on_answer)
 
-    async def _probe_nbns(self, name: str) -> list[NameAnswer]:
+    async def _probe_nbns(
+        self, name: str, on_answer: AnswerCallback | None = None
+    ) -> list[NameAnswer]:
         destination = self.destinations.nbns
         if destination is None:
             return []
@@ -1242,7 +1304,7 @@ class LocalNameProbeTransport:
 
         answered = asyncio.Event()
         leg = _Leg(self.wire.nbns_retransmit.draw(), [(0, [packet], destination)], answered)
-        return await self._exchange([_Channel(sock, parse, answered)], [leg])
+        return await self._exchange([_Channel(sock, parse, answered)], [leg], on_answer)
 
 
 def subnet_broadcast(subnet: str) -> str | None:
@@ -1397,6 +1459,7 @@ async def linux_local_transport(
     interface_index: Callable[[str], int | None] | None = None,
     read_llmnr_host: Callable[..., Awaitable[ResolvedLlmnrHost | None]] = read_resolved_llmnr_host,
     host_root: Path | None = Path("/"),
+    lan: str | None = None,
 ) -> LocalNameProbeTransport:
     """A transport that sends what this Linux host's resolver would send.
 
@@ -1405,7 +1468,8 @@ async def linux_local_transport(
     links only for a lookup that uses LLMNR. ``host_root`` is where the
     host's own files are, or None where they cannot be seen (a container),
     and each LLMNR family then stops on its own answer, as on a stock Ubuntu
-    or Debian host.
+    or Debian host. ``lan`` is the configured LAN, the only place an
+    answered lookup is ever connected to.
     """
     index = (interface_index or _linux_interface_index)(interface_ip) if interface_ip else None
     uses_llmnr = PROTOCOL_LLMNR in set(protocols)
@@ -1421,4 +1485,5 @@ async def linux_local_transport(
         llmnr_answer_ends_both=(
             uses_llmnr and host_root is not None and llmnr_answer_ends_both_families(host_root)
         ),
+        lan=lan,
     )

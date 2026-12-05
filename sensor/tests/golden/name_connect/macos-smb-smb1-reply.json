@@ -1,0 +1,26 @@
+{
+  "kind": "smb",
+  "host": "old-nas.local",
+  "server": "smb1",
+  "events": [
+    {
+      "connect": [
+        "192.0.2.66",
+        445
+      ]
+    },
+    {
+      "write": "00000045ff534d4272000000000801c8000000000000000000000000ffff0100ffff0000002200024e54204c4d20302e31320002534d4220322e3030320002534d4220322e3f3f3f00"
+    },
+    {
+      "reply_bytes": 73
+    },
+    {
+      "pause_usec": 187500
+    },
+    {
+      "close": true
+    }
+  ],
+  "outcome": "done"
+}

@@ -1,0 +1,20 @@
+{
+  "kind": "http",
+  "host": "old-nas",
+  "server": "silent",
+  "events": [
+    {
+      "connect": [
+        "192.0.2.66",
+        80
+      ]
+    },
+    {
+      "write": "474554202f20485454502f312e310d0a486f73743a206f6c642d6e61730d0a557365722d4167656e743a206375726c2f382e352e300d0a4163636570743a202a2f2a0d0a0d0a"
+    },
+    {
+      "close": true
+    }
+  ],
+  "outcome": "no_reply"
+}

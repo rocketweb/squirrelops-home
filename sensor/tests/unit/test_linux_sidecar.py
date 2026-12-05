@@ -391,6 +391,97 @@ async def test_client_rejects_malformed_name_probe_answers() -> None:
         await client.name_probe("files", ["llmnr"])
 
 
+def _plan_params(**change):
+    from squirrelops_home_sensor.security.name_connect import ConnectPlan
+
+    plan = ConnectPlan(
+        kind="http",
+        host="files.local",
+        delay=0.1,
+        hold=0.2,
+        salt=bytes(32),
+        client_guid=bytes(16),
+        own=frozenset({"192.168.50.30"}),
+    )
+    return {**plan.to_params(), **change}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kind": "smb"},  # Linux has no SMB client
+        {"host": "other.local"},  # not the name being looked up
+        {"host": "files.example"},
+        {"salt": "00"},
+        {"own": ["192.168.50.30"] * 65},
+        {"unexpected": True},
+    ],
+)
+async def test_name_probe_rejects_a_connect_plan_out_of_shape(change) -> None:
+    server = _server()
+    probe = AsyncMock(return_value=[])
+    with (
+        patch(
+            "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
+            return_value=frozenset({"mdns"}),
+        ),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+        patch(
+            "squirrelops_home_sensor.security.name_wire.LocalNameProbeTransport.probe", probe
+        ),
+    ):
+        with pytest.raises(ValueError):
+            await server.dispatch(
+                "name_probe",
+                {"name": "files", "protocols": ["mdns"], "connect": _plan_params(**change)},
+            )
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_name_probe_connects_only_inside_the_lan_and_never_to_this_host() -> None:
+    from squirrelops_home_sensor.security.name_wire import LocalNameProbeTransport
+
+    server = _server()
+    server._owned_aliases.add("192.168.50.200")
+    transport = AsyncMock(spec=LocalNameProbeTransport)
+    transport.probe.return_value = []
+    build = AsyncMock(return_value=transport)
+    with (
+        patch(
+            "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
+            return_value=frozenset({"mdns"}),
+        ),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.linux_local_transport", build),
+    ):
+        await server.dispatch(
+            "name_probe", {"name": "files", "protocols": ["mdns"], "connect": _plan_params()}
+        )
+        await server.dispatch("name_probe", {"name": "files", "protocols": ["mdns"]})
+
+    assert build.await_args_list[0].kwargs["lan"] == "192.168.50.0/24"
+    plan = transport.probe.await_args_list[0].args[2]
+    assert plan.own == {"192.168.50.30", "192.168.50.10", "192.168.50.200"}
+    assert plan.kind == "http" and plan.host == "files.local"
+    # Without a plan, no connection.
+    assert transport.probe.await_args_list[1].args[2] is None
+
+
+@pytest.mark.asyncio
+async def test_client_sends_a_connect_plan_only_when_there_is_one() -> None:
+    from squirrelops_home_sensor.security.name_connect import ConnectPlan
+
+    client = LinuxNetworkHelperClient("/tmp/test.sock")
+    client._call = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    await client.name_probe("files", ["mdns"])
+    assert "connect" not in client._call.await_args.args[1]
+    plan = ConnectPlan.from_params(_plan_params())
+    await client.name_probe("files", ["mdns"], connect=plan)
+    assert client._call.await_args.args[1]["connect"] == plan.to_params()
+
+
 # -- Name listener ---------------------------------------------------------------
 
 

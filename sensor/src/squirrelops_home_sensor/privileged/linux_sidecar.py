@@ -54,7 +54,9 @@ from squirrelops_home_sensor.privileged.network_identity_probe import (
     NetworkIdentityProbe,
 )
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+from squirrelops_home_sensor.security.name_connect import ConnectPlan
 from squirrelops_home_sensor.security.name_wire import (
+    LINUX_WIRE,
     NameAnswer,
     linux_local_transport,
     linux_probe_protocols,
@@ -87,6 +89,7 @@ CAPABILITIES = (
 # observation as unknown.
 OPTIONAL_CAPABILITIES = ("name_probe", "name_listener", "network_identity")
 MAX_NAME_PROBE_ANSWERS = 64
+MAX_CONNECT_OWN_ADDRESSES = 64
 
 _SERVICE_TYPE_RE = re.compile(r"^_[a-z0-9-]{1,32}\._(?:tcp|udp)(?:\.local\.)?$")
 _HOST_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
@@ -418,12 +421,13 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             raise SidecarProtocolError("invalid name-probe protocol list")
         return result
 
-    async def name_probe(self, name: str, protocols: list[str]) -> list[NameAnswer]:
-        result = await self._call(
-            "name_probe",
-            {"name": name, "protocols": protocols},
-            timeout=RPC_TIMEOUT_SECONDS,
-        )
+    async def name_probe(
+        self, name: str, protocols: list[str], *, connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]:
+        params: dict[str, Any] = {"name": name, "protocols": protocols}
+        if connect is not None:
+            params["connect"] = connect.to_params()
+        result = await self._call("name_probe", params, timeout=RPC_TIMEOUT_SECONDS)
         if not isinstance(result, list) or len(result) > MAX_NAME_PROBE_ANSWERS:
             raise SidecarProtocolError("invalid name-probe result")
         answers: list[NameAnswer] = []
@@ -1067,12 +1071,27 @@ class LinuxNetworkHelperServer:
         allowed = self._name_probe_protocols()
         if not set(protocols) <= allowed:
             raise ValueError("protocol is not used by this host's resolver")
+        connect = self._name_probe_connect(params.get("connect"), name)
         host_ip = self._host_lan_ip()
+        own = {host_ip, *self._owned_aliases}
+        if connect is not None:
+            # Never this host or an address the helper holds, whatever the
+            # sensor sent; the transport keeps it inside the LAN.
+            connect = ConnectPlan(
+                kind=connect.kind,
+                host=connect.host,
+                delay=connect.delay,
+                hold=connect.hold,
+                salt=connect.salt,
+                client_guid=connect.client_guid,
+                own=connect.own | own,
+            )
         # The container's /etc is not the host's, so the host's hosts line is
         # unknown here.
-        transport = await linux_local_transport(host_ip, protocols, host_root=None)
-        answers = await transport.probe(name, protocols)
-        own = {host_ip, *self._owned_aliases}
+        transport = await linux_local_transport(
+            host_ip, protocols, host_root=None, lan=str(self.allowed_subnet)
+        )
+        answers = await transport.probe(name, protocols, connect)
         results: list[dict[str, str]] = []
         for answer in answers:
             try:
@@ -1091,6 +1110,22 @@ class LinuxNetworkHelperServer:
             if len(results) >= MAX_NAME_PROBE_ANSWERS:
                 break
         return results
+
+    @staticmethod
+    def _name_probe_connect(value: Any, name: str) -> ConnectPlan | None:
+        """The sensor's connect plan for one lookup, checked field by field.
+
+        Only a client this host's profile has, for the name being looked up,
+        with draws in range: the helper builds every byte itself.
+        """
+        if value is None:
+            return None
+        plan = ConnectPlan.from_params(value, max_own=MAX_CONNECT_OWN_ADDRESSES)
+        if LINUX_WIRE.connect_back.client(plan.kind) is None:
+            raise ValueError("connect kind is not used on this host")
+        if plan.host not in (name, f"{name}.local"):
+            raise ValueError("connect host does not match the probe name")
+        return plan
 
     async def _start_name_listener(self, params: dict[str, Any]) -> dict[str, int]:
         """Receive mDNS queries on the host network and keep those for ``names``.

@@ -295,6 +295,9 @@ class NameProbeProfile:
     # How often a second lookup follows the first within the confirm delay.
     # Drawn before the first is sent, so an answer never changes it.
     follow_up_percent: int
+    # How often an answered lookup is followed by a connection to the address,
+    # as the program that asked would make. Drawn before the lookup is sent.
+    connect_back_percent: int
     # How many earlier names this install keeps asking for, the way a host
     # keeps looking for a retired printer or an old share, how long on
     # average before each comes back, and how long each keeps coming back.
@@ -353,6 +356,7 @@ def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
         min_interval_seconds=15 * 60 + _uniform(key("interval", "min"), 30 * 60 + 1),
         confirm_delay_seconds=(low, high),
         follow_up_percent=30 + _uniform(key("follow_up"), 41),
+        connect_back_percent=50 + _uniform(key("connect_back"), 36),
         # At least two, so an attacker who answers only names it has heard
         # before still answers two unrelated ones.
         recurring_slots=2 + _uniform(key("recurring", "slots"), 3),

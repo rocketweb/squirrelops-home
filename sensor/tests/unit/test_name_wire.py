@@ -1065,3 +1065,119 @@ async def test_llmnr_without_raw_sockets_sends_nothing_from_another_port(monkeyp
     )
     assert await transport.probe("files", {PROTOCOL_LLMNR}) == []
     assert opened == [(socket.AF_INET, socket.SOCK_RAW)]
+
+
+# -- Connecting to an answer ------------------------------------------------------
+
+
+class _RecordingFollow:
+    """Stands in for a lookup's connection: records when and what it was offered."""
+
+    def __init__(self, plan, profile, lan) -> None:
+        self.plan, self.profile, self.lan = plan, profile, lan
+        self.offers: list[tuple[float, str, str]] = []
+        self.finished_at: float | None = None
+        self.cancelled = False
+
+    def offer(self, source_ip: str, address: str) -> None:
+        self.offers.append((asyncio.get_running_loop().time(), source_ip, address))
+
+    async def finish(self) -> str:
+        self.finished_at = asyncio.get_running_loop().time()
+        return "skipped"
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+def _connect_plan():
+    from squirrelops_home_sensor.security.name_connect import ConnectPlan
+
+    return ConnectPlan(
+        kind="http",
+        host="files.local",
+        delay=0.0,
+        hold=0.0,
+        salt=bytes(32),
+        client_guid=bytes(16),
+        own=frozenset({"192.0.2.10"}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_answer_is_offered_for_connection_the_moment_it_arrives() -> None:
+    mdns_t, _stub_proto, mdns_port = await _stub(
+        lambda q: mdns_answer((_qname(q), "local"), POISON)
+    )
+    made: list[_RecordingFollow] = []
+
+    def factory(plan, profile, lan):
+        made.append(_RecordingFollow(plan, profile, lan))
+        return made[-1]
+
+    try:
+        transport = LocalNameProbeTransport(
+            wire=FAST_WIRE,
+            destinations=Destinations(
+                mdns=("127.0.0.1", mdns_port), mdns_listen_port=0, join_groups=False
+            ),
+            lan="192.0.2.0/24",
+            connect_factory=factory,
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        answers = await transport.probe("files", {PROTOCOL_MDNS}, _connect_plan())
+        ended = loop.time()
+    finally:
+        mdns_t.close()
+    [follow] = made
+    assert follow.lan == "192.0.2.0/24"
+    assert follow.profile is FAST_WIRE.connect_back
+    assert [(source, address) for _, source, address in follow.offers] == [
+        (answer.source_ip, answer.address) for answer in answers
+    ]
+    # Offered while the lookup was still listening, long before its window ended,
+    # and the lookup waited for the connection before it returned.
+    assert follow.offers[0][0] - started < FAST_WIRE.window_seconds / 2
+    assert follow.finished_at is not None and follow.finished_at <= ended
+    assert follow.cancelled
+
+
+@pytest.mark.asyncio
+async def test_no_plan_no_connection_and_unreported_answers_are_never_offered() -> None:
+    t, _stub_proto, port = await _dual_stub(
+        lambda family, q: mdns_answer((_qname(q), "local"), POISON) if family == 6 else None
+    )
+    made: list[_RecordingFollow] = []
+
+    def factory(plan, profile, lan):
+        made.append(_RecordingFollow(plan, profile, lan))
+        return made[-1]
+
+    try:
+        transport = replace(
+            _v6_transport(port, frozenset({PROTOCOL_MDNS})), connect_factory=factory
+        )
+        assert await transport.probe("files", {PROTOCOL_MDNS}) == []
+        assert made == []
+        await transport.probe("files", {PROTOCOL_MDNS}, _connect_plan())
+    finally:
+        t.close()
+    [follow] = made
+    # An IPv6 answer stops the resends but is not reported, so not offered.
+    assert follow.offers == []
+
+
+@pytest.mark.asyncio
+async def test_the_transport_never_connects_to_its_own_interface() -> None:
+    made: list[_RecordingFollow] = []
+
+    def factory(plan, profile, lan):
+        made.append(_RecordingFollow(plan, profile, lan))
+        return made[-1]
+
+    transport = LocalNameProbeTransport(
+        wire=FAST_WIRE, interface_ip="192.0.2.11", lan="192.0.2.0/24", connect_factory=factory
+    )
+    assert await transport.probe("files", set(), _connect_plan()) == []
+    assert made[0].plan.own == {"192.0.2.10", "192.0.2.11"}
