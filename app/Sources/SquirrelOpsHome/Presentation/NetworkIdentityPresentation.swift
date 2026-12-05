@@ -1,0 +1,256 @@
+import Foundation
+
+/// The four identities Router Guard pins.
+enum NetworkIdentityKind: String, CaseIterable, Sendable {
+    case gateway
+    case dhcpServer = "dhcp_server"
+    case dnsResolver = "dns_resolver"
+    case ipv6Router = "ipv6_router"
+
+    /// Display order in Settings.
+    static let ordered: [NetworkIdentityKind] = [.gateway, .dhcpServer, .dnsResolver, .ipv6Router]
+
+    var label: String {
+        switch self {
+        case .gateway: return "Router"
+        case .dhcpServer: return "DHCP server"
+        case .dnsResolver: return "DNS resolvers"
+        case .ipv6Router: return "IPv6 routers"
+        }
+    }
+
+    var alertTypeLabel: String {
+        switch self {
+        case .gateway: return "Router Impersonation"
+        case .dhcpServer: return "Rogue DHCP Server"
+        case .dnsResolver: return "DNS Changed"
+        case .ipv6Router: return "Rogue IPv6 Router"
+        }
+    }
+
+    init?(alertType: String) {
+        switch alertType {
+        case "security.router_impersonation": self = .gateway
+        case "security.rogue_dhcp": self = .dhcpServer
+        case "security.dns_changed": self = .dnsResolver
+        case "security.rogue_ipv6_router": self = .ipv6Router
+        default: return nil
+        }
+    }
+
+    /// One line per address in a pinned or observed value.
+    func lines(_ value: AnyCodableValue?) -> [String] {
+        guard case .object(let fields)? = value else { return [] }
+        func strings(_ key: String) -> [String] {
+            guard case .array(let items)? = fields[key] else { return [] }
+            return items.compactMap { if case .string(let s) = $0 { s } else { nil } }
+        }
+        func text(_ key: String) -> String? {
+            if case .string(let s)? = fields[key] { s } else { nil }
+        }
+        switch self {
+        case .gateway:
+            guard let ip = text("ip") else { return [] }
+            if let mac = text("mac") {
+                return ["\(ip) · \(mac)"]
+            }
+            return strings("macs").map { "\(ip) · \($0)" }
+        case .dhcpServer:
+            return strings("servers").nilIfEmpty ?? ["None"]
+        case .dnsResolver:
+            return strings("resolvers").nilIfEmpty ?? ["None"]
+        case .ipv6Router:
+            guard case .array(let routers)? = fields["routers"] else { return [] }
+            let lines: [String] = routers.compactMap { router in
+                guard case .object(let r) = router, case .string(let address)? = r["address"] else {
+                    return nil
+                }
+                if case .string(let mac)? = r["mac"] {
+                    return "\(address) · \(mac)"
+                }
+                return address
+            }
+            return lines.nilIfEmpty ?? ["None on this network"]
+        }
+    }
+}
+
+private extension Array {
+    var nilIfEmpty: Self? { isEmpty ? nil : self }
+}
+
+/// One pin as the Settings card shows it.
+struct NetworkPinPresentation: Identifiable, Equatable {
+    let pin: NetworkPin
+    let kind: NetworkIdentityKind
+
+    var id: String { pin.kind }
+
+    init?(_ pin: NetworkPin) {
+        guard let kind = NetworkIdentityKind(rawValue: pin.kind) else { return nil }
+        self.pin = pin
+        self.kind = kind
+    }
+
+    var title: String { kind.label }
+
+    /// "Example Networks · 192.0.2.1 · 00:00:5E:00:53:01" for the router;
+    /// the addresses for every other kind.
+    var summary: String {
+        let addresses = kind.lines(pin.value).joined(separator: ", ")
+        guard kind == .gateway, let device = pin.device else { return addresses }
+        let name = device.vendor ?? device.displayName
+        return [name, addresses].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var pinnedOn: String {
+        TimestampPresentation.local(pin.acceptedAt)
+    }
+
+    var status: String {
+        pin.confirmed ? "Accepted \(pinnedOn)" : "Pinned on first use \(pinnedOn), not yet confirmed"
+    }
+
+    var needsConfirmation: Bool { !pin.confirmed }
+
+    /// Confirming sends the pin's own value back.
+    var confirmRequest: NetworkPinAcceptRequest {
+        NetworkPinAcceptRequest(kind: pin.kind, value: pin.value)
+    }
+
+    var confirmPrompt: String {
+        switch kind {
+        case .gateway:
+            let vendor = pin.device?.vendor.map { " made by \($0)" } ?? ""
+            return "Is your router the device\(vendor) at \(summaryAddress)?"
+        default:
+            return "Are these your network's \(kind.label)?"
+        }
+    }
+
+    private var summaryAddress: String {
+        kind.lines(pin.value).first ?? "this address"
+    }
+}
+
+/// The Router Guard card on a security.router_impersonation, rogue_dhcp,
+/// dns_changed or rogue_ipv6_router alert.
+struct RouterGuardAlertPresentation {
+    struct ClaimantEntry: Identifiable, Equatable {
+        let id: Int
+        let ip: String?
+        let mac: String?
+        let devices: [ARPConflictPresentation.KnownDevice]
+
+        var address: String {
+            [ip, mac].compactMap { $0 }.joined(separator: " · ")
+        }
+    }
+
+    let alert: AlertDetail
+    let kind: NetworkIdentityKind
+
+    init?(_ alert: AlertDetail) {
+        guard let kind = NetworkIdentityKind(alertType: alert.alertType) else { return nil }
+        self.alert = alert
+        self.kind = kind
+    }
+
+    private var fields: [String: AnyCodableValue] {
+        if case .object(let fields) = alert.detail { fields } else { [:] }
+    }
+
+    var isResolved: Bool {
+        if case .string? = fields["resolved_at"] { return true }
+        return alert.deviceCount == 0
+    }
+
+    var acceptedLines: [String] {
+        guard let pinned = fields["pinned"], pinned != .null else { return [] }
+        return kind.lines(pinned)
+    }
+
+    var observedLines: [String] { kind.lines(fields["observed"]) }
+
+    var rows: [AlertDetailRow] {
+        var rows: [AlertDetailRow] = []
+        if acceptedLines.isEmpty {
+            if !observedLines.isEmpty {
+                rows.append(AlertDetailRow(label: "Accepted", value: "Nothing pinned yet"))
+            }
+        } else {
+            rows.append(AlertDetailRow(label: "Accepted", value: acceptedLines.joined(separator: "\n"), mono: true))
+        }
+        if let pinnedDevice = pinnedDeviceLabel {
+            rows.append(AlertDetailRow(label: "Router", value: pinnedDevice))
+        }
+        if case .string(let pinnedAt)? = fields["pinned_at"] {
+            let source: String
+            if case .bool(true)? = fields["pinned_by_operator"] { source = "by you" } else { source = "on first use" }
+            rows.append(AlertDetailRow(label: "Pinned", value: "\(TimestampPresentation.local(pinnedAt)) \(source)"))
+        }
+        if !observedLines.isEmpty {
+            rows.append(AlertDetailRow(
+                label: isResolved ? "Seen Then" : "Seen Now",
+                value: observedLines.joined(separator: "\n"),
+                mono: true
+            ))
+        }
+        return rows
+    }
+
+    private var pinnedDeviceLabel: String? {
+        guard kind == .gateway, let raw = fields["pinned_device"],
+              let device = ARPConflictPresentation.KnownDevice(raw) else { return nil }
+        if let vendor = device.vendor, vendor != device.name {
+            return "\(device.name) · \(vendor)"
+        }
+        return device.name
+    }
+
+    var claimants: [ClaimantEntry] {
+        guard case .array(let raw)? = fields["claimants"] else { return [] }
+        return raw.enumerated().compactMap { index, entry in
+            guard case .object(let claimant) = entry else { return nil }
+            let ip: String? = if case .string(let s)? = claimant["ip"] { s } else { nil }
+            let mac: String? = if case .string(let s)? = claimant["mac"] { s } else { nil }
+            guard ip != nil || mac != nil else { return nil }
+            let devices: [ARPConflictPresentation.KnownDevice]
+            if case .array(let known)? = claimant["known_devices"] {
+                devices = known.compactMap(ARPConflictPresentation.KnownDevice.init)
+            } else {
+                devices = []
+            }
+            return ClaimantEntry(id: index, ip: ip, mac: mac, devices: devices)
+        }
+    }
+
+    /// The sensor refuses to accept a contested gateway: two devices answer
+    /// for one address and only one of them can be the router.
+    var isContested: Bool {
+        if case .bool(false)? = fields["acceptable"] { return true }
+        return false
+    }
+
+    /// What "This was me" sends, or nil when there is nothing to accept.
+    var acceptRequest: NetworkPinAcceptRequest? {
+        guard !isResolved, !isContested,
+              let observed = fields["observed"], case .object = observed else { return nil }
+        return NetworkPinAcceptRequest(kind: kind.rawValue, value: observed)
+    }
+
+    var acceptPrompt: String {
+        "Accept \(observedLines.joined(separator: ", ")) as your network's \(kind.label.lowercased())?"
+    }
+
+    var acceptConsequence: String {
+        "The sensor records that you accepted this change and stops alerting on it. "
+            + "Only do this if you replaced or reconfigured your router or network yourself."
+    }
+
+    var contestedExplanation: String {
+        "Several devices are answering for the gateway address at once. Only one of them "
+            + "can be your router, so this cannot be accepted. Disconnect the device you do "
+            + "not recognize; the alert resolves when only your router answers."
+    }
+}

@@ -12,22 +12,9 @@ from datetime import UTC, datetime
 
 import aiosqlite
 
-from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL, SCHEMA_VERSION
+from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
 
 logger = logging.getLogger(__name__)
-
-
-async def _get_current_version(db: aiosqlite.Connection) -> int:
-    """Return the current schema version, or 0 if the table does not exist."""
-    cursor = await db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return 0
-    cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-    row = await cursor.fetchone()
-    return row[0] if row and row[0] is not None else 0
 
 
 async def _apply_v1(db: aiosqlite.Connection) -> None:
@@ -2078,6 +2065,133 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v14(db: aiosqlite.Connection) -> None:
+    """V14: name-probe observations and history.
+
+    ``name_probe_observations`` records every probe and every answer. The
+    probed name is stored only on rows where something answered, and the
+    table is pruned with alert retention. ``name_probe_history`` holds a keyed
+    digest of every name ever probed, never the name, so a name is not reused.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_observations (
+            id INTEGER PRIMARY KEY,
+            probed_at TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            answered_by_ip TEXT,
+            answered_by_mac TEXT,
+            answer TEXT,
+            confirmed INTEGER NOT NULL DEFAULT 0,
+            probe_round TEXT NOT NULL,
+            stage TEXT NOT NULL CHECK(stage IN ('probe', 'confirm')),
+            probed_name TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_name_probe_observations_at
+            ON name_probe_observations(probed_at);
+        CREATE INDEX IF NOT EXISTS idx_name_probe_observations_round
+            ON name_probe_observations(probe_round);
+        CREATE TABLE IF NOT EXISTS name_probe_history (
+            digest TEXT PRIMARY KEY,
+            probed_at TEXT NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (14, now),
+    )
+    await db.commit()
+
+
+async def _apply_v15(db: aiosqlite.Connection) -> None:
+    """V15: the few earlier names the name-probe keeps asking for.
+
+    A real host keeps looking for a retired printer or an old share, so a
+    handful of probe names come back on their own schedule until they retire.
+    Only those names are stored, at most the profile's slot count at a time;
+    a retired name's row is deleted and its digest in ``name_probe_history``
+    keeps it from ever being drawn again.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_recurring (
+            name TEXT PRIMARY KEY,
+            added_at TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            retire_at TEXT NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (15, now),
+    )
+    await db.commit()
+
+
+async def _apply_v16(db: aiosqlite.Connection) -> None:
+    """V16: how busy this LAN is at each local hour, for the name-probe.
+
+    One row per local hour: a slowly decaying mean of how many devices were
+    online, and how many samples went into it. The name-probe's rounds follow
+    this rhythm once every hour has enough samples.
+    """
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS name_probe_activity (
+            hour INTEGER PRIMARY KEY CHECK(hour BETWEEN 0 AND 23),
+            mean REAL NOT NULL,
+            samples INTEGER NOT NULL
+        );
+        """
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (16, now),
+    )
+    await db.commit()
+
+
+async def _apply_v17(db: aiosqlite.Connection) -> None:
+    """V17: network_identity_pins.
+
+    What the operator has accepted as the network's own infrastructure: the
+    gateway's IP and MAC, the DHCP servers, the DNS resolvers, and the IPv6
+    routers. One active row per kind. Superseded rows are kept as the audit
+    trail of what the network looked like and who accepted each change.
+    ``accepted_by`` is the accepting client certificate fingerprint, or NULL
+    for a pin the sensor took on first use.
+    """
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS network_identity_pins (
+               id            INTEGER PRIMARY KEY,
+               kind          TEXT NOT NULL CHECK(kind IN (
+                   'gateway', 'dhcp_server', 'dns_resolver', 'ipv6_router'
+               )),
+               value         TEXT NOT NULL,
+               accepted_by   TEXT,
+               accepted_at   TEXT NOT NULL,
+               superseded_at TEXT
+           )"""
+    )
+    # Unique, not just indexed: two active pins for one kind would make the
+    # comparison ambiguous, and the store relies on there being at most one.
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_pins_kind_active
+           ON network_identity_pins(kind) WHERE superseded_at IS NULL"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (17, now),
+    )
+    await db.commit()
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2093,20 +2207,53 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (11, _apply_v11),
     (12, _apply_v12),
     (13, _apply_v13),
+    (14, _apply_v14),
+    (15, _apply_v15),
+    (16, _apply_v16),
+    (17, _apply_v17),
 ]
 
 
+# Versions below this were applied by a runner that tracked only the highest
+# recorded version, so a missing row among them does not prove the migration
+# never ran. From this version on, every migration is applied unless its own
+# row is recorded.
+_GAP_FILL_FROM_VERSION = 14
+
+
+async def _recorded_versions(db: aiosqlite.Connection) -> set[int]:
+    """Every version recorded in schema_version, or none on a new database."""
+    cursor = await db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
+    )
+    if await cursor.fetchone() is None:
+        return set()
+    cursor = await db.execute("SELECT version FROM schema_version")
+    return {row[0] for row in await cursor.fetchall()}
+
+
 async def apply_migrations(db: aiosqlite.Connection) -> None:
-    """Apply all pending migrations to bring the database to the current version.
+    """Apply every pending migration, in ascending version order.
 
-    Safe to call multiple times -- skips already-applied migrations.
+    A migration at or above ``_GAP_FILL_FROM_VERSION`` is pending until its
+    own version is recorded, even when a higher version already is. Two
+    branches can claim adjacent versions and merge in either order, so a
+    database may reach 15 before 14 exists. Such a migration can therefore
+    run after higher-numbered ones and must not depend on their absence.
+
+    A migration below that version keeps the original rule: it is pending
+    only while it is above the highest recorded version.
+
+    Safe to call multiple times: applied migrations are skipped.
     """
-    current = await _get_current_version(db)
-
-    if current >= SCHEMA_VERSION:
-        return
+    recorded = await _recorded_versions(db)
+    highest = max(recorded, default=0)
 
     for target_version, migrate_fn in _MIGRATIONS:
-        if current < target_version:
-            await migrate_fn(db)
-            current = target_version
+        if target_version in recorded:
+            continue
+        if target_version < _GAP_FILL_FROM_VERSION and target_version <= highest:
+            continue
+        await migrate_fn(db)
+        recorded.add(target_version)
+        highest = max(highest, target_version)

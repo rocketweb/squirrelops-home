@@ -162,6 +162,88 @@ SSDP description requests are pinned to the UDP responder address, redirects
 and environment proxies are disabled, and response sizes and deadlines are
 bounded. Probe results are untrusted observations, never authentication input.
 
+### Router Guard
+
+Router Guard compares the network's gateway, DHCP servers, DNS resolvers, and
+IPv6 routers against operator-accepted pins in `network_identity_pins`. It is
+an observer: it never blocks, never changes router settings, and never reads
+traffic contents.
+
+On macOS it adds no helper RPC. The sensor process runs read-only queries of
+its own host state (`route -n get`, `ipconfig getpacket`, `scutil --dns`,
+`ndp -rn`, `ndp -an`) through the executable allowlist described under
+[Secrets and executable integrity](#secrets-and-executable-integrity), with
+bounded output and timeouts. `route`, `ipconfig`, and `ndp` were added to the
+allowlist for this.
+
+On Linux the constrained network helper answers one new method,
+`observe_network_identity`, which takes no parameters and uses the helper's
+own configured interface. It is reported as an optional capability, so a
+sensor paired with an older helper keeps running and treats every Router
+Guard observation from it as unknown.
+
+The helper observes DHCP servers and IPv6 routers passively, so a probe on a
+timer cannot give the sensor away:
+
+- A packet listener on the helper's own interface, not promiscuous, whose
+  filter passes only DHCP server answers and Router Advertisements. It stores
+  no packets. It keeps a bounded table of server and router addresses with
+  their MAC addresses, and each entry expires: a DHCP server a day after it was
+  last seen, a router after its advertised lifetime within the RFC 4861
+  bounds. Only DHCP OFFER, ACK, and NAK messages with a server identifier
+  count, and only advertisements from a link-local source with hop limit 255,
+  as RFC 4861 requires. A packet the listener cannot parse is dropped.
+- No DHCP traffic is sent at all, so no lease is taken.
+- One Router Solicitation when the listener first starts, from the host's
+  link-local address with a source link-layer address option, shaped like the
+  kernel's own at link up. A listener that restarts does not solicit again,
+  and a host without a usable link-local address sends none.
+
+DHCP servers and gateways outside the configured LAN are dropped before they
+reach the sensor. Resolvers are not filtered that way, because a public
+resolver is a legitimate configuration. Every observation is untrusted input: an observation
+that fails or does not parse is treated as unknown, which neither raises nor
+resolves an alert.
+
+Accepting a change (`POST /network/pins/accept`) is a paired-client action
+behind mutual TLS. The sensor records the accepting client certificate's
+fingerprint with the new pin and keeps the superseded pin as an audit row. It
+accepts only the value it currently observes, or the active pin itself (to
+confirm a first-use pin), and refuses a gateway that several MAC addresses are
+claiming at once. Trust on first use cannot detect an impersonation already in
+place when the sensor starts, so the app shows first-use pins as unconfirmed
+and asks the operator to check them.
+
+### Name-poisoning tripwire
+
+When the operator turns on **Detect name poisoning**, the sensor looks up names
+that no device on the network owns, over the name protocols its host resolves
+with (mDNS, LLMNR, NetBIOS). A device that answers is the evidence. The setting
+is off by default, and changing it is a paired-client action behind mutual TLS.
+
+On macOS, and on a Linux sensor that runs on the host network, the sensor
+process sends the lookups itself. In the constrained Linux deployment the
+network helper sends them, through two new methods, reported together as the
+optional `name_probe` capability:
+
+- `name_probe_protocols` takes no parameters and returns the protocols the
+  host's resolver uses.
+- `name_probe` takes one name and a list of protocols. The helper accepts only
+  a single DNS label of at most 24 characters, and only protocols from its own
+  `name_probe_protocols` answer. It sends from its own interface, which the
+  sensor cannot choose.
+
+LLMNR lookups on Linux are built on a raw UDP socket, with the `CAP_NET_RAW`
+the helper already holds for ARP. The helper adds no capability for this.
+
+Every answer is untrusted input. The helper drops answers from its own
+addresses and from outside the configured LAN, and returns at most 64. The
+alert names the answering device and the addresses it gave, never the name the
+sensor asked for, and neither does any webhook, Home Assistant or Slack
+delivery. Probe names come from a per-install vocabulary keyed by the
+deployment secret, so the public source does not reveal which names an install
+asks for.
+
 ## Deep-decoy guest boundary
 
 ### macOS virtual-IP forwarding

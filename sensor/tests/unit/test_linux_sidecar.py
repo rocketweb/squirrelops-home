@@ -36,7 +36,7 @@ async def test_ping_exposes_only_reviewed_capabilities() -> None:
     assert result == {
         "status": "ok",
         "protocol_version": 1,
-        "capabilities": list(CAPABILITIES),
+        "capabilities": [*CAPABILITIES, "name_probe", "network_identity"],
     }
 
 
@@ -309,3 +309,83 @@ def test_factory_uses_sidecar_client_on_linux() -> None:
 
     assert isinstance(result, LinuxNetworkHelperClient)
     assert result._socket_path == "/tmp/custom-helper.sock"
+
+
+# -- Name-probe ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_name_probe_rejects_invalid_names_and_protocols_the_host_does_not_use() -> None:
+    server = _server()
+    with patch(
+        "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
+        return_value=frozenset({"llmnr"}),
+    ):
+        for bad in ("", "a.b", "-x", "x" * 25, 7):
+            with pytest.raises(ValueError):
+                await server.dispatch("name_probe", {"name": bad, "protocols": ["llmnr"]})
+        with pytest.raises(ValueError, match="not used"):
+            await server.dispatch("name_probe", {"name": "files", "protocols": ["nbns"]})
+        assert await server.dispatch("name_probe_protocols", {}) == ["llmnr"]
+
+
+@pytest.mark.asyncio
+async def test_name_probe_returns_only_lan_answers_from_other_hosts() -> None:
+    from squirrelops_home_sensor.security.name_wire import NameAnswer
+
+    server = _server()
+    server._owned_aliases.add("192.168.50.200")
+    answers = [
+        NameAnswer("llmnr", "192.168.50.66", "192.168.50.66"),
+        NameAnswer("llmnr", "192.168.50.10", "192.168.50.10"),  # this host
+        NameAnswer("llmnr", "192.168.50.200", "192.168.50.200"),  # helper alias
+        NameAnswer("llmnr", "198.51.100.9", "198.51.100.9"),  # off-LAN
+    ]
+    with (
+        patch(
+            "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
+            return_value=frozenset({"llmnr"}),
+        ),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+        patch(
+            "squirrelops_home_sensor.security.name_wire.LocalNameProbeTransport.probe",
+            AsyncMock(return_value=answers),
+        ),
+    ):
+        result = await server.dispatch("name_probe", {"name": "files", "protocols": ["llmnr"]})
+
+    assert result == [
+        {"protocol": "llmnr", "source_ip": "192.168.50.66", "address": "192.168.50.66"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_name_probe_does_not_read_the_containers_etc_as_the_hosts() -> None:
+    from squirrelops_home_sensor.security.name_wire import LocalNameProbeTransport
+
+    server = _server()
+    transport = AsyncMock(spec=LocalNameProbeTransport)
+    transport.probe.return_value = []
+    build = AsyncMock(return_value=transport)
+    with (
+        patch(
+            "squirrelops_home_sensor.privileged.linux_sidecar.linux_probe_protocols",
+            return_value=frozenset({"llmnr"}),
+        ),
+        patch.object(server, "_host_lan_ip", return_value="192.168.50.10"),
+        patch("squirrelops_home_sensor.privileged.linux_sidecar.linux_local_transport", build),
+    ):
+        await server.dispatch("name_probe", {"name": "files", "protocols": ["llmnr"]})
+
+    assert build.await_args.kwargs["host_root"] is None
+
+
+@pytest.mark.asyncio
+async def test_client_rejects_malformed_name_probe_answers() -> None:
+    client = LinuxNetworkHelperClient("/tmp/test.sock")
+    client._call = AsyncMock(return_value=[{"protocol": "llmnr", "source_ip": "nope", "address": "x"}])  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        await client.name_probe("files", ["llmnr"])
+    client._call = AsyncMock(return_value={"not": "a list"})  # type: ignore[method-assign]
+    with pytest.raises(SidecarProtocolError):
+        await client.name_probe("files", ["llmnr"])

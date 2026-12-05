@@ -943,9 +943,13 @@ class TestMigrationV13:
         db = await aiosqlite.connect(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
-        # Roll back the version record and the column to simulate a 2.1.x database.
-        await db.execute("DELETE FROM schema_version WHERE version = 13")
+        # Roll back the version records and the later schema to simulate a
+        # 2.1.x database.
+        await db.execute("DELETE FROM schema_version WHERE version >= 13")
         await db.execute("ALTER TABLE devices DROP COLUMN trusted_scanner")
+        await db.execute("DROP TABLE network_identity_pins")
+        await db.execute("DROP TABLE name_probe_observations")
+        await db.execute("DROP TABLE name_probe_history")
         await db.commit()
 
         await apply_migrations(db)
@@ -955,5 +959,140 @@ class TestMigrationV13:
         columns = {row["name"] for row in await cursor.fetchall()}
         assert "trusted_scanner" in columns
         cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-        assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 13
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
         await db.close()
+
+
+class TestMigrationRunnerGaps:
+    """A migration merged after a higher-numbered one still runs.
+
+    Two branches can claim adjacent schema versions and merge in either
+    order. If 15 ships first, a database already at 15 must still apply 14
+    when it arrives, instead of skipping it because 15 is the highest
+    recorded version.
+    """
+
+    @staticmethod
+    def _recording(version: int, calls: list[int]):
+        async def migrate(db: aiosqlite.Connection) -> None:
+            calls.append(version)
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+                (version, "2026-12-03T00:00:00Z"),
+            )
+            await db.commit()
+
+        return migrate
+
+    @staticmethod
+    async def _versions(db: aiosqlite.Connection) -> list[int]:
+        cursor = await db.execute("SELECT version FROM schema_version ORDER BY version")
+        return [row[0] for row in await cursor.fetchall()]
+
+    @staticmethod
+    async def _tables(db: aiosqlite.Connection) -> set[str]:
+        cursor = await db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        return {row[0] for row in await cursor.fetchall()}
+
+    @pytest.mark.asyncio
+    async def test_v14_runs_on_a_database_already_at_v17(self, tmp_path, monkeypatch) -> None:
+        # Router Guard (17) shipping before the name-probe tables (14).
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 14])
+        await apply_migrations(db)
+        assert 14 not in await self._versions(db)
+        assert "name_probe_observations" not in await self._tables(db)
+        assert "network_identity_pins" in await self._tables(db)
+
+        monkeypatch.setattr(migrations, "_MIGRATIONS", real)
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        assert {14, 17} <= set(await self._versions(db))
+        assert {"name_probe_observations", "name_probe_history"} <= await self._tables(db)
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_missing_versions_apply_in_ascending_order(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 14])
+        await apply_migrations(db)
+
+        calls: list[int] = []
+        spied = [
+            (version, self._recording(version, calls) if version == 14 else migrate)
+            for version, migrate in real
+        ]
+        # A migration newer than every real one, merged together with 14.
+        newer = max(version for version, _ in real) + 1
+        monkeypatch.setattr(
+            migrations, "_MIGRATIONS", [*spied, (newer, self._recording(newer, calls))]
+        )
+        await apply_migrations(db)
+
+        assert calls == [14, newer]
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_version_missing_its_row_is_not_rerun(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        # Versions up to 13 were applied by a runner that tracked only the
+        # highest version, so a missing row below it does not mean the
+        # migration never ran. Re-running an old data migration could damage
+        # the database.
+        from squirrelops_home_sensor.db import migrations
+
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+        await db.execute("DELETE FROM schema_version WHERE version = 7")
+        await db.commit()
+
+        calls: list[int] = []
+        spied = [
+            (version, self._recording(version, calls) if version == 7 else migrate)
+            for version, migrate in migrations._MIGRATIONS
+        ]
+        monkeypatch.setattr(migrations, "_MIGRATIONS", spied)
+
+        await apply_migrations(db)
+
+        assert calls == []
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_a_current_database_runs_nothing(self, tmp_path, monkeypatch) -> None:
+        from squirrelops_home_sensor.db import migrations
+
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        await apply_migrations(db)
+
+        calls: list[int] = []
+        spied = [
+            (version, self._recording(version, calls))
+            for version, _ in migrations._MIGRATIONS
+        ]
+        monkeypatch.setattr(migrations, "_MIGRATIONS", spied)
+
+        await apply_migrations(db)
+
+        assert calls == []
+        await db.close()
+
+    def test_migration_list_is_strictly_ascending_and_ends_at_schema_version(self) -> None:
+        # Two branches that both register the same version would merge
+        # without a conflict marker. This catches that, and a forgotten
+        # SCHEMA_VERSION bump.
+        from squirrelops_home_sensor.db import migrations
+
+        versions = [version for version, _ in migrations._MIGRATIONS]
+        assert versions == sorted(set(versions))
+        assert versions[-1] == SCHEMA_VERSION

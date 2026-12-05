@@ -60,8 +60,25 @@ Field notes:
 - `alert.severity` is one of `low`, `medium`, `high`, `critical`.
 - `alert.type` values include `decoy.trip`, `decoy.credential_trip`,
   `device.new`, `device.verification_needed`, `device.mac_changed`,
-  `security.arp_conflict`, `security.port_risk`, and
-  `security.vendor_advisory`. Automate blocks only on the types you mean to.
+  `security.arp_conflict`, `security.name_poisoning`, `security.port_risk`,
+  `security.vendor_advisory`, and the four Router Guard types
+  `security.router_impersonation`, `security.rogue_dhcp`,
+  `security.dns_changed`, and `security.rogue_ipv6_router`. Automate blocks
+  only on the types you mean to.
+- `security.name_poisoning` is Critical and names a device that answered name
+  lookups no device on the network owns, which is how credential-capture tools
+  intercept other devices' connections. It is raised only when the operator has
+  turned on **Detect name poisoning** in Settings. Isolating `source.mac`
+  automatically on this type is a reasonable policy: a device that does this is
+  either compromised or running an attack tool, and devices marked as trusted
+  scanners still raise it. Later confirmations from the same device update the
+  existing alert rather than open a new one.
+- **Do not auto-block on the Router Guard types.** They report that the
+  identity of the gateway, DHCP server, DNS resolvers, or an IPv6 router
+  changed. When you replace or reset your router, the new hardware is the
+  claimant, and blocking its MAC address takes the whole network down. Route
+  these types to a person, not to a block action. For these types `source.ip`
+  and `source.mac` describe a claimant, which may be your own new router.
 - `source.mac` and `source.device_id` are present only when device identifiers
   are included. The Automation Webhook has an **Include Device Identifiers**
   toggle, on by default because the MAC address is what a controller blocks on;
@@ -163,6 +180,7 @@ The sensor is the witness, not the enforcer. A typical response chain:
 3. Decide on `alert.type`, `alert.severity`, and `campaign.stage`. A single
    `decoy.trip` at stage 0 from an unknown device is worth a look; `critical`
    with `stage 4` is worth an immediate isolation.
+   The Router Guard types are the exception: notify a person, never block.
 4. Call your controller with `source.mac` (UniFi, Omada, OPNsense and similar
    all block or isolate by MAC or by the client it maps to). Keep the block
    list in the controller, where you can see and undo it.

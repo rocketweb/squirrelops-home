@@ -42,6 +42,11 @@ public enum AlertType: String, Codable, Sendable {
     case securityARPConflict = "security.arp_conflict"
     case securityPortRisk = "security.port_risk"
     case securityVendorAdvisory = "security.vendor_advisory"
+    case securityRouterImpersonation = "security.router_impersonation"
+    case securityRogueDHCP = "security.rogue_dhcp"
+    case securityDNSChanged = "security.dns_changed"
+    case securityRogueIPv6Router = "security.rogue_ipv6_router"
+    case securityNamePoisoning = "security.name_poisoning"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -389,7 +394,10 @@ public struct AlertSummary: Codable, Sendable, Identifiable, Equatable, Hashable
     public var groupedDeviceCount: Int? {
         // Destination keys deduplicate a single device's behavioral alert;
         // only grouped security findings replace the source address with a count.
-        guard alertType.hasPrefix("security."), issueKey != nil,
+        // Router Guard alerts carry a count of changed identities, not
+        // devices, and name their claimant by address instead.
+        guard alertType.hasPrefix("security."), let issueKey,
+              !issueKey.hasPrefix("netid:"),
               let deviceCount, deviceCount > 0 else { return nil }
         return deviceCount
     }
@@ -1991,5 +1999,109 @@ public struct MimicDeployResponse: Codable, Sendable {
         }
         let noun = deployed == 1 ? "mimic" : "mimics"
         return "Deployed \(deployed) \(noun)."
+    }
+}
+
+
+// MARK: - Router Guard (network identity pins)
+
+/// The inventory device the sensor matched to a pinned identity.
+public struct NetworkPinDevice: Codable, Sendable, Equatable, Hashable {
+    public let deviceId: Int
+    public let displayName: String?
+    public let vendor: String?
+    public let ipAddress: String?
+    public let macAddress: String?
+
+    public init(
+        deviceId: Int,
+        displayName: String? = nil,
+        vendor: String? = nil,
+        ipAddress: String? = nil,
+        macAddress: String? = nil
+    ) {
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.vendor = vendor
+        self.ipAddress = ipAddress
+        self.macAddress = macAddress
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case displayName = "display_name"
+        case vendor
+        case ipAddress = "ip_address"
+        case macAddress = "mac_address"
+    }
+}
+
+/// One accepted network identity: the gateway, the DHCP servers, the DNS
+/// resolvers, or the IPv6 routers. `confirmed` is false for a value the
+/// sensor pinned on first use that no operator has confirmed yet.
+public struct NetworkPin: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let kind: String
+    public let value: AnyCodableValue
+    public let acceptedAt: String
+    public let confirmed: Bool
+    public let device: NetworkPinDevice?
+
+    public var id: String { kind }
+
+    public init(
+        kind: String,
+        value: AnyCodableValue,
+        acceptedAt: String,
+        confirmed: Bool,
+        device: NetworkPinDevice? = nil
+    ) {
+        self.kind = kind
+        self.value = value
+        self.acceptedAt = acceptedAt
+        self.confirmed = confirmed
+        self.device = device
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(acceptedAt)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case value
+        case acceptedAt = "accepted_at"
+        case confirmed
+        case device
+    }
+}
+
+public struct NetworkPinsResponse: Codable, Sendable, Equatable {
+    public let pins: [NetworkPin]
+
+    public init(pins: [NetworkPin]) {
+        self.pins = pins
+    }
+}
+
+/// "This was me": accept what the sensor currently observes, or confirm a
+/// first-use pin. The sensor refuses a value it is not currently seeing.
+public struct NetworkPinAcceptRequest: Codable, Sendable, Equatable {
+    public let kind: String
+    public let value: AnyCodableValue
+
+    public init(kind: String, value: AnyCodableValue) {
+        self.kind = kind
+        self.value = value
+    }
+}
+
+public struct NetworkPinAcceptResponse: Codable, Sendable, Equatable {
+    public let pin: NetworkPin
+    public let resolvedAlertId: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case pin
+        case resolvedAlertId = "resolved_alert_id"
     }
 }

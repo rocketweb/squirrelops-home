@@ -971,7 +971,12 @@ Every individual connection is still retained in the decoy's forensic log.
 | Credential Trip | Critical | A supported HTTP decoy recognized submitted planted credentials, or the Studio Build Mac guest's `sshd`/`smbd` accepted a login with the planted password |
 | Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity or ransomware intent is reached and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
 | Security Insight | Medium–High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
-| ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing |
+| ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing. A conflict that involves the default gateway's address is raised as Router Impersonation instead |
+| Router Impersonation | Critical | The default gateway answered from a MAC address other than the router you accepted, several devices answered for the gateway address at once, or the default gateway moved to a different address. See [Router Guard](#router-guard) |
+| Rogue DHCP Server | High, Critical when correlated | A DHCP server you have not accepted is handing out leases |
+| DNS Changed | High, Critical when correlated | The sensor host is told to use a DNS resolver you have not accepted. The title calls out an IPv6 link-local resolver appearing when none was accepted |
+| Rogue IPv6 Router | High, Critical when correlated | A device you have not accepted is advertising itself as an IPv6 router. The title calls out a router appearing on a network that had none |
+| Name Poisoning | Critical | A device answered name lookups for names that no device on the network owns, a common first step for an attacker capturing credentials on a home network. Raised only when **Detect name poisoning** is on (see Tripwires in Settings). One alert per answering device; later confirmations update it and bring it back if you had read it. Devices marked as trusted scanners still raise it. Opening the alert shows which lookup protocols the device answered over (mDNS, LLMNR, NetBIOS), the addresses it gave, and how many times it has been confirmed |
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
 | MAC Address Changed | High | A known device answered from a different hardware address; raised regardless of trust, folded per device, and reactivated on every further change |
@@ -1003,12 +1008,92 @@ Grouped alerts update automatically: if a new device appears with the same issue
 
 Click any grouped alert to open its **Alert Detail View**, which shows the full risk description, remediation guidance, and a table of all affected devices.
 
+### Router Guard
+
+An attacker does not have to touch a decoy to get in the middle of your
+network. Pretending to be the router, the DHCP server, the DNS resolver, or an
+IPv6 router puts a device in the path of everything else without a single
+decoy connection. Router Guard watches those four identities and alerts when
+one changes from what you accepted.
+
+The sensor *pins* each identity: the router's IP and MAC address, the DHCP
+servers, the DNS resolvers, and the IPv6 routers. On first use it pins what it
+sees, and Settings shows that pin as not yet confirmed until you confirm it
+(see [Router Guard settings](#router-guard-1)). After that, every scan
+compares what the network shows against the pins:
+
+- **It matches:** any open Router Guard alert for that identity resolves, and
+  its title is prefixed with "Resolved:".
+- **It differs:** one alert per identity is raised or updated. A further
+  change to who is answering reactivates the alert and notifies again;
+  repeated scans of the same change do not.
+- **The sensor could not tell** (a command failed, its output did not parse,
+  or nothing answered): nothing is raised and nothing is cleared. A failed
+  check is never treated as a change, nor as the end of one.
+
+A resolver change together with a new DHCP server or IPv6 router from the same
+MAC address within 15 minutes is raised as Critical and joins the same
+incident, because that combination is how a rogue DHCP server or router
+redirects DNS.
+
+**This was me.** If you replaced your router, changed its DNS settings, or
+turned on IPv6, open the alert and click **This was me**, then confirm. The
+sensor pins what it currently sees, records which paired client accepted it,
+and resolves the alert. It refuses the acceptance if the network changed again
+since the alert was shown. It also refuses to accept the router while several
+devices are answering for the gateway address at once, because only one of
+them can be your router: disconnect the one you do not recognize, and the alert
+resolves once only your router answers. Without an acceptance an alert stays
+open.
+
+Router Guard only observes. It never blocks a device or changes router
+settings. Do not wire these alert types to an automatic block: when you
+replace your router, the new router is the device the alert names.
+
+**Where the observations come from.** On macOS the sensor reads its own host's
+state: the live default route, the DHCP lease (`ipconfig getpacket`), the
+resolver configuration (`scutil --dns`), and the IPv6 router and neighbor
+tables (`ndp`), alongside the ARP scan. On Linux the network helper listens
+for DHCP servers answering and for IPv6 routers announcing themselves, and
+reads the host's resolver list. It sends no DHCP traffic. When it starts it
+sends one IPv6 Router Solicitation, as any host does when its network
+connection comes up.
+
+**Limits:**
+
+- **Host cache.** On macOS the gateway check reads the sensor host's own ARP
+  cache, so it sees an impersonation aimed at the sensor host or at the whole
+  network. An ARP spoof aimed only at one other device is not visible.
+- **First use.** Trust on first use cannot tell whether the router was already
+  being impersonated when the sensor started. Check the pins in Settings once,
+  against the router's label or its admin page, and confirm them.
+- **macOS DHCP.** On macOS the DHCP check reads the server that granted the
+  host's current lease. A second, rogue DHCP server that has not answered the
+  sensor host is not visible until the lease renews from it.
+- **Linux DHCP.** On Linux the DHCP check sees the servers whose answers reach
+  the sensor host: answers to the host itself, and answers that other devices
+  ask to have broadcast. A rogue server that answers other devices only
+  directly is not visible. A server that answers the sensor host when it joins
+  the network is seen, whichever answer the host accepts. When the helper
+  starts while the host already holds a lease, the check reports unknown until
+  the host next renews, which is normally half the lease time. A server counts
+  as present for a day after it was last seen, so with a lease longer than two
+  days the check also reports unknown between renewals. A Rogue DHCP Server
+  alert resolves a day after the rogue was last seen, once your own server has
+  been seen again.
+- **IPv6 on Linux.** Routers announce themselves at least every half hour.
+  Until the sensor has listened that long, a router that stops announcing does
+  not by itself resolve an alert.
+- **Mesh and failover.** Replacing router hardware, a mesh system electing a
+  new primary node, or a failover router taking over produces one alert. Click
+  **This was me** once and it stops.
+
 ### Filtering Alerts
 
 The toolbar provides multiple filtering dimensions:
 
 - **Severity menu**: All, Critical, High, Medium, Low
-- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks and ARP identity conflicts), System (Sensor Disconnected)
+- **Type menu**: All Types, Decoy Trip (including credential trips), New Device (including verification alerts), MAC Changed, Security (port risks, ARP identity conflicts, name poisoning, and Router Guard), System (Sensor Disconnected)
 - **Dates**: Click the calendar button to filter by date range (From/To)
 - **Search**: Free-text search across alert titles, source IPs, and alert types
 - **Actions → Show History**: Show or hide previously dismissed alerts
@@ -1036,6 +1121,9 @@ it records, and a card with nothing recorded is hidden:
 - **ARP identity conflicts:** **Conflicts**, listing each address pair and the
   known device behind each address
 - **Port risk alerts:** **Affected Devices**
+- **Router Guard alerts:** **Network Identity**, showing what you accepted,
+  when and how it was pinned, what the sensor sees now, and each device
+  answering, with the **This was me** button while the alert is open
 - Every type ends with **What To Do** guidance
 
 Click **Done** to close the detail sheet.
@@ -1143,6 +1231,15 @@ When Slack is enabled, additional options appear:
 - **Minimum Severity** — Which alerts trigger a Slack message
 - **Include Device Identifiers** — When enabled, MAC addresses and device IDs are included in Slack messages. A warning reminds you that this data will leave your local network. In this release, device alert summaries (New Device, Device Needs Verification, MAC Address Changed) still include the device's MAC address when this is off ([#113](https://github.com/rocketweb/squirrelops-home/issues/113)).
 
+### Router Guard
+
+Lists what the sensor accepts as your network's router (vendor, IP and MAC
+address), DHCP server, DNS resolvers, and IPv6 routers, and when each was
+pinned. A value pinned on first use is marked as not yet confirmed and has a
+**Confirm** button. Check it against your router's label or admin page before
+confirming; if you do not recognize it, do not confirm. See
+[Router Guard](#router-guard) for how the alerts work.
+
 ### Device Matching (Fingerprint Threshold)
 
 Controls how strictly devices must match their composite fingerprint to be auto-approved when they reconnect with a different MAC address:
@@ -1157,6 +1254,15 @@ When a returning device's fingerprint confidence falls between 0.50 and the
 threshold, the device manager publishes a verification-needed event instead of
 auto-approval. That event raises a Device Needs Verification alert unless the
 device is approved; review device identity and trust in Devices.
+
+### Tripwires
+
+**Detect name poisoning** watches for a device that answers name lookups meant
+for other devices, a common first step for an attacker on a home network. It is
+off by default because it adds a small amount of network traffic from the
+sensor. When it is on, a device caught doing this raises a Critical **Name
+Poisoning** alert naming the device. The change takes effect without a sensor
+restart.
 
 ### Credential Decoys
 

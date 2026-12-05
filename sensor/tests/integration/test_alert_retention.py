@@ -115,6 +115,19 @@ CREATE TABLE canary_observations (
     event_seq INTEGER REFERENCES events(seq),
     observed_at TEXT NOT NULL
 );
+
+CREATE TABLE name_probe_observations (
+    id INTEGER PRIMARY KEY,
+    probed_at TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    answered_by_ip TEXT,
+    answered_by_mac TEXT,
+    answer TEXT,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    probe_round TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    probed_name TEXT
+);
 """
 
 
@@ -492,6 +505,30 @@ class TestCanaryObservationPurge:
 
         assert result.canary_observations_purged == 1
         assert await _count(db, "canary_observations") == 1
+
+
+class TestNameProbeObservationPurge:
+    """Name-probe observations, and any probed names they hold, follow alert retention."""
+
+    @pytest.mark.asyncio
+    async def test_purges_old_name_probe_observations(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        for when, name in ((OLD, "answered-old"), (RECENT, None)):
+            await db.execute(
+                """INSERT INTO name_probe_observations
+                   (probed_at, protocol, answered_by_ip, answer, probe_round, stage, probed_name)
+                   VALUES (?, 'mdns', ?, ?, 'r1', 'probe', ?)""",
+                (_iso_at(when), "192.0.2.66" if name else None, "192.0.2.66" if name else None, name),
+            )
+        await db.commit()
+
+        result = await AlertRetentionService(db=db, retention_days=90).purge()
+
+        assert result.name_probe_observations_purged == 1
+        assert result.canary_observations_purged == 0
+        cursor = await db.execute("SELECT probed_name FROM name_probe_observations")
+        assert [row[0] for row in await cursor.fetchall()] == [None]
 
 
 class TestClosedIncidentPurge:

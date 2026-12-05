@@ -8,6 +8,9 @@ struct AlertDetailView: View {
     @State private var alertDetail: AlertDetail?
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var isConfirmingAccept = false
+    @State private var isAccepting = false
+    @State private var acceptError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -71,6 +74,10 @@ struct AlertDetailView: View {
         _ presentation: AlertDetailPresentation
     ) -> some View {
         switch section {
+        case .networkIdentity:
+            if let routerGuard = RouterGuardAlertPresentation(presentation.alert) {
+                networkIdentitySection(routerGuard)
+            }
         case .arpConflicts:
             arpConflictSection(presentation)
         case .portRisk:
@@ -87,6 +94,7 @@ struct AlertDetailView: View {
     private static func title(for section: AlertDetailSection) -> String {
         switch section {
         case .status: return "STATUS"
+        case .networkIdentity: return "NETWORK IDENTITY"
         case .arpConflicts: return "CONFLICTS"
         case .portRisk: return "AFFECTED DEVICES"
         case .device: return "DEVICE"
@@ -131,6 +139,104 @@ struct AlertDetailView: View {
                 }
             }
             .sectionCard(colorScheme: colorScheme)
+        }
+    }
+
+    // MARK: - Router Guard Section
+
+    private func networkIdentitySection(_ routerGuard: RouterGuardAlertPresentation) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.s12) {
+            sectionHeader(Self.title(for: .networkIdentity))
+
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                ForEach(routerGuard.rows, id: \.self) { row in
+                    detailRow(label: row.label, value: row.value, mono: row.mono)
+                }
+
+                let claimants = routerGuard.claimants
+                if !claimants.isEmpty {
+                    Divider()
+                    Text(claimants.count == 1 ? "Claimant" : "Claimants")
+                        .font(Typography.caption)
+                        .tracking(Typography.captionTracking)
+                        .foregroundStyle(Theme.textTertiary(colorScheme))
+                    ForEach(claimants) { claimant in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(claimant.address)
+                                .font(Typography.mono)
+                                .tracking(Typography.monoTracking)
+                                .foregroundStyle(Theme.textSecondary(colorScheme))
+                                .textSelection(.enabled)
+                            if claimant.devices.isEmpty {
+                                Text("Not in device inventory")
+                                    .font(Typography.caption)
+                                    .foregroundStyle(Theme.textTertiary(colorScheme))
+                            } else {
+                                ForEach(claimant.devices) { device in
+                                    Text("\(knownDeviceLabel(device)) · \(device.matchDescription)")
+                                        .font(Typography.caption)
+                                        .foregroundStyle(Theme.textPrimary(colorScheme))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if routerGuard.isContested && !routerGuard.isResolved {
+                    Divider()
+                    Text(routerGuard.contestedExplanation)
+                        .font(Typography.caption)
+                        .foregroundStyle(Theme.textSecondary(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let request = routerGuard.acceptRequest {
+                    Divider()
+                    HStack(spacing: Spacing.sm) {
+                        Button("This was me") { isConfirmingAccept = true }
+                            .disabled(isAccepting)
+                        if isAccepting {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .confirmationDialog(
+                        routerGuard.acceptPrompt,
+                        isPresented: $isConfirmingAccept,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Accept Change") {
+                            Task { await accept(request) }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text(routerGuard.acceptConsequence)
+                    }
+                    if let acceptError {
+                        Text(acceptError)
+                            .font(Typography.caption)
+                            .foregroundStyle(Theme.statusError(colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .sectionCard(colorScheme: colorScheme)
+        }
+    }
+
+    private func accept(_ request: NetworkPinAcceptRequest) async {
+        isAccepting = true
+        acceptError = nil
+        defer { isAccepting = false }
+        do {
+            guard let client = appState.sensorClient else {
+                throw SensorClientError.connectionFailed("Sensor is not connected")
+            }
+            let _: NetworkPinAcceptResponse = try await client.request(.acceptNetworkPin(body: request))
+            await fetchAlert()
+        } catch SensorClientError.badResponse(let status, let detail) where status == 409 {
+            acceptError = detail ?? "The network changed again. Review the latest alert before accepting."
+            await fetchAlert()
+        } catch {
+            acceptError = "Could not accept the change: \(error.localizedDescription)"
         }
     }
 
@@ -380,6 +486,10 @@ struct AlertDetailView: View {
         case "security.arp_conflict": return "ARP Identity Conflict"
         case "security.port_risk": return "Port Risk"
         case "security.vendor_advisory": return "Vendor Advisory"
+        case "security.router_impersonation", "security.rogue_dhcp",
+             "security.dns_changed", "security.rogue_ipv6_router":
+            return NetworkIdentityKind(alertType: alert.alertType)?.alertTypeLabel ?? alert.alertType
+        case "security.name_poisoning": return "Name Poisoning"
         case "system.sensor_offline": return "Sensor Offline"
         case "system.learning_complete": return "Learning Complete"
         default: return alert.alertType

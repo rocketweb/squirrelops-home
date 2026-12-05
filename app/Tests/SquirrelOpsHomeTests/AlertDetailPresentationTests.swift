@@ -141,6 +141,37 @@ struct AlertDetailPresentationTests {
         ])
     }
 
+    // MARK: - Name poisoning
+
+    @Test("A name-poisoning alert names the device and what it answered, never the probe")
+    func namePoisoningRouting() {
+        let presentation = AlertDetailPresentation(Self.alert(
+            type: "security.name_poisoning",
+            detail: .object([
+                "issue_key": .string("poison:00:00:5e:00:53:66"),
+                "protocols": .array([.string("mdns"), .string("nbns")]),
+                "answered_addresses": .array([.string("192.0.2.66")]),
+                "confirmation_count": .int(2),
+                "first_confirmed": .string("2026-12-01T10:00:00Z"),
+                "last_confirmed": .string("2026-12-02T10:00:00Z"),
+                "hostname": .string("test-host-a"),
+                "vendor": .string("Example Vendor"),
+                "trusted_scanner": .bool(true),
+            ]),
+            sourceIp: "192.0.2.66", sourceMac: "00:00:5E:00:53:66", deviceId: 9,
+            riskDescription: "Risk text.", remediation: "Fix text."
+        ))
+        #expect(presentation.sections == [.source, .details, .guidance])
+        let rows = presentation.rows(.details)
+        #expect(rows.map(\.label) == [
+            "Answered Over", "Addresses Given", "Confirmations", "First Confirmed",
+            "Last Confirmed", "Note",
+        ])
+        #expect(rows.first?.value == "mDNS, NetBIOS")
+        #expect(rows[1].value == "192.0.2.66")
+        #expect(!rows.map(\.label).contains("Issue Key"))
+    }
+
     // MARK: - Other alert types
 
     @Test("New and unverified devices show the device the sensor recorded",

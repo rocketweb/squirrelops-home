@@ -3,6 +3,7 @@ import Foundation
 /// The cards an alert detail sheet can show, in display order.
 enum AlertDetailSection: String, CaseIterable, Sendable {
     case status
+    case networkIdentity
     case arpConflicts
     case portRisk
     case device
@@ -45,6 +46,8 @@ struct AlertDetailPresentation {
             return !rows(.arpConflicts).isEmpty || !arpConflicts.isEmpty
         case .portRisk:
             return !rows(.portRisk).isEmpty || !(alert.affectedDevices ?? []).isEmpty
+        case .networkIdentity:
+            return !(RouterGuardAlertPresentation(alert)?.rows.isEmpty ?? true)
         case .connections:
             return !recentConnections.isEmpty
         case .details:
@@ -60,6 +63,11 @@ struct AlertDetailPresentation {
             return [.status, .arpConflicts, .guidance]
         case "security.port_risk":
             return [.status, .portRisk, .guidance]
+        case "security.router_impersonation", "security.rogue_dhcp",
+             "security.dns_changed", "security.rogue_ipv6_router":
+            return [.status, .networkIdentity, .guidance]
+        case "security.name_poisoning":
+            return [.status, .source, .details, .guidance]
         case "device.new", "device.verification_needed", "device.review_reminder",
              "behavioral.anomaly":
             return [.status, .device, .details, .guidance]
@@ -106,6 +114,9 @@ struct AlertDetailPresentation {
             } else if let count = int("conflict_count") ?? (arpConflicts.isEmpty ? nil : arpConflicts.count) {
                 add("Conflicts", String(count), mono: true)
             }
+
+        case .networkIdentity:
+            rows = RouterGuardAlertPresentation(alert)?.rows ?? []
 
         case .portRisk:
             add("Service", string("service_name"))
@@ -177,6 +188,19 @@ struct AlertDetailPresentation {
             add("Decoy ID", alert.decoyId.map { "#\($0)" })
 
         case .details:
+            if alert.alertType == "security.name_poisoning" {
+                add("Answered Over", stringList("protocols")?
+                    .map(Self.friendlyLookupProtocol)
+                    .joined(separator: ", "))
+                add("Addresses Given", stringList("answered_addresses")?.joined(separator: ", "), mono: true)
+                add("Confirmations", string("confirmation_count"), mono: true)
+                addTime("First Confirmed", string("first_confirmed"))
+                addTime("Last Confirmed", string("last_confirmed"))
+                if case .bool(true)? = value("trusted_scanner") {
+                    add("Note", "Marked as your scanner. Answering other devices' lookups is not scanning, so this still alerts.")
+                }
+                break
+            }
             // Only for types without a dedicated card: their primitive fields
             // are all the sensor recorded.
             guard !Self.dedicatedTypes.contains(alert.alertType),
@@ -270,7 +294,28 @@ struct AlertDetailPresentation {
         "security.arp_conflict", "security.port_risk", "device.new",
         "device.verification_needed", "device.review_reminder", "behavioral.anomaly",
         "device.mac_changed", "decoy.trip", "decoy.credential_trip",
+        "security.router_impersonation", "security.rogue_dhcp",
+        "security.dns_changed", "security.rogue_ipv6_router",
+        "security.name_poisoning",
     ]
+
+    private static func friendlyLookupProtocol(_ value: String) -> String {
+        switch value {
+        case "mdns": return "mDNS"
+        case "llmnr": return "LLMNR"
+        case "nbns": return "NetBIOS"
+        default: return value
+        }
+    }
+
+    private func stringList(_ key: String) -> [String]? {
+        guard case .array(let items)? = value(key) else { return nil }
+        let strings = items.compactMap { item -> String? in
+            if case .string(let text) = item { return text }
+            return nil
+        }
+        return strings.isEmpty ? nil : strings
+    }
 
     private func value(_ key: String) -> AnyCodableValue? {
         guard case .object(let detail) = alert.detail else { return nil }

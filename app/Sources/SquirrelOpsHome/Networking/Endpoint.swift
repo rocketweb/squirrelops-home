@@ -97,6 +97,10 @@ public enum Endpoint: Sendable {
     case readIncident(id: Int)
     case exportAlerts(dateFrom: String? = nil, dateTo: String? = nil)
 
+    // Router Guard
+    case networkPins
+    case acceptNetworkPin(body: NetworkPinAcceptRequest)
+
     // Decoys
     case decoys
     case decoy(id: Int)
@@ -182,6 +186,10 @@ public enum Endpoint: Sendable {
             return "/incidents/\(id)/read"
         case .exportAlerts:
             return "/alerts/export"
+        case .networkPins:
+            return "/network/pins"
+        case .acceptNetworkPin:
+            return "/network/pins/accept"
         case .decoys:
             return "/decoys"
         case .decoy(let id):
@@ -244,7 +252,7 @@ public enum Endpoint: Sendable {
         case .health, .status, .profile, .learning,
              .devices, .device, .deviceFingerprints, .devicePorts,
              .alerts, .alert, .incident,
-             .exportAlerts,
+             .exportAlerts, .networkPins,
              .decoys, .decoy, .decoyCredentials, .decoyConnections,
              .config, .alertMethods, .haStatus,
              .networkPorts,
@@ -253,7 +261,7 @@ public enum Endpoint: Sendable {
             return "GET"
         case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice,
              .restartDecoy, .enableDecoy, .disableDecoy,
-             .probePorts,
+             .probePorts, .acceptNetworkPin,
              .pairingVerify, .pairingComplete, .confirmLocalEnrollment,
              .runScout, .deployMimics, .restartMimic, .aiModels, .aiTest:
             return "POST"
@@ -293,6 +301,8 @@ public enum Endpoint: Sendable {
         case .confirmLocalEnrollment(let body):
             return try? encoder.encode(body)
         case .probePorts(let body):
+            return try? encoder.encode(body)
+        case .acceptNetworkPin(let body):
             return try? encoder.encode(body)
         default:
             return nil

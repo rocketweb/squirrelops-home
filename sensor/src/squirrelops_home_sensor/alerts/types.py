@@ -65,6 +65,11 @@ class AlertType(enum.Enum):
     SECURITY_ARP_CONFLICT = "security.arp_conflict"
     SECURITY_PORT_RISK = "security.port_risk"
     SECURITY_VENDOR_ADVISORY = "security.vendor_advisory"
+    SECURITY_ROUTER_IMPERSONATION = "security.router_impersonation"
+    SECURITY_ROGUE_DHCP = "security.rogue_dhcp"
+    SECURITY_DNS_CHANGED = "security.dns_changed"
+    SECURITY_ROGUE_IPV6_ROUTER = "security.rogue_ipv6_router"
+    SECURITY_NAME_POISONING = "security.name_poisoning"
 
 
 # -- Severity mapping ------------------------------------------------
@@ -82,6 +87,11 @@ ALERT_SEVERITY_MAP: dict[AlertType, Severity] = {
     AlertType.SECURITY_ARP_CONFLICT: Severity.HIGH,
     AlertType.SECURITY_PORT_RISK: Severity.MEDIUM,
     AlertType.SECURITY_VENDOR_ADVISORY: Severity.MEDIUM,
+    AlertType.SECURITY_ROUTER_IMPERSONATION: Severity.CRITICAL,
+    AlertType.SECURITY_ROGUE_DHCP: Severity.HIGH,
+    AlertType.SECURITY_DNS_CHANGED: Severity.HIGH,
+    AlertType.SECURITY_ROGUE_IPV6_ROUTER: Severity.HIGH,
+    AlertType.SECURITY_NAME_POISONING: Severity.CRITICAL,
 }
 
 

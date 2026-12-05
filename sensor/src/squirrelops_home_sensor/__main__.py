@@ -111,11 +111,13 @@ def _canonicalize_profile_runtime(config: dict[str, Any]) -> None:
     scouts["max_virtual_ips"] = settings.max_virtual_ips
 
 
-def load_config(config_path: str | None) -> dict[str, Any]:
-    """Load configuration from a YAML file or return defaults.
+def read_config(config_path: str | None) -> dict[str, Any]:
+    """Read configuration without creating or changing anything on disk.
 
     Wraps the real config loader, converting the pydantic Settings model
-    into a plain dict for downstream consumption.
+    into a plain dict, and resolves the data directory. ``load_config`` adds
+    the install's identity on top; tools that must leave an install untouched
+    use this directly.
     """
     from squirrelops_home_sensor.config import load_settings
 
@@ -132,6 +134,13 @@ def load_config(config_path: str | None) -> dict[str, Any]:
     else:
         data_dir = data_dir.resolve()
     config["sensor"]["data_dir"] = str(data_dir)
+    return config
+
+
+def load_config(config_path: str | None) -> dict[str, Any]:
+    """Load configuration from a YAML file or return defaults."""
+    config = read_config(config_path)
+    data_dir = Path(config["sensor"]["data_dir"])
 
     # Sensor identity is generated once per installation and kept in a private
     # runtime file. A stable ID is required for pairing key derivation and app
@@ -329,6 +338,15 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
 
     security_analyzer = SecurityInsightAnalyzer(db=db, event_bus=event_bus)
 
+    # Router Guard: pins the gateway, DHCP servers, resolvers and IPv6 routers.
+    network_identity_monitor = _create_network_identity_monitor(
+        db=db,
+        event_bus=event_bus,
+        privileged_ops=priv_ops,
+        config=config,
+        subnet=subnet,
+    )
+
     # Orchestrator is attached later via set_orchestrator()
     wrapper = _ScanLoopWrapper(
         ScanLoop(
@@ -342,11 +360,59 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
             ha_config=ha_config,
             config=config,
             security_analyzer=security_analyzer,
+            network_identity_monitor=network_identity_monitor,
         ),
         llm=llm,
     )
     wrapper.privileged_ops = priv_ops
+    wrapper.network_identity_monitor = network_identity_monitor
     return wrapper
+
+
+def _create_network_identity_monitor(
+    *,
+    db: Any,
+    event_bus: Any,
+    privileged_ops: Any,
+    config: dict[str, Any],
+    subnet: str,
+) -> Any:
+    """Build Router Guard with the host observer for this platform.
+
+    macOS reads the sensor host's own lease, resolvers and router list in the
+    sensor process. Linux asks the network helper, which alone sees the host
+    network namespace. Without a usable source the monitor still pins and
+    watches the gateway from ARP, and reports the rest as unknown.
+    """
+    from squirrelops_home_sensor.scanner.loop import _resolve_subnet
+    from squirrelops_home_sensor.security.network_identity import (
+        MacOSHostObserver,
+        NetworkIdentityMonitor,
+        SidecarHostObserver,
+    )
+
+    observer: Any = None
+    if sys.platform == "darwin":
+        context = config.get("_lan_context") or {}
+        interface = context.get("interface")
+        if interface:
+            try:
+                observer = MacOSHostObserver(
+                    interface=interface,
+                    subnet=context.get("subnet") or _resolve_subnet(subnet),
+                    fallback_gateway_ip=context.get("gateway_ip"),
+                )
+            except ValueError:
+                logger.warning(
+                    "Router Guard host observation disabled: unusable interface name"
+                )
+        else:
+            logger.warning(
+                "Router Guard host observation disabled: no helper-verified LAN interface"
+            )
+    else:
+        observer = SidecarHostObserver(privileged_ops)
+    return NetworkIdentityMonitor(db, event_bus, observer)
 
 
 def _create_llm_classifier(config: dict[str, Any]) -> Any:
@@ -420,6 +486,15 @@ class _ScanLoopWrapper:
     def set_scan_interval(self, scan_interval: int) -> None:
         """Apply a profile scan interval to the running loop."""
         self._loop.set_scan_interval(scan_interval)
+
+    @property
+    def subnet(self) -> str:
+        """The resolved LAN CIDR the loop scans."""
+        return self._loop.subnet
+
+    def latest_mac_for(self, ip: str) -> str | None:
+        """The hardware address the last ARP sweep saw at ``ip``."""
+        return self._loop.latest_mac_for(ip)
 
     def set_classifier_mode(self, mode: str, config: dict[str, Any]) -> None:
         """Rebuild the optional LLM fallback for a live profile change."""
@@ -518,6 +593,64 @@ class _ScanLoopWrapper:
             await self._close_classifier_clients()
 
 
+def create_name_probe(
+    *,
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    scan_loop: Any,
+    ip_manager: Any | None,
+    deployment_secret: bytes,
+) -> Any:
+    """Build the name-poisoning tripwire and its alert recorder."""
+    from squirrelops_home_sensor.alerts.name_poisoning import NamePoisoningAlertRecorder
+    from squirrelops_home_sensor.security.name_probe import (
+        NameProbe,
+        create_name_probe_transport,
+    )
+
+    subnet = scan_loop.subnet
+    sensor_ip = _sensor_ip_for_config(config, "")
+
+    def self_addresses() -> set[str]:
+        addresses = {sensor_ip} if sensor_ip else set()
+        if ip_manager is not None:
+            addresses |= set(getattr(ip_manager, "active_ips", ()) or ())
+        return addresses
+
+    return NameProbe(
+        db=db,
+        config=config,
+        seed=deployment_secret,
+        transport=create_name_probe_transport(subnet=subnet, sensor_ip=sensor_ip or None),
+        recorder=NamePoisoningAlertRecorder(db=db, event_bus=event_bus),
+        self_addresses=self_addresses,
+        arp_mac=scan_loop.latest_mac_for,
+    )
+
+
+def existing_secret_passphrase(config: dict[str, Any]) -> str | None:
+    """The secret store passphrase this install already has, if any.
+
+    Checks, in order: the ``SQUIRRELOPS_SECRET_PASSPHRASE`` environment
+    variable (injected at service start and never persisted), an explicit
+    ``sensor.secret_passphrase`` that is not the legacy default, and the
+    auto-generated ``data_dir/.secret_passphrase`` file. Reads only.
+    """
+    import os as _os
+
+    env_passphrase = _os.environ.get("SQUIRRELOPS_SECRET_PASSPHRASE")
+    if env_passphrase:
+        return env_passphrase
+    explicit = config.get("sensor", {}).get("secret_passphrase")
+    if explicit and explicit != "squirrelops-default":
+        return str(explicit)
+    passphrase_file = Path(config.get("sensor", {}).get("data_dir", "./data")) / ".secret_passphrase"
+    if passphrase_file.exists():
+        return passphrase_file.read_text().strip()
+    return None
+
+
 def create_secret_store(config: dict[str, Any]) -> Any:
     """Create the platform-appropriate secret store.
 
@@ -534,7 +667,6 @@ def create_secret_store(config: dict[str, Any]) -> Any:
        random passphrase. If it cannot be decrypted with the legacy default, we
        fail closed rather than silently using a constant key.
     """
-    import os as _os
     import secrets as _secrets
 
     from cryptography.fernet import InvalidToken
@@ -549,21 +681,12 @@ def create_secret_store(config: dict[str, Any]) -> Any:
     secrets_file = data_dir / "secrets.enc"
     passphrase_file = data_dir / ".secret_passphrase"
 
-    env_passphrase = _os.environ.get("SQUIRRELOPS_SECRET_PASSPHRASE")
-    explicit = config.get("sensor", {}).get("secret_passphrase")
-
     def _persist_passphrase(value: str) -> None:
         write_text_atomic(passphrase_file, value, mode=0o600)
 
-    if env_passphrase:
-        # Injected at runtime; do not persist it next to the ciphertext.
-        passphrase = env_passphrase
-    elif explicit and explicit != "squirrelops-default":
-        # User provided an explicit passphrase — use it directly
-        passphrase = explicit
-    elif passphrase_file.exists():
-        # Auto-generated passphrase from a previous run
-        passphrase = passphrase_file.read_text().strip()
+    existing = existing_secret_passphrase(config)
+    if existing is not None:
+        passphrase = existing
     elif not secrets_file.exists():
         # Fresh install — generate a strong passphrase and persist it
         passphrase = _secrets.token_urlsafe(32)
@@ -935,6 +1058,8 @@ class _RuntimeResources:
         self.orchestrator_start_attempted = False
         self.scan_loop: Any | None = None
         self.scan_start_attempted = False
+        self.name_probe: Any | None = None
+        self.name_probe_start_attempted = False
         self.scout_scheduler: Any | None = None
         self.scout_scheduler_start_attempted = False
         self.mimic_orchestrator: Any | None = None
@@ -998,6 +1123,9 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
 
     if runtime.mdns is not None and runtime.mdns_start_attempted:
         await stop_step("Stopping mDNS advertisement", runtime.mdns.stop)
+
+    if runtime.name_probe is not None and runtime.name_probe_start_attempted:
+        await stop_step("Stopping name-poisoning tripwire", runtime.name_probe.stop)
 
     if runtime.scan_loop is not None and runtime.scan_start_attempted:
         await stop_step("Stopping scan loop", runtime.scan_loop.stop)
@@ -1352,6 +1480,15 @@ async def run_sensor(
         async def _prod_get_scan_loop():
             return scan_loop
 
+        from squirrelops_home_sensor.api.routes_network import (
+            get_network_identity_monitor as _get_netid_dep,
+        )
+
+        async def _prod_get_network_identity_monitor():
+            return getattr(scan_loop, "network_identity_monitor", None)
+
+        app.dependency_overrides[_get_netid_dep] = _prod_get_network_identity_monitor
+
         app.dependency_overrides[_get_db_dep] = _prod_get_db
         app.dependency_overrides[_get_config_dep] = _prod_get_config
         app.dependency_overrides[_get_event_bus_dep] = _prod_get_event_bus
@@ -1418,6 +1555,11 @@ async def run_sensor(
         from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
 
         incident_grouper = IncidentGrouper(db=db, event_bus=event_bus)
+        network_identity_monitor = getattr(scan_loop, "network_identity_monitor", None)
+        if network_identity_monitor is not None:
+            # A resolver change and a rogue router or DHCP server from one MAC
+            # land in one incident, which escalates to Critical.
+            network_identity_monitor.set_incident_grouper(incident_grouper)
 
         from squirrelops_home_sensor import __version__ as sensor_version
 
@@ -1444,6 +1586,19 @@ async def run_sensor(
 
         device_alert_handler = DeviceAlertHandler(db=db, event_bus=event_bus)
         device_alert_handler.subscribe_to(event_bus)
+
+        # 7c3. Name-poisoning tripwire. It always runs its own schedule and
+        # reads the live configuration before every probe, so turning it on
+        # or off in the app takes effect without a restart. Off by default.
+        name_probe = create_name_probe(
+            config=config,
+            db=db,
+            event_bus=event_bus,
+            scan_loop=scan_loop,
+            ip_manager=ip_manager,
+            deployment_secret=deployment_secret,
+        )
+        runtime.name_probe = name_probe
 
         # 7d. Wire orchestrator into scan loop for auto-deploy
         scan_loop.set_orchestrator(orchestrator.inner)
@@ -1507,6 +1662,9 @@ async def run_sensor(
 
         runtime.scan_start_attempted = True
         await scan_loop.start()
+
+        runtime.name_probe_start_attempted = True
+        await name_probe.start()
 
         # 9. Configure and start uvicorn
         uvicorn_kwargs: dict[str, Any] = {}

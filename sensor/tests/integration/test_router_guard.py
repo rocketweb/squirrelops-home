@@ -1,0 +1,730 @@
+"""Router Guard: gateway, DHCP, DNS and IPv6 router identity pins.
+
+Addresses are documentation values only (192.0.2.0/24, 2001:db8::/32, MAC
+prefix 00:00:5e:00:53).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import aiosqlite
+import pytest
+
+from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
+from squirrelops_home_sensor.db.migrations import apply_migrations
+from squirrelops_home_sensor.devices.classifier import DeviceClassifier
+from squirrelops_home_sensor.devices.manager import DeviceManager
+from squirrelops_home_sensor.devices.signatures import SignatureDB
+from squirrelops_home_sensor.events.bus import EventBus
+from squirrelops_home_sensor.events.log import EventLog
+from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
+from squirrelops_home_sensor.scanner.loop import ScanLoop
+from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
+from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+from squirrelops_home_sensor.security.analyzer import SecurityInsightAnalyzer
+from squirrelops_home_sensor.security.network_identity import (
+    DHCP_SERVER,
+    DNS_RESOLVER,
+    GATEWAY,
+    IPV6_ROUTER,
+    AcceptError,
+    Claimant,
+    HostSnapshot,
+    NetworkIdentityMonitor,
+    Observation,
+    dhcp_value,
+    dns_value,
+    ipv6_value,
+    snapshot_from_sidecar,
+)
+
+from .test_scan_loop import SIGNATURES_PATH
+
+SENSOR_MAC = "00:00:5E:00:53:FE"
+GATEWAY_IP = "192.0.2.1"
+ROUTER_MAC = "00:00:5E:00:53:01"
+ATTACKER_IP = "192.0.2.66"
+ATTACKER_MAC = "00:00:5E:00:53:66"
+LAPTOP_IP = "192.0.2.20"
+LAPTOP_MAC = "00:00:5E:00:53:20"
+FINGERPRINT = "sha256:" + "ab" * 32
+
+
+class FakeHostObserver:
+    """A host observer whose answers the test sets directly."""
+
+    def __init__(self, gateway_ip: str | None = GATEWAY_IP) -> None:
+        self.snapshot = HostSnapshot.unknown("not set", gateway_ip=gateway_ip)
+
+    async def observe(self, neighbors: Mapping[str, str]) -> HostSnapshot:
+        return self.snapshot
+
+
+@pytest.fixture
+async def db():
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA foreign_keys = ON")
+    await apply_migrations(conn)
+    yield conn
+    await conn.close()
+
+
+@pytest.fixture
+def event_bus(db: aiosqlite.Connection) -> EventBus:
+    return EventBus(EventLog(db))
+
+
+@pytest.fixture
+def published(event_bus: EventBus) -> list[dict]:
+    events: list[dict] = []
+
+    async def record(event: dict) -> None:
+        events.append(event)
+
+    event_bus.subscribe(["alert.new", "alert.updated"], record)
+    return events
+
+
+@pytest.fixture
+def host() -> FakeHostObserver:
+    return FakeHostObserver()
+
+
+@pytest.fixture
+def monitor(db, event_bus, host) -> NetworkIdentityMonitor:
+    return NetworkIdentityMonitor(db, event_bus, host)
+
+
+@pytest.fixture
+def mock_ops() -> AsyncMock:
+    ops = AsyncMock(spec=PrivilegedOperations)
+    ops.local_interface_macs.return_value = {SENSOR_MAC}
+    ops.arp_scan.return_value = [
+        (GATEWAY_IP, ROUTER_MAC),
+        (LAPTOP_IP, LAPTOP_MAC),
+    ]
+    return ops
+
+
+@pytest.fixture
+def scan_loop(db, event_bus, mock_ops, monitor) -> ScanLoop:
+    classifier = DeviceClassifier(signature_db=SignatureDB.load(SIGNATURES_PATH), llm=None)
+    manager = DeviceManager(db=db, event_bus=event_bus, classifier=classifier)
+    port_scanner = AsyncMock(spec=PortScanner)
+    port_scanner.scan_with_banners.return_value = {}
+    mdns = AsyncMock(spec=MDNSBrowser)
+    mdns.browse.return_value = []
+    ssdp = AsyncMock(spec=SSDPScanner)
+    ssdp.scan.return_value = []
+    return ScanLoop(
+        device_manager=manager,
+        event_bus=event_bus,
+        privileged_ops=mock_ops,
+        subnet="192.0.2.0/24",
+        scan_interval=1,
+        port_scanner=port_scanner,
+        mdns_browser=mdns,
+        ssdp_scanner=ssdp,
+        security_analyzer=SecurityInsightAnalyzer(db=db, event_bus=event_bus),
+        network_identity_monitor=monitor,
+    )
+
+
+async def _alerts(db: aiosqlite.Connection, alert_type: str) -> list[aiosqlite.Row]:
+    cursor = await db.execute(
+        "SELECT * FROM home_alerts WHERE alert_type = ? ORDER BY id", (alert_type,)
+    )
+    return list(await cursor.fetchall())
+
+
+async def _active_pin(db: aiosqlite.Connection, kind: str) -> aiosqlite.Row | None:
+    cursor = await db.execute(
+        "SELECT * FROM network_identity_pins WHERE kind = ? AND superseded_at IS NULL",
+        (kind,),
+    )
+    return await cursor.fetchone()
+
+
+def _new_events(published: list[dict], alert_type: str) -> list[dict]:
+    return [
+        event
+        for event in published
+        if event["event_type"] == "alert.new" and event["payload"]["alert_type"] == alert_type
+    ]
+
+
+# -- Gateway ----------------------------------------------------------
+
+
+class TestGateway:
+    async def test_first_scan_pins_the_gateway_without_alerting(
+        self, scan_loop, db, published
+    ) -> None:
+        await scan_loop.run_single_scan()
+
+        pin = await _active_pin(db, GATEWAY)
+        assert pin is not None
+        assert json.loads(pin["value"]) == {"ip": GATEWAY_IP, "mac": ROUTER_MAC}
+        assert pin["accepted_by"] is None
+        assert await _alerts(db, "security.router_impersonation") == []
+
+    async def test_gateway_mac_change_raises_one_critical_alert(
+        self, scan_loop, db, mock_ops, published
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ATTACKER_MAC),
+            (LAPTOP_IP, LAPTOP_MAC),
+        ]
+
+        await scan_loop.run_single_scan()
+        await scan_loop.run_single_scan()
+
+        alerts = await _alerts(db, "security.router_impersonation")
+        assert len(alerts) == 1
+        assert alerts[0]["severity"] == "critical"
+        assert alerts[0]["issue_key"] == "netid:gateway"
+        assert alerts[0]["source_mac"] == ATTACKER_MAC
+        detail = json.loads(alerts[0]["detail"])
+        assert detail["pinned"] == {"ip": GATEWAY_IP, "mac": ROUTER_MAC}
+        assert detail["observed"] == {"ip": GATEWAY_IP, "mac": ATTACKER_MAC}
+        assert len(_new_events(published, "security.router_impersonation")) == 1
+
+    async def test_a_second_impersonator_changes_what_is_notified(
+        self, scan_loop, db, mock_ops, published
+    ) -> None:
+        # The dispatcher re-notifies an updated alert only when its severity
+        # or title changes. A different claimant is a material change, so it
+        # must change the title, or the operator never hears about it.
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ATTACKER_MAC), (LAPTOP_IP, LAPTOP_MAC)]
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, "00:00:5E:00:53:67"),
+            (LAPTOP_IP, LAPTOP_MAC),
+        ]
+        await scan_loop.run_single_scan()
+
+        events = [
+            event["payload"]
+            for event in published
+            if event["event_type"] in ("alert.new", "alert.updated")
+            and event["payload"]["alert_type"] == "security.router_impersonation"
+        ]
+        assert len(events) == 2
+        assert events[0]["title"] != events[1]["title"]
+        assert ATTACKER_MAC in events[0]["title"]
+        assert "00:00:5E:00:53:67" in events[1]["title"]
+
+    async def test_a_different_pair_of_gateway_claimants_changes_the_title(
+        self, scan_loop, db, mock_ops, published
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ROUTER_MAC), (GATEWAY_IP, ATTACKER_MAC)]
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ROUTER_MAC),
+            (GATEWAY_IP, "00:00:5E:00:53:67"),
+        ]
+        await scan_loop.run_single_scan()
+
+        titles = [
+            event["payload"]["title"]
+            for event in published
+            if event["event_type"] in ("alert.new", "alert.updated")
+            and event["payload"]["alert_type"] == "security.router_impersonation"
+        ]
+        assert len(titles) == 2
+        assert titles[0] != titles[1]
+
+    async def test_same_change_after_accept_raises_nothing(
+        self, scan_loop, db, mock_ops, monitor, published
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ATTACKER_MAC),
+            (LAPTOP_IP, LAPTOP_MAC),
+        ]
+        await scan_loop.run_single_scan()
+
+        result = await monitor.accept(
+            GATEWAY, {"ip": GATEWAY_IP, "mac": ATTACKER_MAC}, accepted_by=FINGERPRINT
+        )
+        await scan_loop.run_single_scan()
+        await scan_loop.run_single_scan()
+
+        alerts = await _alerts(db, "security.router_impersonation")
+        assert len(alerts) == 1
+        assert result.resolved_alert_id == alerts[0]["id"]
+        assert alerts[0]["device_count"] == 0
+        assert alerts[0]["actioned_at"] is not None
+        assert alerts[0]["action_note"] == "Accepted as an intended change"
+        pin = await _active_pin(db, GATEWAY)
+        assert pin["accepted_by"] == FINGERPRINT
+        assert json.loads(pin["value"])["mac"] == ATTACKER_MAC
+        history = await (
+            await db.execute("SELECT COUNT(*) FROM network_identity_pins WHERE kind = 'gateway'")
+        ).fetchone()
+        assert history[0] == 2
+
+    async def test_gateway_claimed_by_several_macs_is_split_from_arp_alert(
+        self, scan_loop, db, mock_ops
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ROUTER_MAC),
+            (GATEWAY_IP, ATTACKER_MAC),
+            ("192.0.2.30", "00:00:5E:00:53:30"),
+            ("192.0.2.30", "00:00:5E:00:53:31"),
+        ]
+
+        await scan_loop.run_single_scan()
+
+        impersonation = await _alerts(db, "security.router_impersonation")
+        assert len(impersonation) == 1
+        assert impersonation[0]["severity"] == "critical"
+        detail = json.loads(impersonation[0]["detail"])
+        assert detail["observed"] == {
+            "ip": GATEWAY_IP,
+            "macs": [ROUTER_MAC, ATTACKER_MAC],
+        }
+        assert detail["acceptable"] is False
+        assert detail["pinned_device"] is not None
+
+        arp = await _alerts(db, "security.arp_conflict")
+        assert len(arp) == 1
+        conflicts = json.loads(arp[0]["detail"])["conflicts"]
+        assert [c["ip_addresses"] for c in conflicts] == [["192.0.2.30"]]
+        assert all(GATEWAY_IP not in c["ip_addresses"] for c in conflicts)
+
+    async def test_poisoned_cache_names_the_claimant_by_its_own_address(
+        self, scan_loop, db, mock_ops
+    ) -> None:
+        """A host ARP cache holds one MAC per IP, so a poisoned cache shows the
+        attacker's MAC at the gateway IP and at its own IP."""
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ATTACKER_MAC),
+            (ATTACKER_IP, ATTACKER_MAC),
+            (LAPTOP_IP, LAPTOP_MAC),
+        ]
+
+        await scan_loop.run_single_scan()
+
+        alerts = await _alerts(db, "security.router_impersonation")
+        assert len(alerts) == 1
+        assert alerts[0]["source_ip"] == ATTACKER_IP
+        assert alerts[0]["source_mac"] == ATTACKER_MAC
+        assert await _alerts(db, "security.arp_conflict") == []
+
+    async def test_gateway_that_does_not_answer_neither_raises_nor_clears(
+        self, scan_loop, db, mock_ops
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ATTACKER_MAC)]
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(LAPTOP_IP, LAPTOP_MAC)]
+
+        await scan_loop.run_single_scan()
+
+        alerts = await _alerts(db, "security.router_impersonation")
+        assert len(alerts) == 1
+        assert alerts[0]["device_count"] == 1
+
+    async def test_return_to_the_pinned_router_resolves_the_alert(
+        self, scan_loop, db, mock_ops
+    ) -> None:
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ATTACKER_MAC)]
+        await scan_loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [(GATEWAY_IP, ROUTER_MAC)]
+
+        await scan_loop.run_single_scan()
+
+        alerts = await _alerts(db, "security.router_impersonation")
+        assert alerts[0]["device_count"] == 0
+        assert alerts[0]["title"].startswith("Resolved:")
+
+    async def test_unknown_gateway_address_routes_everything_to_arp_alert(
+        self, scan_loop, db, mock_ops, host
+    ) -> None:
+        host.snapshot = HostSnapshot.unknown("no route", gateway_ip=None)
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ROUTER_MAC),
+            (GATEWAY_IP, ATTACKER_MAC),
+        ]
+
+        await scan_loop.run_single_scan()
+
+        assert await _alerts(db, "security.router_impersonation") == []
+        assert len(await _alerts(db, "security.arp_conflict")) == 1
+        assert await _active_pin(db, GATEWAY) is None
+
+    async def test_monitor_failure_keeps_gateway_conflicts_in_arp_alert(
+        self, scan_loop, db, mock_ops, monitor, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(monitor, "observe_cycle", AsyncMock(side_effect=RuntimeError("boom")))
+        mock_ops.arp_scan.return_value = [
+            (GATEWAY_IP, ROUTER_MAC),
+            (GATEWAY_IP, ATTACKER_MAC),
+        ]
+
+        await scan_loop.run_single_scan()
+
+        arp = await _alerts(db, "security.arp_conflict")
+        assert len(arp) == 1
+        conflicts = json.loads(arp[0]["detail"])["conflicts"]
+        assert conflicts[0]["ip_addresses"] == [GATEWAY_IP]
+
+
+# -- Host-observed identities ----------------------------------------
+
+
+def _dns(*resolvers: str, macs: Mapping[str, str] | None = None) -> Observation:
+    macs = macs or {}
+    return Observation(
+        kind=DNS_RESOLVER,
+        value=dns_value(resolvers),
+        claimants=tuple(Claimant(ip=r, mac=macs.get(r)) for r in resolvers),
+    )
+
+
+def _routers(*routers: tuple[str, str | None], absence_reliable: bool = True) -> Observation:
+    return Observation(
+        kind=IPV6_ROUTER,
+        value=ipv6_value(routers),
+        claimants=tuple(Claimant(ip=a, mac=m) for a, m in routers),
+        absence_reliable=absence_reliable,
+    )
+
+
+def _dhcp(server: str, mac: str | None) -> Observation:
+    return Observation(
+        kind=DHCP_SERVER,
+        value=dhcp_value([server]),
+        claimants=(Claimant(ip=server, mac=mac),),
+    )
+
+
+class TestHostObservations:
+    async def test_unknown_observation_neither_raises_nor_clears(self, monitor, db) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_dns("198.51.100.53"))
+        assert len(await _alerts(db, "security.dns_changed")) == 1
+
+        await monitor.evaluate(Observation.unknown(DNS_RESOLVER, "scutil failed"))
+
+        alerts = await _alerts(db, "security.dns_changed")
+        assert len(alerts) == 1
+        assert alerts[0]["device_count"] == 1
+
+    async def test_unknown_first_observation_does_not_pin(self, monitor, db) -> None:
+        await monitor.evaluate(Observation.unknown(DHCP_SERVER, "no lease"))
+        assert await _active_pin(db, DHCP_SERVER) is None
+
+    async def test_resolver_change_raises_high_alert(self, monitor, db) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_dns("198.51.100.53"))
+
+        alerts = await _alerts(db, "security.dns_changed")
+        assert alerts[0]["severity"] == "high"
+        assert alerts[0]["issue_key"] == "netid:dns"
+        assert alerts[0]["title"] == "DNS resolver changed to 198.51.100.53"
+
+    async def test_link_local_v6_resolver_on_v4_only_pin_is_called_out(self, monitor, db) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_dns(GATEWAY_IP, "fe80::66"))
+
+        alerts = await _alerts(db, "security.dns_changed")
+        assert "IPv6 link-local DNS resolver fe80::66" in alerts[0]["title"]
+        assert "no IPv6 resolver" in alerts[0]["title"]
+
+    async def test_subset_of_pinned_resolvers_is_not_a_change(self, monitor, db) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP, "198.51.100.53"))
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        assert await _alerts(db, "security.dns_changed") == []
+
+    async def test_ipv6_router_on_a_lan_that_had_none(self, monitor, db) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC)))
+
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert len(alerts) == 1
+        assert alerts[0]["title"] == "IPv6 router fe80::66 appeared on a network that had none"
+        assert alerts[0]["severity"] == "high"
+
+    async def test_unreliable_empty_router_window_does_not_clear(self, monitor, db) -> None:
+        await monitor.evaluate(_routers(absence_reliable=False))
+        await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC), absence_reliable=False))
+
+        await monitor.evaluate(_routers(absence_reliable=False))
+
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert alerts[0]["device_count"] == 1
+
+    async def test_reliable_empty_router_list_clears(self, monitor, db) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC)))
+
+        await monitor.evaluate(_routers())
+
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert alerts[0]["device_count"] == 0
+
+    async def test_pinned_router_with_new_mac_is_a_change(self, monitor, db) -> None:
+        await monitor.evaluate(_routers(("fe80::1", ROUTER_MAC)))
+        await monitor.evaluate(_routers(("fe80::1", None)))
+        assert await _alerts(db, "security.rogue_ipv6_router") == []
+
+        await monitor.evaluate(_routers(("fe80::1", ATTACKER_MAC)))
+        assert len(await _alerts(db, "security.rogue_ipv6_router")) == 1
+
+    async def test_rogue_dhcp_server(self, monitor, db) -> None:
+        await monitor.evaluate(_dhcp(GATEWAY_IP, ROUTER_MAC))
+        await monitor.evaluate(_dhcp(ATTACKER_IP, ATTACKER_MAC))
+
+        alerts = await _alerts(db, "security.rogue_dhcp")
+        assert alerts[0]["title"] == f"Unrecognized DHCP server {ATTACKER_IP}"
+        assert alerts[0]["source_ip"] == ATTACKER_IP
+        assert alerts[0]["source_mac"] == ATTACKER_MAC
+
+    async def test_unchanged_claim_does_not_renotify(self, monitor, db, published) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_dns("198.51.100.53"))
+        await monitor.evaluate(_dns("198.51.100.53"))
+        await monitor.evaluate(_dns("198.51.100.53"))
+
+        dns_events = [e for e in published if e["payload"]["alert_type"] == "security.dns_changed"]
+        assert [e["event_type"] for e in dns_events] == ["alert.new"]
+
+    async def test_material_change_reactivates_a_dismissed_alert(
+        self, monitor, db, published
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_dns("198.51.100.53"))
+        alert_id = (await _alerts(db, "security.dns_changed"))[0]["id"]
+        await db.execute(
+            "UPDATE home_alerts SET read_at = 'x', actioned_at = 'x' WHERE id = ?",
+            (alert_id,),
+        )
+        await db.commit()
+
+        await monitor.evaluate(_dns("198.51.100.53"))
+        assert (await _alerts(db, "security.dns_changed"))[0]["actioned_at"] == "x"
+
+        await monitor.evaluate(_dns("203.0.113.53"))
+        row = (await _alerts(db, "security.dns_changed"))[0]
+        assert row["actioned_at"] is None
+        assert row["read_at"] is None
+        assert published[-1]["event_type"] == "alert.updated"
+
+
+# -- Acceptance -------------------------------------------------------
+
+
+class TestLinuxPassiveAnswers:
+    """The Linux helper's passive answers, through the sensor's own parser."""
+
+    @staticmethod
+    def _routers(listening: float, *routers: tuple[str, str]) -> Observation:
+        raw = {
+            "ipv6_routers": [{"address": address, "mac": mac} for address, mac in routers],
+            "ipv6_listening_seconds": listening,
+        }
+        return snapshot_from_sidecar(raw, {}).ipv6
+
+    async def test_rogue_router_alert_waits_for_a_full_interval_before_clearing(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(self._routers(2.0))
+        await monitor.evaluate(self._routers(300.0, ("fe80::66", ATTACKER_MAC)))
+
+        # The rogue's sighting expired, but a quiet router may not have
+        # announced yet: nothing clears.
+        await monitor.evaluate(self._routers(1500.0))
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert alerts[0]["device_count"] == 1
+
+        await monitor.evaluate(self._routers(1800.0))
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert alerts[0]["device_count"] == 0
+
+    async def test_passively_seen_rogue_dhcp_server_raises_then_resolves(self, monitor, db) -> None:
+        def dhcp(*servers: tuple[str, str]) -> Observation:
+            raw = {"dhcp": {"servers": [{"server_id": s, "mac": m} for s, m in servers]}}
+            return snapshot_from_sidecar(raw, {}).dhcp
+
+        await monitor.evaluate(dhcp((GATEWAY_IP, ROUTER_MAC)))
+        await monitor.evaluate(dhcp((GATEWAY_IP, ROUTER_MAC), (ATTACKER_IP, ATTACKER_MAC)))
+        alerts = await _alerts(db, "security.rogue_dhcp")
+        assert alerts[0]["source_mac"] == ATTACKER_MAC
+
+        # Nothing seen at all is unknown, not a resolution.
+        await monitor.evaluate(dhcp())
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 1
+
+        await monitor.evaluate(dhcp((GATEWAY_IP, ROUTER_MAC)))
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 0
+
+
+class TestAccept:
+    async def test_accepting_a_value_the_sensor_does_not_see_is_refused(self, monitor, db) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_dns("198.51.100.53"))
+
+        with pytest.raises(AcceptError):
+            await monitor.accept(
+                DNS_RESOLVER, {"resolvers": ["203.0.113.53"]}, accepted_by=FINGERPRINT
+            )
+        assert json.loads((await _active_pin(db, DNS_RESOLVER))["value"]) == {
+            "resolvers": [GATEWAY_IP]
+        }
+
+    async def test_contested_gateway_cannot_be_accepted(self, monitor) -> None:
+        with pytest.raises(ValueError):
+            await monitor.accept(
+                GATEWAY,
+                {"ip": GATEWAY_IP, "macs": [ROUTER_MAC, ATTACKER_MAC]},
+                accepted_by=FINGERPRINT,
+            )
+
+    async def test_confirming_the_first_use_pin_records_who_confirmed(self, monitor, db) -> None:
+        await monitor.evaluate(_dhcp(GATEWAY_IP, ROUTER_MAC))
+
+        result = await monitor.accept(
+            DHCP_SERVER, {"servers": [GATEWAY_IP]}, accepted_by=FINGERPRINT
+        )
+
+        assert result.pin.confirmed
+        assert (await _active_pin(db, DHCP_SERVER))["accepted_by"] == FINGERPRINT
+
+    async def test_confirming_the_old_pin_leaves_an_open_alert_open(self, monitor, db) -> None:
+        await monitor.evaluate(_dhcp(GATEWAY_IP, ROUTER_MAC))
+        await monitor.evaluate(_dhcp(ATTACKER_IP, ATTACKER_MAC))
+
+        result = await monitor.accept(
+            DHCP_SERVER, {"servers": [GATEWAY_IP]}, accepted_by=FINGERPRINT
+        )
+
+        assert result.resolved_alert_id is None
+        assert (await _alerts(db, "security.rogue_dhcp"))[0]["device_count"] == 1
+
+    async def test_accept_rejects_malformed_values(self, monitor) -> None:
+        for kind, value in [
+            (DNS_RESOLVER, {"resolvers": "192.0.2.1"}),
+            (DNS_RESOLVER, {"resolvers": ["not-an-ip"]}),
+            (IPV6_ROUTER, {"routers": [{"address": GATEWAY_IP, "mac": None}]}),
+            (GATEWAY, {"ip": "2001:db8::1", "mac": ROUTER_MAC}),
+            ("printer", {}),
+        ]:
+            with pytest.raises(ValueError):
+                await monitor.accept(kind, value, accepted_by=FINGERPRINT)
+
+
+# -- Escalation -------------------------------------------------------
+
+
+class TestEscalation:
+    async def test_resolver_and_ipv6_router_from_one_mac_escalate_to_critical(
+        self, db, event_bus
+    ) -> None:
+        grouper = IncidentGrouper(db=db, event_bus=event_bus)
+        monitor = NetworkIdentityMonitor(db, event_bus, incident_grouper=grouper)
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+
+        await monitor.evaluate(_dns(GATEWAY_IP, "fe80::66", macs={"fe80::66": ATTACKER_MAC}))
+        await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC)))
+
+        dns = (await _alerts(db, "security.dns_changed"))[0]
+        router = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert dns["severity"] == "high"
+        assert router["severity"] == "critical"
+        assert dns["incident_id"] is not None
+        assert dns["incident_id"] == router["incident_id"]
+        incident = await (
+            await db.execute(
+                "SELECT severity, alert_count FROM incidents WHERE id = ?", (dns["incident_id"],)
+            )
+        ).fetchone()
+        assert incident["severity"] == "critical"
+        assert incident["alert_count"] == 2
+
+    async def test_different_macs_do_not_escalate(self, monitor, db) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns("198.51.100.53", macs={"198.51.100.53": LAPTOP_MAC}))
+        await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC)))
+
+        router = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert router["severity"] == "high"
+
+    async def test_partner_outside_the_incident_window_does_not_escalate(
+        self, db, event_bus
+    ) -> None:
+        now = [datetime(2026, 12, 1, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns("fe80::66", macs={"fe80::66": ATTACKER_MAC}))
+        now[0] += timedelta(minutes=16)
+
+        await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC)))
+
+        router = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert router["severity"] == "high"
+
+
+# -- Migration --------------------------------------------------------
+
+
+async def test_migration_to_v17_keeps_existing_data(tmp_path) -> None:
+    from squirrelops_home_sensor.db import migrations
+
+    earlier = [m for m in migrations._MIGRATIONS if m[0] < 17]
+    previous_version = earlier[-1][0]
+
+    path = tmp_path / "sensor.db"
+    async with aiosqlite.connect(path) as conn:
+        for _, migrate in earlier:
+            await migrate(conn)
+        await conn.execute(
+            """INSERT INTO devices (ip_address, mac_address, first_seen, last_seen)
+               VALUES (?, ?, ?, ?)""",
+            (GATEWAY_IP, ROUTER_MAC, "2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z"),
+        )
+        await conn.execute(
+            """INSERT INTO home_alerts (alert_type, severity, title, detail, issue_key)
+               VALUES ('security.arp_conflict', 'high', 't', '{}', 'arp:identity-conflict')"""
+        )
+        await conn.commit()
+        version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
+        assert version[0] == previous_version
+
+    async with aiosqlite.connect(path) as conn:
+        await apply_migrations(conn)
+        version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
+        assert version[0] == 17
+        assert (await (await conn.execute("SELECT COUNT(*) FROM devices")).fetchone())[0] == 1
+        assert (await (await conn.execute("SELECT COUNT(*) FROM home_alerts")).fetchone())[0] == 1
+
+        await conn.execute(
+            """INSERT INTO network_identity_pins (kind, value, accepted_at)
+               VALUES ('gateway', '{}', 'now')"""
+        )
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                """INSERT INTO network_identity_pins (kind, value, accepted_at)
+                   VALUES ('gateway', '{}', 'now')"""
+            )
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                """INSERT INTO network_identity_pins (kind, value, accepted_at)
+                   VALUES ('printer', '{}', 'now')"""
+            )
