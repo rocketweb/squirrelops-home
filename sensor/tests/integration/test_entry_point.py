@@ -8,13 +8,17 @@ database, or a running uvicorn server.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
+
+from squirrelops_home_sensor.security.network_identity import NetworkIdentityMonitor
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -104,6 +108,9 @@ def mock_subsystems() -> dict[str, Any]:
     mock_scan_loop.set_ip_conflict_handler = MagicMock()
     mock_scan_loop.privileged_ops = MagicMock()
     mock_scan_loop.privileged_ops.is_available = AsyncMock(return_value=True)
+    # Specced from the real class so its synchronous methods stay synchronous;
+    # an attribute of the AsyncMock above would make every method a coroutine.
+    mock_scan_loop.network_identity_monitor = MagicMock(spec=NetworkIdentityMonitor)
     mock_create_scan_loop = MagicMock(return_value=mock_scan_loop)
     mocks["create_scan_loop"] = mock_create_scan_loop
     mocks["scan_loop"] = mock_scan_loop
@@ -552,6 +559,61 @@ class TestEntryPointStartup:
         from squirrelops_home_sensor.__main__ import run_sensor
 
         mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        mock_subsystems["scan_loop"].start.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_router_guard_shares_the_alert_incident_grouper(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        """Router Guard alerts join the same incidents as decoy alerts.
+
+        ``set_incident_grouper`` is synchronous, so startup calls it without
+        awaiting and must leave no coroutine behind.
+        """
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+        grouper = MagicMock(name="incident_grouper")
+
+        with (
+            patch(
+                "squirrelops_home_sensor.alerts.incidents.IncidentGrouper",
+                return_value=grouper,
+            ),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+            gc.collect()
+
+        monitor = mock_subsystems["scan_loop"].network_identity_monitor
+        monitor.set_incident_grouper.assert_called_once_with(grouper)
+        unawaited = [
+            f"__main__.py:{warning.lineno}: {warning.message}"
+            for warning in caught
+            if issubclass(warning.category, RuntimeWarning)
+            and "never awaited" in str(warning.message)
+            and Path(warning.filename).name == "__main__.py"
+        ]
+        assert unawaited == []
+
+    @pytest.mark.asyncio
+    async def test_starts_without_router_guard(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+        mock_subsystems["scan_loop"].network_identity_monitor = None
 
         await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
 
