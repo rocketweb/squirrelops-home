@@ -301,19 +301,25 @@ public struct KeychainStore {
     /// Store a generic password in the Keychain.
     /// On duplicate, updates the existing item.
     public static func storePassword(_ password: String, account: String) throws {
-        operationLock.lock()
-        defer { operationLock.unlock() }
-
         guard let passwordData = password.data(using: .utf8) else {
             throw KeychainError.invalidData
         }
+        try storeData(passwordData, account: account)
+    }
+
+    /// Store arbitrary bytes as a generic password item under the app's
+    /// service. On duplicate, updates the existing item in place, which keeps
+    /// its access control list and creation date.
+    public static func storeData(_ data: Data, account: String) throws {
+        operationLock.lock()
+        defer { operationLock.unlock() }
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecValueData as String: passwordData,
+            kSecValueData as String: data,
         ]
 
         var status = SecItemAdd(query as CFDictionary, nil)
@@ -325,7 +331,7 @@ public struct KeychainStore {
                 kSecAttrAccount as String: account,
             ]
             let updateAttrs: [String: Any] = [
-                kSecValueData as String: passwordData,
+                kSecValueData as String: data,
             ]
             status = SecItemUpdate(searchQuery as CFDictionary, updateAttrs as CFDictionary)
         }
@@ -333,6 +339,39 @@ public struct KeychainStore {
         guard status == errSecSuccess else {
             throw KeychainError.unexpectedStatus(status)
         }
+    }
+
+    /// Load a generic password item's bytes and its Keychain modification
+    /// date. Returns nil when the item does not exist.
+    static func loadRecord(account: String) throws -> StoredKeychainRecord? {
+        operationLock.lock()
+        defer { operationLock.unlock() }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess else {
+            throw KeychainError.unexpectedStatus(status)
+        }
+        guard let attributes = result as? [String: Any],
+              let data = attributes[kSecValueData as String] as? Data else {
+            throw KeychainError.invalidData
+        }
+        return StoredKeychainRecord(
+            data: data,
+            modificationDate: attributes[kSecAttrModificationDate as String] as? Date
+        )
     }
 
     /// Load a generic password from the Keychain.

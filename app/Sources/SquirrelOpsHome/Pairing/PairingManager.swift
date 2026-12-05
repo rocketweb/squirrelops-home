@@ -335,7 +335,7 @@ public final class PairingManager: @unchecked Sendable {
         do {
             let result = try await executeLocalEnrollment(sensor: sensor)
             state = .paired(result)
-            try? PairingManager.savePairedSensor(result)
+            PairingManager.persistNewPairing(result)
             return result
         } catch {
             state = .error(error.localizedDescription)
@@ -551,7 +551,7 @@ public final class PairingManager: @unchecked Sendable {
                 codeProvider: codeProvider
             )
             state = .paired(result)
-            try? PairingManager.savePairedSensor(result)
+            PairingManager.persistNewPairing(result)
             return result
         } catch {
             state = .error(error.localizedDescription)
@@ -728,6 +728,7 @@ public final class PairingManager: @unchecked Sendable {
             privateKeyLabel: privateKeyAccount
         )
         try KeychainStore.deletePassword(account: privateKeyAccount)
+        try? KeychainAppLockKeychain().deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
 
         try? PairingManager.deletePairedSensor()
         state = .idle
@@ -736,8 +737,25 @@ public final class PairingManager: @unchecked Sendable {
     // MARK: - Persistence
 
     nonisolated(unsafe) static var pairedSensorAccountOverride: String?
-    private static var pairedSensorAccount: String {
+    static var pairedSensorAccount: String {
         pairedSensorAccountOverride ?? "io.squirrelops.home.paired-sensor"
+    }
+
+    /// Persists a pairing that was just created. Replaced in tests.
+    nonisolated(unsafe) static var persistNewPairing: (PairedSensor) -> Void = { sensor in
+        persistSealedPairing(sensor)
+    }
+
+    /// Write the pairing record sealed with the new identity (see
+    /// `AppLockStore`). If sealing fails the record is written unsealed, as
+    /// earlier versions did: the next launch accepts and seals it, because
+    /// it was written minutes after the client certificate was issued.
+    static func persistSealedPairing(_ sensor: PairedSensor) {
+        do {
+            try AppLockStore.production().sealNewPairing(sensor)
+        } catch {
+            try? savePairedSensor(sensor)
+        }
     }
 
     /// Save a paired sensor to the Keychain for persistence across launches.
@@ -762,6 +780,13 @@ public final class PairingManager: @unchecked Sendable {
     }
 
     public static func deleteStoredCredentials(for sensor: PairedSensor) throws {
+        try deleteIdentityCredentials(for: sensor)
+        try deletePairedSensor()
+    }
+
+    /// Delete the certificates, private key, and app lock record of one
+    /// pairing, leaving the pairing record itself to the caller.
+    static func deleteIdentityCredentials(for sensor: PairedSensor) throws {
         let caLabel = "io.squirrelops.home.ca.\(sensor.credentialIdentifier)"
         let clientLabel = "io.squirrelops.home.client.\(sensor.credentialIdentifier)"
         let privateKeyAccount = "io.squirrelops.home.key.\(sensor.credentialIdentifier)"
@@ -773,7 +798,7 @@ public final class PairingManager: @unchecked Sendable {
             privateKeyLabel: privateKeyAccount
         )
         try KeychainStore.deletePassword(account: privateKeyAccount)
-        try deletePairedSensor()
+        try? KeychainAppLockKeychain().deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
     }
 
     public static func loadCACertificateData(for sensor: PairedSensor) throws -> Data {
