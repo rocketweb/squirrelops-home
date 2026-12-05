@@ -1362,6 +1362,19 @@ def _describe_gateway(failure: str):
             return httpx.Response(200, text=_IGD_DESCRIPTION.replace(
                 f"<controlURL>http://{GATEWAY}:5000/ctl/IPConn</controlURL>", ""
             ))
+        service_types = {
+            "missing_service_type": "",
+            "empty_service_type": "<serviceType> </serviceType>",
+            "unversioned_service_type": (
+                "<serviceType>urn:schemas-upnp-org:service:WANIPConnection</serviceType>"
+            ),
+            "bare_service_type": "<serviceType>WANIPConnection:1</serviceType>",
+        }
+        if failure in service_types:
+            return httpx.Response(200, text=_IGD_DESCRIPTION.replace(
+                "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>",
+                service_types[failure],
+            ))
         raise AssertionError(f"unexpected request to {request.url}")
 
     return location, handler
@@ -1391,7 +1404,8 @@ class TestUnreadableGatewayDescription:
         [
             "server_error", "connection_error", "malformed_xml", "oversized",
             "location_elsewhere", "maintenance_page", "missing_control_url",
-            "wan_service_outside_a_gateway_device",
+            "wan_service_outside_a_gateway_device", "missing_service_type",
+            "empty_service_type", "unversioned_service_type", "bare_service_type",
         ],
     )
     async def test_an_unreadable_description_never_clears_the_upnp_finding(

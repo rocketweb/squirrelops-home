@@ -192,6 +192,49 @@ class TestParseDescription:
         assert found.services == (_service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn"),)
         assert not found.complete
 
+    @pytest.mark.parametrize(
+        "service",
+        [
+            "<controlURL>/ctl/IPConn</controlURL>",
+            "<serviceType></serviceType><controlURL>/ctl/IPConn</controlURL>",
+            "<serviceType>WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL>",
+            "<serviceType>urn:schemas-upnp-org:service:WANIPConnection</serviceType>"
+            "<controlURL>/ctl/IPConn</controlURL>",
+            "<serviceType>urn:schemas-upnp-org:service:wanipconnection:1</serviceType>"
+            "<controlURL>/ctl/IPConn</controlURL>",
+            "<serviceType>urn:dslforum-org:service:WANPPPConnection:1</serviceType>"
+            "<controlURL>/ctl/PPP</controlURL>",
+        ],
+    )
+    @pytest.mark.parametrize("device_type", [IGD_V1, "urn:schemas-upnp-org:device:MediaServer:1"])
+    def test_a_service_whose_type_is_missing_or_unrecognized_is_unread_not_absent(
+        self, service: str, device_type: str
+    ) -> None:
+        """A service with a control URL may be the port mapping service, whatever
+        its declared type fails to say."""
+        xml = _description(device_type, []).replace(
+            "<serviceList></serviceList>", f"<serviceList><service>{service}</service></serviceList>"
+        )
+        found = parse_igd_description(xml, f"http://{GATEWAY}/d.xml")
+        assert found is not None
+        assert found.services == ()
+        assert not found.complete
+
+    def test_well_formed_services_of_other_kinds_still_leave_the_description_complete(
+        self,
+    ) -> None:
+        xml = _description(
+            IGD_V1,
+            [
+                (WANIP_V1, "/ctl/IPConn"),
+                ("urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1", "/ctl/CmnIfCfg"),
+                ("urn:schemas-wifialliance-org:service:WFAWLANConfig:1", "/ctl/WFA"),
+            ],
+        )
+        found = parse_igd_description(xml, f"http://{GATEWAY}/d.xml")
+        assert found is not None and found.complete
+        assert found.services == (_service(WANIP_V1, f"http://{GATEWAY}/ctl/IPConn"),)
+
     def test_a_wan_service_version_the_reader_does_not_know_is_unusable_not_absent(
         self,
     ) -> None:
