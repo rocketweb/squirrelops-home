@@ -64,6 +64,26 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            settingsBody
+                // Reveal a requested section after the config loads: the
+                // sections above it change height once their values arrive.
+                .task {
+                    await loadConfig()
+                    revealPendingSection(proxy)
+                }
+                .onChange(of: appState.pendingSettingsAnchor) { _, anchor in
+                    if anchor != nil, !isLoading { revealPendingSection(proxy) }
+                }
+        }
+    }
+
+    private func revealPendingSection(_ proxy: ScrollViewProxy) {
+        guard let anchor = appState.takePendingSettingsAnchor() else { return }
+        withAnimation { proxy.scrollTo(anchor, anchor: .top) }
+    }
+
+    private var settingsBody: some View {
         VStack(spacing: 0) {
             PageHeader(title: "Settings") { EmptyView() }
             Divider()
@@ -75,7 +95,6 @@ struct SettingsView: View {
             }
         }
         .background(Theme.background(colorScheme))
-        .task { await loadConfig() }
         .onDisappear { invalidateAIConnection() }
         .onChange(of: appState.connectionState) { _, _ in invalidateAIConnection() }
         .overlay {
@@ -101,6 +120,7 @@ struct SettingsView: View {
             profileSection
             alertMethodsSection
             RouterGuardSettingsSection(appState: appState)
+                .id(SettingsAnchor.routerGuard)
             fingerprintSection
             credentialSection
             tripwireSection

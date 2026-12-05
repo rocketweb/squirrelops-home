@@ -240,7 +240,11 @@ accepts only the value it currently observes, or the active pin itself (to
 confirm a first-use pin), and refuses a gateway that several MAC addresses are
 claiming at once. Trust on first use cannot detect an impersonation already in
 place when the sensor starts, so the app shows first-use pins as unconfirmed
-and asks the operator to check them.
+and asks the operator to check them, on the dashboard until every pin is
+confirmed or accepted. A source whose list may still be incomplete, the Linux
+helper's IPv6 router list before it has listened for a full advertisement
+interval, establishes no first-use pin: a router that had not announced yet
+would otherwise be pinned as absent and later reported as new.
 
 ### Name-poisoning tripwire
 

@@ -154,9 +154,10 @@ class Observation:
     """What one source said about one identity in this cycle.
 
     ``value`` is None when the observation is unknown. ``absence_reliable`` is
-    False when an empty set may only mean nothing answered in time: an empty
-    observation from such a source may establish a first-use pin, but never
-    resolves an open alert.
+    False when the set may be incomplete because a member has not answered in
+    time yet. Such an observation never establishes a first-use pin, and an
+    empty one never resolves an open alert. A set member it does report is
+    still compared with an existing pin.
     """
 
     kind: str
@@ -874,9 +875,9 @@ def snapshot_from_sidecar(raw: Any, neighbors: Mapping[str, str]) -> HostSnapsho
                     Claimant(ip=router["address"], mac=router["mac"]) for router in value["routers"]
                 ),
                 # Until the helper has listened for longer than any router may
-                # stay silent, an empty list may only mean none has announced
-                # yet: it may pin "no router" on first use but never clears
-                # an alert.
+                # stay silent, the list may only be missing a router that has
+                # not announced yet: it does not pin on first use, and an
+                # empty one never clears an alert.
                 absence_reliable=_listened_long_enough(raw.get("ipv6_listening_seconds")),
             )
         except (ValueError, KeyError):
@@ -1094,6 +1095,15 @@ class NetworkIdentityMonitor:
                 return await self._raise(
                     observation, None, _contested_gateway_without_pin(observed)
                 )
+            if not observation.absence_reliable:
+                # The source has not listened long enough for its list to be
+                # complete. Pinning it would make a router that simply had
+                # not announced yet look new later, and pinning an empty list
+                # would report it as appearing on a network that had none.
+                # Wait for a complete window, as an unseen DHCP server is
+                # left unknown rather than pinned as "none".
+                logger.debug("Deferring the first-use %s pin: listening window incomplete", kind)
+                return []
             await self._store.replace(kind, observed, accepted_by=None)
             logger.info(
                 "Pinned network identity %s on first use: %s", kind, canonical_json(observed)

@@ -1200,6 +1200,29 @@ class TestMigrationRunnerGaps:
         return {row[0] for row in await cursor.fetchall()}
 
     @pytest.mark.asyncio
+    async def test_v17_runs_on_a_database_already_at_the_latest_version(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        # Router Guard (17) merged after V18 to V21 were numbered.
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 17])
+        await apply_migrations(db)
+        assert 17 not in await self._versions(db)
+        assert max(await self._versions(db)) == SCHEMA_VERSION
+        assert "network_identity_pins" not in await self._tables(db)
+
+        monkeypatch.setattr(migrations, "_MIGRATIONS", real)
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        assert 17 in await self._versions(db)
+        assert "network_identity_pins" in await self._tables(db)
+        await db.close()
+
+    @pytest.mark.asyncio
     async def test_v14_runs_on_a_database_already_at_v17(self, tmp_path, monkeypatch) -> None:
         # Router Guard (17) shipping before the name-probe tables (14).
         from squirrelops_home_sensor.db import migrations

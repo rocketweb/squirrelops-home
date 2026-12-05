@@ -133,6 +133,43 @@ struct NetworkPinPresentation: Identifiable, Equatable {
     }
 }
 
+/// The dashboard prompt shown while any Router Guard pin is unconfirmed.
+///
+/// The sensor pins the network's router, DHCP server, resolvers and IPv6
+/// routers on first use. Trust on first use cannot detect an impersonation
+/// that was already in place, so the operator is asked to check each value.
+/// The prompt goes away once every pin is confirmed in Settings or accepted
+/// from an alert.
+struct RouterGuardFirstRunPrompt: Equatable {
+    /// The unconfirmed pins, in Settings display order.
+    let unconfirmed: [NetworkPinPresentation]
+
+    /// Nil when nothing is pinned yet or every pin is confirmed.
+    init?(pins: [NetworkPin]) {
+        let presented = pins.compactMap(NetworkPinPresentation.init)
+        let unconfirmed = NetworkIdentityKind.ordered.compactMap { kind in
+            presented.first { $0.kind == kind && $0.needsConfirmation }
+        }
+        guard !unconfirmed.isEmpty else { return nil }
+        self.unconfirmed = unconfirmed
+    }
+
+    var title: String { "Check what Router Guard pinned" }
+
+    /// "Router: Example Networks · 192.0.2.1 · 00:00:5E:00:53:01".
+    var lines: [String] {
+        unconfirmed.map { "\($0.title): \($0.summary)" }
+    }
+
+    var message: String {
+        "The sensor trusted these on first use. It cannot tell whether an impostor "
+            + "was already answering when it started, so check each one against your "
+            + "router's label or admin page, then confirm it."
+    }
+
+    var actionTitle: String { "Review in Settings" }
+}
+
 /// The Router Guard card on a security.router_impersonation, rogue_dhcp,
 /// dns_changed or rogue_ipv6_router alert.
 struct RouterGuardAlertPresentation {
