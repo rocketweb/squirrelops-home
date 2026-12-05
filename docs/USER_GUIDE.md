@@ -326,6 +326,11 @@ The home view shows three things at a glance:
 - Learning-status progress when explicitly enabled; it does not indicate active baseline collection
 - **Detection**: when the sensor last proved that a decoy connection still becomes an alert (see [Detection self-test](#detection-self-test))
 
+Above them, while Router Guard holds a value it pinned on first use that you
+have not confirmed, a **Check what Router Guard pinned** prompt lists those
+values and opens the Router Guard section of Settings. See
+[Router Guard](#router-guard).
+
 **Internet Exposure**: every port your router reports forwarding from the
 internet, the device behind each one, and whether you marked it Expected. When
 the sensor has not read the router yet, could not verify its address, or found
@@ -1227,8 +1232,12 @@ one changes from what you accepted.
 The sensor *pins* each identity: the router's IP and MAC address, the DHCP
 servers, the DNS resolvers, and the IPv6 routers. On first use it pins what it
 sees, and Settings shows that pin as not yet confirmed until you confirm it
-(see [Router Guard settings](#router-guard-1)). After that, every scan
-compares what the network shows against the pins:
+(see [Router Guard settings](#router-guard-1)). While any pin is unconfirmed,
+the dashboard shows a **Check what Router Guard pinned** prompt listing each
+unconfirmed value; **Review in Settings** opens the Router Guard section. The
+prompt goes away once every pin is confirmed there or accepted with **This
+was me**. After that, every scan compares what the network shows against the
+pins:
 
 - **It matches:** any open Router Guard alert for that identity resolves, and
   its title is prefixed with "Resolved:".
@@ -1272,9 +1281,21 @@ connection comes up.
 - **Host cache.** On macOS the gateway check reads the sensor host's own ARP
   cache, so it sees an impersonation aimed at the sensor host or at the whole
   network. An ARP spoof aimed only at one other device is not visible.
+- **Linux ARP sweep.** On Linux the network helper does not read the host's
+  ARP cache. Each scan it sends one ARP request for every address on the LAN
+  and records the replies that reach the sensor host within three seconds:
+  answers to its own requests, and any other reply that claims an address and
+  is sent to the sensor host or broadcast. It keeps only the first reply for
+  each address in a scan. A device that answers for the gateway address before
+  the router does is seen as the gateway answering from a new MAC address; one
+  that answers after the router is not seen in that scan, so a spoofer racing
+  the router can appear in some scans and not others. An ARP spoof aimed only
+  at another device, whose replies go to that device and not to the sensor
+  host, is not visible on Linux either.
 - **First use.** Trust on first use cannot tell whether the router was already
-  being impersonated when the sensor started. Check the pins in Settings once,
-  against the router's label or its admin page, and confirm them.
+  being impersonated when the sensor started. Check the pins once, against the
+  router's label or its admin page, and confirm them: the dashboard prompt
+  stays until you do.
 - **macOS DHCP.** On macOS the DHCP check reads the server that granted the
   host's current lease. A second, rogue DHCP server that has not answered the
   sensor host is not visible until the lease renews from it.
@@ -1291,7 +1312,18 @@ connection comes up.
   been seen again.
 - **IPv6 on Linux.** Routers announce themselves at least every half hour.
   Until the sensor has listened that long, a router that stops announcing does
-  not by itself resolve an alert.
+  not by itself resolve an alert. For the same reason the first IPv6 router
+  pin waits until the helper has listened for half an hour, so a router that
+  missed the helper's one solicitation is pinned with the rest instead of
+  later raising an alert as new. Settings shows no IPv6 router pin until then.
+- **DNS on Linux.** The network helper reads the resolver list in its own
+  container's `/etc/resolv.conf`. That file is a copy the container runtime
+  writes when the helper's container starts, so a later change to the host's
+  DNS settings may not reach it until the helper restarts. A list that names
+  only loopback addresses, such as a local caching stub at `127.0.0.53`, says
+  nothing about the LAN's resolvers, and the DNS check reports unknown:
+  nothing is pinned, raised, or cleared. Loopback entries in a list that also
+  names other resolvers are ignored.
 - **Mesh and failover.** Replacing router hardware, a mesh system electing a
   new primary node, or a failover router taking over produces one alert. Click
   **This was me** once and it stops.
@@ -1455,8 +1487,10 @@ Lists what the sensor accepts as your network's router (vendor, IP and MAC
 address), DHCP server, DNS resolvers, and IPv6 routers, and when each was
 pinned. A value pinned on first use is marked as not yet confirmed and has a
 **Confirm** button. Check it against your router's label or admin page before
-confirming; if you do not recognize it, do not confirm. See
-[Router Guard](#router-guard) for how the alerts work.
+confirming; if you do not recognize it, do not confirm. The dashboard's
+**Check what Router Guard pinned** prompt opens this section and stays on the
+dashboard until every pin is confirmed. See [Router Guard](#router-guard) for
+how the alerts work.
 
 ### Device Matching (Fingerprint Threshold)
 
