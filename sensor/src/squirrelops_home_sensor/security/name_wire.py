@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from squirrelops_home_sensor.security.precise_send import PreciseSendProcess
 from squirrelops_home_sensor.security.resolved_timing import (
     SYSTEMD_V255_LLMNR,
     LlmnrLoopTiming,
@@ -746,12 +747,13 @@ _PRECISE_SPIN_NS = 400_000
 class _PreciseSender:
     """Sends precise legs from one thread of their own, at their exact moments.
 
-    Waking the event loop for each send, or hopping back to it from a sleeping
-    thread, lands about a millisecond late, which is visible against resolved's
-    sends at the same grid point. This thread sleeps until just before each
-    moment, spins the rest, and sends from the socket itself, in moment order.
-    It still needs the GIL to send, so a process busy in Python at that moment
-    can delay it.
+    The fallback for when the precise sender process cannot start (see
+    ``precise_send``). Waking the event loop for each send, or hopping back to
+    it from a sleeping thread, lands about a millisecond late, which is visible
+    against resolved's sends at the same grid point. This thread sleeps until
+    just before each moment, spins the rest, and sends from the socket itself,
+    in moment order. It still needs the GIL to send, so a process busy in
+    Python at that moment can delay it by milliseconds or more.
     """
 
     def __init__(
@@ -827,6 +829,32 @@ class _PreciseSender:
                     _send(self._socks[index], packet, destination)
 
 
+async def _run_precise_process(
+    process: PreciseSendProcess,
+    legs: list[_Leg],
+    socks: list[socket.socket],
+    start_ns: int,
+) -> None:
+    """Hand the precise legs to their process, in ``_PreciseSender``'s order."""
+    destinations: list[tuple[Any, ...]] = []
+    sends: list[tuple[int, int, int, int, list[bytes]]] = []
+    for moment, _number, leg_number, (index, packets, destination) in sorted(
+        (start_ns + round(offset * 1e9), number, leg_number, send)
+        for leg_number, leg in enumerate(legs)
+        for offset in leg.offsets
+        for number, send in enumerate(leg.sends)
+    ):
+        if destination not in destinations:
+            destinations.append(destination)
+        sends.append((moment, leg_number, index, destinations.index(destination), packets))
+    await process.run(
+        fds=[sock.fileno() for sock in socks],
+        destinations=destinations,
+        sends=sends,
+        answered=[leg.answered for leg in legs],
+    )
+
+
 @dataclass
 class LocalNameProbeTransport:
     """Send lookups from this network namespace and collect positive answers.
@@ -892,11 +920,16 @@ class LocalNameProbeTransport:
         socks = [channel.sock for channel in channels]
         collectors = [_Collector(channel) for channel in channels]
         watched: list[socket.socket] = []
+        process: PreciseSendProcess | None = None
         try:
             for sock, collector in zip(socks, collectors, strict=True):
                 sock.setblocking(False)
                 loop.add_reader(sock.fileno(), collector.readable)
                 watched.append(sock)
+            if callable(legs):
+                # Grid-timed legs go out from a process of their own. Start it
+                # before fixing the start, so its start-up costs no moment.
+                process = await PreciseSendProcess.start([sock.fileno() for sock in socks])
             started = loop.time()
             start_usec = boottime_usec()
             if callable(legs):
@@ -904,13 +937,20 @@ class LocalNameProbeTransport:
             runs = [self._run_leg(leg, socks, started) for leg in legs if not leg.precise]
             precise = [leg for leg in legs if leg.precise]
             if precise:
-                runs.append(_PreciseSender(precise, socks, start_usec * 1_000).run())
+                start_ns = start_usec * 1_000
+                if process is not None:
+                    runs.append(_run_precise_process(process, precise, socks, start_ns))
+                else:
+                    runs.append(_PreciseSender(precise, socks, start_ns).run())
             await asyncio.gather(*runs)
             remaining = started + self.wire.window_seconds - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
             return [answer for collector in collectors for answer in collector.answers]
         finally:
+            if process is not None:
+                # Once this returns the child sends nothing more.
+                await process.close()
             for sock in watched:
                 loop.remove_reader(sock.fileno())
             for sock in socks:

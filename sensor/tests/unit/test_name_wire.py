@@ -706,6 +706,50 @@ async def test_llmnr_lands_on_the_hosts_wake_grid() -> None:
             assert steps >= 1 and abs(gap - steps * 0.25) < 0.015, gap
 
 
+async def _grid_lookup() -> list:
+    t, stub, port = await _dual_stub(lambda family, q: None)
+    try:
+        transport = replace(
+            _v6_transport(port, frozenset({PROTOCOL_LLMNR}), GRID_WIRE),
+            llmnr_host=ResolvedLlmnrHost(perturb=0, transactions=2, link_ipv4=True, link_ipv6=True),
+        )
+        await transport.probe("files", {PROTOCOL_LLMNR})
+    finally:
+        t.close()
+    return stub.received
+
+
+@pytest.mark.asyncio
+async def test_grid_timed_lookups_go_out_from_their_own_process(monkeypatch) -> None:
+    started = []
+    real_start = name_wire.PreciseSendProcess.start.__func__
+
+    async def start(cls, fds):
+        process = await real_start(cls, fds)
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(name_wire.PreciseSendProcess, "start", classmethod(start))
+    thread_sends = []
+    monkeypatch.setattr(name_wire._PreciseSender, "run", lambda self: thread_sends.append(self))
+    received = await _grid_lookup()
+
+    assert len(started) == 1 and started[0] is not None
+    assert started[0]._process.returncode is not None
+    assert thread_sends == []
+    assert len(received) == 2 * GRID_LOOP.attempts
+
+
+@pytest.mark.asyncio
+async def test_grid_timed_lookups_fall_back_to_a_thread(monkeypatch) -> None:
+    async def refuse(cls, fds):
+        return None
+
+    monkeypatch.setattr(name_wire.PreciseSendProcess, "start", classmethod(refuse))
+    received = await _grid_lookup()
+    assert len(received) == 2 * GRID_LOOP.attempts
+
+
 @pytest.mark.asyncio
 async def test_an_ipv4_answer_leaves_the_ipv6_resends_on_the_grid() -> None:
     # The lab host's victim lookup: answered over IPv4 at once, while its
