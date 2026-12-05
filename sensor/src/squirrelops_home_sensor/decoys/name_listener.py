@@ -56,7 +56,13 @@ DEFAULT_POLL_SECONDS = 5.0
 # A resolver asks several times per lookup (retries, A and AAAA). One lookup
 # from one device is one event.
 DEFAULT_REPEAT_WINDOW_SECONDS = 30.0
+# Source and name pairs remembered for the repeat window. Past this the oldest
+# is forgotten, so a flood of distinct pairs costs bounded memory and at worst
+# lets a forgotten pair's repeat through as a new event.
 _MAX_RECENT = 1024
+# Lookups waiting to be published. One worker publishes them in order; past
+# this a new lookup is dropped and counted rather than queued.
+_MAX_QUEUED_PUBLISHES = 256
 _QR_BIT = 0x8000
 _OPCODE_MASK = 0x7800
 
@@ -401,6 +407,11 @@ class HoneyNameMonitor:
     on a timer, so a newly planted decoy is covered without a restart. Lookups
     from the sensor's own addresses never count. Repeats of one lookup within
     a short window are one event.
+
+    Work is bounded: the repeat memory forgets its oldest entries past
+    ``_MAX_RECENT``, and one worker publishes from a queue of at most
+    ``_MAX_QUEUED_PUBLISHES`` lookups. A lookup that finds the queue full is
+    dropped, counted in ``dropped``, and logged.
     """
 
     def __init__(
@@ -424,9 +435,17 @@ class HoneyNameMonitor:
         self._repeat_window = repeat_window_seconds
         self._clock = clock
         self._entries: dict[str, dict[str, Any]] = {}
+        # Oldest first: an entry is only ever added at the end, with the
+        # clock's current reading.
         self._recent: dict[tuple[str, str], float] = {}
         self._yielded: set[int] = set()
-        self._pending: set[asyncio.Task[None]] = set()
+        self._queue: asyncio.Queue[tuple[NameQuery, dict[str, Any]]] = asyncio.Queue(
+            maxsize=_MAX_QUEUED_PUBLISHES
+        )
+        self._publisher: asyncio.Task[None] | None = None
+        self._unlogged_drops = 0
+        # Lookups dropped because the publishing queue was full.
+        self.dropped = 0
         self._refresh_task: asyncio.Task[None] | None = None
         self._started = False
 
@@ -440,10 +459,12 @@ class HoneyNameMonitor:
             # loop tries again.
             logger.exception("Could not read honey names; retrying on the next refresh")
             self._entries = {}
+        self._publisher = asyncio.create_task(self._publish_loop(), name="honey-name-publish")
         try:
             await self._listener.start(list(self._entries), self._on_query)
         except Exception:
             logger.exception("Honey-name listener did not start; lookups will not be seen")
+            await self._stop_publisher()
             return
         self._started = True
         self._refresh_task = asyncio.create_task(self._refresh_loop(), name="honey-name-refresh")
@@ -460,8 +481,20 @@ class HoneyNameMonitor:
         if self._started:
             await self._listener.stop()
             self._started = False
-        if self._pending:
-            await asyncio.gather(*self._pending, return_exceptions=True)
+        await self._stop_publisher()
+
+    async def _stop_publisher(self) -> None:
+        """Publish what is queued, then end the worker."""
+        if self._publisher is None:
+            return
+        if not self._publisher.done():
+            await self._queue.join()
+        self._publisher.cancel()
+        try:
+            await self._publisher
+        except asyncio.CancelledError:
+            pass
+        self._publisher = None
 
     async def refresh(self) -> None:
         before = set(self._entries)
@@ -505,13 +538,44 @@ class HoneyNameMonitor:
         last = self._recent.get(key)
         if last is not None and now - last < self._repeat_window:
             return
+        try:
+            self._queue.put_nowait((query, entry))
+        except asyncio.QueueFull:
+            # Not remembered, so a repeat after the backlog clears is published.
+            self.dropped += 1
+            self._unlogged_drops += 1
+            if self._unlogged_drops == 1:
+                logger.warning(
+                    "Honey-name lookups are arriving faster than they can be recorded; "
+                    "dropping new ones until the backlog clears"
+                )
+            return
+        self._remember(key, now)
+
+    def _remember(self, key: tuple[str, str], now: float) -> None:
+        self._recent.pop(key, None)
         self._recent[key] = now
-        if len(self._recent) > _MAX_RECENT:
-            cutoff = now - self._repeat_window
-            self._recent = {k: t for k, t in self._recent.items() if t >= cutoff}
-        task = asyncio.get_running_loop().create_task(self._publish(query, entry))
-        self._pending.add(task)
-        task.add_done_callback(self._pending.discard)
+        cutoff = now - self._repeat_window
+        while self._recent:
+            oldest = next(iter(self._recent))
+            if self._recent[oldest] >= cutoff and len(self._recent) <= _MAX_RECENT:
+                break
+            del self._recent[oldest]
+
+    async def _publish_loop(self) -> None:
+        while True:
+            query, entry = await self._queue.get()
+            try:
+                await self._publish(query, entry)
+            finally:
+                self._queue.task_done()
+            if self._unlogged_drops and self._queue.empty():
+                logger.warning(
+                    "Dropped %d honey-name lookups while the backlog cleared (%d since start)",
+                    self._unlogged_drops,
+                    self.dropped,
+                )
+                self._unlogged_drops = 0
 
     async def _publish(self, query: NameQuery, entry: dict[str, Any]) -> None:
         try:

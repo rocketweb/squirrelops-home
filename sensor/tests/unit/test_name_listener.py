@@ -410,6 +410,86 @@ class TestMonitor:
         assert listener.names == []
         assert listener.stopped
 
+    async def test_the_repeat_memory_is_bounded(
+        self, honey_rows: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("squirrelops_home_sensor.decoys.name_listener._MAX_RECENT", 8)
+        clock = _Clock()
+        monitor, bus, listener = await self.started(clock)
+        for host in range(1, 41):  # all inside one repeat window
+            listener.on_query(NameQuery(HONEY, f"198.51.100.{host}", "mdns", "t"))
+            assert len(monitor._recent) <= 8
+        await monitor.stop()
+        assert len(bus.events) == 40
+
+    async def test_the_oldest_remembered_lookup_is_forgotten_first(
+        self, honey_rows: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("squirrelops_home_sensor.decoys.name_listener._MAX_RECENT", 2)
+        clock = _Clock()
+        monitor, bus, listener = await self.started(clock)
+        for host in (1, 2, 3, 3, 2):
+            listener.on_query(NameQuery(HONEY, f"198.51.100.{host}", "mdns", "t"))
+            clock.now += 1
+        listener.on_query(NameQuery(HONEY, "198.51.100.1", "mdns", "t"))
+        await monitor.stop()
+        assert [payload["source_ip"] for _, payload in bus.events] == [
+            "198.51.100.1",
+            "198.51.100.2",
+            "198.51.100.3",
+            "198.51.100.1",
+        ]
+
+    async def test_publishing_work_is_bounded_and_drops_are_counted(
+        self,
+        honey_rows: list[dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.decoys.name_listener._MAX_QUEUED_PUBLISHES", 4, raising=False
+        )
+        release = asyncio.Event()
+
+        class _SlowBus(_Bus):
+            async def publish(
+                self, event_type: str, payload: dict[str, Any], source_id: str | None = None
+            ) -> int:
+                await release.wait()
+                return await super().publish(event_type, payload, source_id)
+
+        bus = _SlowBus()
+        listener = _Listener()
+        monitor = HoneyNameMonitor(
+            db=None,
+            event_bus=bus,
+            listener=listener,
+            self_addresses=lambda: {SENSOR},
+            arp_mac=lambda ip: None,
+            clock=_Clock(),
+            refresh_seconds=3600,
+        )
+        await monitor.start()
+        tasks_before = len(asyncio.all_tasks())
+        with caplog.at_level("WARNING"):
+            for host in range(1, 51):
+                listener.on_query(NameQuery(HONEY, f"198.51.100.{host}", "mdns", "t"))
+            await asyncio.sleep(0)
+            assert len(asyncio.all_tasks()) - tasks_before <= 1
+            release.set()
+            for _ in range(100):
+                await asyncio.sleep(0)
+            # A dropped lookup was not remembered, so its repeat is published.
+            listener.on_query(NameQuery(HONEY, "198.51.100.50", "mdns", "t"))
+            await monitor.stop()
+        published = [payload["source_ip"] for _, payload in bus.events]
+        assert len(published) <= 4 + 1 + 1
+        assert published[-1] == "198.51.100.50"
+        assert monitor.dropped == 50 - (len(published) - 1)
+        drops = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage().lower()]
+        assert drops
+        assert any(str(monitor.dropped) in message for message in drops)
+
 
 LISTENER = "0123456789abcdef" * 2
 
