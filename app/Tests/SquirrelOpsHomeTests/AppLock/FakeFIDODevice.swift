@@ -79,9 +79,10 @@ final class FakeFIDODevice: FIDOHIDConnection, HIDReportQueueBacked, @unchecked 
         try await reportQueue.next(timeout: timeout)
     }
 
+    /// Closing a handle does not unplug the fake: the same device object is
+    /// handed out again for the next session, as IOKit would reopen it.
     func close() {
         lock.withLock { _closed = true }
-        reportQueue.fail(FIDOTransportError.deviceRemoved)
     }
 
     // MARK: Test controls

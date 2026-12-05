@@ -420,8 +420,11 @@ struct GetAssertionRequest: Sendable {
         var map: [CBOR: CBOR] = [
             .unsigned(0x01): .text(rpId),
             .unsigned(0x02): .bytes(clientDataHash),
-            .unsigned(0x03): .array(allowCredentialIds.map(MakeCredentialRequest.descriptor)),
         ]
+        // Section 6.2: allowList, when present, holds at least one entry.
+        if !allowCredentialIds.isEmpty {
+            map[.unsigned(0x03)] = .array(allowCredentialIds.map(MakeCredentialRequest.descriptor))
+        }
         var options: [CBOR: CBOR] = [.text("up"): .bool(true)]
         if userVerification {
             options[.text("uv")] = .bool(true)
