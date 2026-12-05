@@ -1066,6 +1066,30 @@ class TestTrustedScannerIdentity:
         }
 
     @pytest.mark.asyncio
+    async def test_a_folded_update_carries_the_hardware_address_it_recorded(self, db, bus):
+        """The first trip came before the device was known; the second names it."""
+        self._handler(db, bus, None)
+        await self._trip(bus, "192.0.2.22")
+        await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen)
+               VALUES ('192.0.2.22', ?, 'test-host-c', '2026-10-18T00:00:00Z',
+                       '2026-10-18T12:00:00Z')""",
+            (self.NEWCOMER_MAC,),
+        )
+        await db.commit()
+
+        await self._trip(bus, "192.0.2.22")
+
+        async with db.execute("SELECT source_mac FROM home_alerts") as cur:
+            assert [r["source_mac"] for r in await cur.fetchall()] == [self.NEWCOMER_MAC]
+        [first] = bus.events_of_type("alert.new")
+        [update] = bus.events_of_type("alert.updated")
+        assert first["source_mac"] is None
+        assert update["id"] == first["id"]
+        assert update["source_mac"] == self.NEWCOMER_MAC
+        assert update["device_id"] is not None
+
+    @pytest.mark.asyncio
     async def test_the_scanner_at_its_own_address_is_still_exempt(self, db, bus):
         await self._seed_scanner(db, "192.0.2.20")
         self._handler(db, bus, {"192.0.2.20": self.SCANNER_MAC.lower()})

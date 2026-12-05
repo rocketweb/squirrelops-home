@@ -400,7 +400,7 @@ class DecoyAlertHandler:
             # sweep names a hardware address, an alert recorded for a different
             # one belongs to the device that held the address before. An alert
             # recorded before any hardware address was known can still fold.
-            _, source_mac = await self._source_device(payload)
+            device, source_mac = await self._source_device(payload)
             cursor = await self._db.execute(
                 """SELECT alert.*, incident.status AS incident_status
                    FROM home_alerts alert
@@ -452,10 +452,12 @@ class DecoyAlertHandler:
             severity = max(prior_severity, new_severity, key=lambda s: s._rank)
             detail_json = json.dumps(detail)
 
+            # A device unknown at the first trip may be named by this one.
             update_cursor = await self._db.execute(
                 """UPDATE home_alerts
                    SET title = ?, detail = ?, severity = ?,
-                       source_mac = COALESCE(source_mac, ?)
+                       source_mac = COALESCE(source_mac, ?),
+                       device_id = COALESCE(device_id, ?)
                    WHERE id = ?
                      AND read_at IS NULL
                      AND actioned_at IS NULL
@@ -470,6 +472,7 @@ class DecoyAlertHandler:
                     detail_json,
                     severity.value,
                     source_mac,
+                    device["id"] if device is not None else None,
                     int(existing["id"]),
                     source_event_seq,
                 ),
@@ -501,16 +504,23 @@ class DecoyAlertHandler:
                     ),
                 )
 
+            # Announce the row as it now stands, with what this trip filled in.
+            cursor = await self._db.execute(
+                "SELECT * FROM home_alerts WHERE id = ?", (int(existing["id"]),)
+            )
+            updated = await cursor.fetchone()
+            if updated is None:
+                raise RuntimeError("Folded decoy alert disappeared mid-transaction")
             await transaction.publish(
                 "alert.updated",
                 {
-                    "id": int(existing["id"]),
+                    "id": int(updated["id"]),
                     "alert_type": AlertType.DECOY_TRIP.value,
-                    "severity": severity.value,
-                    "title": title,
+                    "severity": updated["severity"],
+                    "title": updated["title"],
                     "source_ip": source_ip,
-                    "source_mac": existing["source_mac"],
-                    "created_at": existing["created_at"],
+                    "source_mac": updated["source_mac"],
+                    "created_at": updated["created_at"],
                     "incident_id": incident_id,
                     "read_at": None,
                     "actioned_at": None,
@@ -521,8 +531,8 @@ class DecoyAlertHandler:
                     "intruder_intent": detail.get("intruder_intent"),
                     "narrative_stage": detail.get("narrative_stage"),
                     "summary": trip_summary(detail),
-                    "device_id": self._coerce_int(existing["device_id"]),
-                    "decoy_id": self._coerce_int(existing["decoy_id"]),
+                    "device_id": self._coerce_int(updated["device_id"]),
+                    "decoy_id": self._coerce_int(updated["decoy_id"]),
                     "decoy_name": detail.get("latest_decoy_name") or detail.get("decoy_name"),
                     "dest_port": self._coerce_int(
                         payload.get("dest_port", detail.get("dest_port"))
