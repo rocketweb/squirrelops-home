@@ -2495,6 +2495,52 @@ async def _apply_v22(db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def _apply_v24(db: aiosqlite.Connection) -> None:
+    """V24: the WAN connection service each port mapping came from.
+
+    A gateway with several internet connections lists one port mapping
+    table per WAN connection service, and two of them can use one external
+    port for different internal destinations. ``port_mappings.wan_service``
+    holds the identity of the service that listed the row
+    (``network.upnp_igd.wan_service_identity``), and the unique index over
+    active rows now leads with it, so the same forward on two services is
+    two rows. Acceptance is keyed on it too.
+
+    Rows written before this version keep NULL: the sensor cannot tell which
+    connection they were on. The next read adopts each active one into the
+    first service that lists the same protocol, external port, internal
+    address, and internal port, acceptance included; a legacy row that no
+    service lists is missed and removed as usual. An acceptance on a legacy
+    row that is already removed passes to no later mapping.
+
+    V23 is left for a change being built alongside this one. From V14 on
+    the runner applies every version whose own row is missing, so the gap
+    is harmless and V23 still runs when it lands. The column is added only
+    when missing and the index is rebuilt by name, so the migration is safe
+    to renumber or repeat.
+    """
+    await db.execute("SAVEPOINT squirrelops_v24")
+    try:
+        if not await _column_exists(db, "port_mappings", "wan_service"):
+            await db.execute("ALTER TABLE port_mappings ADD COLUMN wan_service TEXT")
+        await db.execute("DROP INDEX IF EXISTS idx_port_mappings_active")
+        await db.execute(
+            """CREATE UNIQUE INDEX idx_port_mappings_active
+               ON port_mappings(wan_service, protocol, external_port, internal_ip, internal_port)
+               WHERE removed_at IS NULL"""
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+            (24, datetime.now(UTC).isoformat()),
+        )
+        await db.execute("RELEASE SAVEPOINT squirrelops_v24")
+        await db.commit()
+    except BaseException:
+        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v24")
+        await db.execute("RELEASE SAVEPOINT squirrelops_v24")
+        raise
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, callable]] = [
     (1, _apply_v1),
@@ -2519,6 +2565,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (20, _apply_v20),
     (21, _apply_v21),
     (22, _apply_v22),
+    (24, _apply_v24),
 ]
 
 

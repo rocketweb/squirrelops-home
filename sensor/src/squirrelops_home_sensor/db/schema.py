@@ -7,8 +7,9 @@ observations, and event logging.
 
 from __future__ import annotations
 
-# Current schema version -- increment when adding migrations
-SCHEMA_VERSION = 22
+# Current schema version -- increment when adding migrations. 23 is held for
+# a change being built alongside V24; the runner fills the gap when it lands.
+SCHEMA_VERSION = 24
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [

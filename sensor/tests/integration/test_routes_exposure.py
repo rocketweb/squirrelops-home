@@ -10,6 +10,7 @@ from squirrelops_home_sensor.security.exposure import ExposureLedger, RouterRepo
 from tests.integration.conftest import seed_devices
 
 SENSOR = "192.0.2.10"
+WAN_SERVICE = "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn"
 
 
 def _run(coro):
@@ -25,6 +26,7 @@ def _entry(client: str, internal_port: int, external_port: int) -> PortMappingEn
         description="router text",
         enabled=True,
         lease_duration=0,
+        wan_service=WAN_SERVICE,
     )
 
 
@@ -77,6 +79,7 @@ class TestStatus:
         assert by_port[22]["device_id"] == device_id
         assert by_port[22]["internal_ip"] == device_ip
         assert by_port[22]["description"] == "router text"
+        assert by_port[22]["wan_service"] == WAN_SERVICE
         assert by_port[22]["can_mark_expected"] is True
         assert by_port[8080]["can_mark_expected"] is False
         assert "sensor_or_decoy" in by_port[8080]["flags"]

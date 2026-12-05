@@ -29,8 +29,9 @@ from __future__ import annotations
 import ipaddress
 import logging
 import unicodedata
-from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import defusedxml.ElementTree as ElementTree
 import httpx
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 GET_ENTRY_ACTION = "GetGenericPortMappingEntry"
 
+UPNP_DEVICE_NAMESPACE = "urn:schemas-upnp-org:device-1-0"
 IGD_DEVICE_TYPES: frozenset[str] = frozenset({
     "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
     "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
@@ -48,6 +50,12 @@ WAN_CONNECTION_SERVICES: tuple[str, ...] = (
     "urn:schemas-upnp-org:service:WANIPConnection:1",
     "urn:schemas-upnp-org:service:WANIPConnection:2",
     "urn:schemas-upnp-org:service:WANPPPConnection:1",
+)
+# Any version of these is a WAN connection service: one the reader does not
+# know still means the gateway may be forwarding ports through it.
+WAN_CONNECTION_FAMILIES: tuple[str, ...] = (
+    "urn:schemas-upnp-org:service:WANIPConnection",
+    "urn:schemas-upnp-org:service:WANPPPConnection",
 )
 
 MAX_MAPPING_ENTRIES = 256
@@ -75,10 +83,93 @@ _SOAP_ENVELOPE = (
 
 @dataclass(frozen=True)
 class WanConnectionService:
-    """A gateway's WAN connection service and its absolute control URL."""
+    """A gateway's WAN connection service and its absolute control URL.
+
+    ``identity`` names the service in the exposure ledger, so the forwards
+    each WAN connection lists are kept apart (``wan_service_identity``). It
+    defaults to the service family and the control URL's path;
+    ``distinct_identities`` widens it when two services would share one.
+    """
 
     service_type: str
     control_url: str
+    identity: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.identity:
+            object.__setattr__(
+                self, "identity", wan_service_identity(self.service_type, self.control_url)
+            )
+
+
+def _service_family(service_type: str) -> str:
+    """``urn:...:WANIPConnection:2`` -> ``urn:...:WANIPConnection``."""
+    head, _, version = service_type.rpartition(":")
+    return head if head and version.isdigit() else service_type
+
+
+def wan_service_identity(service_type: str, control_url: str) -> str:
+    """How the exposure ledger names a WAN connection service.
+
+    The service family (WANIPConnection or WANPPPConnection, any version) and
+    the control URL's path and query. Distinct WAN connections on one UPnP
+    server must differ in one of those, or a request could not reach them
+    separately, and both are fixed by the router's firmware. The host is
+    always the gateway, and the port is left out because many routers' UPnP
+    servers pick a new one each time they start: keying on it would make
+    every forward look new after a router restart. A version is left out
+    because a router that declares v1 and v2 of a service at one control URL
+    serves one table through both.
+    """
+    family = _service_family(service_type)
+    try:
+        parts = urlsplit(control_url)
+    except ValueError:
+        return f"{family} {control_url}"
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    return f"{family} {path}"
+
+
+def distinct_identities(
+    services: Iterable[WanConnectionService],
+) -> tuple[WanConnectionService, ...]:
+    """The services, with identities that tell every distinct one apart.
+
+    Two services share a default identity only when they are reached at the
+    same path on different ports or schemes, for example two UPnP servers on
+    one gateway. Those, and only those, are named by their full control URL
+    instead. Services at one control URL in the same family keep one identity
+    because they are one table.
+    """
+    services = tuple(services)
+    urls: dict[str, set[str]] = {}
+    for service in services:
+        urls.setdefault(service.identity, set()).add(service.control_url)
+    return tuple(
+        replace(service, identity=f"{_service_family(service.service_type)} {service.control_url}")
+        if len(urls[service.identity]) > 1
+        else service
+        for service in services
+    )
+
+
+@dataclass(frozen=True)
+class IgdDescription:
+    """What one description document says about WAN connection services.
+
+    ``complete`` is true only when the document is a well-formed UPnP device
+    description and every WAN connection service it declares was usable.
+    Only a complete description that lists no service says "this document
+    offers no port mapping service". An incomplete one may hold a service the
+    sensor could not use: a declared service without a control URL, a
+    version the reader does not know, or one under a root device that is not
+    an Internet Gateway Device.
+    """
+
+    services: tuple[WanConnectionService, ...]
+    complete: bool
 
 
 @dataclass(frozen=True)
@@ -96,9 +187,11 @@ class GatewayDiscovery:
     responders: int
     gateway_answered: bool
     # Description documents the gateway offered that the sensor could not
-    # read: a LOCATION it would not fetch, a fetch that failed or was refused,
-    # or XML that did not parse. Any of them may hold a WAN connection
-    # service, so the discovery did not see everything the gateway offers.
+    # read in full: a LOCATION it would not fetch, a fetch that failed or was
+    # refused, a document that is not a UPnP device description, or one that
+    # declares a WAN connection service the sensor could not use. Any of them
+    # may hold a WAN connection service, so the discovery did not see
+    # everything the gateway offers.
     descriptions_unread: int = 0
 
     @property
@@ -122,6 +215,10 @@ class PortMappingEntry:
     description: str | None
     enabled: bool
     lease_duration: int  # seconds; 0 means permanent
+    # The identity of the WAN connection service whose table listed it
+    # (``WanConnectionService.identity``). The audit sets it when it merges
+    # the reads; the reader leaves it empty.
+    wan_service: str = ""
 
 
 @dataclass(frozen=True)
@@ -159,19 +256,55 @@ def _child_text(element, name: str) -> str | None:
     return None
 
 
-def parse_igd_description(
-    xml_text: str, location_url: str
-) -> list[WanConnectionService] | None:
+def _is_wan_connection(service_type: str | None) -> bool:
+    return service_type is not None and any(
+        service_type.startswith(family + ":") for family in WAN_CONNECTION_FAMILIES
+    )
+
+
+def _upnp_root_device(root):
+    """The root device of a well-formed UPnP device description, or None.
+
+    Well-formed means the document element is ``root`` in the UPnP device
+    namespace and it has a ``device`` child, in the same namespace, that
+    names its ``deviceType``. A gateway's maintenance or login page, an error
+    document, or any other XML fails this, however well-formed it is.
+    """
+    if root.tag != f"{{{UPNP_DEVICE_NAMESPACE}}}root":
+        return None
+    device = root.find(f"{{{UPNP_DEVICE_NAMESPACE}}}device")
+    if device is None:
+        return None
+    device_type = device.find(f"{{{UPNP_DEVICE_NAMESPACE}}}deviceType")
+    if device_type is None or not (device_type.text or "").strip():
+        return None
+    return device
+
+
+def parse_igd_description(xml_text: str, location_url: str) -> IgdDescription | None:
     """Return the WAN connection services an IGD description declares.
 
-    Returns None when the document is empty or is not XML that ``defusedxml``
-    accepts: the sensor could not read it, which says nothing about what the
-    gateway offers. Returns an empty list when the document parsed and its
-    root device is not an InternetGatewayDevice (v1 or v2), or declares no
-    WAN connection service. Control URLs are resolved against ``URLBase``
-    when present, otherwise against the description's own LOCATION URL. They
-    are not validated here: the reader checks each one against the gateway
-    address before it sends anything.
+    Returns None when the sensor cannot read the document as a UPnP device
+    description: it is empty, it is not XML that ``defusedxml`` accepts, or it
+    is well-formed XML of another kind (a maintenance page, an error
+    document). None says nothing about what the gateway offers.
+
+    Otherwise returns an ``IgdDescription``. It is ``complete`` with no
+    services only when a well-formed UPnP device description declares no WAN
+    connection service anywhere: that, and nothing else, means this document
+    offers no port mapping service. A declared WAN connection service the
+    sensor cannot use (no control URL, one that does not resolve, an unknown
+    version, or a root device that is not an InternetGatewayDevice v1 or v2)
+    makes the result incomplete; the usable services are still returned.
+
+    A document whose root lacks the UPnP namespace is still searched for an
+    IGD root device and its services, so a sloppy router is read, but it is
+    never complete: it cannot show that nothing else is there.
+
+    Control URLs are resolved against ``URLBase`` when present, otherwise
+    against the description's own LOCATION URL. They are not validated here:
+    the reader checks each one against the gateway address before it sends
+    anything.
     """
     if not xml_text.strip():
         return None
@@ -180,29 +313,54 @@ def parse_igd_description(
     except (ElementTree.ParseError, DefusedXmlException, ValueError):
         return None
 
-    root_device = next((child for child in root if _local(child.tag) == "device"), None)
-    if root_device is None or _child_text(root_device, "deviceType") not in IGD_DEVICE_TYPES:
-        return []
+    root_device = _upnp_root_device(root)
+    well_formed = root_device is not None
+    if root_device is None and _local(root.tag) == "root":
+        root_device = next((child for child in root if _local(child.tag) == "device"), None)
+    if root_device is None:
+        return None
+
+    declared = [
+        element for element in root_device.iter()
+        if _local(element.tag) == "service"
+        and _is_wan_connection(_child_text(element, "serviceType"))
+    ]
+    is_igd = _child_text(root_device, "deviceType") in IGD_DEVICE_TYPES
+    if not is_igd:
+        if not well_formed:
+            return None
+        if declared:
+            logger.warning(
+                "A UPnP description declares a WAN connection service outside an "
+                "Internet Gateway Device; it is not read"
+            )
+        return IgdDescription((), complete=not declared)
 
     base = _child_text(root, "URLBase") or location_url
     services: list[WanConnectionService] = []
-    seen: set[tuple[str, str]] = set()
-    for element in root_device.iter():
-        if _local(element.tag) != "service":
-            continue
+    unusable = 0
+    for element in declared:
         service_type = _child_text(element, "serviceType")
         control = _child_text(element, "controlURL")
         if service_type not in WAN_CONNECTION_SERVICES or not control:
+            unusable += 1
             continue
         try:
             absolute = urljoin(base, control)
         except ValueError:
+            unusable += 1
             continue
-        key = (service_type, absolute)
-        if key not in seen:
-            seen.add(key)
-            services.append(WanConnectionService(service_type, absolute))
-    return services
+        service = WanConnectionService(service_type, absolute)
+        if service not in services:
+            services.append(service)
+    if unusable:
+        logger.warning(
+            "A UPnP description declares %d WAN connection service(s) the sensor "
+            "cannot read", unusable,
+        )
+    if not services and not well_formed:
+        return None
+    return IgdDescription(tuple(services), complete=well_formed and unusable == 0)
 
 
 def is_gateway_url(url: str, gateway_ip: str) -> bool:

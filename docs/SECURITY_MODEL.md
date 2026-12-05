@@ -360,11 +360,15 @@ than letting the search follow a VPN's route. When no LAN host answers, the
 audit records that it could not look and changes no state, so silence never
 reads as "UPnP off". The same holds when the gateway answers but a description
 it offers cannot be read (a refused LOCATION, a failed or refused fetch, XML
-that does not parse): the audit records `description_unreadable` and changes no
-state. Only a description that was read and declares no WAN connection service
-counts as "UPnP off". If some descriptions were read and others were not, the
-table read is marked incomplete, so it can add mappings but never conclude one
-is gone. Redirects and environment proxies are disabled, each answer is capped
+that does not parse, well-formed XML that is not a UPnP device description such
+as a maintenance page, or a declared WAN connection service the sensor cannot
+use, such as one without a control URL): the audit records
+`description_unreadable` and changes no state. Only a well-formed UPnP device
+description (a `root` element in the `urn:schemas-upnp-org:device-1-0`
+namespace with a typed `device`) that declares no WAN connection service
+counts as "UPnP off". If some descriptions or services were read and others
+were not, the table read is marked incomplete, so it can add mappings but never
+conclude one is gone. Redirects and environment proxies are disabled, each answer is capped
 at 64 KiB on the wire and in memory (compressed answers are refused), and
 parsed with `defusedxml`, and a read stops at 256 entries and two minutes. Each run also requires Router Guard's gateway
 pin to be intact for the verified gateway address, and otherwise records
@@ -382,13 +386,27 @@ The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
 creates nothing and its answer carries no external address, and the probe
 never sends NAT-PMP opcode 0, whose answer is the public address.
 
-An operator's "Expected" is keyed on the device (or, for a device not in
-inventory, its address) and never passes to another device. The router
-forwards to an address, so when the address behind an active mapping comes to
-lead to a different device, to a device the inventory has just identified, or
-to the sensor or a decoy, the old row ends and the forward is recorded and
-alerted as a new mapping. A mapping to the sensor or a decoy can never be
-accepted.
+An operator's "Expected" is keyed on the WAN connection service and the
+device (or, for a device not in inventory, its address) and never passes to
+another device or another internet connection. The router forwards to an
+address, so when the address behind an active mapping comes to lead to a
+different device, to a device the inventory has just identified, or to the
+sensor or a decoy, the old row ends and the forward is recorded and alerted as
+a new mapping. A mapping to the sensor or a decoy can never be accepted.
+
+A gateway with several internet connections lists one table per WAN
+connection service, and each table is its own: two connections can use the
+same external port for different internal destinations. The audit tags every
+entry with the service that listed it and the ledger keys each row on that
+service as well as on protocol, external port, internal address, and internal
+port (schema V24), so an accepted forward on one connection cannot hide a
+forward to the sensor on another. A service is named by its family
+(`WANIPConnection` or `WANPPPConnection`) and its control URL's path, which the
+router's firmware fixes; the port is left out because many UPnP servers pick a
+new one at each start, and two services that would share a name (one path on
+two ports) are named by their full control URLs instead. The same forward on a
+second connection is a second way in, so it is a new exposure that alerts, and
+Expected on one connection does not cover it.
 
 A mapping's description is chosen by whichever device asked for it. It is
 bounded, stripped of control and format characters, stored locally, and shown

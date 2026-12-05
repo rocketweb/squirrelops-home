@@ -21,13 +21,20 @@ Rules (docs/specs/2026-12-02-internet-exposure-audit.md):
 4. High for remote shell, remote desktop, file, database, and camera stream
    ports (``port_risks.is_high_risk_exposure``) and for an unapproved or
    unknown device; Medium otherwise.
-5. "Expected" is keyed on device, protocol, and internal port, so a changed
-   external port or a renewed lease does not alert again. A device the
-   inventory does not know is keyed on its address until the inventory names
-   it. The router forwards to an address, so when that address comes to lead
-   to a different device (a DHCP change, a device newly named, the sensor or
-   a decoy), the old row ends and the forward is a new mapping: Expected never
-   passes from one device to another.
+5. "Expected" is keyed on WAN service, device, protocol, and internal port,
+   so a changed external port or a renewed lease does not alert again. A
+   device the inventory does not know is keyed on its address until the
+   inventory names it. The router forwards to an address, so when that
+   address comes to lead to a different device (a DHCP change, a device newly
+   named, the sensor or a decoy), the old row ends and the forward is a new
+   mapping: Expected never passes from one device to another.
+   A gateway with several internet connections lists a table for each WAN
+   connection service. Every row is keyed on the service it came from as well
+   as on what the router keys it on, so two services may use one external
+   port for different destinations and both are seen. The same forward
+   through a second WAN service is a second way in from the internet: a new
+   exposure that alerts, and Expected never passes from one service to
+   another.
 6. A mapping is gone only after ``REMOVAL_CONFIRM_READS`` consecutive complete
    reads without it. An incomplete read never removes anything. An alert
    closes when its last entry is gone or accepted.
@@ -64,6 +71,7 @@ from squirrelops_home_sensor.network.upnp_igd import (
     PortMappingEntry,
     PortMappingTable,
     WanConnectionService,
+    distinct_identities,
 )
 from squirrelops_home_sensor.security.network_identity import (
     ALERT_TYPE_FOR_KIND,
@@ -248,7 +256,8 @@ class ExposureLedger:
     Parameters
     ----------
     db:
-        Open aiosqlite connection with schema V19+ and ``aiosqlite.Row`` rows.
+        Open aiosqlite connection with schema V24+ (``port_mappings.wan_service``)
+        and ``aiosqlite.Row`` rows.
     event_bus:
         Event bus for ``alert.new`` and ``alert.updated``. Its ordering lock
         serializes the ledger with Clear History and with the API's
@@ -276,7 +285,13 @@ class ExposureLedger:
     # -- Recording a read ----------------------------------------------------
 
     async def record(self, report: RouterReport, *, status: str = "ok") -> RecordResult:
-        """Apply one audit's findings. Returns how many alerts it raised."""
+        """Apply one audit's findings. Returns how many alerts it raised.
+
+        Every entry in ``report.table`` must name the WAN service it came
+        from (``PortMappingEntry.wan_service``); the audit sets it.
+        """
+        if report.table is not None and any(not e.wan_service for e in report.table.entries):
+            raise ValueError("Every port mapping entry must name its WAN service")
         pending = _Pending()
         async with self._bus.serialized():
             try:
@@ -340,11 +355,22 @@ class ExposureLedger:
     async def _apply_table(
         self, table: PortMappingTable, now_iso: str
     ) -> tuple[set[int], list[int], set[int]]:
-        """Upsert this read's mappings. Returns (seen ids, new ids, touched alerts)."""
+        """Upsert this read's mappings. Returns (seen ids, new ids, touched alerts).
+
+        A row is found by its WAN service and by what the router keys a
+        mapping on within one service: protocol, external port, internal
+        address, and internal port. A row recorded before the ledger kept WAN
+        services apart (``wan_service`` NULL, schema before V24) is adopted by
+        the first entry in this read with the same router key: it takes that
+        entry's service and carries on, acceptance included. A legacy row no
+        entry adopts is missed like any other.
+        """
         cursor = await self._db.execute(
             "SELECT * FROM port_mappings WHERE removed_at IS NULL"
         )
-        active = {_key4(row): dict(row) for row in await cursor.fetchall()}
+        rows = [dict(row) for row in await cursor.fetchall()]
+        active = {_key(row): row for row in rows if row["wan_service"] is not None}
+        legacy = {_key4(row): row for row in rows if row["wan_service"] is None}
         seen: set[int] = set()
         new_ids: list[int] = []
         touched: set[int] = set()
@@ -352,11 +378,23 @@ class ExposureLedger:
         for entry in table.entries:
             if not entry.enabled:
                 continue
-            key = (entry.protocol, entry.external_port, entry.internal_client, entry.internal_port)
+            key = (
+                entry.wan_service, entry.protocol, entry.external_port,
+                entry.internal_client, entry.internal_port,
+            )
+            row = active.get(key)
+            if row is None:
+                row = legacy.pop(key[1:], None)
+                if row is not None:
+                    await self._db.execute(
+                        "UPDATE port_mappings SET wan_service = ? WHERE id = ?",
+                        (entry.wan_service, row["id"]),
+                    )
+                    row["wan_service"] = entry.wan_service
+                    active[key] = row
             device = await self._device_for_ip(entry.internal_client)
             device_id = device["id"] if device is not None else None
             sensor_target = await self._is_sensor_target(entry.internal_client)
-            row = active.get(key)
             if row is not None and row["id"] in seen:
                 continue
             if row is not None and _same_target(row, device_id, sensor_target):
@@ -385,18 +423,20 @@ class ExposureLedger:
             accepted_at, accepted_by = (None, None)
             if not sensor_target:
                 accepted_at, accepted_by = await self._inherited_acceptance(
-                    device_id, entry.internal_client, entry.protocol, entry.internal_port
+                    entry.wan_service, device_id, entry.internal_client,
+                    entry.protocol, entry.internal_port,
                 )
             cursor = await self._db.execute(
                 """INSERT INTO port_mappings
-                   (protocol, external_port, internal_ip, internal_port, device_id,
-                    description, accepted_at, accepted_by, first_seen, last_seen,
-                    sensor_target)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (wan_service, protocol, external_port, internal_ip, internal_port,
+                    device_id, description, accepted_at, accepted_by, first_seen,
+                    last_seen, sensor_target)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    entry.protocol, entry.external_port, entry.internal_client,
-                    entry.internal_port, device_id, entry.description,
-                    accepted_at, accepted_by, now_iso, now_iso, int(sensor_target),
+                    entry.wan_service, entry.protocol, entry.external_port,
+                    entry.internal_client, entry.internal_port, device_id,
+                    entry.description, accepted_at, accepted_by, now_iso, now_iso,
+                    int(sensor_target),
                 ),
             )
             mapping_id = cursor.lastrowid
@@ -408,7 +448,7 @@ class ExposureLedger:
                 new_ids.append(mapping_id)
 
         if table.complete:
-            for row in active.values():
+            for row in [*active.values(), *legacy.values()]:
                 if row["id"] in seen:
                     continue
                 missed = int(row.get("missed_reads") or 0) + 1
@@ -657,12 +697,12 @@ class ExposureLedger:
             return False
         cursor = await self._db.execute(
             """SELECT 1 FROM port_mappings
-               WHERE id > ? AND first_seen = ? AND protocol = ? AND external_port = ?
-                 AND internal_ip = ? AND internal_port = ?
+               WHERE id > ? AND first_seen = ? AND wan_service IS ? AND protocol = ?
+                 AND external_port = ? AND internal_ip = ? AND internal_port = ?
                LIMIT 1""",
             (
-                row["id"], row["removed_at"], row["protocol"], row["external_port"],
-                row["internal_ip"], row["internal_port"],
+                row["id"], row["removed_at"], row["wan_service"], row["protocol"],
+                row["external_port"], row["internal_ip"], row["internal_port"],
             ),
         )
         return await cursor.fetchone() is not None
@@ -688,6 +728,7 @@ class ExposureLedger:
         )
         return {
             "mapping_id": row["id"],
+            "wan_service": row["wan_service"],
             "protocol": row["protocol"],
             "external_port": row["external_port"],
             "internal_ip": row["internal_ip"],
@@ -831,10 +872,12 @@ class ExposureLedger:
     async def accept(self, mapping_id: int, *, accepted_by: str | None) -> AcceptResult:
         """Mark a mapping Expected.
 
-        Acceptance is keyed on device (or address, for an unknown device),
-        protocol, and internal port: every active mapping with that key is
-        accepted, and later mappings with it are accepted as they appear.
-        ``accepted_by`` is the accepting client certificate fingerprint.
+        Acceptance is keyed on WAN service, device (or address, for an
+        unknown device), protocol, and internal port: every active mapping
+        with that key is accepted, and later mappings with it are accepted as
+        they appear. The same forward through another WAN service is not
+        covered. ``accepted_by`` is the accepting client certificate
+        fingerprint.
         """
         pending = _Pending()
         resolved: list[int] = []
@@ -851,9 +894,9 @@ class ExposureLedger:
                 cursor = await self._db.execute(
                     f"""SELECT id, alert_id FROM port_mappings
                         WHERE removed_at IS NULL AND accepted_at IS NULL
-                          AND sensor_target = 0
+                          AND sensor_target = 0 AND wan_service IS ?
                           AND protocol = ? AND internal_port = ? AND {device_clause}""",
-                    (row["protocol"], row["internal_port"], *device_args),
+                    (row["wan_service"], row["protocol"], row["internal_port"], *device_args),
                 )
                 matches = [dict(match) for match in await cursor.fetchall()]
                 if row["accepted_at"] is None and all(m["id"] != mapping_id for m in matches):
@@ -980,15 +1023,26 @@ class ExposureLedger:
         return await cursor.fetchone()
 
     async def _inherited_acceptance(
-        self, device_id: int | None, internal_ip: str, protocol: str, internal_port: int
+        self,
+        wan_service: str,
+        device_id: int | None,
+        internal_ip: str,
+        protocol: str,
+        internal_port: int,
     ) -> tuple[str | None, str | None]:
+        """An earlier acceptance for this WAN service, device, protocol, and port.
+
+        A row recorded before V24 has no WAN service and passes its acceptance
+        on only by being adopted (``_apply_table``): the sensor cannot tell
+        which connection it was on.
+        """
         device_clause, device_args = _accept_key_clause(device_id, internal_ip)
         cursor = await self._db.execute(
             f"""SELECT accepted_at, accepted_by FROM port_mappings
-                WHERE accepted_at IS NOT NULL AND sensor_target = 0
+                WHERE accepted_at IS NOT NULL AND sensor_target = 0 AND wan_service = ?
                   AND protocol = ? AND internal_port = ? AND {device_clause}
                 ORDER BY accepted_at DESC LIMIT 1""",
-            (protocol, internal_port, *device_args),
+            (wan_service, protocol, internal_port, *device_args),
         )
         row = await cursor.fetchone()
         return (row["accepted_at"], row["accepted_by"]) if row is not None else (None, None)
@@ -1115,8 +1169,9 @@ class InternetExposureAudit:
         table: PortMappingTable | None = None
         if discovery.services:
             client = self._client_factory(context.gateway_ip)
+            services = distinct_identities(discovery.services)
             table = _merge(
-                [await client.read_port_mappings(service) for service in discovery.services]
+                [(service, await client.read_port_mappings(service)) for service in services]
             )
             if table.refused and not table.answered:
                 table = None
@@ -1332,17 +1387,33 @@ class ExposureAuditScheduler:
                 return
 
 
-def _merge(tables: Iterable[PortMappingTable]) -> PortMappingTable:
-    """One table from every WAN service's read; complete only if each was."""
-    tables = list(tables)
+def _merge(
+    reads: Iterable[tuple[WanConnectionService, PortMappingTable]],
+) -> PortMappingTable:
+    """One table from every WAN service's read; complete only if each was.
+
+    Each entry is tagged with the identity of the service that listed it.
+    Two services are separate tables: one may forward an external port to
+    the NAS and another the same port to the sensor, so nothing is merged
+    across services. Only an exact repeat (same service, protocol, external
+    port, internal address, and internal port) is dropped, which is what a
+    router that declares two versions of one service at one control URL
+    returns.
+    """
+    reads = list(reads)
+    tables = [table for _, table in reads]
     entries: list[PortMappingEntry] = []
-    seen: set[tuple[str, int]] = set()
-    for table in tables:
+    seen: set[tuple[str, str, int, str, int]] = set()
+    for service, table in reads:
         for entry in table.entries:
-            key = (entry.protocol, entry.external_port)
+            tagged = replace(entry, wan_service=service.identity)
+            key = (
+                tagged.wan_service, tagged.protocol, tagged.external_port,
+                tagged.internal_client, tagged.internal_port,
+            )
             if key not in seen:
                 seen.add(key)
-                entries.append(entry)
+                entries.append(tagged)
     return PortMappingTable(
         entries=tuple(entries),
         complete=bool(tables) and all(table.complete for table in tables),
@@ -1538,8 +1609,14 @@ def _same_target(row: dict[str, Any], device_id: int | None, sensor_target: bool
     return row["device_id"] == device_id and bool(row["sensor_target"]) == sensor_target
 
 
-def _key4(row: aiosqlite.Row) -> tuple[str, int, str, int]:
+def _key4(row: dict[str, Any]) -> tuple[str, int, str, int]:
+    """What the router keys a mapping on within one WAN service."""
     return (row["protocol"], row["external_port"], row["internal_ip"], row["internal_port"])
+
+
+def _key(row: dict[str, Any]) -> tuple[str | None, str, int, str, int]:
+    """A row's identity in the ledger: its WAN service and router key."""
+    return (row["wan_service"], *_key4(row))
 
 
 def _iso(value: datetime) -> str:

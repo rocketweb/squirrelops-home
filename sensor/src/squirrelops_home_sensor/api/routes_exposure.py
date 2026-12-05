@@ -18,6 +18,11 @@ router = APIRouter(prefix="/exposure", tags=["exposure"])
 
 class PortMappingItem(BaseModel):
     mapping_id: int
+    # The WAN connection service whose table lists the forward. Two rows
+    # that differ only here are the same forward on two internet
+    # connections. None for a row recorded before V24 that no read has
+    # listed since.
+    wan_service: str | None = None
     protocol: str
     external_port: int
     internal_ip: str

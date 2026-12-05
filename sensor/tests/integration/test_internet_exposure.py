@@ -60,6 +60,7 @@ NAS_MAC = "00:00:5E:00:53:20"
 ROUTER_MAC = "00:00:5e:00:53:01"
 IMPOSTOR_MAC = "00:00:5e:00:53:66"
 EXPOSURE = AlertType.SECURITY_INTERNET_EXPOSURE.value
+WAN_SERVICE = "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn"
 
 
 class Clock:
@@ -134,7 +135,9 @@ def _m(
     protocol: str = "tcp",
     description: str | None = "device-chosen text",
     enabled: bool = True,
+    wan_service: str = WAN_SERVICE,
 ) -> PortMappingEntry:
+    """One entry as the audit hands it to the ledger: tagged with its WAN service."""
     return PortMappingEntry(
         protocol=protocol,
         external_port=external_port,
@@ -143,6 +146,7 @@ def _m(
         description=description,
         enabled=enabled,
         lease_duration=0,
+        wan_service=wan_service,
     )
 
 
@@ -915,7 +919,17 @@ class TestAudit:
             WanConnectionService("urn:schemas-upnp-org:service:WANIPConnection:1", f"http://{GATEWAY}/ip"),
             WanConnectionService("urn:schemas-upnp-org:service:WANPPPConnection:1", f"http://{GATEWAY}/ppp"),
         ]
-        client = FakeClient(PortMappingTable((_m(2222, 22),), True, True))
+        tables = {
+            services[0].control_url: PortMappingTable((_m(2222, 22),), True, True),
+            services[1].control_url: PortMappingTable((_m(8443, 443),), True, True),
+        }
+
+        class Client(FakeClient):
+            async def read_port_mappings(self, service):
+                self.read.append(service)
+                return tables[service.control_url]
+
+        client = Client(PortMappingTable((), True, True))
 
         async def discover(gateway_ip: str):
             assert gateway_ip == GATEWAY
@@ -935,8 +949,10 @@ class TestAudit:
         outcome = await audit.run()
         assert outcome.status == "ok"
         assert client.read == services
-        (mapping,) = await _mappings(seeded)
-        assert mapping["internal_port"] == 22
+        assert [(m["internal_port"], m["wan_service"]) for m in await _mappings(seeded)] == [
+            (22, "urn:schemas-upnp-org:service:WANIPConnection /ip"),
+            (443, "urn:schemas-upnp-org:service:WANPPPConnection /ppp"),
+        ]
 
     @pytest.mark.asyncio
     async def test_no_igd_on_the_gateway_reports_upnp_off(self, seeded, ledger) -> None:
@@ -956,6 +972,283 @@ class TestAudit:
         status = await ledger.status()
         assert status["upnp_enabled"] is False
         assert status["natpmp_enabled"] is None
+
+
+WANIP = "urn:schemas-upnp-org:service:WANIPConnection:1"
+WAN1 = WanConnectionService(WANIP, f"http://{GATEWAY}:5000/ctl/IPConn")
+WAN2 = WanConnectionService(WANIP, f"http://{GATEWAY}:5000/ctl/IPConn2")
+
+
+class TablesByService:
+    """A gateway with one port mapping table per WAN connection service."""
+
+    def __init__(self) -> None:
+        self.tables: dict[str, tuple[PortMappingEntry, ...]] = {}
+
+    def set(self, service: WanConnectionService, *entries: PortMappingEntry) -> None:
+        self.tables[service.control_url] = entries
+
+    async def read_port_mappings(self, service: WanConnectionService) -> PortMappingTable:
+        return PortMappingTable(self.tables.get(service.control_url, ()), True, True)
+
+
+class TestSeveralWanServices:
+    """A gateway with two internet connections lists a table for each.
+
+    Each WAN connection service is its own table: two of them can use the
+    same external port for different internal destinations, and the same
+    forward on a second connection is a second way in from the internet.
+    Every forward on every service is recorded, alerted, and accepted on its
+    own.
+    """
+
+    def _audit(self, ledger, gateway: TablesByService) -> InternetExposureAudit:
+        async def discover(gateway_ip: str):
+            return GatewayDiscovery((WAN1, WAN2), responders=5, gateway_answered=True)
+
+        return InternetExposureAudit(
+            ledger=ledger,
+            gateway=lambda: GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR),
+            discover=discover,
+            client_factory=lambda gateway_ip: gateway,
+            nat_pmp_probe=None,
+        )
+
+    async def _run(self, audit, clock) -> None:
+        clock.advance()
+        assert (await audit.run()).status == "ok"
+        await _settle()
+
+    async def _accepted_nas_forward(self, seeded, ledger, clock) -> tuple[InternetExposureAudit, TablesByService]:
+        gateway = TablesByService()
+        gateway.set(WAN1, _m(8443, 443))
+        audit = self._audit(ledger, gateway)
+        await self._run(audit, clock)
+        (mapping,) = await _mappings(seeded)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+        return audit, gateway
+
+    @pytest.mark.asyncio
+    async def test_a_forward_to_the_sensor_on_a_second_wan_is_not_hidden(
+        self, seeded, ledger, clock
+    ) -> None:
+        """The second WAN forwards the same external port to the sensor."""
+        audit, gateway = await self._accepted_nas_forward(seeded, ledger, clock)
+
+        gateway.set(WAN2, _m(8443, 443, SENSOR))
+        await self._run(audit, clock)
+
+        sensor = [a for a in await _alerts(seeded) if a["issue_key"] == "exposure:sensor"]
+        assert len(sensor) == 1
+        assert sensor[0]["severity"] == Severity.HIGH.value
+        status = await ledger.status()
+        assert {(m["internal_ip"], m["state"]) for m in status["mappings"]} == {
+            (NAS, "accepted"), (SENSOR, "active"),
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_same_forward_on_a_second_wan_is_a_new_exposure(
+        self, seeded, ledger, clock
+    ) -> None:
+        audit, gateway = await self._accepted_nas_forward(seeded, ledger, clock)
+
+        gateway.set(WAN2, _m(8443, 443))
+        await self._run(audit, clock)
+
+        alerts = await _alerts(seeded)
+        assert [a["issue_key"] for a in alerts] == ["exposure:review", "exposure:tcp:443"]
+        assert alerts[1]["device_count"] == 1
+        states = sorted(m["state"] for m in (await ledger.status())["mappings"])
+        assert states == ["accepted", "active"]
+
+    @pytest.mark.asyncio
+    async def test_expected_on_one_wan_does_not_cover_another_external_port_on_the_second(
+        self, seeded, ledger, clock
+    ) -> None:
+        """Expected follows device, protocol and internal port on one WAN
+        service; a changed external port there stays quiet, but the second
+        connection is a different way in."""
+        audit, gateway = await self._accepted_nas_forward(seeded, ledger, clock)
+
+        gateway.set(WAN1, _m(9443, 443))
+        gateway.set(WAN2, _m(10443, 443))
+        await self._run(audit, clock)
+
+        alerts = await _alerts(seeded)
+        assert [a["issue_key"] for a in alerts] == ["exposure:review", "exposure:tcp:443"]
+        active = [m for m in (await ledger.status())["mappings"] if m["state"] == "active"]
+        assert [m["external_port"] for m in active] == [10443]
+
+    @pytest.mark.asyncio
+    async def test_expected_on_one_wan_leaves_the_same_forward_on_the_other_open(
+        self, seeded, ledger, clock
+    ) -> None:
+        gateway = TablesByService()
+        audit = self._audit(ledger, gateway)
+        await self._run(audit, clock)
+        gateway.set(WAN1, _m(8443, 443))
+        gateway.set(WAN2, _m(8443, 443))
+        await self._run(audit, clock)
+        first, second = await _mappings(seeded)
+
+        result = await ledger.accept(first["id"], accepted_by="fp")
+
+        (alert,) = await _alerts(seeded)
+        assert result.resolved_alert_ids == []
+        assert alert["device_count"] == 1
+        assert {e["mapping_id"]: e["state"] for e in _entries(alert)} == {
+            first["id"]: "accepted", second["id"]: "active",
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_forward_gone_from_one_wan_is_removed_there_only(
+        self, seeded, ledger, clock
+    ) -> None:
+        gateway = TablesByService()
+        gateway.set(WAN1, _m(8443, 443))
+        gateway.set(WAN2, _m(8443, 443))
+        audit = self._audit(ledger, gateway)
+        await self._run(audit, clock)
+        assert len(await _mappings(seeded)) == 2
+
+        gateway.set(WAN2)
+        for _ in range(REMOVAL_CONFIRM_READS):
+            await self._run(audit, clock)
+
+        first, second = await _mappings(seeded)
+        assert first["removed_at"] is None
+        assert second["removed_at"] is not None
+        (review,) = await _alerts(seeded)
+        assert review["device_count"] == 1
+        assert sorted(e["state"] for e in _entries(review)) == ["active", "removed"]
+
+
+    @pytest.mark.asyncio
+    async def test_a_new_upnp_port_after_a_router_restart_is_the_same_service(
+        self, seeded, ledger, clock
+    ) -> None:
+        """Many routers' UPnP servers pick a new port when they start. The
+        forwards are the same ones, so nothing alerts again."""
+        audit, gateway = await self._accepted_nas_forward(seeded, ledger, clock)
+        restarted = WanConnectionService(WANIP, f"http://{GATEWAY}:41952/ctl/IPConn")
+
+        async def discover(gateway_ip: str):
+            return GatewayDiscovery((restarted,), responders=5, gateway_answered=True)
+
+        gateway.tables[restarted.control_url] = gateway.tables[WAN1.control_url]
+        audit._discover = discover
+        for _ in range(REMOVAL_CONFIRM_READS + 1):
+            await self._run(audit, clock)
+
+        (mapping,) = await _mappings(seeded)
+        assert mapping["removed_at"] is None
+        assert mapping["accepted_at"] is not None
+        assert [a["issue_key"] for a in await _alerts(seeded)] == ["exposure:review"]
+
+    @pytest.mark.asyncio
+    async def test_two_upnp_servers_on_one_path_are_kept_apart(
+        self, seeded, ledger, clock
+    ) -> None:
+        first = WanConnectionService(WANIP, f"http://{GATEWAY}:5000/ctl/IPConn")
+        second = WanConnectionService(WANIP, f"http://{GATEWAY}:5001/ctl/IPConn")
+        gateway = TablesByService()
+        gateway.set(first, _m(8443, 443))
+        gateway.set(second, _m(8443, 443, SENSOR))
+
+        async def discover(gateway_ip: str):
+            return GatewayDiscovery((first, second), responders=5, gateway_answered=True)
+
+        audit = self._audit(ledger, gateway)
+        audit._discover = discover
+        await _read(ledger, clock)  # the review is established and empty
+        await self._run(audit, clock)
+
+        rows = await _mappings(seeded)
+        assert {(r["internal_ip"], r["wan_service"]) for r in rows} == {
+            (NAS, f"{WANIP.rsplit(':', 1)[0]} {first.control_url}"),
+            (SENSOR, f"{WANIP.rsplit(':', 1)[0]} {second.control_url}"),
+        }
+        assert "exposure:sensor" in {a["issue_key"] for a in await _alerts(seeded)}
+
+    @pytest.mark.asyncio
+    async def test_status_names_the_wan_service_of_each_forward(
+        self, seeded, ledger, clock
+    ) -> None:
+        gateway = TablesByService()
+        gateway.set(WAN1, _m(8443, 443))
+        gateway.set(WAN2, _m(8443, 443))
+        await self._run(self._audit(ledger, gateway), clock)
+
+        status = await ledger.status()
+        assert sorted(m["wan_service"] for m in status["mappings"]) == [
+            WAN1.identity, WAN2.identity,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_entry_without_a_wan_service_is_refused_before_any_write(
+        self, seeded, ledger, clock
+    ) -> None:
+        with pytest.raises(ValueError):
+            await _read(ledger, clock, _m(8443, 443, wan_service=""))
+        assert await _mappings(seeded) == []
+        assert (await ledger.status())["last_run_at"] is None
+
+
+class TestMappingsFromBeforeV24:
+    """Rows written before the ledger kept WAN services apart have none.
+
+    The next read adopts each one into the service that lists it, so an
+    upgrade raises nothing and keeps every Expected decision.
+    """
+
+    async def _legacy(self, db, ledger, clock, *entries: PortMappingEntry) -> None:
+        await _read(ledger, clock, *entries)
+        await db.execute("UPDATE port_mappings SET wan_service = NULL")
+        await db.commit()
+
+    @pytest.mark.asyncio
+    async def test_an_accepted_legacy_row_is_adopted_and_stays_accepted(
+        self, seeded, ledger, clock, published
+    ) -> None:
+        await self._legacy(seeded, ledger, clock, _m(8443, 443))
+        (mapping,) = await _mappings(seeded)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+        await _settle()
+        published.clear()
+
+        assert await _read(ledger, clock, _m(8443, 443)) == 0
+
+        (row,) = await _mappings(seeded)
+        assert row["id"] == mapping["id"]
+        assert row["wan_service"] == WAN_SERVICE
+        assert row["accepted_at"] is not None
+        assert published == []
+
+    @pytest.mark.asyncio
+    async def test_a_second_wan_listing_the_same_forward_is_news(
+        self, seeded, ledger, clock
+    ) -> None:
+        await self._legacy(seeded, ledger, clock, _m(8443, 443))
+        (mapping,) = await _mappings(seeded)
+        await ledger.accept(mapping["id"], accepted_by="fp")
+
+        other = "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn2"
+        assert await _read(ledger, clock, _m(8443, 443), _m(8443, 443, wan_service=other)) == 1
+
+        first, second = await _mappings(seeded)
+        assert (first["wan_service"], first["accepted_at"] is not None) == (WAN_SERVICE, True)
+        assert (second["wan_service"], second["accepted_at"]) == (other, None)
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_row_no_service_lists_is_removed_as_usual(
+        self, seeded, ledger, clock
+    ) -> None:
+        await self._legacy(seeded, ledger, clock, _m(8443, 443))
+        for _ in range(REMOVAL_CONFIRM_READS):
+            await _read(ledger, clock)
+        (row,) = await _mappings(seeded)
+        assert row["removed_at"] is not None
+        assert row["wan_service"] is None
 
 
 class TestDiscoverySilence:
@@ -1026,6 +1319,13 @@ _IGD_DESCRIPTION = f"""<?xml version="1.0"?>
 </root>"""
 
 
+_MAINTENANCE_PAGE = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Router maintenance</title></head>
+  <body><p>The router is updating its firmware. Try again later.</p></body>
+</html>"""
+
+
 def _ssdp_answer(location: str) -> str:
     return (
         "HTTP/1.1 200 OK\r\n"
@@ -1052,6 +1352,16 @@ def _describe_gateway(failure: str):
             return httpx.Response(200, text="<root><device><deviceType>")
         if failure == "oversized":
             return httpx.Response(200, content=b"<" * (MAX_XML_BYTES + 1))
+        if failure == "maintenance_page":
+            return httpx.Response(200, text=_MAINTENANCE_PAGE)
+        if failure == "wan_service_outside_a_gateway_device":
+            return httpx.Response(200, text=_IGD_DESCRIPTION.replace(
+                "InternetGatewayDevice:1", "MediaServer:1"
+            ))
+        if failure == "missing_control_url":
+            return httpx.Response(200, text=_IGD_DESCRIPTION.replace(
+                f"<controlURL>http://{GATEWAY}:5000/ctl/IPConn</controlURL>", ""
+            ))
         raise AssertionError(f"unexpected request to {request.url}")
 
     return location, handler
@@ -1078,7 +1388,11 @@ class TestUnreadableGatewayDescription:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "failure",
-        ["server_error", "connection_error", "malformed_xml", "oversized", "location_elsewhere"],
+        [
+            "server_error", "connection_error", "malformed_xml", "oversized",
+            "location_elsewhere", "maintenance_page", "missing_control_url",
+            "wan_service_outside_a_gateway_device",
+        ],
     )
     async def test_an_unreadable_description_never_clears_the_upnp_finding(
         self, seeded, ledger, clock, monkeypatch, failure
@@ -1152,7 +1466,7 @@ class TestUnreadableGatewayDescription:
         a real answer, unlike failing to read it."""
         media_server = _IGD_DESCRIPTION.replace(
             "InternetGatewayDevice:1", "MediaServer:1"
-        )
+        ).replace("WANIPConnection:1", "ContentDirectory:1")
         scanner = SSDPScanner(
             http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=media_server))
         )

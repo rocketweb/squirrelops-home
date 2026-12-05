@@ -1168,6 +1168,121 @@ class TestMigrationV19:
         await db.close()
 
 
+class TestMigrationV24:
+    """V24: each port mapping names the WAN connection service it came from."""
+
+    @staticmethod
+    async def _at_v22_with_rows(tmp_path) -> aiosqlite.Connection:
+        from squirrelops_home_sensor.db import migrations
+
+        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db.row_factory = aiosqlite.Row
+        real = list(migrations._MIGRATIONS)
+        migrations._MIGRATIONS[:] = [m for m in real if m[0] <= 22]
+        try:
+            await apply_migrations(db)
+        finally:
+            migrations._MIGRATIONS[:] = real
+        await db.execute(
+            """INSERT INTO port_mappings
+               (protocol, external_port, internal_ip, internal_port, accepted_at,
+                first_seen, last_seen)
+               VALUES ('tcp', 8443, '192.0.2.20', 443, 'x', 'x', 'x')"""
+        )
+        await db.commit()
+        return db
+
+    @pytest.mark.asyncio
+    async def test_v24_adds_the_column_and_keeps_existing_rows_unassigned(
+        self, tmp_path
+    ) -> None:
+        db = await self._at_v22_with_rows(tmp_path)
+        assert "wan_service" not in {
+            row["name"] for row in await (await db.execute("PRAGMA table_info(port_mappings)")).fetchall()
+        }
+
+        await apply_migrations(db)
+
+        cursor = await db.execute(
+            "SELECT wan_service, accepted_at, internal_port FROM port_mappings"
+        )
+        assert [tuple(row) for row in await cursor.fetchall()] == [(None, "x", 443)]
+        cursor = await db.execute("SELECT version FROM schema_version WHERE version >= 22")
+        assert [row[0] for row in await cursor.fetchall()] == [22, 24]
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v24_lets_two_wan_services_hold_the_same_forward(self, tmp_path) -> None:
+        db = await self._at_v22_with_rows(tmp_path)
+        try:
+            # Before V24 the active key had no room for a second connection.
+            with pytest.raises(aiosqlite.IntegrityError):
+                await db.execute(
+                    """INSERT INTO port_mappings
+                       (protocol, external_port, internal_ip, internal_port,
+                        first_seen, last_seen)
+                       VALUES ('tcp', 8443, '192.0.2.20', 443, 'x', 'x')"""
+                )
+            await db.rollback()
+
+            await apply_migrations(db)
+            insert = """INSERT INTO port_mappings
+                        (wan_service, protocol, external_port, internal_ip, internal_port,
+                         first_seen, last_seen)
+                        VALUES (?, 'tcp', 8443, '192.0.2.20', 443, 'x', 'x')"""
+            await db.execute(insert, ("wan-a",))
+            await db.execute(insert, ("wan-b",))
+            with pytest.raises(aiosqlite.IntegrityError):
+                await db.execute(insert, ("wan-a",))
+            # A removed row frees its key, as before.
+            await db.execute(
+                "UPDATE port_mappings SET removed_at = 'y' WHERE wan_service = 'wan-a'"
+            )
+            await db.execute(insert, ("wan-a",))
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v24_is_idempotent_and_survives_v19_running_again(self, tmp_path) -> None:
+        db = await self._at_v22_with_rows(tmp_path)
+        await apply_migrations(db)
+        await db.execute("DELETE FROM schema_version WHERE version = 24")
+        await db.commit()
+        await apply_migrations(db)
+        await apply_migrations(db)
+
+        cursor = await db.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_port_mappings_active'"
+        )
+        assert "wan_service" in (await cursor.fetchone())["sql"]
+        cursor = await db.execute("SELECT COUNT(*) FROM port_mappings")
+        assert (await cursor.fetchone())[0] == 1
+        cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v24_rolls_back_whole_when_the_version_write_fails(self, tmp_path) -> None:
+        from squirrelops_home_sensor.db.migrations import _apply_v24
+
+        db = await self._at_v22_with_rows(tmp_path)
+        await db.execute(
+            """CREATE TRIGGER refuse_v24 BEFORE INSERT ON schema_version
+               WHEN NEW.version = 24 BEGIN SELECT RAISE(ABORT, 'refused'); END"""
+        )
+        await db.commit()
+        with pytest.raises(aiosqlite.IntegrityError):
+            await _apply_v24(db)
+
+        cursor = await db.execute("PRAGMA table_info(port_mappings)")
+        assert "wan_service" not in {row["name"] for row in await cursor.fetchall()}
+        cursor = await db.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_port_mappings_active'"
+        )
+        assert "wan_service" not in (await cursor.fetchone())["sql"]
+        await db.close()
+
+
 class TestMigrationRunnerGaps:
     """A migration merged after a higher-numbered one still runs.
 
@@ -1461,7 +1576,7 @@ class TestUpgradeFromV13:
             await apply_migrations(db)
 
             cursor = await db.execute("SELECT version FROM schema_version ORDER BY version")
-            assert [row[0] for row in await cursor.fetchall()] == list(range(1, SCHEMA_VERSION + 1))
+            assert [row[0] for row in await cursor.fetchall()] == [version for version, _ in real]
 
             # Every row survives with its original values.
             for table in self._CARRIED_TABLES:

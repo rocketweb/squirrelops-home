@@ -21,8 +21,10 @@ from squirrelops_home_sensor.network.upnp_igd import (
     MAX_SOAP_BYTES,
     IGDClient,
     WanConnectionService,
+    distinct_identities,
     is_gateway_url,
     parse_igd_description,
+    wan_service_identity,
 )
 from tests.http_streams import StreamingMockTransport
 
@@ -144,8 +146,9 @@ def _service(service_type: str = WANIP_V1, control: str = f"http://{GATEWAY}:500
 class TestParseDescription:
     def test_finds_the_wan_ip_connection_on_igd_v1(self) -> None:
         xml = _description(IGD_V1, [(WANIP_V1, "/ctl/IPConn")])
-        services = parse_igd_description(xml, f"http://{GATEWAY}:5000/rootDesc.xml")
-        assert services == [_service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn")]
+        found = parse_igd_description(xml, f"http://{GATEWAY}:5000/rootDesc.xml")
+        assert found is not None and found.complete
+        assert found.services == (_service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn"),)
 
     def test_finds_v2_and_ppp_services_and_honours_url_base(self) -> None:
         xml = _description(
@@ -153,17 +156,61 @@ class TestParseDescription:
             [(WANIP_V2, "ctl/IP"), (WANPPP_V1, "/ctl/PPP")],
             url_base=f"http://{GATEWAY}:49000/",
         )
-        services = parse_igd_description(xml, f"http://{GATEWAY}:1900/desc.xml")
-        assert services == [
+        found = parse_igd_description(xml, f"http://{GATEWAY}:1900/desc.xml")
+        assert found is not None and found.complete
+        assert found.services == (
             _service(WANIP_V2, f"http://{GATEWAY}:49000/ctl/IP"),
             _service(WANPPP_V1, f"http://{GATEWAY}:49000/ctl/PPP"),
-        ]
+        )
 
-    def test_ignores_a_device_that_is_not_an_internet_gateway(self) -> None:
+    def test_a_upnp_description_without_a_wan_service_offers_nothing(self) -> None:
+        """The one answer that means "no port mapping service here"."""
+        for device_type in (IGD_V1, "urn:schemas-upnp-org:device:MediaServer:1"):
+            found = parse_igd_description(
+                _description(device_type, []), f"http://{GATEWAY}/d.xml"
+            )
+            assert found is not None
+            assert found.services == ()
+            assert found.complete
+
+    def test_a_wan_service_outside_an_internet_gateway_is_not_read_or_ruled_out(self) -> None:
         xml = _description(
             "urn:schemas-upnp-org:device:MediaServer:1", [(WANIP_V1, "/ctl/IPConn")]
         )
-        assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") == []
+        found = parse_igd_description(xml, f"http://{GATEWAY}/d.xml")
+        assert found is not None
+        assert found.services == ()
+        assert not found.complete
+
+    @pytest.mark.parametrize("control", ["", "   "])
+    def test_a_wan_service_without_a_control_url_is_unusable_not_absent(
+        self, control: str
+    ) -> None:
+        xml = _description(IGD_V1, [(WANIP_V1, "/ctl/IPConn"), (WANPPP_V1, control)])
+        found = parse_igd_description(xml, f"http://{GATEWAY}:5000/rootDesc.xml")
+        assert found is not None
+        assert found.services == (_service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn"),)
+        assert not found.complete
+
+    def test_a_wan_service_version_the_reader_does_not_know_is_unusable_not_absent(
+        self,
+    ) -> None:
+        xml = _description(IGD_V1, [("urn:schemas-upnp-org:service:WANIPConnection:3", "/x")])
+        found = parse_igd_description(xml, f"http://{GATEWAY}/d.xml")
+        assert found is not None
+        assert found.services == ()
+        assert not found.complete
+
+    def test_a_description_without_the_upnp_namespace_is_read_but_never_complete(
+        self,
+    ) -> None:
+        xml = _description(IGD_V1, [(WANIP_V1, "/ctl/IPConn")]).replace(
+            ' xmlns="urn:schemas-upnp-org:device-1-0"', ""
+        )
+        found = parse_igd_description(xml, f"http://{GATEWAY}:5000/rootDesc.xml")
+        assert found is not None
+        assert found.services == (_service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn"),)
+        assert not found.complete
 
     @pytest.mark.parametrize("xml", ["", "<root", "<!DOCTYPE x [<!ENTITY a 'b'>]><root/>"])
     def test_malformed_or_hostile_xml_is_unreadable_not_empty(self, xml: str) -> None:
@@ -171,8 +218,79 @@ class TestParseDescription:
         "this gateway offers no WAN service" (an empty list)."""
         assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") is None
 
-    def test_a_readable_document_without_a_root_device_offers_nothing(self) -> None:
-        assert parse_igd_description("<root/>", f"http://{GATEWAY}/d.xml") == []
+    @pytest.mark.parametrize(
+        "xml",
+        [
+            # A gateway's maintenance or login page, served as XHTML.
+            '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml">'
+            "<head><title>Router maintenance</title></head>"
+            "<body><p>Firmware update in progress.</p></body></html>",
+            "<html><body><p>Please log in</p></body></html>",
+            # Well-formed XML that is not a UPnP device description.
+            "<root/>",
+            "<root><device><deviceType>x</deviceType></device></root>",
+            '<root xmlns="urn:schemas-upnp-org:device-1-0"/>',
+            '<root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion/></root>',
+            '<root xmlns="urn:example:other"><device>'
+            f"<deviceType>{IGD_V1}</deviceType></device></root>",
+            '<root xmlns="urn:schemas-upnp-org:device-1-0"><device>'
+            "<friendlyName>No type</friendlyName></device></root>",
+            '<error xmlns="urn:schemas-upnp-org:device-1-0"><device>'
+            f"<deviceType>{IGD_V1}</deviceType></device></error>",
+        ],
+    )
+    def test_a_document_that_is_not_a_upnp_description_is_unreadable(self, xml: str) -> None:
+        """Only a UPnP device description can say the gateway offers no WAN
+        service. A maintenance page or any other document says nothing."""
+        assert parse_igd_description(xml, f"http://{GATEWAY}/d.xml") is None
+
+
+class TestWanServiceIdentity:
+    """How the exposure ledger tells WAN connection services apart."""
+
+    def test_family_and_path_name_a_service(self) -> None:
+        assert wan_service_identity(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn") == (
+            "urn:schemas-upnp-org:service:WANIPConnection /ctl/IPConn"
+        )
+        assert _service(WANIP_V1).identity == wan_service_identity(
+            WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn"
+        )
+
+    def test_a_new_port_after_a_router_restart_keeps_the_identity(self) -> None:
+        before = _service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn")
+        after = _service(WANIP_V1, f"http://{GATEWAY}:41952/ctl/IPConn")
+        assert before.identity == after.identity
+
+    def test_two_versions_at_one_control_url_are_one_service(self) -> None:
+        assert _service(WANIP_V1).identity == _service(WANIP_V2).identity
+
+    def test_paths_queries_and_families_tell_services_apart(self) -> None:
+        identities = {
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl/IPConn").identity,
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl/IPConn2").identity,
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl?wan=1").identity,
+            _service(WANIP_V1, f"http://{GATEWAY}/ctl?wan=2").identity,
+            _service(WANPPP_V1, f"http://{GATEWAY}/ctl/IPConn").identity,
+        }
+        assert len(identities) == 5
+
+    def test_two_servers_on_one_path_are_named_by_their_full_control_urls(self) -> None:
+        first = _service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/IPConn")
+        second = _service(WANIP_V1, f"http://{GATEWAY}:5001/ctl/IPConn")
+        other = _service(WANIP_V1, f"http://{GATEWAY}:5000/ctl/Other")
+        named = distinct_identities([first, second, other])
+        assert [service.identity for service in named] == [
+            f"urn:schemas-upnp-org:service:WANIPConnection http://{GATEWAY}:5000/ctl/IPConn",
+            f"urn:schemas-upnp-org:service:WANIPConnection http://{GATEWAY}:5001/ctl/IPConn",
+            other.identity,
+        ]
+        assert [service.control_url for service in named] == [
+            first.control_url, second.control_url, other.control_url,
+        ]
+
+    def test_one_control_url_declared_twice_is_not_a_collision(self) -> None:
+        services = [_service(WANIP_V1), _service(WANIP_V2)]
+        assert distinct_identities(services) == tuple(services)
 
 
 class TestGatewayUrl:
