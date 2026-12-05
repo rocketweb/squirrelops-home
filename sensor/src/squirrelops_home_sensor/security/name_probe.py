@@ -26,8 +26,6 @@ the ARP sweep. Rounds follow the hours this LAN is busy (see
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import ipaddress
 import json
 import logging
@@ -46,7 +44,6 @@ import aiosqlite
 from squirrelops_home_sensor.decoys.profile import (
     NameProbeProfile,
     compile_name_probe_profile,
-    derive_key,
 )
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
 from squirrelops_home_sensor.security import probe_schedule
@@ -72,6 +69,8 @@ from squirrelops_home_sensor.security.probe_names import (
     NoNameAvailableError,
     ProbeNameGenerator,
     canonical,
+    history_digest,
+    history_key,
     host_label,
 )
 
@@ -290,7 +289,7 @@ class NameProbe:
         self._db = db
         self._config = config
         self._profile: NameProbeProfile = compile_name_probe_profile(seed)
-        self._history_key = derive_key(seed, "name_probe", "history")
+        self._history_key = history_key(seed)
         self._transport = transport
         self._recorder = recorder
         self._self_addresses = self_addresses
@@ -626,9 +625,7 @@ class NameProbe:
         return name, shape
 
     def _digest(self, name: str) -> str:
-        return hmac.new(
-            self._history_key, canonical(name).encode("utf-8"), hashlib.sha256
-        ).hexdigest()
+        return history_digest(self._history_key, name)
 
     async def _used_digests(self) -> set[str]:
         async with self._db.execute("SELECT digest FROM name_probe_history") as cursor:

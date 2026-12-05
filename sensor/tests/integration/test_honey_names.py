@@ -128,6 +128,47 @@ class TestBait:
         honey = (await credential_rows(db, 2))[0]["canary_hostname"]
         assert honey != expected_first
 
+    @pytest.mark.parametrize("source", ["history", "observation", "recurring"])
+    async def test_honey_name_avoids_names_the_tripwire_used_or_will_reuse(
+        self, db: Any, source: str
+    ) -> None:
+        # A tripwire lookup of a honey name would read as bait followed, and an
+        # answer to a honey name would read as poisoning. The history keeps only
+        # a keyed digest of each probed name, so the check has to use the key.
+        import hmac
+
+        from squirrelops_home_sensor.decoys.profile import compile_honey_name, derive_key
+
+        await insert_decoy(db, 1, "file_share")  # take ID 1 so the next decoy is 2
+        expected_first = compile_honey_name(SEED, decoy_type="dev_server", decoy_id=2)
+        label = expected_first.split(".")[0]
+        if source == "history":
+            digest = hmac.new(
+                derive_key(SEED, "name_probe", "history"), label.encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            await db.execute(
+                "INSERT INTO name_probe_history (digest, probed_at) VALUES (?, ?)", (digest, NOW)
+            )
+        elif source == "observation":
+            await db.execute(
+                """INSERT INTO name_probe_observations
+                   (probed_at, protocol, answered_by_ip, probe_round, stage, probed_name)
+                   VALUES (?, 'mdns', ?, 'round-1', 'probe', ?)""",
+                (NOW, PEER, label.upper()),
+            )
+        else:
+            await db.execute(
+                """INSERT INTO name_probe_recurring (name, added_at, due_at, retire_at)
+                   VALUES (?, ?, ?, ?)""",
+                (label, NOW, NOW, "2027-01-01T00:00:00.000000Z"),
+            )
+        await db.commit()
+
+        decoy, _ = await orchestrator(db)._create_and_persist("dev_server")
+        assert decoy.decoy_id == 2
+        honey = (await credential_rows(db, 2))[0]["canary_hostname"]
+        assert honey.split(".")[0] != label
+
 
 class TestUpgradeSwap:
     async def test_legacy_env_takes_its_honey_name_and_template_once(self, db: Any) -> None:

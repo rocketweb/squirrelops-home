@@ -802,7 +802,7 @@ class DecoyOrchestrator:
                 self._deployment_secret,
                 decoy_type=decoy_type,
                 decoy_id=decoy_id,
-                reserved=await reserved_labels(self._db),
+                reserved=await reserved_labels(self._db, seed=self._deployment_secret),
             )
             env_template = compile_env_template(
                 self._deployment_secret, decoy_type=decoy_type, decoy_id=decoy_id
@@ -953,7 +953,7 @@ class DecoyOrchestrator:
                 self._deployment_secret,
                 decoy_type=decoy_type,
                 decoy_id=decoy_id,
-                reserved=await reserved_labels(self._db),
+                reserved=await reserved_labels(self._db, seed=self._deployment_secret),
             )
             swapped = swap_database_host(value, honey_name)
             if swapped is not None:

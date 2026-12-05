@@ -17,12 +17,18 @@ Constraints that hold for every draw:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
 import secrets
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from squirrelops_home_sensor.decoys.profile import NAME_PROBE_SHAPES, NameProbeProfile
+from squirrelops_home_sensor.decoys.profile import (
+    NAME_PROBE_SHAPES,
+    NameProbeProfile,
+    derive_key,
+)
 
 NAME_SHAPE_TYPO, NAME_SHAPE_STALE, NAME_SHAPE_LEGACY = NAME_PROBE_SHAPES
 
@@ -102,6 +108,16 @@ def host_label(raw: object) -> str | None:
 def canonical(name: str) -> str:
     """The form two names are compared in: case-folded first label."""
     return name.strip().rstrip(".").split(".", 1)[0].casefold()
+
+
+def history_key(seed: bytes) -> bytes:
+    """The key ``name_probe_history`` digests probed names under."""
+    return derive_key(seed, "name_probe", "history")
+
+
+def history_digest(key: bytes, name: str) -> str:
+    """The keyed digest ``name_probe_history`` stores for a probed name, never the name."""
+    return hmac.new(key, canonical(name).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def is_plausible(name: str, max_length: int) -> bool:
