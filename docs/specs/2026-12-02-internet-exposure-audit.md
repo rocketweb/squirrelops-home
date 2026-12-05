@@ -184,9 +184,21 @@ What 2.3.0 ships, where it differs from the draft above.
   or refused fetch, XML that does not parse), the audit records `description_unreadable` and
   changes no UPnP or mapping state; a NAT-PMP answer from the same run still counts.
   `GatewayDiscovery.descriptions_unread` carries the count, and `parse_igd_description` returns
-  None for a document it could not parse, distinct from the empty list of a readable one with no
-  WAN service. When some descriptions yield WAN services and others could not be read, the merged
-  table is marked incomplete: it can add mappings but never removes one.
+  None for a document it could not parse, distinct from the complete, empty result of a readable
+  one with no WAN service. When some descriptions yield WAN services and others could not be
+  read, the merged table is marked incomplete: it can add mappings but never removes one.
+- **Only a UPnP description can say "no UPnP".** A gateway that serves a well-formed maintenance
+  or login page where its description should be used to look like a gateway with no WAN service,
+  and three such audits resolved a real `exposure:upnp-enabled` finding. `parse_igd_description`
+  now returns None unless the document is a well-formed UPnP device description: a `root`
+  element in the `urn:schemas-upnp-org:device-1-0` namespace with a `device` child that names its
+  `deviceType`. Its result (`IgdDescription`) is complete only when every WAN connection service
+  the document declares is usable. A declared WAN connection service without a control URL, with
+  one that does not resolve, of a version the reader does not know, or under a root device that
+  is not an Internet Gateway Device makes the description unread; it used to be skipped as
+  though absent. Usable services from such a document are still read, under the incomplete-table
+  rule above. A document without the UPnP namespace whose root is still an Internet Gateway
+  Device is read for its services but never complete.
 - **Bounded in memory, not only on the wire.** The description and SOAP readers send
   `Accept-Encoding: identity`, refuse any answer with another `Content-Encoding` before a
   decoder runs, and read the raw body with the limit checked before each chunk is kept

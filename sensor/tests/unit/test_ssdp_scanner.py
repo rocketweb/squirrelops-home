@@ -310,6 +310,13 @@ _IGD_XML = """<?xml version="1.0"?>
 </root>"""
 
 
+_MAINTENANCE_PAGE = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Router maintenance</title></head>
+  <body><p>The router is updating its firmware. Try again later.</p></body>
+</html>"""
+
+
 def _ssdp_reply(location: str) -> str:
     return (
         "HTTP/1.1 200 OK\r\n"
@@ -378,6 +385,15 @@ class TestGatewayServices:
             ),
             ("http://198.51.100.7/rootDesc.xml", httpx.Response(200, text=_IGD_XML)),
             ("http://router.example/rootDesc.xml", httpx.Response(200, text=_IGD_XML)),
+            ("http://192.0.2.1:5000/rootDesc.xml", httpx.Response(200, text=_MAINTENANCE_PAGE)),
+            (
+                "http://192.0.2.1:5000/rootDesc.xml",
+                httpx.Response(200, text=_IGD_XML.replace("<controlURL>/ctl/IPConn</controlURL>", "")),
+            ),
+            (
+                "http://192.0.2.1:5000/rootDesc.xml",
+                httpx.Response(200, text=_IGD_XML.replace("/ctl/IPConn", " ")),
+            ),
         ],
     )
     async def test_a_description_the_gateway_offered_but_could_not_be_read_is_counted(
@@ -413,7 +429,9 @@ class TestGatewayServices:
     async def test_a_readable_description_without_a_wan_service_is_complete(
         self, monkeypatch
     ) -> None:
-        media_server = _IGD_XML.replace("InternetGatewayDevice:1", "MediaServer:1")
+        media_server = _IGD_XML.replace("InternetGatewayDevice:1", "MediaServer:1").replace(
+            "WANIPConnection:1", "ContentDirectory:1"
+        )
         scanner = SSDPScanner(
             http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=media_server))
         )
@@ -425,6 +443,29 @@ class TestGatewayServices:
         discovery = await scanner.gateway_services("192.0.2.1")
         assert discovery.services == ()
         assert discovery.complete
+
+    @pytest.mark.asyncio
+    async def test_a_wan_service_without_a_control_url_leaves_the_description_unread(
+        self, monkeypatch
+    ) -> None:
+        """The readable service is still read; the other one may hold
+        mappings, so the description does not count as read in full."""
+        second = """<service>
+          <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+        </service></serviceList>"""
+        partial = _IGD_XML.replace("</serviceList>", second, 1)
+        scanner = SSDPScanner(
+            http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=partial))
+        )
+
+        async def fake_msearch():
+            return [(_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1")]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert [s.control_url for s in discovery.services] == ["http://192.0.2.1:5000/ctl/IPConn"]
+        assert discovery.descriptions_unread == 1
+        assert not discovery.complete
 
     @pytest.mark.asyncio
     async def test_locations_past_the_cap_are_counted_unread(self, monkeypatch) -> None:

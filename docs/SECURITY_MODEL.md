@@ -347,11 +347,15 @@ than letting the search follow a VPN's route. When no LAN host answers, the
 audit records that it could not look and changes no state, so silence never
 reads as "UPnP off". The same holds when the gateway answers but a description
 it offers cannot be read (a refused LOCATION, a failed or refused fetch, XML
-that does not parse): the audit records `description_unreadable` and changes no
-state. Only a description that was read and declares no WAN connection service
-counts as "UPnP off". If some descriptions were read and others were not, the
-table read is marked incomplete, so it can add mappings but never conclude one
-is gone. Redirects and environment proxies are disabled, each answer is capped
+that does not parse, well-formed XML that is not a UPnP device description such
+as a maintenance page, or a declared WAN connection service the sensor cannot
+use, such as one without a control URL): the audit records
+`description_unreadable` and changes no state. Only a well-formed UPnP device
+description (a `root` element in the `urn:schemas-upnp-org:device-1-0`
+namespace with a typed `device`) that declares no WAN connection service
+counts as "UPnP off". If some descriptions or services were read and others
+were not, the table read is marked incomplete, so it can add mappings but never
+conclude one is gone. Redirects and environment proxies are disabled, each answer is capped
 at 64 KiB on the wire and in memory (compressed answers are refused), and
 parsed with `defusedxml`, and a read stops at 256 entries and two minutes. Each run also requires Router Guard's gateway
 pin to be intact for the verified gateway address, and otherwise records

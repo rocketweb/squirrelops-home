@@ -1291,11 +1291,15 @@ What it cannot tell you:
 - **When the router's description cannot be read.** If the router answers the
   UPnP search but the sensor cannot read the description it points to (the
   request fails, the answer is too large, compressed, or not valid XML, or it
-  points at another address), the sensor could not look either. The card says
-  so, UPnP is not reported as off, and the forwards and findings it already
-  knows are kept. If the router offers several descriptions and only some can
-  be read, the sensor reads the forwards it can reach but does not treat any
-  forward as gone until a read covers every description.
+  points at another address), the sensor could not look either. The same goes
+  for an answer that is valid XML but not a UPnP description, such as the
+  router's maintenance or login page, and for a description that lists a port
+  forwarding service without saying where to reach it. The card says so, UPnP
+  is not reported as off, and the forwards and findings it already knows are
+  kept. Only a proper UPnP description that lists no port forwarding service
+  counts as UPnP off. If the router offers several descriptions or services
+  and only some can be read, the sensor reads the forwards it can reach but
+  does not treat any forward as gone until a read covers every one.
 - **Where it runs.** The audit needs the router address the macOS helper
   verifies, so the Linux container does not read the router yet. It has its own
   schedule, separate from Squirrel Scouts, so it runs on every profile,

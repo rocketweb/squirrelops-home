@@ -223,12 +223,16 @@ class SSDPScanner:
         answers while the gateway stays silent is a gateway without UPnP, and
         a LAN where nobody answers is one the sensor could not hear.
 
-        A description the gateway offered but the sensor could not read is
-        counted in ``descriptions_unread``: a LOCATION it will not fetch or
-        that is past ``MAX_GATEWAY_LOCATIONS``, a failed or refused fetch, or
-        XML that does not parse. That is "could not look", never "no UPnP".
-        Only a description that was read and declares no WAN connection
-        service says the gateway offers none.
+        A description the gateway offered but the sensor could not read in
+        full is counted in ``descriptions_unread``: a LOCATION it will not
+        fetch or that is past ``MAX_GATEWAY_LOCATIONS``, a failed or refused
+        fetch, XML that does not parse, a document that is not a UPnP device
+        description (a maintenance or login page), or a declared WAN
+        connection service it cannot use, such as one without a control URL.
+        That is "could not look", never "no UPnP". Usable services from a
+        partly readable description are still returned. Only a well-formed
+        UPnP device description that declares no WAN connection service says
+        the gateway offers none (``parse_igd_description``).
         """
         responses = await self._send_msearch()
         responders = {source_ip for _, source_ip in responses}
@@ -258,10 +262,11 @@ class SSDPScanner:
             for location in locations:
                 text = await self._fetch_text(client, location, gateway_ip)
                 found = parse_igd_description(text, location) if text is not None else None
-                if found is None:
+                if found is None or not found.complete:
                     unread.add(location)
+                if found is None:
                     continue
-                for service in found:
+                for service in found.services:
                     if service not in services:
                         services.append(service)
         if unread:

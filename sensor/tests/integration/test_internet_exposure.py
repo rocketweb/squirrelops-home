@@ -1026,6 +1026,13 @@ _IGD_DESCRIPTION = f"""<?xml version="1.0"?>
 </root>"""
 
 
+_MAINTENANCE_PAGE = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Router maintenance</title></head>
+  <body><p>The router is updating its firmware. Try again later.</p></body>
+</html>"""
+
+
 def _ssdp_answer(location: str) -> str:
     return (
         "HTTP/1.1 200 OK\r\n"
@@ -1052,6 +1059,16 @@ def _describe_gateway(failure: str):
             return httpx.Response(200, text="<root><device><deviceType>")
         if failure == "oversized":
             return httpx.Response(200, content=b"<" * (MAX_XML_BYTES + 1))
+        if failure == "maintenance_page":
+            return httpx.Response(200, text=_MAINTENANCE_PAGE)
+        if failure == "wan_service_outside_a_gateway_device":
+            return httpx.Response(200, text=_IGD_DESCRIPTION.replace(
+                "InternetGatewayDevice:1", "MediaServer:1"
+            ))
+        if failure == "missing_control_url":
+            return httpx.Response(200, text=_IGD_DESCRIPTION.replace(
+                f"<controlURL>http://{GATEWAY}:5000/ctl/IPConn</controlURL>", ""
+            ))
         raise AssertionError(f"unexpected request to {request.url}")
 
     return location, handler
@@ -1078,7 +1095,11 @@ class TestUnreadableGatewayDescription:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "failure",
-        ["server_error", "connection_error", "malformed_xml", "oversized", "location_elsewhere"],
+        [
+            "server_error", "connection_error", "malformed_xml", "oversized",
+            "location_elsewhere", "maintenance_page", "missing_control_url",
+            "wan_service_outside_a_gateway_device",
+        ],
     )
     async def test_an_unreadable_description_never_clears_the_upnp_finding(
         self, seeded, ledger, clock, monkeypatch, failure
@@ -1152,7 +1173,7 @@ class TestUnreadableGatewayDescription:
         a real answer, unlike failing to read it."""
         media_server = _IGD_DESCRIPTION.replace(
             "InternetGatewayDevice:1", "MediaServer:1"
-        )
+        ).replace("WANIPConnection:1", "ContentDirectory:1")
         scanner = SSDPScanner(
             http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=media_server))
         )
