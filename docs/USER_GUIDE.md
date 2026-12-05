@@ -1285,13 +1285,13 @@ connection comes up.
   ARP cache. Each scan it sends one ARP request for every address on the LAN
   and records the replies that reach the sensor host within three seconds:
   answers to its own requests, and any other reply that claims an address and
-  is sent to the sensor host or broadcast. It keeps only the first reply for
-  each address in a scan. A device that answers for the gateway address before
-  the router does is seen as the gateway answering from a new MAC address; one
-  that answers after the router is not seen in that scan, so a spoofer racing
-  the router can appear in some scans and not others. An ARP spoof aimed only
-  at another device, whose replies go to that device and not to the sensor
-  host, is not visible on Linux either.
+  is sent to the sensor host or broadcast. It keeps every distinct reply for
+  an address, so a device that answers for the gateway address alongside the
+  router within those three seconds shows up as the gateway answering from
+  more than one MAC address. A spoofer that stays quiet during the sweep is not
+  seen in that scan. An ARP spoof aimed only at another device, whose replies
+  go to that device and not to the sensor host, is not visible on Linux
+  either.
 - **First use.** Trust on first use cannot tell whether the router was already
   being impersonated when the sensor started. Check the pins once, against the
   router's label or its admin page, and confirm them: the dashboard prompt

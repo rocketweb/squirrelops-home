@@ -145,10 +145,10 @@ legitimately replaced router, blocking its MAC takes the network down.
 - On macOS the sensor sees ARP through its own host's cache. A spoof that poisons only one other
   victim and never broadcasts is not visible. Pin comparison across scans catches the common
   broadcast case.
-- On Linux the helper's ARP sweep (`srp`, one request per LAN address, three second window, first
-  reply per address) sees the first reply that reaches the sensor host for each address. A
-  claimant that answers before the router is seen; one that answers after it is not seen in that
-  scan; a spoof aimed only at another device is not visible.
+- On Linux the helper's ARP sweep (`srp` with `multi=True`, one request per LAN address, three
+  second window) keeps every distinct reply that reaches the sensor host, so a claimant answering
+  alongside the router in the same window is a contested gateway. A claimant that stays quiet
+  during the sweep is not seen in that scan; a spoof aimed only at another device is not visible.
 - First-use pinning cannot detect an impersonation that was already in place at install. The
   dashboard prompt asks the operator to check.
 - On macOS the DHCP check reads the sensor host's own lease, so it detects a rogue server only

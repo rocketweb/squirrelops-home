@@ -136,6 +136,34 @@ class TestLinuxPrivilegedOpsARPScan:
         assert ("192.168.1.2", "aa:bb:cc:dd:ee:02") in results
 
     @pytest.mark.asyncio
+    async def test_arp_scan_keeps_every_claimant_of_one_address(self) -> None:
+        """Two MACs answering for the gateway in one sweep are both reported.
+
+        scapy keeps only the first answer per request unless ``multi`` is set,
+        which hid a spoofer racing the router from the identity-conflict check.
+        A device repeating the same answer is reported once.
+        """
+        answers = []
+        for mac in ("00:00:5e:00:53:01", "00:00:5e:00:53:66", "00:00:5e:00:53:66"):
+            received = MagicMock()
+            received.psrc = "192.0.2.1"
+            received.hwsrc = mac
+            answers.append((MagicMock(), received))
+        mock_srp = MagicMock(return_value=(answers, []))
+
+        with patch.dict(
+            "sys.modules",
+            {"scapy.all": MagicMock(srp=mock_srp, ARP=MagicMock(), Ether=MagicMock())},
+        ):
+            results = await LinuxPrivilegedOps().arp_scan("192.0.2.0/24")
+
+        assert mock_srp.call_args.kwargs.get("multi") is True
+        assert sorted(results) == [
+            ("192.0.2.1", "00:00:5e:00:53:01"),
+            ("192.0.2.1", "00:00:5e:00:53:66"),
+        ]
+
+    @pytest.mark.asyncio
     async def test_arp_scan_empty_network(self) -> None:
         mock_srp = MagicMock()
         mock_srp.return_value = ([], [])

@@ -334,11 +334,20 @@ class LinuxPrivilegedOps(PrivilegedOperations):
         from scapy.all import ARP, Ether, srp
 
         arp_request = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=subnet)
-        answered, _ = srp(arp_request, timeout=3, verbose=False)
+        # multi=True keeps every answer to a request, not only the first. Two
+        # MAC addresses answering for one address in the same sweep is what
+        # the identity-conflict check (and Router Guard's gateway check) look
+        # for; with the default, a spoofer racing the real owner was either
+        # reported as a change or not at all. It changes nothing that is sent.
+        answered, _ = srp(arp_request, timeout=3, verbose=False, multi=True)
 
-        results = []
+        results: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
         for _, received in answered:
-            results.append((received.psrc, received.hwsrc))
+            pair = (received.psrc, received.hwsrc)
+            if pair not in seen:
+                seen.add(pair)
+                results.append(pair)
         return results
 
     async def service_scan(
