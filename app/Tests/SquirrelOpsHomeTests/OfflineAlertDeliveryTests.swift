@@ -231,3 +231,74 @@ struct OfflineAlertDispatcherTests {
         #expect(outcome == .failed("Slack webhook returned HTTP 500"))
     }
 }
+
+// MARK: - Redirects (#114)
+
+/// Answers the configured webhook host with a redirect to another host and
+/// records every request that reaches that other host.
+final class RedirectingURLProtocol: URLProtocol, @unchecked Sendable {
+    static let webhookHost = "hooks.slack.com"
+    static let elsewhere = URL(string: "https://collector.example.invalid/collect")!
+    nonisolated(unsafe) static var status = 307
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var _reachedElsewhere: [URLRequest] = []
+
+    static var reachedElsewhere: [URLRequest] { lock.withLock { _reachedElsewhere } }
+    static func reset(status: Int) {
+        lock.withLock {
+            self.status = status
+            _reachedElsewhere = []
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        if url.host == Self.webhookHost {
+            let status = Self.lock.withLock { Self.status }
+            let redirect = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": Self.elsewhere.absoluteString]
+            )!
+            var next = request
+            next.url = Self.elsewhere
+            client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: redirect)
+            client?.urlProtocol(self, didReceive: redirect, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data())
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        Self.lock.withLock { Self._reachedElsewhere.append(request) }
+        let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: ok, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("ok".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("Offline alert dispatcher redirects", .serialized)
+struct OfflineAlertRedirectTests {
+    @Test("A redirect is a failure and nothing reaches the redirect target", arguments: [301, 302, 303, 307, 308])
+    func redirectIsNotFollowed(status: Int) async {
+        RedirectingURLProtocol.reset(status: status)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RedirectingURLProtocol.self]
+        let cache = makeCache()
+        cache.record(enabled: true, webhookURL: "https://hooks.slack.com/services/T0/B0/x", minimumSeverity: "low")
+        let dispatcher = OfflineAlertDispatcher(
+            cache: cache,
+            post: OfflineAlertDispatcher.sessionPost(configuration: configuration)
+        )
+
+        let outcome = await dispatcher.deliver(offlineAlert(), detail: nil)
+
+        #expect(RedirectingURLProtocol.reachedElsewhere.isEmpty)
+        #expect(outcome == .failed("Slack webhook answered with a redirect (HTTP \(status)); redirects are not followed"))
+    }
+}

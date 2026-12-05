@@ -36,19 +36,32 @@ Each alert is queued for each method whose minimum severity it meets, and the
 queue survives a sensor restart. Delivery is at least once, within limits:
 
 - A failed send is retried. The method, not the event, backs off: 30 seconds,
-  doubling to at most 15 minutes, so a dead endpoint is probed once per interval
-  rather than once per queued alert. Alerts raised while the method is backing
-  off wait in the queue and are sent when it recovers.
+  doubling to at most 15 minutes however long the outage lasts, so a dead
+  endpoint is probed once per interval rather than once per queued alert.
+  Alerts raised while the method is backing off wait in the queue and are sent
+  when it recovers.
 - One queued event per alert. If an alert changes while its event is waiting,
   the waiting event is sent once, carrying the alert's latest title, severity,
   and summary. An alert you were never told about arrives as `alert.new`, never
   as `alert.updated`.
+- A change during a send is not lost. A send counts only for the version of the
+  alert it carried. If the alert changes while that request is in flight, the
+  newer version follows as `alert.updated`, under the usual update rules: only
+  if its title or severity differs from what was just sent, and not within five
+  minutes of the previous update.
+- An alert that could not be queued at all, for example during a brief database
+  error, is retried on every delivery pass and again after a sensor restart. The
+  sensor logs each such failure as an error.
 - An event that cannot be delivered within **24 hours** is given up. Each method
   holds at most 500 waiting events; beyond that the oldest of the lowest
   severity are dropped first, and Critical events last. Either case, and a method
   failing for 30 minutes, raises a `system.delivery_failed` alert (Medium, one
   per method) in the app and through your other methods, never through the
-  method it is about.
+  method it is about. That alert resolves on its own: for a failing method, when
+  the method delivers again; for events dropped or given up while the method
+  was otherwise working (a full queue, or an event removed before it could be
+  sent), once the method has delivered since and an hour has passed with no
+  further drop. Until then it stays open in the app.
 - A late event says so (see `delivery` below). `sent_at` and the signature
   timestamp are always the real send time, so a receiver that rejects old
   signatures keeps working.
@@ -56,7 +69,15 @@ queue survives a sensor restart. Delivery is at least once, within limits:
   its own, because an automation needs each one. Only Slack, which is outside
   this contract, combines a burst of more than five due events into one digest
   message.
-- Turning a method off cancels its waiting events.
+- Turning a method off cancels its waiting events, including the rest of a
+  backlog that is being sent at that moment. The method's settings are read
+  again before every send, so a changed URL, a raised minimum severity, or
+  turning off **Include Device Identifiers** applies from the next event on.
+  Waiting events below a raised minimum severity are cancelled.
+- Redirects are never followed (#114). A 3xx answer is a delivery failure,
+  recorded as `RedirectRefusedError` and retried under the method's backoff;
+  the event and its signature never go to the `Location` host, and the
+  `Location` value is not logged. Configure the endpoint's final URL.
 - Exactly-once is not promised: a crash between a successful send and recording
   it sends that event again on restart. Deduplicate on `alert.id` plus
   `alert.title` if that matters to your automation.
@@ -189,8 +210,9 @@ X-SquirrelOps-Signature: t=1760000000,v1=<hex>
 ```
 
 The body is the event as compact JSON with sorted keys. Any 2xx response is
-success. Anything else is a delivery failure, and the event stays queued and is
-retried as described under Delivery and retries. Treat the app or the sensor API
+success. Anything else is a delivery failure, a redirect included (the sensor
+does not follow it), and the event stays queued and is retried as described
+under Delivery and retries. Treat the app or the sensor API
 as the record of truth, not the endpoint.
 `http://` and `https://` endpoints are both accepted; a LAN endpoint over
 `http://` is fine when combined with a signing secret.
