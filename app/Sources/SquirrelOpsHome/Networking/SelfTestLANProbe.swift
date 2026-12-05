@@ -23,9 +23,12 @@ public enum SelfTestProbeError: Error, Equatable, LocalizedError {
     case system(String, Int32)
     case invalidAddress(String)
     case timedOut
+    case runInProgress
 
     public var errorDescription: String? {
         switch self {
+        case .runInProgress:
+            return "A Test from this Mac run is already in progress"
         case .system(let call, let code):
             return "\(call) failed: \(String(cString: strerror(code)))"
         case .invalidAddress(let address):
