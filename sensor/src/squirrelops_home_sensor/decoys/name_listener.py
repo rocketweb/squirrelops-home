@@ -74,12 +74,19 @@ _OPCODE_MASK = 0x7800
 
 @dataclass(frozen=True)
 class NameQuery:
-    """One question for a watched name, as received."""
+    """One question for a watched name, as received.
+
+    ``received_at`` is when it was received, on the monotonic clock of the
+    process holding it: the network helper's in the helper, which reports
+    the query's age instead, and the sensor's once read from there. The
+    sensor attributes the query to the hardware seen at its source then.
+    """
 
     name: str
     source_ip: str
     protocol: str
     observed_at: str
+    received_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -190,11 +197,13 @@ class QueryCollector:
         own_addresses: Callable[[], Iterable[str]] = lambda: (),
         allowed_network: ipaddress.IPv4Network | None = None,
         on_query: Callable[[NameQuery], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._names: frozenset[str] = frozenset()
         self._own_addresses = own_addresses
         self._allowed_network = allowed_network
         self._on_query = on_query
+        self._clock = clock
         self._buffer: deque[tuple[int, NameQuery]] = deque(maxlen=MAX_BUFFERED_QUERIES)
         self._seq = 0
 
@@ -233,8 +242,9 @@ class QueryCollector:
         if not matched or source_ip in set(self._own_addresses()):
             return
         observed_at = _now()
+        received_at = self._clock()
         for name in dict.fromkeys(matched):
-            query = NameQuery(name, source_ip, PROTOCOL_MDNS, observed_at)
+            query = NameQuery(name, source_ip, PROTOCOL_MDNS, observed_at, received_at)
             self._seq += 1
             self._buffer.append((self._seq, query))
             if self._on_query is not None:
@@ -251,6 +261,12 @@ class QueryCollector:
         found = [query for seq, query in self._buffer if seq > cursor]
         last_overwritten = self._seq - len(self._buffer)
         return found, self._seq, max(0, last_overwritten - cursor)
+
+    def age(self, query: NameQuery) -> float:
+        """Seconds since this collector received ``query``."""
+        if query.received_at is None:
+            return 0.0
+        return max(0.0, self._clock() - query.received_at)
 
 
 class _Receiver(asyncio.DatagramProtocol):
@@ -534,9 +550,11 @@ class HoneyNameMonitor:
     acknowledges it. A listener that fails to start, or an update that fails,
     is retried sooner than the regular refresh, backing off to it.
 
-    Each lookup records, as it arrives, the hardware address a recent ARP
-    sweep saw at its source. Publishing can wait behind other work, and a
-    sweep in between may give the address to another device.
+    Each lookup records the hardware address the ARP sweeps had seen at its
+    source when it was received: as it arrives in this process, or, for one
+    the network helper held until a poll, as of the receipt time the helper
+    reports. Publishing and polling can both wait, and a sweep in between
+    may give the address to another device.
 
     Work is bounded: the repeat memory forgets its oldest entries past
     ``_MAX_RECENT``, and one worker publishes from a queue of at most
@@ -719,7 +737,9 @@ class HoneyNameMonitor:
         last = self._recent.get(key)
         if last is not None and now - last < self._repeat_window:
             return
-        hardware = source_hardware(self._hardware_sighting, query.source_ip)
+        hardware = source_hardware(
+            self._hardware_sighting, query.source_ip, at=query.received_at
+        )
         try:
             self._queue.put_nowait((query, entry, hardware))
         except asyncio.QueueFull:

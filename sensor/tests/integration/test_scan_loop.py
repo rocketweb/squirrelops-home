@@ -2211,3 +2211,82 @@ class TestArpAttributionSnapshot:
         sighting = loop.arp_sighting("192.0.2.53")
         assert sighting is not None and sighting.mac == "00:00:5E:00:53:52"
         assert sighting.seen_at.endswith("Z")
+
+    async def test_a_sighting_as_of_an_earlier_time_names_the_device_seen_then(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        """An observation that reaches the sensor late is attributed as of when it was made."""
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.54", "00:00:5E:00:53:54")]
+        await loop.run_single_scan()
+        now[0] += 300
+        mock_ops.arp_scan.return_value = [("192.0.2.54", "00:00:5E:00:53:41")]
+        await loop.run_single_scan()
+        now[0] += 5
+
+        assert loop.latest_mac_for("192.0.2.54") == "00:00:5E:00:53:41"
+        earlier = loop.arp_sighting("192.0.2.54", 1100.0)
+        assert earlier is not None and earlier.mac == "00:00:5E:00:53:54"
+        # Before the first sweep, nobody is known there.
+        assert loop.arp_sighting("192.0.2.54", 999.0) is None
+        # The sweep at an observation's own instant may postdate it, so the one before counts.
+        at_sweep = loop.arp_sighting("192.0.2.54", 1299.9)
+        assert at_sweep is not None and at_sweep.mac == "00:00:5E:00:53:54"
+
+    async def test_an_observation_older_than_the_window_names_nobody(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.55", "00:00:5E:00:53:55")]
+        for _ in range(4):
+            await loop.run_single_scan()
+            now[0] += 300
+        # Seen in every sweep, but an observation from 601 seconds ago is past
+        # the two-interval window the history answers for.
+        assert loop.arp_sighting("192.0.2.55", now[0] - 600) is not None
+        assert loop.arp_sighting("192.0.2.55", now[0] - 601) is None
+
+    async def test_hardware_that_moved_names_nobody_at_the_old_address_from_then_on(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.56", "00:00:5E:00:53:56")]
+        await loop.run_single_scan()
+        now[0] += 300
+        mock_ops.arp_scan.return_value = [("192.0.2.57", "00:00:5E:00:53:56")]
+        await loop.run_single_scan()
+        now[0] += 5
+
+        assert loop.arp_sighting("192.0.2.56") is None
+        before = loop.arp_sighting("192.0.2.56", 1200.0)
+        assert before is not None and before.mac == "00:00:5E:00:53:56"
+
+    async def test_the_history_per_address_stays_bounded(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        from squirrelops_home_sensor.events.attribution import HISTORY_DEPTH
+
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.58", "00:00:5E:00:53:58")]
+        for _ in range(HISTORY_DEPTH * 3):
+            await loop.run_single_scan()
+            now[0] += 1
+        assert len(loop._arp_sightings._by_ip["192.0.2.58"]) == HISTORY_DEPTH
+        # An observation older than what is kept names nobody rather than a guess.
+        assert loop.arp_sighting("192.0.2.58", 1000.5) is None

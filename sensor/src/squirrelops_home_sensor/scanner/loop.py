@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from squirrelops_home_sensor.devices.manager import DeviceManager, ScanResult
-from squirrelops_home_sensor.events.attribution import HardwareSighting
+from squirrelops_home_sensor.events.attribution import HardwareSighting, SightingHistory
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
@@ -274,12 +274,13 @@ class ScanLoop:
         self._ip_conflict_handler: (
             Callable[[list[tuple[str, str]]], Awaitable[Any]] | None
         ) = None
-        # Raw ARP sightings, unfiltered: an address-to-hardware map for
+        # Raw ARP sightings, unfiltered: an address-to-hardware history for
         # attributing traffic, including from hosts not in inventory yet.
-        # Each entry keeps when a successful sweep last saw it (monotonic
-        # clock, and UTC for the record), so a sweep that fails or comes back
-        # empty cannot keep an old answer authoritative.
-        self._arp_sightings: dict[str, tuple[str, float, str]] = {}
+        # Each entry keeps when a successful sweep saw it (monotonic clock,
+        # and UTC for the record), so a sweep that fails or comes back empty
+        # cannot keep an old answer authoritative, and an observation that
+        # reaches the sensor late is attributed as of when it was made.
+        self._arp_sightings = SightingHistory()
         self._monotonic: Callable[[], float] = time.monotonic
 
     @property
@@ -297,19 +298,21 @@ class ScanLoop:
         """
         return 2.0 * self._scan_interval
 
-    def arp_sighting(self, ip: str) -> HardwareSighting | None:
-        """The hardware address ARP saw at ``ip``, if a sweep saw it recently.
+    def arp_sighting(self, ip: str, at: float | None = None) -> HardwareSighting | None:
+        """The hardware address ARP saw at ``ip`` as of ``at``, if a sweep saw it recently.
 
-        Recent means within ``arp_sighting_max_age`` of now. Older sightings,
-        including every sighting once sweeps keep failing, return None.
+        ``at`` is on this loop's monotonic clock, and defaults to now. The
+        answer is the latest sweep up to ``at``, if it was within
+        ``arp_sighting_max_age`` of ``at`` and ``at`` is within that age of
+        now. Otherwise, including once sweeps keep failing, None.
         """
-        entry = self._arp_sightings.get(ip)
-        if entry is None:
-            return None
-        mac, seen, seen_at = entry
-        if self._monotonic() - seen > self.arp_sighting_max_age:
-            return None
-        return HardwareSighting(mac=mac, seen_at=seen_at)
+        now = self._monotonic()
+        return self._arp_sightings.sighting(
+            ip,
+            at=now if at is None else at,
+            now=now,
+            max_age=self.arp_sighting_max_age,
+        )
 
     def latest_mac_for(self, ip: str) -> str | None:
         """The hardware address a recent ARP sweep saw at ``ip``, if any."""
@@ -317,29 +320,19 @@ class ScanLoop:
         return sighting.mac if sighting is not None else None
 
     def _record_arp_sightings(self, arp_results: list[tuple[str, str]]) -> None:
-        """Remember one successful sweep's answers and forget what has aged out.
-
-        A hardware address this sweep found at a new address no longer
-        speaks for an address it was seen at before and that did not answer
-        now: the sweep shows it has moved.
-        """
-        now = self._monotonic()
-        seen_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        """Remember one successful sweep's answers and forget what has aged out."""
         current: dict[str, str] = {}
         for ip, mac in arp_results:
             try:
                 current[ip] = normalize_mac(mac)
             except (TypeError, ValueError):
                 continue
-        moved = set(current.values())
-        max_age = self.arp_sighting_max_age
-        self._arp_sightings = {
-            ip: entry
-            for ip, entry in self._arp_sightings.items()
-            if ip not in current and entry[0] not in moved and now - entry[1] <= max_age
-        }
-        for ip, mac in current.items():
-            self._arp_sightings[ip] = (mac, now, seen_at)
+        self._arp_sightings.record(
+            current,
+            now=self._monotonic(),
+            seen_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            max_age=self.arp_sighting_max_age,
+        )
 
     @property
     def scan_interval(self) -> int:
