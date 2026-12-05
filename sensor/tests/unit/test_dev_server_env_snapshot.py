@@ -208,8 +208,12 @@ _REQUEST_ID = re.compile(rb'(self\.__next_r=")[^"]{21}(")')
 
 
 async def _ask(content: str, request: bytes) -> bytes:
+    # Pinned to a macOS sensor so the goldens hold on a Linux test runner.
     profile = compile_profile(
-        hashlib.sha256(b"golden-dev-server").digest(), decoy_type="dev_server", decoy_id=7
+        hashlib.sha256(b"golden-dev-server").digest(),
+        decoy_type="dev_server",
+        decoy_id=7,
+        host_platform="darwin",
     )
     decoy = DevServerDecoy(
         decoy_id=7,

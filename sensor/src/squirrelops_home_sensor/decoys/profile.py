@@ -15,6 +15,7 @@ random-looking value is itself a tell.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -147,11 +148,15 @@ def compile_profile(
     decoy_type: str,
     decoy_id: int,
     password_filename: str = "passwords.txt",
+    host_platform: str | None = None,
 ) -> DecoyProfile:
     """Compile the profile for one decoy on one install.
 
     ``decoy_id`` is part of every derivation so two decoys of the same type on
-    one install do not present the same values.
+    one install do not present the same values. ``host_platform`` is the
+    ``sys.platform`` of the machine the decoy answers from (this one when not
+    given): the dev server's project directory is a home directory of that
+    operating system.
     """
     if decoy_type not in _CLASSIC_TYPES:
         raise ValueError(f"no profile compiler for decoy type {decoy_type!r}")
@@ -195,7 +200,7 @@ def compile_profile(
             hostname="",
             app_version=app_version,
             uptime_seconds=uptime_seconds,
-            project_root=_compile_project_root(key),
+            project_root=_compile_project_root(key, host_platform or sys.platform),
             env_modified=_drawn_time(key, "env_modified", with_millis=True),
         )
 
@@ -221,13 +226,21 @@ def _drawn_time(key, *parts: str, with_millis: bool = False) -> datetime:
     return _LISTING_EPOCH + timedelta(days=day, seconds=second, milliseconds=millis)
 
 
-def _compile_project_root(key) -> str:
-    """A macOS project directory: ``/Users/<user>/<parent>/<app>``."""
+def _compile_project_root(key, host_platform: str) -> str:
+    """A project directory in a home directory of the sensor's operating system.
+
+    ``/home/<user>/<parent>/<app>`` on Linux, ``/Users/<user>/<parent>/<app>``
+    elsewhere. A Linux host whose error pages name a macOS home is a tell.
+    The draws are the same on both, so only the home and the parent differ.
+    """
     paths = _corpus("dev_paths")
+    linux = host_platform.startswith("linux")
+    home = "/home" if linux else "/Users"
+    parents = paths["parents"]["linux" if linux else "macos"]
     user = paths["users"][_uniform(key("project_root", "user"), len(paths["users"]))]
-    parent = str(_weighted_entry(key("project_root", "parent"), paths["parents"])["value"])
+    parent = str(_weighted_entry(key("project_root", "parent"), parents)["value"])
     app = paths["apps"][_uniform(key("project_root", "app"), len(paths["apps"]))]
-    return f"/Users/{user}/{parent}/{app}"
+    return f"{home}/{user}/{parent}/{app}"
 
 
 def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:

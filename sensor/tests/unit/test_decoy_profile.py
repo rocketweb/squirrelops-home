@@ -105,7 +105,9 @@ class TestCompile:
         assert (stamps[-1] - stamps[0]).days >= 7
 
     def test_dev_server_profile_shape(self) -> None:
-        profile = compile_profile(SEED_A, decoy_type="dev_server", decoy_id=3)
+        profile = compile_profile(
+            SEED_A, decoy_type="dev_server", decoy_id=3, host_platform="darwin"
+        )
         assert profile.server_software == "express"
         assert profile.framework_software == "next"
         assert profile.server_header is None, "Express sets X-Powered-By, not Server"
@@ -115,7 +117,7 @@ class TestCompile:
         assert profile.project_root is not None
         _, users, user, *parent, app = profile.project_root.split("/")
         assert users == "Users" and user in paths["users"] and app in paths["apps"]
-        assert "/".join(parent) in {entry["value"] for entry in paths["parents"]}
+        assert "/".join(parent) in {entry["value"] for entry in paths["parents"]["macos"]}
         assert profile.env_modified is not None
         assert profile.env_modified.tzinfo is not None
         assert profile.env_modified.microsecond % 1000 == 0, "a file time to the millisecond"
@@ -128,6 +130,38 @@ class TestCompile:
             profile = compile_profile(seed, decoy_type="dev_server", decoy_id=index)
             assert profile.framework_version in NEXT_VERSIONS
             assert profile.server_version in {"4.22.1", "5.2.1"}
+
+    def test_dev_server_project_root_on_macos_is_unchanged(self) -> None:
+        # The macOS draw is what installs already present; it must not move.
+        profile = compile_profile(
+            SEED_A, decoy_type="dev_server", decoy_id=3, host_platform="darwin"
+        )
+        assert profile.project_root == "/Users/jen/projects/storefront"
+
+    def test_dev_server_project_root_on_linux_is_a_linux_home(self) -> None:
+        paths = _corpus("dev_paths")
+        linux_parents = {entry["value"] for entry in paths["parents"]["linux"]}
+        for index in range(64):
+            root = compile_profile(
+                bytes([index]) * 32, decoy_type="dev_server", decoy_id=index, host_platform="linux"
+            ).project_root
+            assert root is not None
+            assert not root.startswith("/Users/"), root
+            _, home, user, *parent, app = root.split("/")
+            assert home == "home" and user in paths["users"] and app in paths["apps"]
+            assert "/".join(parent) in linux_parents
+
+    def test_dev_server_project_root_follows_the_sensors_platform(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        linux = compile_profile(SEED_A, decoy_type="dev_server", decoy_id=3)
+        monkeypatch.setattr(sys, "platform", "darwin")
+        macos = compile_profile(SEED_A, decoy_type="dev_server", decoy_id=3)
+        assert linux.project_root is not None and linux.project_root.startswith("/home/")
+        assert macos.project_root == "/Users/jen/projects/storefront"
 
     def test_dev_server_project_roots_vary(self) -> None:
         roots = {
@@ -170,9 +204,14 @@ class TestCorpora:
             assert name.isascii() and name.isalpha() and name.islower()
         for name in paths["apps"]:
             assert name.isascii() and " " not in name and "/" not in name
-        for entry in paths["parents"]:
-            assert set(entry) == {"value", "weight"} and entry["weight"] > 0
-            assert not entry["value"].startswith("/") and " " not in entry["value"]
+        assert set(paths["parents"]) == {"macos", "linux"}
+        for entries in paths["parents"].values():
+            for entry in entries:
+                assert set(entry) == {"value", "weight"} and entry["weight"] > 0
+                assert not entry["value"].startswith("/") and " " not in entry["value"]
+        # macOS-only folders never appear under a Linux home.
+        linux = {entry["value"] for entry in paths["parents"]["linux"]}
+        assert not linux & {"Developer", "Documents/GitHub"}
 
     def test_listing_corpus_names_are_plausible(self) -> None:
         listing = _corpus("listing")

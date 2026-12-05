@@ -35,8 +35,13 @@ def test_supported_factory_preserves_response_route_snapshot(decoy_type, expecte
         GeneratedCredential("env_file", "DB_PASSWORD=example-only\n", ".env"),
         GeneratedCredential("ha_token", "fixture-token", "config"),
     ]
+    # Pinned to a macOS sensor so the snapshot holds on a Linux test runner.
     profile = compile_profile(
-        SNAPSHOT_SEED, decoy_type=decoy_type, decoy_id=1, password_filename="qa-secrets.txt"
+        SNAPSHOT_SEED,
+        decoy_type=decoy_type,
+        decoy_id=1,
+        password_filename="qa-secrets.txt",
+        host_platform="darwin",
     )
     decoy = _create_decoy_instance(
         decoy_type, 1, "QA", 0, "127.0.0.1", credentials,
