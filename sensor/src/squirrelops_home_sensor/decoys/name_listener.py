@@ -296,24 +296,33 @@ class LocalNameQueryListener:
 
 
 class SidecarNameQueryListener:
-    """A containerised Linux sensor: the host-network sidecar receives, we poll."""
+    """A containerised Linux sensor: the host-network sidecar receives, we poll.
+
+    The sidecar keeps the watch list in memory, so a sidecar restarted on its
+    own comes back watching nothing. Each poll names the sidecar's listener;
+    when it is not the one this sensor installed, the watch list goes back in
+    and reading continues from the new listener's cursor, which is 0 for a
+    listener just created.
+    """
 
     def __init__(self, client: Any, *, poll_seconds: float = DEFAULT_POLL_SECONDS) -> None:
         self._client = client
         self._poll_seconds = poll_seconds
+        self._names: list[str] = []
+        self._listener: str | None = None
         self._cursor = 0
         self._task: asyncio.Task[None] | None = None
         self._on_query: Callable[[NameQuery], None] | None = None
 
     async def start(self, names: Iterable[str], on_query: Callable[[NameQuery], None]) -> None:
         self._on_query = on_query
-        self._cursor = await self._client.start_name_listener(sorted(set(names)))
+        self._names = sorted(set(names))
+        await self._install()
         self._task = asyncio.create_task(self._poll(), name="honey-name-sidecar-poll")
 
     async def set_names(self, names: Iterable[str]) -> None:
-        self._cursor = max(
-            self._cursor, await self._client.start_name_listener(sorted(set(names)))
-        )
+        self._names = sorted(set(names))
+        await self._install()
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -328,17 +337,43 @@ class SidecarNameQueryListener:
         except Exception:
             logger.debug("Sidecar name listener did not stop cleanly", exc_info=True)
 
+    async def _install(self) -> None:
+        listener, cursor = await self._client.start_name_listener(self._names)
+        if listener != self._listener:
+            # Another listener's cursor counts its own lookups, so this one's is
+            # meaningless there. A sidecar that outlived a sensor restart keeps
+            # its listener, and the lookups before ``cursor`` were the previous
+            # sensor process's to read.
+            self._listener = listener
+            self._cursor = cursor
+
     async def _poll(self) -> None:
         while True:
             await asyncio.sleep(self._poll_seconds)
             try:
-                queries, self._cursor = await self._client.get_name_queries(self._cursor)
+                await self._read()
             except Exception:
                 logger.warning("Could not read honey-name lookups from the sidecar", exc_info=True)
-                continue
-            for query in queries:
-                if self._on_query is not None:
-                    self._on_query(query)
+
+    async def _read(self) -> None:
+        asked = (self._listener, self._cursor)
+        queries, cursor, listener = await self._client.get_name_queries(asked[1])
+        if (self._listener, self._cursor) != asked:
+            # The watch list was reinstalled meanwhile; the answer is for the old cursor.
+            return
+        if listener != self._listener:
+            logger.warning(
+                "The network helper has lost the honey-name watch list, as after a restart; "
+                "reinstalling it"
+            )
+            await self._install()
+            return
+        if cursor < self._cursor:
+            raise ValueError("the sidecar's honey-name cursor went backwards")
+        self._cursor = cursor
+        for query in queries:
+            if self._on_query is not None:
+                self._on_query(query)
 
 
 def create_name_query_listener(*, sensor_ip: str) -> NameQueryListener:

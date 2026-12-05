@@ -411,26 +411,37 @@ class TestMonitor:
         assert listener.stopped
 
 
+LISTENER = "0123456789abcdef" * 2
+
+
 class _SidecarClient:
     def __init__(self) -> None:
         self.watch: list[list[str]] = []
         self.batches = [
-            ([NameQuery(HONEY, PEER, "mdns", "t1")], 1),
-            ([], 1),
+            ([NameQuery(HONEY, PEER, "mdns", "t1")], 1, LISTENER),
+            ([], 1, LISTENER),
         ]
         self.stopped = False
+        self.listener = LISTENER
 
-    async def start_name_listener(self, names: list[str]) -> int:
+    async def start_name_listener(self, names: list[str]) -> tuple[str, int]:
         self.watch.append(names)
-        return 0
+        return self.listener, 0
 
-    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int]:
+    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int, str | None]:
         if self.batches:
             return self.batches.pop(0)
-        return [], cursor
+        return [], cursor, self.listener
 
     async def stop_name_listener(self) -> None:
         self.stopped = True
+
+
+async def _until(condition: Any) -> None:
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.005)
 
 
 class TestSidecarListener:
@@ -439,12 +450,55 @@ class TestSidecarListener:
         seen: list[NameQuery] = []
         listener = SidecarNameQueryListener(client, poll_seconds=0.001)
         await listener.start([HONEY], seen.append)
-        for _ in range(100):
-            if seen:
-                break
-            await asyncio.sleep(0.005)
+        await _until(lambda: seen)
         await listener.set_names([HONEY, "coredb-old.local"])
         await listener.stop()
         assert [item.source_ip for item in seen] == [PEER]
         assert client.watch == [[HONEY], ["coredb-old.local", HONEY]]
         assert client.stopped
+
+    async def test_a_changed_watch_list_keeps_unread_lookups(self) -> None:
+        client = _SidecarClient()
+        client.batches = []
+        cursors: list[int] = []
+        original = client.get_name_queries
+
+        async def get(cursor: int) -> tuple[list[NameQuery], int, str | None]:
+            cursors.append(cursor)
+            return await original(cursor)
+
+        client.get_name_queries = get  # type: ignore[method-assign]
+        listener = SidecarNameQueryListener(client, poll_seconds=0.001)
+        await listener.start([HONEY], lambda _query: None)
+        await _until(lambda: cursors)
+        await listener.set_names([HONEY, "coredb-old.local"])
+        await _until(lambda: len(cursors) > 2)
+        await listener.stop()
+        assert set(cursors) == {0}
+
+    async def test_a_sidecar_without_the_watch_list_gets_it_back(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _SidecarClient()
+        restarted = "fedcba9876543210" * 2
+        client.batches = [([NameQuery(HONEY, PEER, "mdns", "t1")], 5, LISTENER), ([], 5, None)]
+        listeners = [LISTENER, restarted]
+
+        async def start(names: list[str]) -> tuple[str, int]:
+            client.watch.append(names)
+            listener_id = client.listener = listeners.pop(0)
+            if listener_id == restarted:
+                # The new listener numbers from 1, below the old cursor of 5.
+                client.batches = [([NameQuery(HONEY, OTHER_PEER, "mdns", "t2")], 1, restarted)]
+            return listener_id, 0
+
+        client.start_name_listener = start  # type: ignore[method-assign]
+        seen: list[NameQuery] = []
+        listener = SidecarNameQueryListener(client, poll_seconds=0.001)
+        with caplog.at_level("WARNING"):
+            await listener.start([HONEY], seen.append)
+            await _until(lambda: len(seen) > 1)
+        await listener.stop()
+        assert client.watch == [[HONEY], [HONEY]]
+        assert [item.source_ip for item in seen] == [PEER, OTHER_PEER]
+        assert any("lost the honey-name watch list" in r.getMessage() for r in caplog.records)

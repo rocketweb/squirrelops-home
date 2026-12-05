@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import stat
 import struct
@@ -94,6 +95,9 @@ MAX_CONNECT_OWN_ADDRESSES = 64
 _SERVICE_TYPE_RE = re.compile(r"^_[a-z0-9-]{1,32}\._(?:tcp|udp)(?:\.local\.)?$")
 _HOST_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
 _INSTANCE_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9 _-]{0,62})$")
+# Names one name listener for its lifetime; a new listener, such as one after a
+# helper restart, gets a new id.
+_NAME_LISTENER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class SidecarProtocolError(RuntimeError):
@@ -441,28 +445,50 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             answers.append(NameAnswer(item["protocol"], item["source_ip"], item["address"]))
         return answers
 
-    async def start_name_listener(self, names: list[str]) -> int:
-        """Watch the host network for lookups of ``names``; returns the read cursor."""
+    async def start_name_listener(self, names: list[str]) -> tuple[str, int]:
+        """Watch the host network for lookups of ``names``.
+
+        Returns the listener's id and its latest cursor. The helper keeps one
+        listener and replaces its watch list on each call; a new listener's
+        cursor is 0.
+        """
         if len(names) > MAX_WATCHED_NAMES or not all(is_honey_name(name) for name in names):
             raise ValueError("invalid honey-name watch list")
         result = await self._call("start_name_listener", {"names": names})
-        cursor = result.get("cursor") if isinstance(result, dict) else None
+        if not isinstance(result, dict):
+            raise SidecarProtocolError("invalid name-listener result")
+        listener = result.get("listener")
+        cursor = result.get("cursor")
+        if not isinstance(listener, str) or not _NAME_LISTENER_ID_RE.fullmatch(listener):
+            raise SidecarProtocolError("invalid name-listener id")
         if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
             raise SidecarProtocolError("invalid name-listener cursor")
-        return cursor
+        return listener, cursor
 
-    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int]:
+    async def get_name_queries(self, cursor: int) -> tuple[list[NameQuery], int, str | None]:
+        """Lookups after ``cursor``, the cursor to use next, and the listener's id.
+
+        The id is ``None`` when the helper has no listener, as after it restarts;
+        the caller reinstalls its watch list then. The cursor belongs to the
+        listener named, so it can be lower than ``cursor`` when that is a new one.
+        """
         result = await self._call("get_name_queries", {"cursor": cursor})
         if not isinstance(result, dict):
             raise SidecarProtocolError("invalid name-listener result")
         queries = result.get("queries")
         next_cursor = result.get("cursor")
+        listener = result.get("listener")
         if (
             not isinstance(queries, list)
             or len(queries) > MAX_BUFFERED_QUERIES
             or isinstance(next_cursor, bool)
             or not isinstance(next_cursor, int)
-            or next_cursor < cursor
+            or next_cursor < 0
+            or not (
+                listener is None
+                or (isinstance(listener, str) and _NAME_LISTENER_ID_RE.fullmatch(listener))
+            )
+            or (listener is None and queries)
         ):
             raise SidecarProtocolError("invalid name-listener result")
         parsed: list[NameQuery] = []
@@ -480,7 +506,7 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                     item["name"], item["source_ip"], item["protocol"], item["observed_at"][:64]
                 )
             )
-        return parsed, next_cursor
+        return parsed, next_cursor, listener
 
     async def stop_name_listener(self) -> None:
         await self._call("stop_name_listener", {})
@@ -553,6 +579,7 @@ class LinuxNetworkHelperServer:
         self._dispatch_lock = asyncio.Lock()
         self._name_collector: QueryCollector | None = None
         self._name_receiver: MdnsReceiver | None = None
+        self._name_listener_id: str | None = None
 
     def _peer_uid(self, writer: asyncio.StreamWriter) -> int:
         transport_socket = writer.get_extra_info("socket")
@@ -1127,12 +1154,14 @@ class LinuxNetworkHelperServer:
             raise ValueError("connect host does not match the probe name")
         return plan
 
-    async def _start_name_listener(self, params: dict[str, Any]) -> dict[str, int]:
+    async def _start_name_listener(self, params: dict[str, Any]) -> dict[str, Any]:
         """Receive mDNS queries on the host network and keep those for ``names``.
 
         Passive: the receiver joins the mDNS group and never sends. Queries
         from this host and its decoy aliases, and from outside the LAN, are
-        dropped here. Calling it again replaces the watch list.
+        dropped here. Calling it again replaces the watch list. The listener's
+        id lets the sensor tell when it is talking to a new one: the watch list
+        lives only in this process, so a restart loses it.
         """
         names = params.get("names")
         if (
@@ -1142,7 +1171,10 @@ class LinuxNetworkHelperServer:
             or not all(isinstance(name, str) and is_honey_name(name) for name in names)
         ):
             raise ValueError("names must be a list of honey names")
-        if self._name_collector is None:
+        collector = self._name_collector
+        listener_id = self._name_listener_id
+        if collector is None or listener_id is None:
+            await self._stop_name_listener()
             host_ip = self._host_lan_ip()
             collector = QueryCollector(
                 own_addresses=lambda: {host_ip, *self._owned_aliases},
@@ -1150,11 +1182,13 @@ class LinuxNetworkHelperServer:
             )
             receiver = MdnsReceiver(collector, interface_ip=host_ip)
             await receiver.start()
+            listener_id = secrets.token_hex(16)
             self._name_collector = collector
             self._name_receiver = receiver
-        self._name_collector.set_names(names)
-        _queries, cursor = self._name_collector.since(0)
-        return {"cursor": cursor}
+            self._name_listener_id = listener_id
+        collector.set_names(names)
+        _queries, cursor = collector.since(0)
+        return {"listener": listener_id, "cursor": cursor}
 
     def _get_name_queries(self, params: dict[str, Any]) -> dict[str, Any]:
         cursor = params.get("cursor")
@@ -1166,7 +1200,7 @@ class LinuxNetworkHelperServer:
         ):
             raise ValueError("cursor must be a non-negative integer")
         if self._name_collector is None:
-            return {"queries": [], "cursor": cursor}
+            return {"queries": [], "cursor": cursor, "listener": None}
         queries, next_cursor = self._name_collector.since(cursor)
         return {
             "queries": [
@@ -1179,6 +1213,7 @@ class LinuxNetworkHelperServer:
                 for query in queries
             ],
             "cursor": next_cursor,
+            "listener": self._name_listener_id,
         }
 
     async def _stop_name_listener(self) -> None:
@@ -1186,6 +1221,7 @@ class LinuxNetworkHelperServer:
             await self._name_receiver.stop()
         self._name_receiver = None
         self._name_collector = None
+        self._name_listener_id = None
 
     async def _ssdp_msearch(self, params: dict[str, Any]) -> list[dict[str, str]]:
         timeout = self._bounded_timeout(params.get("timeout"))
