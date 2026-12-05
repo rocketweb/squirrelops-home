@@ -1301,3 +1301,193 @@ class TestMigrationRunnerGaps:
         versions = [version for version, _ in migrations._MIGRATIONS]
         assert versions == sorted(set(versions))
         assert versions[-1] == SCHEMA_VERSION
+
+
+class TestUpgradeFromV13:
+    """A populated 2.2.x database (schema V13) upgrades to the current schema in one pass.
+
+    The per-version tests each roll one migration back on an otherwise current
+    database. This one starts from a real V13 schema, built by running only
+    migrations 1 to 13, with rows in every table an upgrade must carry, and
+    runs the startup migration call once.
+    """
+
+    _CARRIED_TABLES = (
+        "devices",
+        "device_trust",
+        "device_open_ports",
+        "decoys",
+        "decoy_connections",
+        "incidents",
+        "home_alerts",
+        "events",
+    )
+
+    @staticmethod
+    async def _populate_v13(db: aiosqlite.Connection) -> None:
+        seen = "2026-11-01T08:00:00.000000Z"
+        await db.executemany(
+            "INSERT INTO devices (id, ip_address, mac_address, hostname, vendor, device_type, "
+            "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "192.0.2.20", "00:00:5e:00:53:20", "nas", "ExampleVendor", "nas", seen, seen),
+                (2, "192.0.2.30", "00:00:5e:00:53:30", None, "ExampleCam", "camera", seen, seen),
+            ],
+        )
+        await db.executemany(
+            "INSERT INTO device_trust (device_id, status, approved_by, updated_at) "
+            "VALUES (?, ?, 'user', ?)",
+            [(1, "approved", seen), (2, "unknown", seen)],
+        )
+        await db.executemany(
+            "INSERT INTO device_open_ports (device_id, port, protocol, first_seen, last_seen) "
+            "VALUES (?, ?, 'tcp', ?, ?)",
+            [(1, 22, seen, seen), (1, 3306, seen, seen), (2, 554, seen, seen)],
+        )
+        await db.executemany(
+            "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
+            [
+                ("device.new", json.dumps({"id": 2}), "device:2"),
+                ("decoy.trip", json.dumps({"decoy_id": 1}), "decoy:1"),
+                ("alert.new", json.dumps({"id": 1}), "decoy:1"),
+                ("alert.new", json.dumps({"id": 2}), "device:2"),
+            ],
+        )
+        await db.execute(
+            "INSERT INTO decoys (id, name, decoy_type, bind_address, port, status, "
+            "connection_count, created_at, updated_at) "
+            "VALUES (1, 'files', 'file_share', '192.0.2.10', 8445, 'active', 2, ?, ?)",
+            (seen, seen),
+        )
+        await db.executemany(
+            "INSERT INTO decoy_connections (decoy_id, source_ip, source_mac, port, protocol, "
+            "event_seq, timestamp) VALUES (1, '192.0.2.30', '00:00:5e:00:53:30', 8445, 'tcp', ?, ?)",
+            [(2, seen), (2, "2026-11-01T08:00:05.000000Z")],
+        )
+        await db.execute(
+            "INSERT INTO incidents (id, source_ip, source_mac, status, severity, alert_count, "
+            "first_alert_at, last_alert_at, summary) "
+            "VALUES (1, '192.0.2.30', '00:00:5e:00:53:30', 'active', 'high', 1, ?, ?, 'one trip')",
+            (seen, seen),
+        )
+        await db.executemany(
+            "INSERT INTO home_alerts (id, incident_id, alert_type, severity, title, detail, "
+            "source_ip, source_mac, device_id, decoy_id, event_seq, issue_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 1, "decoy.trip", "high", "Decoy tripped", "{}", "192.0.2.30",
+                 "00:00:5e:00:53:30", 2, 1, 3, None, seen),
+                (2, None, "device.new", "medium", "New device", "{}", "192.0.2.30",
+                 "00:00:5e:00:53:30", 2, None, 4, "device:new:2", seen),
+            ],
+        )
+        await db.commit()
+
+    @staticmethod
+    async def _rows(db: aiosqlite.Connection, table: str, columns: list[str]) -> list[tuple]:
+        cursor = await db.execute(
+            f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid"  # noqa: S608
+        )
+        return [tuple(row) for row in await cursor.fetchall()]
+
+    @staticmethod
+    async def _columns(db: aiosqlite.Connection, table: str) -> list[str]:
+        cursor = await db.execute(f"PRAGMA table_info({table})")
+        return [row[1] for row in await cursor.fetchall()]
+
+    @classmethod
+    async def _shape(cls, db: aiosqlite.Connection) -> dict[str, set[str]]:
+        """Every table with its columns, plus every named index, keyed by name."""
+        cursor = await db.execute(
+            "SELECT type, name FROM sqlite_master "
+            "WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
+        )
+        shape: dict[str, set[str]] = {}
+        for kind, name in await cursor.fetchall():
+            if kind == "table":
+                shape[f"table:{name}"] = set(await cls._columns(db, name))
+            else:
+                shape[f"index:{name}"] = set()
+        return shape
+
+    @pytest.mark.asyncio
+    async def test_a_populated_v13_database_upgrades_in_one_pass(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        db = await aiosqlite.connect(str(tmp_path / "v13.db"))
+        try:
+            monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] <= 13])
+            await apply_migrations(db)
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == 13
+            v13_shape = await self._shape(db)
+            assert "table:network_identity_pins" not in v13_shape, "not a V13 database"
+            assert "self_test" not in v13_shape["table:decoy_connections"]
+
+            await self._populate_v13(db)
+            before = {
+                table: await self._rows(db, table, await self._columns(db, table))
+                for table in self._CARRIED_TABLES
+            }
+            old_columns = {table: await self._columns(db, table) for table in self._CARRIED_TABLES}
+
+            monkeypatch.setattr(migrations, "_MIGRATIONS", real)
+            await apply_migrations(db)
+
+            cursor = await db.execute("SELECT version FROM schema_version ORDER BY version")
+            assert [row[0] for row in await cursor.fetchall()] == list(range(1, SCHEMA_VERSION + 1))
+
+            # Every row survives with its original values.
+            for table in self._CARRIED_TABLES:
+                assert await self._rows(db, table, old_columns[table]) == before[table], table
+
+            # The upgraded schema is the one a new install gets: every table,
+            # column, and index that V14 to the current version add is present.
+            fresh = await aiosqlite.connect(str(tmp_path / "fresh.db"))
+            try:
+                await apply_migrations(fresh)
+                assert await self._shape(db) == await self._shape(fresh)
+            finally:
+                await fresh.close()
+
+            upgraded = await self._shape(db)
+            for table in (
+                "name_probe_observations",  # V14
+                "name_probe_history",  # V14
+                "name_probe_recurring",  # V15
+                "name_probe_activity",  # V16
+                "network_identity_pins",  # V17
+                "device_port_events",  # V18
+                "device_port_baselines",  # V18
+                "port_mappings",  # V19
+                "exposure_audit_state",  # V19
+                "alert_deliveries",  # V20
+                "alert_delivery_methods",  # V20
+                "alert_delivery_watermark",  # V20
+                "self_test_runs",  # V21
+            ):
+                assert f"table:{table}" in upgraded, table
+            assert "banner_identity" in upgraded["table:device_open_ports"]  # V18
+            assert "self_test" in upgraded["table:decoy_connections"]  # V21
+
+            # New columns start empty or at their safe default on carried rows.
+            cursor = await db.execute("SELECT banner_identity FROM device_open_ports")
+            assert {row[0] for row in await cursor.fetchall()} == {None}
+            cursor = await db.execute("SELECT self_test FROM decoy_connections")
+            assert {row[0] for row in await cursor.fetchall()} == {0}
+            # The delivery outbox starts after the existing events, so the
+            # upgrade does not resend history.
+            cursor = await db.execute("SELECT last_seq FROM alert_delivery_watermark")
+            assert (await cursor.fetchone())[0] == 4
+            cursor = await db.execute("SELECT COUNT(*) FROM alert_deliveries")
+            assert (await cursor.fetchone())[0] == 0
+
+            cursor = await db.execute("PRAGMA foreign_key_check")
+            assert await cursor.fetchall() == []
+            cursor = await db.execute("PRAGMA integrity_check")
+            assert (await cursor.fetchone())[0] == "ok"
+        finally:
+            await db.close()
