@@ -24,6 +24,7 @@ that closes with nothing sent after a response reports nothing.
 
 from __future__ import annotations
 
+import logging
 import re
 import socket
 import socketserver
@@ -37,6 +38,8 @@ from clownpeanuts.services.http import emulator as _emulator
 
 if TYPE_CHECKING:
     from clownpeanuts.services.http.express import ExpressApp, Response
+
+logger = logging.getLogger(__name__)
 
 # Node's http.METHODS; any other method is a parse error.
 NODE_METHODS = frozenset(
@@ -121,6 +124,10 @@ _DIGITS = re.compile(r"\d+")
 _CONTINUE = re.compile(r"(?:^|\W)100-continue(?:$|\W)", re.IGNORECASE)
 _CHUNKED = re.compile(r"(?:^|\W)chunked(?:$|\W)", re.IGNORECASE)
 _CHUNK_SIZE = re.compile(rb"^([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n$")
+# llhttp keeps Content-Length and each chunk size in an unsigned 64-bit field
+# and rejects a value that overflows it. Leading zeros never overflow.
+_LLHTTP_LENGTH_LIMIT = 2**64 - 1
+_LLHTTP_LENGTH_DIGITS = {10: len(str(_LLHTTP_LENGTH_LIMIT)), 16: len(f"{_LLHTTP_LENGTH_LIMIT:x}")}
 
 
 class _PeerClosedError(Exception):
@@ -166,6 +173,22 @@ class _Request:
         if self.version == (1, 1):
             return True
         return "keep-alive" in tokens
+
+
+def _llhttp_length(digits: str, base: int) -> int:
+    """A length as llhttp reads it, or a parse error where its field overflows.
+
+    Python's ``int`` also refuses a decimal string longer than
+    ``sys.get_int_max_str_digits()``, which a header can exceed; dropping the
+    leading zeros first keeps every value llhttp accepts within that limit.
+    """
+    significant = digits.lstrip("0") or "0"
+    if len(significant) > _LLHTTP_LENGTH_DIGITS[base]:
+        raise _ParseError(_BAD_REQUEST)
+    value = int(significant, base)
+    if value > _LLHTTP_LENGTH_LIMIT:
+        raise _ParseError(_BAD_REQUEST)
+    return value
 
 
 def _valid_target(method: str, target: bytes) -> bool:
@@ -482,7 +505,7 @@ class NodeHandler(socketserver.BaseRequestHandler):
         if lengths:
             if not _DIGITS.fullmatch(lengths[0]):
                 raise _ParseError(_BAD_REQUEST)
-            return "length", int(lengths[0])
+            return "length", _llhttp_length(lengths[0], 10)
         return "none", 0
 
     def _read_body(self, request: _Request, framing: tuple[str, int]) -> None:
@@ -496,7 +519,7 @@ class NodeHandler(socketserver.BaseRequestHandler):
             size_match = _CHUNK_SIZE.match(self._read_line(request, 1024))
             if size_match is None:
                 raise _ParseError(_BAD_REQUEST)
-            size = int(size_match.group(1), 16)
+            size = _llhttp_length(size_match.group(1).decode("ascii"), 16)
             if size == 0:
                 while True:
                     trailer = self._read_line(request, NODE_MAX_HEADER_SIZE)
@@ -575,7 +598,18 @@ class NodeHandler(socketserver.BaseRequestHandler):
                 self._set_deadline(idle_since + NODE_KEEP_ALIVE_IDLE_SECONDS, None)
                 if self._buffer:
                     self._begin(request, time.monotonic())
-            if not self._serve(request):
+            try:
+                keep_open = self._serve(request)
+            except Exception:
+                # A fault here is a bug in this module, not something Node
+                # does. The contact still counts: report it, then drop the
+                # connection rather than guess at an answer.
+                logger.exception("Node transport failed while serving a request")
+                if request.started is not None:
+                    self._report(request)
+                self._destroy = True
+                return
+            if not keep_open:
                 return
             first = False
             idle_since = time.monotonic()

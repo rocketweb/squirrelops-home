@@ -121,22 +121,29 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
-            emulator: Emulator | None = getattr(self, "_emulator", None)
-            if emulator is not None:
-                emulator._notify_connection(
-                    client_address,
-                    method="UNKNOWN",
-                    path="",
-                    headers={},
-                    body=None,
-                )
+            self._record_unserved(client_address)
             self.close_request(request)
             return
         try:
             super().process_request(request, client_address)
         except Exception:
+            # No worker took the connection (a thread that would not start),
+            # so no handler will report it. The caller logs and closes it.
             self._request_slots.release()
+            self._record_unserved(client_address)
             raise
+
+    def _record_unserved(self, client_address) -> None:
+        """Record a connection that no handler will serve."""
+        emulator: Emulator | None = getattr(self, "_emulator", None)
+        if emulator is not None:
+            emulator._notify_connection(
+                client_address,
+                method="UNKNOWN",
+                path="",
+                headers={},
+                body=None,
+            )
 
     def process_request_thread(self, request, client_address):
         try:
