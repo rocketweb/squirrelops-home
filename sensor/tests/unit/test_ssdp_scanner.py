@@ -8,16 +8,21 @@ Tests cover:
 """
 from __future__ import annotations
 
+import gzip
+import tracemalloc
+
 import httpx
 import pytest
 
 from squirrelops_home_sensor.scanner.ssdp_scanner import (
+    MAX_GATEWAY_LOCATIONS,
     MAX_XML_BYTES,
     SSDPResult,
     SSDPScanner,
     parse_ssdp_response,
     parse_upnp_xml,
 )
+from tests.http_streams import StreamingMockTransport
 
 # ---------------------------------------------------------------------------
 # SSDP response parsing
@@ -173,7 +178,7 @@ class TestLocationSecurity:
             requests.append(str(request.url))
             return httpx.Response(302, headers={"location": "http://127.0.0.1/private"})
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with httpx.AsyncClient(transport=StreamingMockTransport(handler)) as client:
             result = await SSDPScanner()._fetch_xml(
                 client, "http://192.168.1.20/desc.xml", "192.168.1.20"
             )
@@ -185,11 +190,73 @@ class TestLocationSecurity:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, content=b"x" * (MAX_XML_BYTES + 1))
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with httpx.AsyncClient(transport=StreamingMockTransport(handler)) as client:
             result = await SSDPScanner()._fetch_xml(
                 client, "http://192.168.1.20/desc.xml", "192.168.1.20"
             )
         assert result is None
+
+
+class TestCompressedDescriptions:
+    """The description limit holds for the bytes kept, not only the wire.
+
+    A gzip body under ``MAX_XML_BYTES`` on the wire can inflate a
+    thousandfold, and the description reader also runs during ordinary LAN
+    discovery against any device that answers SSDP. The reader asks for
+    identity encoding and refuses an encoded answer before a decoder runs.
+    """
+
+    URL = "http://192.0.2.20/desc.xml"
+    SOURCE = "192.0.2.20"
+
+    @pytest.mark.asyncio
+    async def test_a_compressed_description_cannot_inflate_past_the_limit(self) -> None:
+        bomb = gzip.compress(b" " * (32 * MAX_XML_BYTES), compresslevel=9)
+        assert len(bomb) < MAX_XML_BYTES
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(bomb)
+            )
+
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
+        tracemalloc.start()
+        try:
+            async with scanner._http_client() as client:
+                text = await scanner._fetch_text(client, self.URL, self.SOURCE)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert text is None
+        assert peak < 8 * MAX_XML_BYTES, f"peak allocation {peak} bytes"
+
+    @pytest.mark.asyncio
+    async def test_a_compressed_description_is_refused_even_when_small(self) -> None:
+        body = gzip.compress(b"<root><device><friendlyName>x</friendlyName></device></root>")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body, headers={"content-encoding": "gzip"})
+
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
+        async with scanner._http_client() as client:
+            assert await scanner._fetch_xml(client, self.URL, self.SOURCE) is None
+
+    @pytest.mark.asyncio
+    async def test_description_requests_ask_for_identity_encoding(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers["accept-encoding"])
+            return httpx.Response(
+                200, text="<root><device><friendlyName>x</friendlyName></device></root>"
+            )
+
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
+        async with scanner._http_client() as client:
+            result = await scanner._fetch_xml(client, self.URL, self.SOURCE)
+        assert result is not None and result["friendly_name"] == "x"
+        assert seen == ["identity"]
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +327,7 @@ class TestGatewayServices:
             fetched.append(str(request.url))
             return httpx.Response(200, text=_IGD_XML)
 
-        scanner = SSDPScanner(http_transport=httpx.MockTransport(handler))
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
 
         async def fake_msearch():
             return [
@@ -287,7 +354,7 @@ class TestGatewayServices:
 
     @pytest.mark.asyncio
     async def test_no_answer_from_the_gateway_means_no_services(self, monkeypatch) -> None:
-        scanner = SSDPScanner(http_transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(lambda r: httpx.Response(500)))
 
         async def fake_msearch():
             return [(_ssdp_reply("http://192.0.2.50/igd.xml"), "192.0.2.50")]
@@ -299,8 +366,86 @@ class TestGatewayServices:
         assert not discovery.gateway_answered
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("location", "response"),
+        [
+            ("http://192.0.2.1:5000/rootDesc.xml", httpx.Response(500)),
+            ("http://192.0.2.1:5000/rootDesc.xml", httpx.Response(200, text="<root><device>")),
+            ("http://192.0.2.1:5000/rootDesc.xml", httpx.Response(200, text="")),
+            (
+                "http://192.0.2.1:5000/rootDesc.xml",
+                httpx.Response(200, content=b"<" * (MAX_XML_BYTES + 1)),
+            ),
+            ("http://198.51.100.7/rootDesc.xml", httpx.Response(200, text=_IGD_XML)),
+            ("http://router.example/rootDesc.xml", httpx.Response(200, text=_IGD_XML)),
+        ],
+    )
+    async def test_a_description_the_gateway_offered_but_could_not_be_read_is_counted(
+        self, monkeypatch, location, response
+    ) -> None:
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(lambda r: response))
+
+        async def fake_msearch():
+            return [(_ssdp_reply(location), "192.0.2.1")]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.services == ()
+        assert discovery.gateway_answered
+        assert discovery.descriptions_unread == 1
+        assert not discovery.complete
+
+    @pytest.mark.asyncio
+    async def test_a_connection_error_on_the_description_is_counted(self, monkeypatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(handler))
+
+        async def fake_msearch():
+            return [(_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1")]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.descriptions_unread == 1
+
+    @pytest.mark.asyncio
+    async def test_a_readable_description_without_a_wan_service_is_complete(
+        self, monkeypatch
+    ) -> None:
+        media_server = _IGD_XML.replace("InternetGatewayDevice:1", "MediaServer:1")
+        scanner = SSDPScanner(
+            http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=media_server))
+        )
+
+        async def fake_msearch():
+            return [(_ssdp_reply("http://192.0.2.1:5000/rootDesc.xml"), "192.0.2.1")]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert discovery.services == ()
+        assert discovery.complete
+
+    @pytest.mark.asyncio
+    async def test_locations_past_the_cap_are_counted_unread(self, monkeypatch) -> None:
+        scanner = SSDPScanner(
+            http_transport=StreamingMockTransport(lambda r: httpx.Response(200, text=_IGD_XML))
+        )
+
+        async def fake_msearch():
+            return [
+                (_ssdp_reply(f"http://192.0.2.1:5000/d{index}.xml"), "192.0.2.1")
+                for index in range(MAX_GATEWAY_LOCATIONS + 2)
+            ]
+
+        monkeypatch.setattr(scanner, "_send_msearch", fake_msearch)
+        discovery = await scanner.gateway_services("192.0.2.1")
+        assert len(discovery.services) == 1
+        assert discovery.descriptions_unread == 2
+
+    @pytest.mark.asyncio
     async def test_silence_from_the_whole_lan_is_reported_as_silence(self, monkeypatch) -> None:
-        scanner = SSDPScanner(http_transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+        scanner = SSDPScanner(http_transport=StreamingMockTransport(lambda r: httpx.Response(500)))
 
         async def fake_msearch():
             return []

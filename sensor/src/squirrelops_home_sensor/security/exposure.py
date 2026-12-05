@@ -22,7 +22,12 @@ Rules (docs/specs/2026-12-02-internet-exposure-audit.md):
    ports (``port_risks.is_high_risk_exposure``) and for an unapproved or
    unknown device; Medium otherwise.
 5. "Expected" is keyed on device, protocol, and internal port, so a changed
-   external port or a renewed lease does not alert again.
+   external port or a renewed lease does not alert again. A device the
+   inventory does not know is keyed on its address until the inventory names
+   it. The router forwards to an address, so when that address comes to lead
+   to a different device (a DHCP change, a device newly named, the sensor or
+   a decoy), the old row ends and the forward is a new mapping: Expected never
+   passes from one device to another.
 6. A mapping is gone only after ``REMOVAL_CONFIRM_READS`` consecutive complete
    reads without it. An incomplete read never removes anything. An alert
    closes when its last entry is gone or accepted.
@@ -45,7 +50,7 @@ import ipaddress
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -352,18 +357,30 @@ class ExposureLedger:
             device_id = device["id"] if device is not None else None
             sensor_target = await self._is_sensor_target(entry.internal_client)
             row = active.get(key)
-            if row is not None:
-                if row["id"] in seen:
-                    continue
+            if row is not None and row["id"] in seen:
+                continue
+            if row is not None and _same_target(row, device_id, sensor_target):
                 await self._db.execute(
                     """UPDATE port_mappings
-                       SET last_seen = ?, missed_reads = 0, description = ?,
-                           device_id = ?, sensor_target = ?
+                       SET last_seen = ?, missed_reads = 0, description = ?
                        WHERE id = ?""",
-                    (now_iso, entry.description, device_id, int(sensor_target), row["id"]),
+                    (now_iso, entry.description, row["id"]),
                 )
                 seen.add(row["id"])
                 continue
+            if row is not None:
+                # The router forwards to an address, and the address now
+                # leads somewhere else: another device after a DHCP change, a
+                # device the inventory has just named, or the sensor or one
+                # of its decoys. The row and its acceptance belong to what was
+                # there before, so it ends here and the forward is recorded
+                # as a new mapping for whatever holds the address now.
+                await self._db.execute(
+                    "UPDATE port_mappings SET removed_at = ? WHERE id = ?",
+                    (now_iso, row["id"]),
+                )
+                if row.get("alert_id") is not None:
+                    touched.add(row["alert_id"])
 
             accepted_at, accepted_by = (None, None)
             if not sensor_target:
@@ -581,7 +598,13 @@ class ExposureLedger:
         cursor = await self._db.execute(
             "SELECT * FROM port_mappings WHERE alert_id = ? ORDER BY id", (alert_id,)
         )
-        entries = [await self._entry(dict(row)) for row in await cursor.fetchall()]
+        rows = [dict(row) for row in await cursor.fetchall()]
+        entries = [await self._entry(row) for row in rows]
+        moved = False
+        for row in rows:
+            if await self._moved_on(row):
+                moved = True
+                break
         active = [entry for entry in entries if entry["state"] == "active"]
         graded = active or entries
         severity = max(
@@ -593,7 +616,7 @@ class ExposureLedger:
         accepted_only = not active and entries and all(
             entry["state"] == "accepted" for entry in entries
         )
-        title, summary = _describe(issue, active, entries)
+        title, summary = _describe(issue, active, entries, moved=moved)
         detail: dict[str, Any] = {
             "issue_key": issue,
             "mappings": entries,
@@ -616,9 +639,33 @@ class ExposureLedger:
             active=len(active),
             resolution_note=(
                 "Marked as expected" if accepted_only
+                else "Automatically resolved: these forwards are gone or now reach a different device"
+                if moved
                 else "Automatically resolved: the router no longer forwards these ports"
             ),
         )
+
+    async def _moved_on(self, row: dict[str, Any]) -> bool:
+        """Whether this row ended because its address now leads elsewhere.
+
+        ``_apply_table`` ends such a row and records the same forward as a new
+        row in the same read, so the successor's ``first_seen`` is the old
+        row's ``removed_at``. A forward that went away and later came back
+        is a different read, so it never matches.
+        """
+        if row["removed_at"] is None:
+            return False
+        cursor = await self._db.execute(
+            """SELECT 1 FROM port_mappings
+               WHERE id > ? AND first_seen = ? AND protocol = ? AND external_port = ?
+                 AND internal_ip = ? AND internal_port = ?
+               LIMIT 1""",
+            (
+                row["id"], row["removed_at"], row["protocol"], row["external_port"],
+                row["internal_ip"], row["internal_port"],
+            ),
+        )
+        return await cursor.fetchone() is not None
 
     async def _entry(self, row: dict[str, Any]) -> dict[str, Any]:
         device = await self._device(row["device_id"]) if row["device_id"] is not None else None
@@ -1038,7 +1085,7 @@ class InternetExposureAudit:
 
             try:
                 async with asyncio.timeout(self._deadline):
-                    report = await self._query(context)
+                    report, status = await self._query(context)
             except TimeoutError:
                 logger.warning("Internet exposure audit timed out after %.0fs", self._deadline)
                 await self._ledger.record_status("timeout")
@@ -1050,18 +1097,20 @@ class InternetExposureAudit:
                 await self._ledger.record_status("error")
                 return AuditOutcome("error")
 
-            if report.igd_found is None:
-                status = "discovery_silent"
+            if status == "discovery_silent":
                 logger.warning(
                     "Internet exposure audit heard no SSDP answer from any LAN host; "
                     "the router's UPnP state is unknown"
                 )
-            else:
-                status = "ok" if report.igd_found else "no_upnp"
+            elif status == "description_unreadable":
+                logger.warning(
+                    "Internet exposure audit could not read the gateway's UPnP "
+                    "description; the router's UPnP state is unknown"
+                )
             result = await self._ledger.record(report, status=status)
             return AuditOutcome(status, result.new_alerts)
 
-    async def _query(self, context: GatewayContext) -> RouterReport:
+    async def _query(self, context: GatewayContext) -> tuple[RouterReport, str]:
         discovery = await self._discover(context.gateway_ip)
         table: PortMappingTable | None = None
         if discovery.services:
@@ -1071,23 +1120,36 @@ class InternetExposureAudit:
             )
             if table.refused and not table.answered:
                 table = None
+            elif table.complete and not discovery.complete:
+                # A description the gateway offered could not be read, and it
+                # may hold a WAN service this read never asked. What was read
+                # still counts, but it cannot prove a mapping went away.
+                table = replace(table, complete=False)
         natpmp = None
         if self._nat_pmp_probe is not None:
             natpmp = await self._nat_pmp_probe(context.gateway_ip, context.sensor_ip)
 
         if discovery.services:
-            igd_found: bool | None = True
-        elif discovery.lan_audible:
-            # Other hosts answered and the gateway offered no WAN service.
-            igd_found = False
-        else:
-            # Nobody answered: the sensor could not hear the LAN, which says
-            # nothing about the router. A silent NAT-PMP probe on the same
-            # path proves nothing either; an answer still counts.
-            igd_found = None
-            if natpmp is False:
-                natpmp = None
-        return RouterReport(igd_found=igd_found, table=table, natpmp=natpmp)
+            return RouterReport(igd_found=True, table=table, natpmp=natpmp), "ok"
+        if not discovery.complete:
+            # The gateway offered a description and the sensor could not
+            # read it: it could not look, which is not "UPnP is off". The
+            # NAT-PMP answer is a separate exchange with a gateway the sensor
+            # can reach, so it still counts.
+            return (
+                RouterReport(igd_found=None, table=None, natpmp=natpmp),
+                "description_unreadable",
+            )
+        if discovery.lan_audible:
+            # Other hosts answered and the gateway, read in full, offered no
+            # WAN service.
+            return RouterReport(igd_found=False, table=None, natpmp=natpmp), "no_upnp"
+        # Nobody answered: the sensor could not hear the LAN, which says
+        # nothing about the router. A silent NAT-PMP probe on the same path
+        # proves nothing either; an answer still counts.
+        if natpmp is False:
+            natpmp = None
+        return RouterReport(igd_found=None, table=None, natpmp=natpmp), "discovery_silent"
 
 
 class RouterGuardGatewayCheck:
@@ -1316,11 +1378,25 @@ def _plural(count: int, word: str) -> str:
 
 
 def _describe(
-    issue: str, active: list[dict[str, Any]], entries: list[dict[str, Any]]
+    issue: str,
+    active: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+    *,
+    moved: bool = False,
 ) -> tuple[str, str]:
-    """Title and outbound summary. Services and counts only, never identities."""
+    """Title and outbound summary. Services and counts only, never identities.
+
+    ``moved`` means at least one entry ended because its address now leads
+    to a different device, so "no longer open" would not be true.
+    """
     devices = len({entry["device_id"] or entry["internal_ip"] for entry in active})
     if issue == ISSUE_REVIEW:
+        if not active and moved:
+            return (
+                "Resolved: no port from the review reaches the same device",
+                "The router no longer forwards any port from the first review to the "
+                "device it reached then. Some now reach a different device.",
+            )
         if not active:
             return (
                 "Resolved: no ports from the review are open to the internet",
@@ -1355,6 +1431,12 @@ def _describe(
         label, port, protocol = "A port", 0, "tcp"
     else:
         label, port, protocol = sample["service_name"], sample["internal_port"], sample["protocol"]
+    if not active and moved:
+        return (
+            f"Resolved: {label} no longer reaches the same device",
+            f"The router no longer forwards {label} to the device it reached before. "
+            "It now reaches a different device.",
+        )
     if not active:
         return (
             f"Resolved: {label} is no longer open to the internet",
@@ -1439,10 +1521,21 @@ def _device_name(device: aiosqlite.Row) -> str:
 
 
 def _accept_key_clause(device_id: int | None, internal_ip: str) -> tuple[str, tuple[Any, ...]]:
-    """Rows with the same device, or the same address while the device is unknown."""
+    """Rows for the same device: the same device id, or, for a device the
+    inventory does not know, the same address with no device.
+
+    The two never mix. An acceptance given while the address had no known
+    device does not pass to a device the inventory later finds there, and an
+    acceptance for a known device does not pass to its old address.
+    """
     if device_id is None:
         return "(device_id IS NULL AND internal_ip = ?)", (internal_ip,)
-    return "(device_id = ? OR (device_id IS NULL AND internal_ip = ?))", (device_id, internal_ip)
+    return "device_id = ?", (device_id,)
+
+
+def _same_target(row: dict[str, Any], device_id: int | None, sensor_target: bool) -> bool:
+    """Whether an active row still describes what its address leads to now."""
+    return row["device_id"] == device_id and bool(row["sensor_target"]) == sensor_target
 
 
 def _key4(row: aiosqlite.Row) -> tuple[str, int, str, int]:

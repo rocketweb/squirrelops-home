@@ -16,7 +16,10 @@ This module is control surface (docs/specs/2026-12-02-internet-exposure-audit.md
   IPv4 literal is refused before any request is made, and redirects are not
   followed.
 - Every response is bounded (``MAX_SOAP_BYTES``) and parsed with
-  ``defusedxml``. The table read stops at ``MAX_MAPPING_ENTRIES``.
+  ``defusedxml``. Requests ask for identity encoding and a compressed answer
+  is refused unread, so the bound holds for the bytes kept, not only the
+  bytes on the wire (``read_bounded_body``). The table read stops at
+  ``MAX_MAPPING_ENTRIES``.
 - Text a device chose (the mapping description) is untrusted. It is cut to
   ``MAX_DESCRIPTION_CHARS`` and stripped of control characters here.
 """
@@ -92,10 +95,20 @@ class GatewayDiscovery:
     services: tuple[WanConnectionService, ...]
     responders: int
     gateway_answered: bool
+    # Description documents the gateway offered that the sensor could not
+    # read: a LOCATION it would not fetch, a fetch that failed or was refused,
+    # or XML that did not parse. Any of them may hold a WAN connection
+    # service, so the discovery did not see everything the gateway offers.
+    descriptions_unread: int = 0
 
     @property
     def lan_audible(self) -> bool:
         return self.responders > 0
+
+    @property
+    def complete(self) -> bool:
+        """Every description the gateway offered was read."""
+        return self.descriptions_unread == 0
 
 
 @dataclass(frozen=True)
@@ -146,21 +159,26 @@ def _child_text(element, name: str) -> str | None:
     return None
 
 
-def parse_igd_description(xml_text: str, location_url: str) -> list[WanConnectionService]:
+def parse_igd_description(
+    xml_text: str, location_url: str
+) -> list[WanConnectionService] | None:
     """Return the WAN connection services an IGD description declares.
 
-    Returns an empty list unless the root device is an InternetGatewayDevice
-    (v1 or v2). Control URLs are resolved against ``URLBase`` when present,
-    otherwise against the description's own LOCATION URL. They are not
-    validated here: the reader checks each one against the gateway address
-    before it sends anything.
+    Returns None when the document is empty or is not XML that ``defusedxml``
+    accepts: the sensor could not read it, which says nothing about what the
+    gateway offers. Returns an empty list when the document parsed and its
+    root device is not an InternetGatewayDevice (v1 or v2), or declares no
+    WAN connection service. Control URLs are resolved against ``URLBase``
+    when present, otherwise against the description's own LOCATION URL. They
+    are not validated here: the reader checks each one against the gateway
+    address before it sends anything.
     """
     if not xml_text.strip():
-        return []
+        return None
     try:
         root = ElementTree.fromstring(xml_text)
     except (ElementTree.ParseError, DefusedXmlException, ValueError):
-        return []
+        return None
 
     root_device = next((child for child in root if _local(child.tag) == "device"), None)
     if root_device is None or _child_text(root_device, "deviceType") not in IGD_DEVICE_TYPES:
@@ -209,11 +227,52 @@ def is_gateway_url(url: str, gateway_ip: str) -> bool:
     return target.version == 4 and target == gateway
 
 
+# -- Bounded bodies ------------------------------------------------------------
+
+# Sent on every request to a LAN device. UPnP devices answer in plain XML; an
+# answer encoded anyway is refused (``read_bounded_body``).
+IDENTITY_ENCODING_HEADERS = {"Accept-Encoding": "identity"}
+
+
+class BodyRefusedError(Exception):
+    """A response body the reader will not keep: too large, or encoded."""
+
+
+async def read_bounded_body(response: httpx.Response, limit: int) -> bytes:
+    """Read at most ``limit`` bytes of a streamed response, exactly as sent.
+
+    The limit must hold for the bytes the sensor keeps, not only the bytes on
+    the wire. A gzip or deflate body that fits under ``limit`` on the wire can
+    inflate a thousandfold, and HTTPX decodes each wire chunk whole before the
+    caller sees any of it. So the request asks for identity encoding
+    (``IDENTITY_ENCODING_HEADERS``), an answer with any other
+    ``Content-Encoding`` is refused before a decoder runs, and the body is read
+    raw, with the limit checked before each chunk is kept. Without a decoder,
+    wire bytes and kept bytes are the same bytes, and no single chunk can be
+    larger than the transport's own read size.
+    """
+    encodings = [
+        token.strip().lower()
+        for token in response.headers.get_list("content-encoding", split_commas=True)
+    ]
+    if any(token not in ("", "identity") for token in encodings):
+        raise BodyRefusedError("the answer is compressed")
+    declared = response.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                raise BodyRefusedError("the declared length is over the limit")
+        except ValueError:
+            pass
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        if len(body) + len(chunk) > limit:
+            raise BodyRefusedError("the answer is over the limit")
+        body.extend(chunk)
+    return bytes(body)
+
+
 # -- Reading the table ---------------------------------------------------------
-
-
-class _OversizedError(Exception):
-    """The router's answer exceeded ``MAX_SOAP_BYTES``."""
 
 
 class IGDClient:
@@ -263,13 +322,14 @@ class IGDClient:
             verify=False,
             follow_redirects=False,
             trust_env=False,
+            headers=IDENTITY_ENCODING_HEADERS,
             transport=self._transport,
         ) as client:
             for index in range(MAX_MAPPING_ENTRIES):
                 try:
                     status, body = await self._post(client, service, index)
-                except _OversizedError:
-                    logger.warning("UPnP answer exceeded %d bytes; stopping the read", MAX_SOAP_BYTES)
+                except BodyRefusedError as exc:
+                    logger.warning("UPnP answer refused (%s); stopping the read", exc)
                     return PortMappingTable(tuple(entries), False, answered)
                 except httpx.HTTPError as exc:
                     logger.info("UPnP mapping read stopped: %s", type(exc).__name__)
@@ -322,18 +382,7 @@ class IGDClient:
             headers=headers,
             follow_redirects=False,
         ) as response:
-            declared = response.headers.get("content-length")
-            if declared is not None:
-                try:
-                    if int(declared) > MAX_SOAP_BYTES:
-                        raise _OversizedError
-                except ValueError:
-                    pass
-            received = bytearray()
-            async for chunk in response.aiter_bytes():
-                received.extend(chunk)
-                if len(received) > MAX_SOAP_BYTES:
-                    raise _OversizedError
+            received = await read_bounded_body(response, MAX_SOAP_BYTES)
             return response.status_code, received.decode("utf-8", errors="replace")
 
 

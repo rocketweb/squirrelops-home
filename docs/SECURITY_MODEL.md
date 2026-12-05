@@ -241,7 +241,11 @@ verification is intentionally disabled only for these credential-free
 fingerprinting requests. Targets are restricted to private LAN addresses,
 SSDP description requests are pinned to the UDP responder address, redirects
 and environment proxies are disabled, and response sizes and deadlines are
-bounded. Probe results are untrusted observations, never authentication input.
+bounded. SSDP description and UPnP SOAP requests ask for identity encoding and
+refuse a compressed answer before any decoder runs, then read the raw body and
+check the limit before keeping each chunk, so the size bound covers the bytes
+kept in memory and not only the bytes on the wire. Probe results are untrusted
+observations, never authentication input.
 
 ### Router Guard
 
@@ -341,9 +345,15 @@ refused before any request. The M-SEARCH is sent from the verified LAN
 address (`IP_MULTICAST_IF`); if that cannot be set, nothing is sent rather
 than letting the search follow a VPN's route. When no LAN host answers, the
 audit records that it could not look and changes no state, so silence never
-reads as "UPnP off". Redirects and environment proxies are disabled,
-each answer is capped at 64 KiB and parsed with `defusedxml`, and a read stops
-at 256 entries and two minutes. Each run also requires Router Guard's gateway
+reads as "UPnP off". The same holds when the gateway answers but a description
+it offers cannot be read (a refused LOCATION, a failed or refused fetch, XML
+that does not parse): the audit records `description_unreadable` and changes no
+state. Only a description that was read and declares no WAN connection service
+counts as "UPnP off". If some descriptions were read and others were not, the
+table read is marked incomplete, so it can add mappings but never conclude one
+is gone. Redirects and environment proxies are disabled, each answer is capped
+at 64 KiB on the wire and in memory (compressed answers are refused), and
+parsed with `defusedxml`, and a read stops at 256 entries and two minutes. Each run also requires Router Guard's gateway
 pin to be intact for the verified gateway address, and otherwise records
 `gateway_unverified` and sends nothing. Intact means a gateway pin exists for
 that address (a first-use pin the operator has not confirmed counts), no Router
@@ -358,6 +368,14 @@ Router Guard has observed the gateway before the audit asks.
 The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
 creates nothing and its answer carries no external address, and the probe
 never sends NAT-PMP opcode 0, whose answer is the public address.
+
+An operator's "Expected" is keyed on the device (or, for a device not in
+inventory, its address) and never passes to another device. The router
+forwards to an address, so when the address behind an active mapping comes to
+lead to a different device, to a device the inventory has just identified, or
+to the sensor or a decoy, the old row ends and the forward is recorded and
+alerted as a new mapping. A mapping to the sensor or a decoy can never be
+accepted.
 
 A mapping's description is chosen by whichever device asked for it. It is
 bounded, stripped of control and format characters, stored locally, and shown
