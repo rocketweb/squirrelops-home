@@ -461,7 +461,9 @@ class TestHostObservations:
         assert alerts[0]["severity"] == "high"
 
     async def test_unreliable_empty_router_window_does_not_clear(self, monitor, db) -> None:
-        await monitor.evaluate(_routers(absence_reliable=False))
+        # "No router" was pinned from a complete window; the source has since
+        # restarted and is listening again from zero.
+        await monitor.evaluate(_routers())
         await monitor.evaluate(_routers(("fe80::66", ATTACKER_MAC), absence_reliable=False))
 
         await monitor.evaluate(_routers(absence_reliable=False))
@@ -543,7 +545,9 @@ class TestLinuxPassiveAnswers:
     async def test_rogue_router_alert_waits_for_a_full_interval_before_clearing(
         self, monitor, db
     ) -> None:
-        await monitor.evaluate(self._routers(2.0))
+        # A full quiet interval pins "no router". The helper then restarts and
+        # listens again from zero.
+        await monitor.evaluate(self._routers(1800.0))
         await monitor.evaluate(self._routers(300.0, ("fe80::66", ATTACKER_MAC)))
 
         # The rogue's sighting expired, but a quiet router may not have
@@ -555,6 +559,34 @@ class TestLinuxPassiveAnswers:
         await monitor.evaluate(self._routers(1800.0))
         alerts = await _alerts(db, "security.rogue_ipv6_router")
         assert alerts[0]["device_count"] == 0
+
+    async def test_first_use_router_pin_waits_for_a_full_interval(self, monitor, db) -> None:
+        # The router has not answered the solicitation and has not announced
+        # yet. An empty list this early is not evidence of "no router".
+        await monitor.evaluate(self._routers(2.0))
+        assert await _active_pin(db, IPV6_ROUTER) is None
+
+        # It announces late. It is the network's own router, not a new one.
+        await monitor.evaluate(self._routers(600.0, ("fe80::1", ROUTER_MAC)))
+        assert await _alerts(db, "security.rogue_ipv6_router") == []
+        # A partial window is not pinned either: a second quiet router would
+        # later look new.
+        assert await _active_pin(db, IPV6_ROUTER) is None
+
+        await monitor.evaluate(self._routers(1800.0, ("fe80::1", ROUTER_MAC)))
+        pin = await _active_pin(db, IPV6_ROUTER)
+        assert pin is not None
+        assert json.loads(pin["value"]) == ipv6_value([("fe80::1", ROUTER_MAC)])
+        assert await _alerts(db, "security.rogue_ipv6_router") == []
+
+    async def test_no_router_is_pinned_after_a_full_quiet_interval(self, monitor, db) -> None:
+        await monitor.evaluate(self._routers(1799.0))
+        assert await _active_pin(db, IPV6_ROUTER) is None
+
+        await monitor.evaluate(self._routers(1800.0))
+        pin = await _active_pin(db, IPV6_ROUTER)
+        assert pin is not None
+        assert json.loads(pin["value"]) == {"routers": []}
 
     async def test_passively_seen_rogue_dhcp_server_raises_then_resolves(self, monitor, db) -> None:
         def dhcp(*servers: tuple[str, str]) -> Observation:
