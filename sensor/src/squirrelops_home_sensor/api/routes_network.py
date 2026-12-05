@@ -97,6 +97,8 @@ async def accept_pin(
 
     Also confirms a first-use pin when ``value`` is the active pin. The
     accepting client certificate fingerprint is recorded with the pin.
+    Answers 409 when ``value`` is not what the sensor sees now, including
+    when it has no current observation of the kind (the detail says which).
     """
     live = _require(monitor)
     fingerprint = auth.get("fingerprint")

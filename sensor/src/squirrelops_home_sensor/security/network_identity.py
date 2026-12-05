@@ -18,6 +18,12 @@ The last rule matters most. A missing tool or an empty probe window is not
 evidence that the network changed, and it is not evidence that an attack
 stopped either.
 
+The operator's "This was me" accepts what the sensor sees *now*. A known
+observation stays current until an unknown one for the same kind supersedes
+it, or until no scan has reported the kind for ``observation_lifetime``.
+Without a current observation only the active pin itself can be confirmed,
+and nothing is resolved.
+
 Platform sources:
 
 * macOS runs read-only queries of the sensor host's own state in the sensor
@@ -134,6 +140,34 @@ _INCIDENT_WINDOW = timedelta(minutes=15)
 # RFC 4861: MaxRtrAdvInterval is at most 1800 seconds, so a live router
 # announces itself at least that often.
 IPV6_ROUTER_MAX_SILENCE_SECONDS = 1800.0
+
+# The scan loop's default interval, used when a caller does not say how often
+# it observes.
+DEFAULT_SCAN_INTERVAL_SECONDS = 300.0
+# A scan cycle that sweeps ports can run well past its interval.
+_SLOW_CYCLE_ALLOWANCE = timedelta(minutes=10)
+
+_KIND_LABELS: dict[str, str] = {
+    GATEWAY: "gateway",
+    DHCP_SERVER: "DHCP servers",
+    DNS_RESOLVER: "DNS resolvers",
+    IPV6_ROUTER: "IPv6 routers",
+}
+
+
+def observation_lifetime(scan_interval: float | None) -> timedelta:
+    """How long a known observation stays current without a newer one.
+
+    Every scan cycle reports every kind, known or unknown, so a current
+    observation is normally replaced within one interval. Two intervals and
+    an allowance for a slow cycle tolerate one late cycle; past that the scan
+    loop has stalled and the observation no longer says what the network
+    shows now.
+    """
+    if scan_interval is None or scan_interval <= 0:
+        scan_interval = DEFAULT_SCAN_INTERVAL_SECONDS
+    return 2 * timedelta(seconds=scan_interval) + _SLOW_CYCLE_ALLOWANCE
+
 
 # -- Observations -----------------------------------------------------
 
@@ -996,6 +1030,14 @@ class _PendingEvent:
     is_new: bool
 
 
+@dataclass(frozen=True)
+class _Current:
+    """A known observation and the time it stops being current."""
+
+    observation: Observation
+    expires_at: datetime
+
+
 @dataclass
 class AcceptResult:
     pin: Pin
@@ -1023,7 +1065,11 @@ class NetworkIdentityMonitor:
         self._clock = clock
         self._incident_window = incident_window
         self._store = PinStore(db)
+        # The last known observation per kind, however old.
         self._latest: dict[str, Observation] = {}
+        # The known observation per kind that still says what the network
+        # shows now; see ``accept``.
+        self._current: dict[str, _Current] = {}
         self._lock = asyncio.Lock()
 
     @property
@@ -1042,9 +1088,13 @@ class NetworkIdentityMonitor:
         inventory: list[tuple[str, str]],
         conflicts: list[dict[str, Any]],
         arp_trusted: bool,
+        scan_interval: float | None = None,
     ) -> list[dict[str, Any]]:
         """Evaluate one scan cycle and return the ARP conflicts left for the
         grouped ARP alert (every conflict that does not involve the gateway).
+
+        ``scan_interval`` is how often the caller runs a cycle, in seconds; it
+        sets how long this cycle's observations stay current.
         """
         neighbors = {ip: normalize_mac(mac) for ip, mac in inventory}
         snapshot = await self._observe_host(neighbors)
@@ -1057,7 +1107,7 @@ class NetworkIdentityMonitor:
         )
         for observation in (gateway, snapshot.dhcp, snapshot.dns, snapshot.ipv6):
             try:
-                await self.evaluate(observation)
+                await self.evaluate(observation, scan_interval=scan_interval)
             except Exception:
                 logger.exception("Network identity evaluation failed for %s", observation.kind)
         return others
@@ -1071,15 +1121,33 @@ class NetworkIdentityMonitor:
             logger.exception("Network identity host observation failed")
             return HostSnapshot.unknown("host observation raised")
 
-    async def evaluate(self, observation: Observation) -> None:
-        """Compare one observation with its pin and raise or resolve."""
+    async def evaluate(
+        self, observation: Observation, *, scan_interval: float | None = None
+    ) -> None:
+        """Compare one observation with its pin and raise or resolve.
+
+        An unknown observation raises and clears nothing, but it ends the
+        currency of the previous known one: the sensor no longer sees it.
+        """
         if not observation.known:
             logger.debug("Network identity %s unknown: %s", observation.kind, observation.reason)
+            async with self._lock:
+                self._current.pop(observation.kind, None)
             return
         async with self._lock:
             self._latest[observation.kind] = observation
+            self._current[observation.kind] = _Current(
+                observation, self._clock() + observation_lifetime(scan_interval)
+            )
             events = await self._evaluate_locked(observation)
         await self._emit(events)
+
+    def _current_observation(self, kind: str) -> Observation | None:
+        """The known observation of ``kind`` the sensor still sees, or None."""
+        current = self._current.get(kind)
+        if current is None or self._clock() > current.expires_at:
+            return None
+        return current.observation
 
     async def _evaluate_locked(self, observation: Observation) -> list[_PendingEvent]:
         kind = observation.kind
@@ -1130,17 +1198,26 @@ class NetworkIdentityMonitor:
 
         ``value`` must be what the sensor sees now, or the active pin itself
         (confirming a first-use pin). Accepting anything else would let a
-        stale screen pin a value nobody is looking at.
+        stale screen pin a value nobody is looking at. "Now" means a current
+        observation: one no unknown observation has superseded and no stalled
+        scan has left behind. Without one, a change the sensor last saw
+        cannot be accepted, and confirming the pin resolves nothing.
         """
         if kind not in PIN_KINDS:
             raise ValueError(f"unknown pin kind: {kind!r}")
         canonical = validate_pin_value(kind, value)
         async with self._lock:
             pin = await self._store.active(kind)
-            latest = self._latest.get(kind)
-            matches_latest = latest is not None and latest.value == canonical
+            current = self._current_observation(kind)
+            matches_current = current is not None and current.value == canonical
             matches_pin = pin is not None and pin.value == canonical
-            if not (matches_latest or matches_pin):
+            if not (matches_current or matches_pin):
+                if current is None:
+                    raise AcceptError(
+                        f"The sensor cannot see the {_KIND_LABELS[kind]} right now, so it "
+                        "cannot confirm that this is what the network shows. Wait for a "
+                        "scan that sees it, then review the latest alert before accepting."
+                    )
                 raise AcceptError(
                     "That value is not what the sensor currently observes. "
                     "Refresh and review the latest alert before accepting."
@@ -1149,11 +1226,12 @@ class NetworkIdentityMonitor:
             events: list[_PendingEvent] = []
             # Resolve only if what the sensor sees now is covered by the new
             # pin. Confirming the old router while an impersonation alert is
-            # open must leave that alert open.
+            # open must leave that alert open, as must confirming any pin
+            # while the sensor cannot see the kind.
             if (
-                latest is not None
-                and latest.value is not None
-                and not compare(kind, canonical, latest.value).entries
+                current is not None
+                and current.value is not None
+                and not compare(kind, canonical, current.value).entries
             ):
                 events = await self._resolve(kind, note="Accepted as an intended change")
         await self._emit(events)

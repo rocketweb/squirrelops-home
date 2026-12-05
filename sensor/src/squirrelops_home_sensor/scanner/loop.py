@@ -703,6 +703,7 @@ class ScanLoop:
                 inventory=inventory,
                 conflicts=conflicts,
                 arp_trusted=arp_trusted,
+                scan_interval=self._scan_interval,
             )
         except Exception:
             logger.exception("Network identity observation failed")
