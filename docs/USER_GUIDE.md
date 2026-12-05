@@ -1579,6 +1579,10 @@ Enrol more than one method if you can, for example Touch ID and a key, or two
 keys. There is no password fallback. Touch ID needs a Mac or Magic Keyboard with
 Touch ID; if you only use a keyboard without it, use a security key.
 
+Adding a key that is already added is refused, before any PIN is asked for,
+however many keys you have. Removing Touch ID or a key only stops it unlocking
+SquirrelOps Home on this Mac; to use it again, set it up or add it again.
+
 **Unlock.** The lock screen shows **Unlock with Touch ID** and **Use security
 key** for the methods you set up. With a key: insert it, enter its PIN if it has
 one, and touch it. If several keys are plugged in, touch the one you want. The
@@ -2013,17 +2017,22 @@ badge alone does not say which, so check the sensor log.
 3. Classic listeners are checked on a schedule. Every
    `decoys.health_check_interval` seconds (30 minutes by default) the sensor
    checks each active classic listener and restarts one that stopped
-   answering. After `decoys.restart_max_attempts` failed restarts (3 by
-   default) within `decoys.restart_window_seconds` (5 minutes by default),
-   the listener is marked Degraded. A degraded classic listener is retried
-   every 30 minutes, and again after network scans. Setting
-   `decoys.restart_max_attempts` to 0 turns automatic restarts off: a
-   listener that stops answering is marked Degraded at its first failed check
-   and stays down until you click **Restart** or enable it again. Neither the
-   30-minute retry nor the retry after network scans brings it back. A
-   listener that could not start because the network was not up yet is still
-   started once networking returns. The sensor reads these settings at
-   startup, so a change takes effect after a sensor restart.
+   answering. If that restart fails, the listener is marked Degraded at once
+   and tried again: `decoys.restart_max_attempts` restarts in all (3 by
+   default), spread evenly over `decoys.restart_window_seconds` (5 minutes by
+   default). With the defaults that is at the failed check, then 100 and 200
+   seconds later, whatever the check interval. A listener still down after
+   those attempts stays Degraded and is retried every 30 minutes, and again
+   after network scans. **Failures** in the decoy's details counts the
+   restarts in a row that failed; as soon as one works it returns to 0 and the
+   badge to Active. Setting `decoys.restart_max_attempts` to 0 turns automatic
+   restarts off: a listener that stops answering is marked Degraded at its
+   first failed check and stays down until you click **Restart** or enable it
+   again, also after the sensor restarts. Neither the 30-minute retry nor the
+   retry after network scans brings it back. A listener that could not start
+   because the network was not up yet is still started once networking
+   returns. The sensor reads these settings at startup, so a change takes
+   effect after a sensor restart.
 4. This scheduled restart covers classic listeners only. Fake hosts and the
    Studio Build Mac keep their own retries: a fake host whose restart failed
    is replaced on a later Squirrel Scouts cycle, and an enabled Studio Build

@@ -55,10 +55,15 @@ class NetworkConfig(StrictConfigModel):
 class DecoyConfig(StrictConfigModel):
     max_decoys: int = Field(default=3, ge=0, le=64)
     health_check_interval: int = Field(default=1800, ge=1, le=86400)
-    # Automatic restarts of a crashed classic listener within the window
-    # before it is marked degraded. 0 turns automatic restarts off: the
-    # listener is marked degraded at its first failed check. 2.2.1 accepted 0
-    # without scheduling checks, so it must keep loading after an upgrade.
+    # Automatic restarts of a crashed classic listener: the first at the
+    # failed health check, the rest spread evenly over restart_window_seconds,
+    # so the window does not depend on health_check_interval. A listener whose
+    # restart failed shows degraded at once; one still down after every
+    # attempt is retried every 30 minutes. 0 turns automatic restarts off: the
+    # listener is marked degraded at its first failed check and held, across
+    # sensor restarts, until the operator restarts or enables it. 2.2.1
+    # accepted 0 without scheduling checks, so it must keep loading after an
+    # upgrade.
     restart_max_attempts: int = Field(default=3, ge=0, le=20)
     restart_window_seconds: int = Field(default=300, ge=1, le=86400)
     deep_enabled: bool = True

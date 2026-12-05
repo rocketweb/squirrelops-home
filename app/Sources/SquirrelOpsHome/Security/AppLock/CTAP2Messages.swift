@@ -449,6 +449,10 @@ struct GetAssertionRequest: Sendable {
     var pinUvAuthParam: Data?
     var pinUvAuthProtocol: Int?
     var userVerification = false
+    /// Option "up". False only for a pre-flight (section 5): the key answers
+    /// without a touch whether it holds a credential in the allowList, and
+    /// the assertion it returns has UP clear and unlocks nothing.
+    var userPresence = true
 
     var cbor: CBOR {
         var map: [CBOR: CBOR] = [
@@ -459,7 +463,7 @@ struct GetAssertionRequest: Sendable {
         if !allowCredentialIds.isEmpty {
             map[.unsigned(0x03)] = .array(allowCredentialIds.map(MakeCredentialRequest.descriptor))
         }
-        var options: [CBOR: CBOR] = [.text("up"): .bool(true)]
+        var options: [CBOR: CBOR] = [.text("up"): .bool(userPresence)]
         if userVerification {
             options[.text("uv")] = .bool(true)
         }

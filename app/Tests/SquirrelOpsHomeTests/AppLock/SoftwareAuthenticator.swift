@@ -38,8 +38,14 @@ final class SoftwareAuthenticator: @unchecked Sendable {
     private let keyAgreementKey = P256.KeyAgreement.PrivateKey()
     private var _commands: [UInt8] = []
     private var _pinSubcommands: [Int] = []
+    private var _preflights: [[Data]] = []
+    private var _excludeLists: [[Data]] = []
 
     var commands: [UInt8] { lock.withLock { _commands } }
+    /// The allowList of each getAssertion sent with "up" false.
+    var preflights: [[Data]] { lock.withLock { _preflights } }
+    /// The excludeList of each makeCredential.
+    var excludeLists: [[Data]] { lock.withLock { _excludeLists } }
     var pinSubcommands: [Int] { lock.withLock { _pinSubcommands } }
     var credentialCount: Int { lock.withLock { credentials.count } }
     var remainingPINRetries: Int { lock.withLock { retries } }
@@ -216,6 +222,11 @@ final class SoftwareAuthenticator: @unchecked Sendable {
             return device.cborResponse(status: 0x14)
         }
         let rpIdHash = Data(SHA256.hash(data: Data(rpId.utf8)))
+        let excluded = (parameters[0x05]?.arrayValue ?? []).compactMap { $0["id"]?.bytesValue }
+        _excludeLists.append(excluded)
+        if excluded.count > configuration.maxCredentialCountInList {
+            return device.cborResponse(status: 0x15)
+        }
         var verified = false
         switch verifyToken(parameters, paramKey: 0x08, protocolKey: 0x09, message: cdh, permission: 0x01) {
         case .some(true): verified = true
@@ -264,6 +275,11 @@ final class SoftwareAuthenticator: @unchecked Sendable {
         }
         let rpIdHash = Data(SHA256.hash(data: Data(rpId.utf8)))
         let allowed = (parameters[0x03]?.arrayValue ?? []).compactMap { $0["id"]?.bytesValue }
+        // Section 6.2.2 step 4.5.1: an absent "up" is true. With "up" false
+        // (a pre-flight, section 5) step 9 is skipped: no touch, UP clear,
+        // and the token keeps its permissions.
+        let userPresence = parameters[0x05]?["up"]?.boolValue ?? true
+        if !userPresence { _preflights.append(allowed) }
         if allowed.count > configuration.maxCredentialCountInList {
             return device.cborResponse(status: 0x15)
         }
@@ -281,16 +297,16 @@ final class SoftwareAuthenticator: @unchecked Sendable {
                 verified = true
             }
         }
-        if configuration.declinesUserPresence {
+        if userPresence && configuration.declinesUserPresence {
             return touch(device) + device.cborResponse(status: 0x27)
         }
-        if verified { consumeTokenPermissions() }
+        if verified && userPresence { consumeTokenPermissions() }
         if configuration.countsSignatures { counter += 1 }
         var authData = rpIdHash
-        authData.append(0x01 | (verified ? 0x04 : 0))
+        authData.append((userPresence ? 0x01 : 0) | (verified ? 0x04 : 0))
         authData.append(contentsOf: withUnsafeBytes(of: counter.bigEndian, Array.init))
         let signature = (try? credential.key.signature(for: authData + cdh).derRepresentation) ?? Data()
-        return touch(device) + ok(device, .map([
+        return (userPresence ? touch(device) : []) + ok(device, .map([
             .unsigned(0x01): .map([.text("id"): .bytes(id), .text("type"): .text("public-key")]),
             .unsigned(0x02): .bytes(authData),
             .unsigned(0x03): .bytes(signature),

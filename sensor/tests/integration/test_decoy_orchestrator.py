@@ -499,20 +499,20 @@ class TestHealthStateMachine:
         assert record.health == DecoyHealth.ACTIVE
 
     @pytest.mark.asyncio
-    async def test_three_failures_within_window_degrades(self, orchestrator):
-        """3 failures within 5 minutes should transition to DEGRADED."""
+    async def test_a_failed_restart_degrades(self, orchestrator):
+        """A listener whose restart failed is DEGRADED, not ACTIVE."""
         decoy = FakeDecoy(decoy_id=1, name="test", port=9999)
         await orchestrator.deploy_decoy(decoy)
 
-        # Simulate 3 consecutive start failures
         decoy._running = False
         decoy.fail_on_start = True
 
-        for _ in range(3):
-            await orchestrator.check_health()
+        await orchestrator.check_health()
 
         record = orchestrator.get_decoy(1)
         assert record.health == DecoyHealth.DEGRADED
+        assert record.failure_count == 1
+        assert record.next_retry_at is not None
 
     @pytest.mark.asyncio
     async def test_manual_restart_resets_failure_count(
@@ -679,7 +679,7 @@ class TestConnectionHandler:
 # ---------------------------------------------------------------------------
 
 class TestDegradationRecovery:
-    """DEGRADED decoys should attempt recovery after 30 minutes."""
+    """DEGRADED decoys are retried when their scheduled retry is due."""
 
     @pytest.fixture
     def orchestrator(self):
@@ -705,7 +705,7 @@ class TestDegradationRecovery:
 
     @pytest.mark.asyncio
     async def test_degraded_recovery_attempt(self, orchestrator):
-        """check_degraded() should attempt restart on degraded decoys past the retry window."""
+        """check_degraded() restarts a degraded decoy whose retry is due."""
         decoy = FakeDecoy(decoy_id=1, name="test", port=9999)
         await orchestrator.deploy_decoy(decoy)
 
@@ -717,9 +717,9 @@ class TestDegradationRecovery:
         record = orchestrator.get_decoy(1)
         assert record.health == DecoyHealth.DEGRADED
 
-        # Fix the decoy and pretend 30 minutes passed
+        # Fix the decoy and make its scheduled retry due
         decoy.fail_on_start = False
-        record.last_failure_at = datetime(2020, 1, 1, tzinfo=UTC)
+        record.next_retry_at = datetime(2020, 1, 1, tzinfo=UTC)
 
         await orchestrator.check_degraded()
 
@@ -738,9 +738,11 @@ class TestDegradationRecovery:
             await orchestrator.check_health()
 
         record = orchestrator.get_decoy(1)
-        record.last_failure_at = datetime(2020, 1, 1, tzinfo=UTC)
+        record.next_retry_at = datetime(2020, 1, 1, tzinfo=UTC)
+        starts = decoy.start_count
 
         await orchestrator.check_degraded()
 
         record = orchestrator.get_decoy(1)
+        assert decoy.start_count == starts + 1
         assert record.health == DecoyHealth.DEGRADED
