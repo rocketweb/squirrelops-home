@@ -362,6 +362,12 @@ def _summary(detail: dict[str, Any]) -> str:
 
     Outbound handlers render a string; the detail dict is for the app and the
     row. Sending the dict would reach an operator as a Python repr.
+
+    A new or unverified device's MAC is not repeated here: it is the alert's
+    ``source_mac``, which each method sends only with Include Device
+    Identifiers on. A MAC change names both addresses, since the old one is
+    in no other field. The dispatcher hides them, and any other address, for
+    a method with identifiers off (#113).
     """
     parts: list[str] = []
     vendor = detail.get("vendor")
@@ -373,8 +379,6 @@ def _summary(detail: dict[str, Any]) -> str:
         count = detail.get("change_count")
         if isinstance(count, int) and count > 1:
             parts.append(f"{count} changes")
-    elif detail.get("mac_address"):
-        parts.append(f"MAC {detail['mac_address']}")
     if detail.get("trust_status"):
         parts.append(f"trust {detail['trust_status']}")
     return ", ".join(parts)

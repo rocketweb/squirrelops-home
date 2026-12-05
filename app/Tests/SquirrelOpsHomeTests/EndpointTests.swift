@@ -591,6 +591,15 @@ struct EndpointTests {
             InternetExposureStatus(lastStatus: "discovery_silent").auditNote?
                 .contains("could not check your router") == true
         )
+        // The audit has its own schedule; Squirrel Scouts no longer drives it.
+        let notChecked = InternetExposureStatus(lastStatus: nil).auditNote
+        #expect(notChecked?.contains("Scouts") == false)
+        #expect(notChecked?.contains("first scan") == true)
+        // Router Guard's gateway pin is what decides "unverified".
+        #expect(
+            InternetExposureStatus(lastStatus: "gateway_unverified").auditNote?
+                .contains("Router Guard") == true
+        )
     }
 }
 

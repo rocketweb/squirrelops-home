@@ -2676,6 +2676,7 @@ async def test_operator_disable_publishes_one_stop_and_records_no_failure(
 
 @pytest.mark.asyncio
 async def test_self_test_targets_report_each_running_service(mimic_setup, db):
+    mimic_setup.ip_manager.allocate_verified.return_value = ["192.0.2.200"]
     assert await mimic_setup.orchestrator.evaluate_and_deploy() == 1
 
     [target] = await mimic_setup.orchestrator.self_test_targets()
@@ -2687,11 +2688,11 @@ async def test_self_test_targets_report_each_running_service(mimic_setup, db):
         "decoy_id": row["id"],
         "name": row["name"],
         "decoy_type": "mimic",
-        "connect_host": "192.168.1.200",
+        "connect_host": "192.0.2.200",
         # The listener's backend port behind port forwarding, not the
         # advertised one: a local probe does not cross the forwarding rules.
         "connect_port": 50000,
-        "advertised_host": "192.168.1.200",
+        "advertised_host": "192.0.2.200",
         "advertised_port": 8080,
         "state": "ready",
         "reason": None,

@@ -145,5 +145,8 @@ class TestDeferredProbes:
         assert result.banner_identity == "mysql 8.4.11"
         assert result.banner is not None
 
-    def test_mysql_has_a_daily_cooldown(self) -> None:
-        assert PROBE_COOLDOWNS[3306].total_seconds() == 24 * 3600
+    def test_mysql_has_a_weekly_cooldown(self) -> None:
+        # MariaDB resets its failed-connection count only on a successful
+        # login, a restart, or FLUSH HOSTS. A daily probe still reaches the
+        # default limit of 100 in about 100 days; weekly takes about two years.
+        assert PROBE_COOLDOWNS[3306].total_seconds() == 7 * 24 * 3600

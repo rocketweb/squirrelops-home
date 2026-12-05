@@ -33,8 +33,17 @@ from squirrelops_home_sensor.security.exposure import (
     GatewayContext,
     InternetExposureAudit,
     MappingNotFoundError,
+    RouterGuardGatewayCheck,
     RouterReport,
     SensorMappingNotAcceptableError,
+)
+from squirrelops_home_sensor.security.network_identity import (
+    GATEWAY as GATEWAY_KIND,
+)
+from squirrelops_home_sensor.security.network_identity import (
+    NetworkIdentityMonitor,
+    Observation,
+    gateway_value,
 )
 
 GATEWAY = "192.0.2.1"
@@ -45,6 +54,8 @@ CAMERA = "192.0.2.40"
 STRANGER = "192.0.2.99"
 DECOY = "192.0.2.200"
 NAS_MAC = "00:00:5E:00:53:20"
+ROUTER_MAC = "00:00:5e:00:53:01"
+IMPOSTOR_MAC = "00:00:5e:00:53:66"
 EXPOSURE = AlertType.SECURITY_INTERNET_EXPOSURE.value
 
 
@@ -705,7 +716,8 @@ class TestAudit:
             calls.append("discover")
             return GatewayDiscovery((), responders=0, gateway_answered=False)
 
-        async def pin_ok() -> bool:
+        async def pin_ok(gateway_ip: str) -> bool:
+            assert gateway_ip == GATEWAY
             return False
 
         audit = InternetExposureAudit(
@@ -855,9 +867,26 @@ class TestStartupWiring:
     async def test_without_a_verified_lan_the_audit_sends_nothing(self, db, event_bus) -> None:
         from squirrelops_home_sensor.__main__ import create_exposure_audit
 
-        audit = create_exposure_audit({"network": {"subnet": "auto"}}, db, event_bus)
+        monitor = NetworkIdentityMonitor(db, event_bus)
+        audit = create_exposure_audit({"network": {"subnet": "auto"}}, db, event_bus, monitor)
         outcome = await audit.run()
         assert outcome.status == "no_gateway"
+
+    @pytest.mark.asyncio
+    async def test_router_guard_gates_the_audit(self, db, event_bus) -> None:
+        from squirrelops_home_sensor.__main__ import create_exposure_audit
+
+        config = {"_lan_context": {"sensor_ip": SENSOR, "gateway_ip": GATEWAY}}
+        monitor = NetworkIdentityMonitor(db, event_bus)
+        await monitor.evaluate(_contested())
+        audit = create_exposure_audit(config, db, event_bus, monitor)
+
+        async def discover(gateway_ip: str):
+            raise AssertionError("the audit asked a contested gateway")
+
+        audit._discover = discover
+        outcome = await audit.run()
+        assert outcome.status == "gateway_unverified"
 
     @pytest.mark.asyncio
     async def test_the_helper_verified_lan_supplies_gateway_and_sensor(self, db, event_bus) -> None:
@@ -871,7 +900,7 @@ class TestStartupWiring:
                 "subnet": "192.0.2.0/24",
             }
         }
-        audit = create_exposure_audit(config, db, event_bus)
+        audit = create_exposure_audit(config, db, event_bus, NetworkIdentityMonitor(db, event_bus))
         assert audit._gateway() == GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR)
         assert audit._ledger._sensor_ip == SENSOR
         # The search leaves from the LAN address, not the (possibly VPN) route.
@@ -901,3 +930,146 @@ class TestScanLoopSsdpInterface:
         del config["_lan_context"]
         wrapper = create_scan_loop(config, db, event_bus)
         assert wrapper._loop._ssdp_scanner._multicast_interface_ip is None
+
+
+def _gateway_seen(mac: str = ROUTER_MAC, ip: str = GATEWAY) -> Observation:
+    return Observation(kind=GATEWAY_KIND, value=gateway_value(ip, mac))
+
+
+def _contested() -> Observation:
+    return Observation(
+        kind=GATEWAY_KIND, value={"ip": GATEWAY, "macs": [ROUTER_MAC, IMPOSTOR_MAC]}
+    )
+
+
+class TestGatewayPin:
+    """The audit asks the router only while Router Guard vouches for it.
+
+    The gateway pin is intact when Router Guard has pinned this gateway
+    address, holds no open gateway alert, and the latest gateway observation
+    it has (if any) matches the pin. A first-use pin the operator has not
+    confirmed counts. An unknown observation changes nothing: Router Guard
+    neither raises nor clears on one, so the last conclusion stands, and an
+    open gateway alert keeps the audit stopped across a restart.
+    """
+
+    @pytest.fixture
+    def monitor(self, db, event_bus) -> NetworkIdentityMonitor:
+        return NetworkIdentityMonitor(db, event_bus)
+
+    @pytest.mark.asyncio
+    async def test_an_unconfirmed_first_use_pin_is_intact(self, db, monitor) -> None:
+        await monitor.evaluate(_gateway_seen())
+        pin = await monitor.store.active(GATEWAY_KIND)
+        assert pin is not None and not pin.confirmed
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is True
+
+    @pytest.mark.asyncio
+    async def test_a_confirmed_pin_is_intact(self, db, monitor) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.accept(
+            GATEWAY_KIND, gateway_value(GATEWAY, ROUTER_MAC), accepted_by="client-a"
+        )
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is True
+
+    @pytest.mark.asyncio
+    async def test_no_pin_yet_is_not_intact(self, db, monitor) -> None:
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    async def test_a_changed_gateway_is_not_intact(self, db, monitor) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.evaluate(_gateway_seen(IMPOSTOR_MAC))
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    async def test_a_contested_gateway_is_not_intact(self, db, monitor) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.evaluate(_contested())
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    async def test_a_gateway_contested_before_any_pin_is_not_intact(self, db, monitor) -> None:
+        await monitor.evaluate(_contested())
+        assert await monitor.store.active(GATEWAY_KIND) is None
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    async def test_a_change_stays_unverified_after_a_restart_with_no_observation(
+        self, db, event_bus, monitor
+    ) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.evaluate(_gateway_seen(IMPOSTOR_MAC))
+        restarted = NetworkIdentityMonitor(db, event_bus)
+        await restarted.evaluate(Observation.unknown(GATEWAY_KIND, "ARP degraded"))
+        assert restarted.latest_observation(GATEWAY_KIND) is None
+        assert await RouterGuardGatewayCheck(restarted, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_observation_keeps_an_intact_pin_intact(
+        self, db, monitor
+    ) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.evaluate(Observation.unknown(GATEWAY_KIND, "the gateway did not answer"))
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is True
+
+    @pytest.mark.asyncio
+    async def test_the_gateway_returning_to_its_pin_is_intact_again(self, db, monitor) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.evaluate(_gateway_seen(IMPOSTOR_MAC))
+        await monitor.evaluate(_gateway_seen())
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is True
+
+    @pytest.mark.asyncio
+    async def test_a_change_with_its_alert_cleared_from_history_is_not_intact(
+        self, db, monitor
+    ) -> None:
+        await monitor.evaluate(_gateway_seen())
+        await monitor.evaluate(_gateway_seen(IMPOSTOR_MAC))
+        await db.execute("DELETE FROM home_alerts")
+        await db.commit()
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    async def test_a_pin_for_another_gateway_address_does_not_cover_this_one(
+        self, db, monitor
+    ) -> None:
+        await monitor.evaluate(_gateway_seen(ip="192.0.2.254"))
+        assert await RouterGuardGatewayCheck(monitor, db)(GATEWAY) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("observations", "expected"),
+        [
+            ([_gateway_seen()], "ok"),
+            ([_gateway_seen(), _gateway_seen(IMPOSTOR_MAC)], "gateway_unverified"),
+            ([_gateway_seen(), _contested()], "gateway_unverified"),
+        ],
+        ids=["intact", "changed", "contested"],
+    )
+    async def test_the_audit_reads_the_router_only_with_an_intact_pin(
+        self, seeded, ledger, monitor, observations, expected
+    ) -> None:
+        for observation in observations:
+            await monitor.evaluate(observation)
+        asked: list[str] = []
+
+        async def discover(gateway_ip: str):
+            asked.append(gateway_ip)
+            service = WanConnectionService(
+                "urn:schemas-upnp-org:service:WANIPConnection:1", f"http://{GATEWAY}/ip"
+            )
+            return GatewayDiscovery((service,), responders=3, gateway_answered=True)
+
+        audit = InternetExposureAudit(
+            ledger=ledger,
+            gateway=lambda: GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR),
+            discover=discover,
+            client_factory=lambda gateway_ip: FakeClient(PortMappingTable((_m(2222, 22),), True, True)),
+            nat_pmp_probe=None,
+            gateway_pin_intact=RouterGuardGatewayCheck(monitor, seeded),
+        )
+        outcome = await audit.run()
+        assert outcome.status == expected
+        assert asked == ([GATEWAY] if expected == "ok" else [])
+        assert (await ledger.status())["last_status"] == expected

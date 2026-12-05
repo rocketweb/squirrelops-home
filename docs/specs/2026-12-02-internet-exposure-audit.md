@@ -1,6 +1,7 @@
 # Spec: Internet exposure audit
 
-Status: draft for review, 2026-12-02. Not scheduled. Control surface.
+Status: built for SquirrelOps Home 2.3.0 (schema V19), 2026-12-05. Control surface. The draft
+below is kept as written; [As built](#as-built) records what changed and the owner's decisions.
 
 ## Problem
 
@@ -148,3 +149,59 @@ Fail first, then pass.
    it does for `LOCATION` fetches, or does the request need to move to the sidecar?
 3. Is "exposure to the sensor host or a decoy" ever intended, for example an operator who wants an
    internet-facing decoy? If so it needs an explicit setting, not an accepted alert.
+
+## As built
+
+What 2.3.0 ships, where it differs from the draft above.
+
+### Changes from the draft
+
+- **Schema V19.** `port_mappings` has three columns the draft did not: `alert_id` (the alert that
+  reported the row; Clear History sets it to NULL, which keeps a reported mapping quiet),
+  `missed_reads` (consecutive complete reads without the mapping), and `sensor_target` (a mapping
+  to the sensor host or a decoy). Protocol and port columns carry CHECK constraints, and a unique
+  index covers active rows by protocol, external port, internal address, and internal port. A
+  second table, `exposure_audit_state`, is a single row: when the first complete read set up the
+  review, the last run's outcome, and the router-wide Low findings with their alerts. Removed rows
+  are purged after 90 days.
+- **The first-run review has its own key.** The mappings present at the first complete read make
+  one alert keyed `exposure:review`. Mappings that appear later group by
+  `exposure:<proto>:<internal_port>`, and a mapping to the sensor or a decoy by `exposure:sensor`.
+- **Removal takes two complete reads.** A mapping counts as removed only after it is missing from
+  two consecutive complete reads, so a lease renewal does not close and reopen it. An incomplete
+  read never removes anything.
+- **Router-wide Low findings resolve after three misses.** `exposure:upnp-enabled` and
+  `exposure:natpmp-enabled` each resolve after three consecutive audits without the finding.
+- **NAT-PMP and PCP are detected with one PCP ANNOUNCE** to UDP 5351 on the gateway. ANNOUNCE
+  creates nothing and its answer carries no external address. The probe never sends NAT-PMP
+  opcode 0, whose answer is the household's public address.
+- **Silence is not "UPnP off".** When no LAN host answers the SSDP search, the audit records
+  `discovery_silent` and changes nothing it already knows. UPnP is reported off only when other
+  hosts answer and the gateway does not. The search leaves from the verified LAN address, so a VPN
+  that takes the default route does not carry it into the tunnel.
+- **Own schedule.** The draft ran the audit on the Squirrel Scouts interval, and the first build
+  did, as a Scouts cycle hook. Turning Scouts off (the Lite profile, or `scouts.enabled: false`)
+  then silently stopped it. The audit now has its own scheduler in the sensor lifecycle. It waits
+  for the first completed scan, so Router Guard has seen the gateway, then 30 seconds, then runs
+  every `exposure_audit.interval_minutes` (default 30, the Scouts default it used to follow).
+- **Gateway pin wiring.** Every run needs both the helper-verified gateway and an intact Router
+  Guard gateway pin for that address, or it records `gateway_unverified` and sends nothing. Intact
+  means a gateway pin exists for that address (an unconfirmed first-use pin counts), no Router
+  Guard gateway alert is open (a changed MAC, a moved gateway, or several MACs claiming it), and
+  the latest gateway observation, if any, matches the pin. No pin is not intact. An unknown
+  observation changes nothing, matching Router Guard's rule, and the open alert keeps the audit
+  stopped across a restart.
+- **Identifiers in outbound text.** Exposure titles and summaries name services and counts only,
+  and exposure alert payloads carry no source address, MAC, or device id. Issue #113 was fixed in
+  the dispatcher for every alert type: with Include Device Identifiers off, no title carries a MAC
+  and no summary carries a MAC or IP address.
+
+### Owner decisions
+
+- **Exposure to the sensor host or a decoy is never acceptable** (open question 3). There is no
+  setting for an internet-facing decoy, and an `exposure:sensor` alert cannot be marked Expected.
+- **IPv6 firewall pinholes are deferred** (open question 1). The audit reads only the IPv4 port
+  mapping table.
+- **Linux runs no audit** (open question 2) until a helper-verified gateway exists there. Without
+  one the audit records `no_gateway` and sends nothing.
+

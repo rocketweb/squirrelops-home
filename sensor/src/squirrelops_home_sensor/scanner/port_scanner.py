@@ -29,11 +29,15 @@ _MAX_BANNER_LEN = 256
 # (default 100) connections in a row that never log in, and a connect-only
 # probe counts, with or without reading the greeting. At a 60-second scan
 # interval that locks the sensor host out of a real database in under two
-# hours. MySQL 8 counts these only as aborted connects, but the scan cannot
-# tell the two apart before connecting. A port not yet known open is probed
-# every scan: a refused connection never reaches the database.
+# hours. The count resets only on a successful login from that host, a server
+# restart, or FLUSH HOSTS, none of which the sensor causes, so a daily probe
+# still reaches the limit in about 100 days. Weekly takes about two years,
+# longer than most database servers run without a restart. MySQL 8 counts
+# these only as aborted connects, but the scan cannot tell the two apart
+# before connecting. A port not yet known open is probed every scan: a
+# refused connection never reaches the database.
 PROBE_COOLDOWNS: dict[int, timedelta] = {
-    3306: timedelta(hours=24),
+    3306: timedelta(days=7),
 }
 
 

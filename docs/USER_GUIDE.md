@@ -1147,21 +1147,25 @@ a device that offers FTP now offers FTP too. Telnet, MySQL, PostgreSQL, and
 Android Debug Bridge are not copied.
 
 Once MySQL (port 3306) is found open on a device, the sensor checks that port
-again only once a day, not on every scan. MariaDB blocks a computer after 100
+again only once a week, not on every scan. MariaDB blocks a computer after 100
 connections in a row that never log in, and a port check counts as one, so
 checking every scan would lock the sensor's computer out of your database
-within a couple of hours. A device where 3306 is not open is still checked on
-every scan. As a result, a MySQL service that appears on an approved device is
-confirmed by the next day's check, so its New Service alert can take up to a
-day.
+within a couple of hours. The count goes back to zero only when that computer
+logs in successfully, when the database restarts, or when an administrator runs
+FLUSH HOSTS, so even a daily check would reach 100 in about three months. A
+weekly check takes about two years. A device where 3306 is not open is still
+checked on every scan. As a result, a MySQL service that appears on an approved
+device is confirmed by the next weekly check, so its New Service alert can take
+up to a week. A MySQL service that stops is likewise noticed at the next weekly
+check, so its MySQL security insight can stay open for up to a week after the
+port closes.
 
 ### Internet Exposure
 
 Home devices open ports to the internet on their own. A camera, a game console,
 or a NAS asks the router for a port forward through UPnP, the router grants it,
-and nobody is told. With each Squirrel Scouts cycle, the sensor asks your
-router which ports it forwards from the internet and names the device behind
-each one.
+and nobody is told. Every 30 minutes, the sensor asks your router which ports
+it forwards from the internet and names the device behind each one.
 
 - **Read only.** The sensor sends the router one kind of UPnP request,
   "list port forward number N", and nothing else. It never adds, removes, or
@@ -1169,6 +1173,15 @@ each one.
   It talks only to the router address the privileged helper verified, refuses
   any other address the router's description points at, and does not follow
   redirects.
+- **Only a router Router Guard vouches for.** Before each read the sensor
+  checks [Router Guard](#router-guard). It asks the router nothing while Router
+  Guard has not pinned the router yet, has pinned a different router address,
+  or has an open Router Impersonation alert (the router answered from a new MAC
+  address, from several at once, or moved). A router pinned on first use that
+  you have not confirmed yet counts as vouched for. A scan where the router did
+  not answer changes nothing: an open alert keeps the audit stopped, including
+  after a restart. The dashboard card then says the check was skipped. It
+  starts again once the alert resolves or you accept the change.
 - **The first read is a review.** The forwards that exist the first time the
   sensor reads your router make one alert, "N ports are open to the internet",
   listing each with its device. Only forwards that appear after that alert one
@@ -1218,8 +1231,13 @@ What it cannot tell you:
   The search always leaves from the sensor's verified LAN address, so a VPN
   that takes over the default route does not carry it into the tunnel.
 - **Where it runs.** The audit needs the router address the macOS helper
-  verifies, so the Linux container does not read the router yet. It runs on the Squirrel
-  Scouts interval, so the Lite profile, which turns Scouts off, does not run it.
+  verifies, so the Linux container does not read the router yet. It has its own
+  schedule, separate from Squirrel Scouts, so it runs on every profile,
+  including Lite, and whether or not Scouts is on. The first check runs about
+  30 seconds after the sensor's first scan finishes, so Router Guard has seen
+  the router first, then every 30 minutes. To change the interval, set
+  `exposure_audit.interval_minutes` (5 to 1440) in the sensor's configuration
+  file and restart the sensor.
 
 The forward's description is text the device chose when it asked the router.
 It is kept on the sensor and shown in the app as "Router note", and never sent
@@ -1497,7 +1515,7 @@ credentials.
 When Slack is enabled, additional options appear:
 - **Webhook URL** — Your Slack incoming webhook URL
 - **Minimum Severity** — Which alerts trigger a Slack message
-- **Include Device Identifiers** — When enabled, MAC addresses and device IDs are included in Slack messages. A warning reminds you that this data will leave your local network. In this release, device alert summaries (New Device, Device Needs Verification, MAC Address Changed) still include the device's MAC address when this is off ([#113](https://github.com/rocketweb/squirrelops-home/issues/113)).
+- **Include Device Identifiers**: When enabled, MAC addresses and device IDs are included in Slack messages. A warning reminds you that this data will leave your local network. When it is off, no MAC address appears anywhere in a Slack message, the title included, and the summary line under the title carries no IP address either: each one reads `[hidden]`. This covers every alert type, for example the MAC Address Changed summary and Router Guard titles that name a MAC. The alert in the app still shows everything. The source IP field stays, as before.
 
 ### Router Guard
 
@@ -1948,10 +1966,10 @@ After pairing, app management traffic uses mutual TLS over your local network.
 
 | Feature | Data Sent | Destination | How to Disable |
 |---------|-----------|-------------|----------------|
-| **Manually configured APNs relay** | Device token, alert title/body, type, and severity | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
+| **Manually configured APNs relay** | Device token, alert title/body, type, and severity. Push has no Include Device Identifiers setting and never carries a MAC address; the body carries no IP address either | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
 | **Cloud AI Classification and Decoy Naming** | Classification: OUI prefix, sanitized DNS and mDNS names, open port numbers, detected services, mDNS service types, and available UPnP metadata. DHCP option codes are supported if supplied, but are not collected by the current scanner. Naming: a bounded, sanitized hostname sample. No fingerprint hashes, connection destinations, device IPs, full MAC addresses, packet contents, alerts, or credentials. | Your selected cloud or custom AI provider, using your own API key | Choose **None** or switch to Lite |
-| **Slack Webhooks** | Alert severity, type, summary, timestamp. Device identifiers only if you enable "Include Device Identifiers," except that device alert summaries currently include the MAC address ([#113](https://github.com/rocketweb/squirrelops-home/issues/113)). | Your Slack workspace | Toggle off in Settings > Alert Methods |
-| **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). | The endpoint URL you configured | Toggle off in Settings > Alert Methods |
+| **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alert Methods |
+| **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alert Methods |
 | **Home Assistant Events** | The same `squirrelops.alert/1` event, always including source MAC and device id (this method has no toggle) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alert Methods |
 | **Update Checks** | Standard request metadata, such as your public IP address and HTTP headers | GitHub Releases API | Don't click "Check for Updates" |
 

@@ -289,8 +289,8 @@ asks for.
 
 ### Internet exposure audit
 
-On the Squirrel Scouts interval the sensor reads the gateway's UPnP port
-mapping table. It is control surface and read only. The only SOAP action the
+On its own schedule (every 30 minutes by default, independent of Squirrel
+Scouts) the sensor reads the gateway's UPnP port mapping table. It is control surface and read only. The only SOAP action the
 client can build is `GetGenericPortMappingEntry`; it cannot send
 `AddPortMapping`, `DeletePortMapping`, or `GetExternalIPAddress`. The gateway
 is the address the privileged helper verified (`lan_context`); without one, as
@@ -303,8 +303,17 @@ than letting the search follow a VPN's route. When no LAN host answers, the
 audit records that it could not look and changes no state, so silence never
 reads as "UPnP off". Redirects and environment proxies are disabled,
 each answer is capped at 64 KiB and parsed with `defusedxml`, and a read stops
-at 256 entries and two minutes. When Router Guard pins the gateway, the audit
-will also require the pin to be intact.
+at 256 entries and two minutes. Each run also requires Router Guard's gateway
+pin to be intact for the verified gateway address, and otherwise records
+`gateway_unverified` and sends nothing. Intact means a gateway pin exists for
+that address (a first-use pin the operator has not confirmed counts), no Router
+Guard gateway alert is open (a changed MAC, a move, or several MACs claiming
+the address), and the latest gateway observation, if any, matches the pin. No
+pin at all is not intact: nothing vouches for the gateway yet. An unknown
+observation proves nothing either way, so the last conclusion stands, and the
+open alert is in the database, so a change seen before a restart still stops
+the audit after it. The first run waits for the first completed scan, so
+Router Guard has observed the gateway before the audit asks.
 
 The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
 creates nothing and its answer carries no external address, and the probe
@@ -315,6 +324,20 @@ bounded, stripped of control and format characters, stored locally, and shown
 as plain text in the app. It never enters an alert title or summary, and
 exposure alert payloads carry no source address, MAC, or device id, so outbound
 channels receive services and counts only (#113).
+
+### Device identifiers in outbound alerts
+
+Every outbound method has an Include Device Identifiers setting except push,
+which never carries identifiers. With it off, the dispatcher leaves out
+`source.mac` and `source.device_id` (Slack's MAC and device id fields), and it
+also applies a rule to the free text, whatever produced the alert: no MAC
+address in the title, and neither a MAC nor an IP address in the summary.
+Each is replaced by `[hidden]` (`alerts/identifiers.py`). The rule sits in
+the dispatcher rather than in each producer, so device alerts, Router Guard
+claimants, ARP conflicts, and any later alert type are covered, and so are
+rows written by an earlier version and sent again. Titles keep IP addresses
+because the source IP is a documented field of every channel that has one.
+The stored alert and the app are unchanged.
 
 ## Deep-decoy guest boundary
 

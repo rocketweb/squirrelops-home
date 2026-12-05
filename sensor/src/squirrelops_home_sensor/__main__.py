@@ -965,13 +965,20 @@ def create_scouts_subsystem(
     }
 
 
-def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
+def create_exposure_audit(
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    network_identity_monitor: Any | None,
+) -> Any:
     """Build the internet exposure audit (docs/specs/2026-12-02-internet-exposure-audit.md).
 
     The audit trusts only the gateway the privileged helper verified
     (``_lan_context``). Without one, as on the Linux deployment today, it
-    records ``no_gateway`` and sends nothing. Router Guard's gateway pin will
-    be passed as ``gateway_pin_intact`` when it lands.
+    records ``no_gateway`` and sends nothing. With one, Router Guard must also
+    vouch for it (``RouterGuardGatewayCheck``): while the gateway pin is
+    missing, contested, or changed, the audit records ``gateway_unverified``
+    and sends nothing.
     """
     from squirrelops_home_sensor.network.nat_pmp import probe_nat_pmp
     from squirrelops_home_sensor.network.upnp_igd import IGDClient
@@ -980,6 +987,7 @@ def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> An
         ExposureLedger,
         GatewayContext,
         InternetExposureAudit,
+        RouterGuardGatewayCheck,
     )
 
     def gateway() -> GatewayContext | None:
@@ -989,6 +997,11 @@ def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> An
         return GatewayContext(
             gateway_ip=context["gateway_ip"], sensor_ip=context["sensor_ip"]
         )
+
+    if network_identity_monitor is None:
+        # Production always builds Router Guard with the scan loop. Without it
+        # nothing could vouch for the gateway, so the audit must not run.
+        raise RuntimeError("The internet exposure audit requires Router Guard")
 
     verified = gateway()
     ledger = ExposureLedger(
@@ -1004,6 +1017,36 @@ def create_exposure_audit(config: dict[str, Any], db: Any, event_bus: Any) -> An
         ).gateway_services,
         client_factory=IGDClient,
         nat_pmp_probe=probe_nat_pmp,
+        gateway_pin_intact=RouterGuardGatewayCheck(network_identity_monitor, db),
+    )
+
+
+def create_exposure_audit_scheduler(
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    network_identity_monitor: Any | None,
+) -> Any:
+    """Run the internet exposure audit on its own timer.
+
+    It used to ride on the Squirrel Scouts cycle, so turning Scouts off (the
+    Lite profile, or ``scouts.enabled: false``) silently stopped it. Its
+    interval is ``exposure_audit.interval_minutes``, 30 by default, the
+    Scouts default it ran on before.
+    """
+    from squirrelops_home_sensor.security.exposure import (
+        DEFAULT_AUDIT_INTERVAL_MINUTES,
+        ExposureAuditScheduler,
+    )
+
+    audit = create_exposure_audit(config, db, event_bus, network_identity_monitor)
+    interval_minutes = int(
+        (config.get("exposure_audit") or {}).get(
+            "interval_minutes", DEFAULT_AUDIT_INTERVAL_MINUTES
+        )
+    )
+    return ExposureAuditScheduler(
+        audit.run, event_bus, interval_seconds=interval_minutes * 60.0
     )
 
 
@@ -1182,6 +1225,8 @@ class _RuntimeResources:
         self.name_probe_start_attempted = False
         self.honey_names: Any | None = None
         self.honey_names_start_attempted = False
+        self.exposure_scheduler: Any | None = None
+        self.exposure_scheduler_start_attempted = False
         self.scout_scheduler: Any | None = None
         self.scout_scheduler_start_attempted = False
         self.mimic_orchestrator: Any | None = None
@@ -1261,6 +1306,12 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
 
     if runtime.honey_names is not None and runtime.honey_names_start_attempted:
         await stop_step("Stopping honey-name listener", runtime.honey_names.stop)
+
+    if runtime.exposure_scheduler is not None and runtime.exposure_scheduler_start_attempted:
+        await stop_step(
+            "Stopping internet exposure audit",
+            runtime.exposure_scheduler.stop,
+        )
 
     if runtime.scan_loop is not None and runtime.scan_start_attempted:
         await stop_step("Stopping scan loop", runtime.scan_loop.stop)
@@ -1514,12 +1565,6 @@ async def run_sensor(
             priv_ops=priv_ops,
         )
         scout_scheduler = scouts["scheduler"] if scouts else None
-        if scout_scheduler is not None:
-            # The internet exposure audit runs on the Scouts interval: a few
-            # requests to one host, too light for its own timer and too
-            # heavy for every scan cycle.
-            exposure_audit = create_exposure_audit(config, db, event_bus)
-            scout_scheduler.add_cycle_hook("internet_exposure", exposure_audit.run)
         mimic_orchestrator = scouts["mimic_orchestrator"] if scouts else None
         ip_manager = scouts["ip_manager"] if scouts else None
         mimic_mdns = scouts["mimic_mdns"] if scouts else None
@@ -1792,6 +1837,17 @@ async def run_sensor(
         )
         runtime.honey_names = honey_names
 
+        # 7c5. Internet exposure audit, on its own schedule so it runs whether
+        # or not Squirrel Scouts does. Router Guard gates every run on the
+        # gateway pin.
+        exposure_scheduler = create_exposure_audit_scheduler(
+            config,
+            db,
+            event_bus,
+            getattr(scan_loop, "network_identity_monitor", None),
+        )
+        runtime.exposure_scheduler = exposure_scheduler
+
         # 7d. Wire orchestrator into scan loop for auto-deploy
         scan_loop.set_orchestrator(orchestrator.inner)
         logger.info("Decoy orchestrator wired to scan loop for auto-deploy")
@@ -1851,6 +1907,11 @@ async def run_sensor(
                 logger.info("Resumed %d mimic decoys", resumed)
             runtime.scout_scheduler_start_attempted = True
             await scout_scheduler.start()
+
+        # Subscribe before the scan loop starts, so the first scan-complete
+        # event that starts the audit's clock is never missed.
+        runtime.exposure_scheduler_start_attempted = True
+        await exposure_scheduler.start()
 
         runtime.scan_start_attempted = True
         await scan_loop.start()

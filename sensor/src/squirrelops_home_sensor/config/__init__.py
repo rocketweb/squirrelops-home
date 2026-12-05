@@ -120,6 +120,12 @@ class ScoutsConfig(StrictConfigModel):
         return self
 
 
+class ExposureAuditConfig(StrictConfigModel):
+    """The internet exposure audit's own schedule, independent of Scouts."""
+
+    interval_minutes: int = Field(default=30, ge=5, le=1440)
+
+
 class HomeAssistantConfig(StrictConfigModel):
     enabled: bool = False
     url: str = Field(default="", max_length=2048)
@@ -195,6 +201,7 @@ class Settings(BaseModel):
     profiles: ProfilesConfig = Field(default_factory=ProfilesConfig)
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
     scouts: ScoutsConfig = Field(default_factory=ScoutsConfig)
+    exposure_audit: ExposureAuditConfig = Field(default_factory=ExposureAuditConfig)
     tripwires: TripwiresConfig = Field(default_factory=TripwiresConfig)
     learning_mode: LearningModeConfig = Field(default_factory=LearningModeConfig)
     pairing: PairingConfig = Field(default_factory=PairingConfig)
