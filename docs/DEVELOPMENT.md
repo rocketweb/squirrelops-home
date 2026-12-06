@@ -358,6 +358,115 @@ in the background, say) writes as a producer does, inside
   `OUTBOX_SCHEDULES`, `OUTBOX_SEED`, `OUTBOX_STEPS`, and `OUTBOX_DB_POINTS` run
   longer batches.
 
+## Schema Migrations
+
+`sensor/src/squirrelops_home_sensor/db/migrations.py` holds every migration and
+the runner, `apply_migrations`, which the sensor calls at startup before
+anything else uses the database.
+
+### How a migration is identified
+
+A version number alone does not say which migration ran. During 2.3.0 testing
+an unreleased local build registered its own migration as version 14 on a
+2.2.1 database; later 2.3.0 builds saw 14 recorded, skipped their own 14 (the
+name-probe tables), and the sensor failed on the missing tables.
+
+So from version 14 on, each migration has an identity: its version, a name,
+and a probe.
+
+```python
+@_migration(version=17, name="network_identity_pins", probe=_probe_v17)
+async def _apply_v17(db: aiosqlite.Connection) -> None:
+    ...
+```
+
+- The **name** is stable. Once any build, release or test, has shipped it, it
+  never changes and is never reused.
+- The **probe** returns what the migration creates that the database lacks
+  (tables, columns, indexes, a rebuilt table's AUTOINCREMENT key), as short
+  descriptions; an empty list means its schema is present. It checks only
+  what stays true after every later migration: V23 rebuilds
+  `alert_deliveries`, V24 rebuilds `idx_port_mappings_active`, and V26 rebuilds
+  three tables, so the earlier probes do not ask for what those change.
+- `schema_version` has a `name` column, added by the runner when missing. Rows
+  from before it, and rows any other build writes with only `(version,
+  applied_at)`, have a NULL name. Older builds can still record their versions.
+
+Each migration runs as one write transaction (`RegisteredMigration`). A named
+migration then runs its own probe and records its version and name in the
+same transaction, so a migration that did not produce its schema is rolled
+back, and a recorded name always means the schema was there when it was
+recorded.
+
+### The runner's rule
+
+For each named migration, in ascending version order:
+
+| `schema_version` row for its version | Probe | Runner |
+| --- | --- | --- |
+| none | not run | applies it |
+| its own name | passes | skips it |
+| its own name | fails | logs an error (the schema was changed outside the sensor) and applies it again |
+| NULL name | passes | records its name without running it (an earlier 2.3.0 build applied it) |
+| NULL name | fails | logs a warning (another build used the number) and applies it |
+| another name | not run | logs a warning and applies it; its row replaces the other's |
+
+A version the release does not list is left alone. What another build's
+migration created (tables, columns) is never removed. Versions 1 to 13 have no
+names: they are pending only while above the highest recorded version, as the
+2.2.x runner had it.
+
+Because a named migration can run on a database where it already applied,
+every one of them must be idempotent: create with `IF NOT EXISTS`, add a column
+only when missing, rebuild a table only when it lacks the new shape, and only
+raise a sequence. It can also run after higher-numbered ones, so it must not
+depend on their absence.
+
+### Adding a migration
+
+1. Take the next free version and a new name. Write the body idempotently and
+   its probe, register it with `@_migration(version=..., name=..., probe=...)`,
+   add it to `_MIGRATIONS`, and raise `SCHEMA_VERSION` in `db/schema.py`.
+2. If it rebuilds or changes something an earlier migration created, check
+   that the earlier probes still pass afterwards.
+3. `tests/unit/test_migration_identity.py` runs every named migration twice,
+   with its row missing, with its row unnamed, and with its row under another
+   name, on a populated database, and checks that each probe fails before its
+   migration runs and passes after. New migrations are picked up from
+   `_MIGRATIONS`.
+
+### Local and test builds
+
+A build made for local testing must never take a version a release might use.
+Give an unreleased migration a version from 9000 up
+(`LOCAL_BUILD_VERSIONS_FROM`; no release migration takes one, and a test
+enforces it) and a name of its own. The released runner ignores versions it
+does not list, and when the feature ships it gets a real version and a probe;
+a NULL or foreign row at that version can no longer block it.
+
+### When a migration fails at startup
+
+The sensor starts nothing else. It logs one critical line naming the version
+and migration, writes the same line to `data/schema-migration-failed`, waits
+`SCHEMA_FAILURE_RETRY_SECONDS` (five minutes), and exits with status 65
+(`EXIT_SCHEMA_MIGRATION_FAILED`). launchd's `KeepAlive` then starts it again,
+so the migration is retried every few minutes, not every `ThrottleInterval`.
+The file is removed once the schema is current. The package's `postinstall`
+clears a stale file before it starts the sensor and fails the install with
+that line if the file appears during the startup handoff. Operator steps are in
+the user guide under "The Sensor Will Not Start After an Upgrade".
+
+### Upgrade tests
+
+- `tests/integration/test_upgrade_from_v2_2_1.py` loads a 2.2.1 database
+  (`tests/fixtures/sensor-v2.2.1-schema.sql`, created by the `sensor-v2.2.1`
+  tag's own runner and checked against the tag when it is fetched) and
+  upgrades it straight to the current schema. It also rebuilds the database
+  that failed in 2.3.0 testing: the foreign version 14, then 15 to 22 and 23 to
+  26 as the release candidates applied them, then the current runner.
+- `TestUpgradeFromV13` in `tests/unit/test_migrations.py` upgrades a populated
+  schema-13 database built by the current code.
+
 ---
 
 ## Architecture: Privileged Helper

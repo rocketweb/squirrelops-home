@@ -2009,6 +2009,38 @@ alert meets your Slack minimum severity. The Slack message comes from the Mac
 running the app, which is the point: it still arrives when the sensor host has
 been stopped.
 
+### The Sensor Will Not Start After an Upgrade
+
+**Symptoms:** The installer reports "Sensor could not bring its database up to
+date", or the app stays disconnected after an upgrade, and
+`sudo launchctl print system/com.squirrelops.sensor` shows `last exit code = 65`.
+
+At first start the sensor brings its database to the new release's schema.
+If a step fails, it starts nothing else: it logs one critical line naming the
+step, for example
+
+```
+[CRITICAL] squirrelops_home_sensor: Sensor cannot start: schema migration V14 (name_probe_observations) failed: ...
+```
+
+writes the same line to `/Library/SquirrelOps/sensor/data/schema-migration-failed`,
+waits five minutes, and exits with status 65. launchd then starts it again and
+the step is retried, so a passing problem (a full disk, say) clears on its
+own. Each step is all or nothing, so the database is left as the last
+completed step left it; nothing is half applied.
+
+- Keep the critical line from `/Library/SquirrelOps/sensor/logs/squirrelops-sensor.log`
+  for the report.
+- Do not delete or edit the database. Upgrades keep a copy of the data
+  directory from before the upgrade in `/Library/SquirrelOps/backups`.
+- To retry at once (after freeing disk space, for example), run
+  `sudo launchctl kickstart -k system/com.squirrelops.sensor`.
+
+`last exit code = 3` is a different failure: the sensor started everything
+and then could not open its HTTPS port (8443), usually because another program
+listens on that port on one of the Mac's addresses (some VPN and tunnel
+clients do). `sudo lsof -nP -iTCP:8443 -sTCP:LISTEN` shows which.
+
 ### No Alerts Appearing
 
 **Symptoms:** Sensor is connected but no alerts show up.

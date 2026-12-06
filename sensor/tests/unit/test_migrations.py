@@ -1726,16 +1726,29 @@ class TestMigrationRunnerGaps:
 
     @staticmethod
     def _recording(version: int, calls: list[int]):
+        """A stand-in for migration ``version`` that records its call.
+
+        From V14 on it carries the real migration's name (or a test name, for
+        a version no real migration has) and a probe that always passes, as
+        the runner requires a name and probe there.
+        """
+        from squirrelops_home_sensor.db import migrations
+
         async def migrate(db: aiosqlite.Connection) -> None:
             calls.append(version)
-            # A migration is its own write transaction, as ``_migration`` makes it.
-            async with transaction(db):
-                await db.execute(
-                    "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-                    (version, "2026-12-03T00:00:00Z"),
-                )
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+                (version, "2026-12-03T00:00:00Z"),
+            )
 
-        return migrate
+        async def present(db: aiosqlite.Connection) -> list[str]:
+            return []
+
+        if version < 14:
+            return migrations._migration()(migrate)
+        identity = getattr(dict(migrations._MIGRATIONS).get(version), "identity", None)
+        name = identity.name if identity is not None else f"test_migration_{version}"
+        return migrations._migration(version=version, name=name, probe=present)(migrate)
 
     @staticmethod
     async def _versions(db: aiosqlite.Connection) -> list[int]:

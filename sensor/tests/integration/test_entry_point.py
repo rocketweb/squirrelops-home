@@ -514,6 +514,64 @@ class TestEntryPointStartup:
         mock_subsystems["resolve_runtime_network"].assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_a_schema_that_cannot_be_brought_current_stops_startup_first(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+        tmp_path: Path,
+        caplog,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import (
+            SCHEMA_FAILURE_FILE,
+            SchemaMigrationFailedError,
+            run_sensor,
+        )
+        from squirrelops_home_sensor.db.migrations import MigrationError
+
+        mock_subsystems["load_config"].return_value["sensor"]["data_dir"] = str(tmp_path)
+        mock_subsystems["run_migrations"].side_effect = MigrationError(
+            14, "name_probe_observations", "OperationalError: disk I/O error"
+        )
+
+        with (
+            caplog.at_level(logging.CRITICAL, logger="squirrelops_home_sensor"),
+            pytest.raises(SchemaMigrationFailedError),
+        ):
+            await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        critical = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+        assert len(critical) == 1
+        assert "V14 (name_probe_observations)" in critical[0].getMessage()
+        report = (tmp_path / SCHEMA_FAILURE_FILE).read_text(encoding="utf-8")
+        assert report.count("\n") == 1
+        assert "V14 (name_probe_observations)" in report
+        # Nothing past the schema started, and the database was closed.
+        mock_subsystems["create_retention_scheduler"].assert_not_called()
+        mock_subsystems["create_event_bus"].assert_not_called()
+        mock_subsystems["create_scan_loop"].assert_not_called()
+        mock_subsystems["create_orchestrator"].assert_not_called()
+        mock_subsystems["db"].close.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_current_schema_clears_an_earlier_failure_report(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+        tmp_path: Path,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import SCHEMA_FAILURE_FILE, run_sensor
+
+        mock_subsystems["load_config"].return_value["sensor"]["data_dir"] = str(tmp_path)
+        (tmp_path / SCHEMA_FAILURE_FILE).write_text("earlier failure\n", encoding="utf-8")
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        assert not (tmp_path / SCHEMA_FAILURE_FILE).exists()
+
+    @pytest.mark.asyncio
     async def test_lan_resolution_failure_precedes_database_and_network_start(
         self, config_file: Path, mock_subsystems: dict[str, Any], patched: None,
     ) -> None:
@@ -1315,6 +1373,26 @@ class TestEntryPointShutdown:
 # ---------------------------------------------------------------------------
 # CLI parsing tests
 # ---------------------------------------------------------------------------
+
+
+def test_main_paces_and_exits_with_the_schema_failure_status() -> None:
+    from squirrelops_home_sensor import __main__ as entry
+
+    async def failing(**_: Any) -> None:
+        raise entry.SchemaMigrationFailedError("schema migration V14 (x) failed: y")
+
+    with (
+        patch.object(entry, "configure_logging"),
+        patch.object(entry, "raise_open_file_limit"),
+        patch.object(entry, "parse_args", return_value=entry.parse_args([])),
+        patch.object(entry, "run_sensor", failing),
+        patch.object(entry.time, "sleep") as sleep,
+        pytest.raises(SystemExit) as exited,
+    ):
+        entry.main()
+
+    sleep.assert_called_once_with(entry.SCHEMA_FAILURE_RETRY_SECONDS)
+    assert exited.value.code == entry.EXIT_SCHEMA_MIGRATION_FAILED == 65
 
 
 class TestCLIParsing:

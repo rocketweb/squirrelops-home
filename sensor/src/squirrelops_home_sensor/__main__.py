@@ -27,6 +27,7 @@ import resource
 import socket
 import ssl
 import sys
+import time
 import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -42,6 +43,22 @@ SCAN_STOP_TIMEOUT_SECONDS = 10.0
 # which every decoy, mimic, and database shares; the dev server decoy alone may
 # hold 256 connections (NODE_MAX_CONNECTIONS) under Node's timeouts.
 OPEN_FILE_LIMIT = 4096
+
+# When the database schema cannot be brought to this release's version the
+# sensor starts nothing, logs one critical line naming the migration, writes
+# SCHEMA_FAILURE_FILE in its data directory, waits
+# SCHEMA_FAILURE_RETRY_SECONDS, and exits with EXIT_SCHEMA_MIGRATION_FAILED
+# (sysexits EX_DATAERR). launchd's KeepAlive then starts it again, so the
+# migration is retried every few minutes instead of every ThrottleInterval.
+# The package's postinstall reports the file; see docs/USER_GUIDE.md.
+EXIT_SCHEMA_MIGRATION_FAILED = 65
+SCHEMA_FAILURE_RETRY_SECONDS = 300
+SCHEMA_FAILURE_FILE = "schema-migration-failed"
+
+
+class SchemaMigrationFailedError(RuntimeError):
+    """The schema could not be brought current; startup stopped before any
+    subsystem started. Already logged."""
 
 
 class _PrivateRotatingFileHandler(RotatingFileHandler):
@@ -265,6 +282,50 @@ async def run_migrations(db: Any) -> None:
     from squirrelops_home_sensor.db.migrations import apply_migrations
 
     await apply_migrations(db)
+
+
+async def bring_schema_current(db: Any, data_dir: Path) -> None:
+    """Run the migrations, or stop startup with one clear error.
+
+    A database whose schema is not this release's would half-work: the
+    tables it lacks fail later, far from the cause (retention, the
+    name-probe, honey-name draws). So a migration failure stops startup
+    here, before any subsystem starts: one critical line naming the version
+    and migration, and ``SCHEMA_FAILURE_FILE`` in the data directory for
+    the installer. The file is removed once the schema is current.
+    """
+    from squirrelops_home_sensor.db.migrations import MigrationError
+
+    failure_file = data_dir / SCHEMA_FAILURE_FILE
+    try:
+        await run_migrations(db)
+    except MigrationError as error:
+        logger.critical(
+            "Sensor cannot start: %s. Each migration is all or nothing, so the "
+            "database is as the last completed migration left it. The sensor "
+            "retries in %d seconds; see 'The sensor will not start after an "
+            "upgrade' in the user guide.",
+            error,
+            SCHEMA_FAILURE_RETRY_SECONDS,
+        )
+        _write_schema_failure(failure_file, str(error))
+        raise SchemaMigrationFailedError(str(error)) from error
+    try:
+        failure_file.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not remove %s", failure_file, exc_info=True)
+
+
+def _write_schema_failure(path: Path, message: str) -> None:
+    """Write the one-line failure report atomically, readable by its owner."""
+    partial = path.with_name(f".{path.name}.partial")
+    try:
+        descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(message.replace("\n", " ") + "\n")
+        os.replace(partial, path)
+    except OSError:
+        logger.warning("Could not write %s", path, exc_info=True)
 
 
 def create_retention_scheduler(config: dict[str, Any], db: Any) -> Any:
@@ -1505,8 +1566,9 @@ async def run_sensor(
         db = await open_db(Path(data_dir) / "squirrelops.db")
         runtime.db = db
 
-        # 3. Run migrations
-        await run_migrations(db)
+        # 3. Run migrations. A schema that cannot be brought current stops
+        # startup here, before anything else starts (see main()).
+        await bring_schema_current(db, Path(data_dir))
 
         # 3a. Start daily history retention only after the schema is current.
         # Each purge is one write transaction on the shared connection; it
@@ -2147,6 +2209,11 @@ def main() -> None:
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
         sys.exit(0)
+    except SchemaMigrationFailedError:
+        # Logged where it failed. Waiting before the exit paces launchd's
+        # restarts; SIGTERM still ends the wait at once.
+        time.sleep(SCHEMA_FAILURE_RETRY_SECONDS)
+        sys.exit(EXIT_SCHEMA_MIGRATION_FAILED)
 
 
 if __name__ == "__main__":
