@@ -234,6 +234,130 @@ also selects an extracted package runtime for this test. A passing disposable
 job is not real-VM restart or upgrade acceptance; repeat those separately on
 the attended test machine before release.
 
+## Database Writes: the Write Coordinator
+
+The sensor keeps one SQLite connection for its whole life and shares it
+between the API routes, the alert recorders, the alert outbox, the scan loop,
+device management, retention, Clear History, and the rest. SQLite transactions
+belong to a connection, not to a coroutine. Before 2.3.0 any coroutine's
+`commit()` committed whatever every other coroutine had pending, any
+`rollback()` discarded it, and a cancellation between two statements left half
+a write for the next committer. `sensor/src/squirrelops_home_sensor/db/coordinator.py`
+makes every write transaction exclusive and whole. Its module docstring is the
+reference; this section is the working summary.
+
+### Writing to the database
+
+Every write goes inside a transaction of the connection's coordinator:
+
+```python
+from squirrelops_home_sensor.db.coordinator import transaction
+
+async with transaction(db):
+    row = await db.execute("SELECT ... FROM home_alerts WHERE id = ?", (alert_id,))
+    ...
+    await db.execute("UPDATE home_alerts SET ... WHERE id = ?", (..., alert_id))
+```
+
+- `transaction(db)` waits for the coordinator's lock, begins with
+  `BEGIN IMMEDIATE`, and yields. A clean exit commits. Any exception,
+  cancellation included, rolls back. The commit or rollback always runs to
+  completion; a cancellation that arrives meanwhile is delivered after it.
+- A row change and the event that announces it go in one
+  `EventBus.transaction`: `async with bus.transaction(db) as events:` then
+  `await events.publish(...)`. The event is written in the transaction and
+  fanned out to subscribers only after it commits, in sequence order.
+  `bus.publish(...)` outside a transaction opens one for the event; inside
+  one it joins it.
+- Read inside the transaction anything that decides the write. Reads outside
+  a transaction are allowed, but they can see another writer's uncommitted
+  work, and nothing stops the row changing before your write.
+- Keep transactions short. Never send on the network, call the privileged
+  helper, sleep, or wait on another task inside one: every other writer waits.
+  Do the side effect first and record it in a short transaction afterwards, or
+  record the intent, do the side effect outside, then record the outcome.
+  `coordinator_for(db).require_no_transaction("...")` refuses slow work at
+  the call site (the outbox's send uses it). A transaction held longer than
+  two seconds is logged with the holder's stack while it is still held, and
+  recorded in `db.coordinator.long_holds`.
+- An update by id that finds no row means the row is gone (Clear History or
+  retention deleted it). Alert, incident, and delivery ids are never reused
+  (migration V26), so treat that as gone: change nothing and announce nothing.
+
+### Nesting
+
+A `transaction(db)` opened by code already inside one, in the same task or a
+task it started inside the transaction, joins it as a SAVEPOINT. The nested
+block commits with the outer transaction. An exception that leaves the nested
+block rolls back only that block's writes and drops the after-commit
+callbacks (events) it registered; the outer code decides what happens next. So
+a helper that writes opens `transaction(db)` itself: called alone it is
+atomic, called from a larger transaction it is part of it. The query helpers in
+`db/queries.py` and every migration work this way. A task started inside a
+transaction counts as its holder only while that transaction is open; start
+independent background work outside transactions.
+
+### Lock order
+
+There is one lock: the coordinator's. The event bus has no ordering lock of
+its own; its order is the coordinator's (one transaction writes events at a
+time, and its events are announced after it commits and before the next one
+begins). Clear History and retention run inside coordinator transactions on
+the shared connection; the name-poisoning recorder uses `EventBus.transaction`
+like every other recorder. SQLite's write lock is taken only by `BEGIN
+IMMEDIATE`, after the coordinator's lock, so the order is always: coordinator,
+then SQLite. Nothing in the sensor writes through a second connection. If a
+future writer must, it holds `transaction(db)` on the shared connection for
+its whole duration before it begins its own: then no shared-connection writer
+can hold SQLite's write lock while it waits for anything the other connection
+holds.
+
+### The guard
+
+`open_db` returns a `CoordinatedConnection` in autocommit mode. On it:
+
+- `commit()` and `rollback()` raise `TransactionControlError`, and so do
+  `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, and `RELEASE` statements and
+  `executescript` inside a transaction (it would commit first). Use
+  `execute_script(db, script)` for a multi-statement script.
+- Any statement from code that does not hold the open transaction runs with
+  `PRAGMA query_only` on, so a write outside the coordinator raises
+  `WriteOutsideTransactionError` instead of joining someone else's
+  transaction. This holds in production.
+- `tests/unit/test_write_coordinator.py` asserts that the production
+  connection is guarded and that no sensor module calls `commit()`,
+  `rollback()`, or issues transaction control itself.
+
+The test suite turns on test mode (`tests/conftest.py`): test code may seed
+rows with direct statements while no transaction is open, and its `commit()`
+is then a no-op. Sensor code never may: a statement with any sensor frame on
+its stack is held to the production rule, so a test that reaches an
+unconverted write path fails with `WriteOutsideTransactionError`. Test code
+that writes while sensor work may hold a transaction (a delivery loop running
+in the background, say) writes as a producer does, inside
+`bus.transaction(db)`. Open test connections with `connect_database`, not
+`aiosqlite.connect`; `coordinator_for` refuses an unguarded connection.
+
+### Concurrency tests
+
+- `tests/integration/test_shared_connection_writes.py` reproduces the third
+  release review's shared-connection failures with real writers paused
+  between two of their statements, and the stale-writer cases after Clear
+  History.
+- `tests/integration/test_write_concurrency_stress.py` runs the real
+  recorders, the operator's API writes, Clear History, and the outbox at once
+  on one file database, cancels a share of them at random, some inside their
+  transaction, and checks `PRAGMA integrity_check`, `foreign_key_check`, and
+  that every stored alert and incident has its announcing event and every
+  such event a stored row. `STRESS_SEEDS=<n>` runs that many fresh seeds,
+  `STRESS_SEED=<n>` replays one, and `STRESS_OPS` sets the writers per seed.
+- The alert outbox invariant harness
+  (`tests/integration/test_alert_outbox_invariants.py`) runs the API routes,
+  Clear History, retention, producers, and a real recorder on the shared
+  connection at random interleaving points and cancels writers mid-transaction;
+  `OUTBOX_SCHEDULES`, `OUTBOX_SEED`, `OUTBOX_STEPS`, and `OUTBOX_DB_POINTS` run
+  longer batches.
+
 ---
 
 ## Architecture: Privileged Helper

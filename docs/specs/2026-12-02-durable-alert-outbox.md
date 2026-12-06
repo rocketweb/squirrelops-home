@@ -191,7 +191,9 @@ Owner decisions of 2026-12-05 are final.
   `test_alert_raised_during_backoff_is_delivered_after_recovery` covers it on the outbox.
 - **Housekeeping.** Delivery rows are removed with their alerts by the foreign key cascade. Tests
   drive `clear_alert_history` and `AlertRetentionService` (and the daily scheduler on a database
-  file) through their own connections, each of which turns on `PRAGMA foreign_keys`.
+  file) on coordinated connections, which turn on `PRAGMA foreign_keys`. (Since the write
+  coordinator, both run on the sensor's shared connection; see "Shared-connection
+  transactions".)
 
 ### Release review fixes (2026-12-05)
 
@@ -369,7 +371,8 @@ failed first for the stated reason.
   published itself; it now calls the routes, and its oracle closes an episode on the
   operation, not on an event, so a route that tells the outbox nothing fails I1/I3 or I2.
 - **A send's outcome checks its claim.** Clear History can delete a claimed row mid-send,
-  and SQLite then reuses the alert id and the row id. `release` copied the old age onto the
+  and SQLite then reused the alert id and the row id (since V26 it does not; the check
+  stays). `release` copied the old age onto the
   new alert's pending row and deleted its severity history, and the fresh Critical expired.
   Every outcome now first checks the claim is still there as claimed (row id, event
   sequence, alert, method, episode, `sending`); if not, it changes no row and marks nothing
@@ -396,3 +399,49 @@ failed first for the stated reason.
   the id, and the run never quiesced. The I7 oracle judges each resolution against the
   successes and problems up to the moment it was published; it had counted an expiry that
   came after the resolution.
+
+### Shared-connection transactions (2026-12-05)
+
+Findings 2, 3, and 9 of the third review were not outbox bugs but one property of the whole
+sensor: every writer shared one SQLite connection, and SQLite's transaction belongs to the
+connection. An API route's commit could persist half of a recorder's write (a Critical row with
+no event) or an acknowledgment without its receiver summary; an empty `EventBus.transaction`
+committed another writer's pending update and a failing one rolled it back; a recorder that read
+an alert before Clear History updated a new alert that took the id; and the name-poisoning
+recorder's own connection took the bus lock and SQLite's write lock in the opposite order to a
+shared-connection writer. Each is reproduced in `test_shared_connection_writes.py`, failing on
+353934b for the stated reason.
+
+- **One write coordinator** (`db/coordinator.py`) owns every write transaction of the shared
+  connection: an asyncio lock, `BEGIN IMMEDIATE`, commit on success, rollback on any exception
+  or cancellation, both run to completion. A nested `transaction()` joins as a savepoint. The
+  connection refuses `commit()`, `rollback()`, raw transaction control, and any write from code
+  that does not hold the transaction (`PRAGMA query_only` for everyone else).
+- **The bus has no lock of its own.** `EventBus.transaction` is a coordinator transaction whose
+  events are written in it and announced after it commits; `serialized()`,
+  `publish_serialized`, `broadcast_persisted`, and `isolated_transaction` are gone. The
+  dispatcher's `_transaction()` is a coordinator transaction, and every read that decides a
+  write is made inside one. Sends never are: `_send` refuses to run inside a transaction.
+- **Clear History and retention** run on the shared connection inside coordinator transactions;
+  Clear History takes its backup with the coordinator held, just before the transaction that
+  clears. The name-poisoning recorder uses `EventBus.transaction`. Nothing writes through a
+  second connection, so the lock order is the coordinator, then SQLite's write lock.
+- **Ids are never reused** (schema V26): `home_alerts`, `incidents`, and `alert_deliveries` are
+  rebuilt with `AUTOINCREMENT`, and `sqlite_sequence` starts above every id still referenced,
+  event payloads included. A stale writer's update by id finds no row and is treated as gone.
+  The claim identity check (`still_claimed`) and the "event still in the log" check remain.
+- **Invariants.** I1 to I8 are unchanged. The scripted tests that asserted an id was reused
+  after Clear History now assert it is not, keeping their interleavings.
+- **Harness.** Every write transaction's wait for the coordinator is a scheduling point
+  (`Interleaver`), so producers, the API routes, Clear History, retention, pruning, and a real
+  recorder (the decoy handler, raising credential-trip alerts) interleave with the dispatcher
+  at random points, their statements included, instead of running atomically. A random step
+  cancels a writer where it waits, before its transaction or between two of its statements,
+  and the delivery pass too. The oracle observes only committed state: never while a
+  transaction is open, and before Clear History, retention, or pruning deletes rows, with the
+  coordinator held (`TransactionObserver.acquired`).
+- **Stress.** `test_write_concurrency_stress.py` runs the recorders, the API writes, Clear
+  History, and the dispatcher at once with random and mid-transaction cancellations and checks
+  `integrity_check`, `foreign_key_check`, and that every stored alert and incident has its
+  announcing event and every such event a stored row.
+
