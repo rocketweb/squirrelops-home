@@ -5,6 +5,7 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
@@ -35,7 +36,7 @@ def secret_store():
 @pytest_asyncio.fixture
 async def db():
     """Create an in-memory SQLite database with full schema."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await create_all_tables(conn)

@@ -22,6 +22,7 @@ from squirrelops_home_sensor.alerts.dispatcher import (
     format_response_event,
     sign_response_event,
 )
+from squirrelops_home_sensor.db.coordinator import connect_database
 
 
 def _trip_payload(**changes):
@@ -253,7 +254,7 @@ class TestDispatchEventType:
             update_alert,
         )
 
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await create_all_tables(db)

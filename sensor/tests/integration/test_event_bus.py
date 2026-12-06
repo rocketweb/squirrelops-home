@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from collections.abc import AsyncGenerator
 
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database, transaction
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
@@ -20,7 +22,7 @@ from squirrelops_home_sensor.events.types import EventType
 @pytest.fixture
 async def db() -> AsyncGenerator[aiosqlite.Connection, None]:
     """Create an in-memory database with schema applied."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     await conn.execute("PRAGMA foreign_keys = ON")
     await apply_migrations(conn)
     yield conn
@@ -364,31 +366,32 @@ class TestEventTransactions:
         assert await event_log.replay(0) == []
 
     @pytest.mark.asyncio
-    async def test_an_isolated_transaction_holds_other_writers_until_it_ends(
+    async def test_a_transaction_holds_other_writers_until_it_ends(
         self, tmp_path
     ) -> None:
         from squirrelops_home_sensor.db.schema import create_all_tables
 
-        shared = await aiosqlite.connect(str(tmp_path / "squirrelops.db"))
+        shared = await connect_database(str(tmp_path / "squirrelops.db"))
         try:
             await create_all_tables(shared)
             bus = EventBus(EventLog(shared))
             order: list[str] = []
 
             async def other_writer() -> None:
-                await shared.execute(
-                    "INSERT INTO events (event_type, payload) VALUES ('system.test', '{}')"
-                )
-                await shared.commit()
+                async with transaction(shared):
+                    await shared.execute(
+                        "INSERT INTO events (event_type, payload) VALUES ('system.test', '{}')"
+                    )
                 order.append("other writer committed")
 
-            async with bus.isolated_transaction(shared) as transaction:
-                assert transaction.db is not shared
-                alert_id = await self._insert_alert(transaction.db)
-                writer = asyncio.create_task(other_writer())
+            async with bus.transaction(shared) as events:
+                alert_id = await self._insert_alert(events.db)
+                # Independent work, not a task of this transaction's (which
+                # would join it): a fresh context.
+                writer = asyncio.create_task(other_writer(), context=contextvars.Context())
                 await asyncio.sleep(0.2)
                 assert order == []
-                await transaction.publish("alert.new", {"id": alert_id})
+                await events.publish("alert.new", {"id": alert_id})
                 order.append("transaction ending")
             await writer
 

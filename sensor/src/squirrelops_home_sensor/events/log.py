@@ -14,6 +14,8 @@ from typing import Any
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
+
 
 class EventLog:
     """Persistent, append-only event log stored in SQLite.
@@ -45,10 +47,11 @@ class EventLog:
         payload: dict[str, Any],
         source_id: str | None = None,
     ) -> int:
-        """Append an event, commit, and return its sequence number."""
-        sequence = await self.insert(event_type, payload, source_id)
-        await self._db.commit()
-        return sequence
+        """Write an event in its own write transaction (or the caller's) and
+        return its sequence number. Announces nothing: ``EventBus.publish``
+        writes and announces."""
+        async with transaction(self._db):
+            return await self.insert(event_type, payload, source_id)
 
     async def insert(
         self,
@@ -58,7 +61,7 @@ class EventLog:
         *,
         db: aiosqlite.Connection | None = None,
     ) -> int:
-        """Write an event into the caller's open transaction, without committing.
+        """Write an event in the caller's write transaction.
 
         ``db`` is the connection holding that transaction; by default the
         log's own. The event is stored if and only if the transaction commits.
@@ -180,23 +183,23 @@ class EventLog:
 
         logger = logging.getLogger(__name__)
 
-        # Stale alert events (alert.new / alert.updated for deleted alerts)
-        cursor = await self._db.execute(
-            "DELETE FROM events WHERE event_type IN ('alert.new', 'alert.updated') "
-            "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM home_alerts)"
-        )
-        alert_pruned = cursor.rowcount
+        async with transaction(self._db):
+            # Stale alert events (alert.new / alert.updated for deleted alerts)
+            cursor = await self._db.execute(
+                "DELETE FROM events WHERE event_type IN ('alert.new', 'alert.updated') "
+                "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM home_alerts)"
+            )
+            alert_pruned = cursor.rowcount
 
-        # Stale decoy events (decoy.status_changed for deleted decoys)
-        cursor = await self._db.execute(
-            "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
-            "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM decoys)"
-        )
-        decoy_pruned = cursor.rowcount
+            # Stale decoy events (decoy.status_changed for deleted decoys)
+            cursor = await self._db.execute(
+                "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
+                "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM decoys)"
+            )
+            decoy_pruned = cursor.rowcount
 
         total = alert_pruned + decoy_pruned
         if total > 0:
-            await self._db.commit()
             logger.info(
                 "Pruned %d orphaned events (%d alert, %d decoy)",
                 total, alert_pruned, decoy_pruned,

@@ -2,7 +2,6 @@
 
 import hashlib
 
-import aiosqlite
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 
@@ -12,6 +11,7 @@ from squirrelops_home_sensor.api.deps import (
     verify_client_cert,
 )
 from squirrelops_home_sensor.api.ws import _authenticate
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.schema import create_all_tables
 
 
@@ -26,7 +26,7 @@ def test_only_literal_loopback_addresses_are_accepted() -> None:
 
 @pytest.mark.asyncio
 async def test_tls_transport_cannot_use_bearer_when_scheme_is_downgraded() -> None:
-    async with aiosqlite.connect(":memory:") as db:
+    async with connect_database(":memory:") as db:
         await create_all_tables(db)
         await db.execute(
             """INSERT INTO pairing
@@ -69,7 +69,7 @@ async def test_tls_transport_cannot_use_bearer_when_scheme_is_downgraded() -> No
 
 @pytest.mark.asyncio
 async def test_pending_tls_client_certificate_cannot_authenticate_http() -> None:
-    async with aiosqlite.connect(":memory:") as db:
+    async with connect_database(":memory:") as db:
         await create_all_tables(db)
         cert_der = b"pending-http-client-certificate"
         fingerprint = f"sha256:{hashlib.sha256(cert_der).hexdigest()}"
@@ -110,7 +110,7 @@ async def test_pending_tls_client_certificate_cannot_authenticate_http() -> None
 
 @pytest.mark.asyncio
 async def test_pending_tls_client_certificate_cannot_authenticate_websocket() -> None:
-    async with aiosqlite.connect(":memory:") as db:
+    async with connect_database(":memory:") as db:
         await create_all_tables(db)
         cert_der = b"pending-websocket-client-certificate"
         fingerprint = f"sha256:{hashlib.sha256(cert_der).hexdigest()}"

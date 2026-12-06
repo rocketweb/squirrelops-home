@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from squirrelops_home_sensor import __version__
 from squirrelops_home_sensor.api.deps import get_config, get_db, get_event_bus, verify_client_cert
 from squirrelops_home_sensor.app import create_app
+from squirrelops_home_sensor.db.coordinator import connect_database
 
 
 class TestAppFactory:
@@ -113,7 +114,7 @@ class TestAuthMiddleware:
 
         async def setup_db():
             nonlocal _db
-            _db = await aiosqlite.connect(":memory:")
+            _db = await connect_database(":memory:")
             _db.row_factory = aiosqlite.Row
             await _db.execute("PRAGMA foreign_keys = ON")
             await create_all_tables(_db)
@@ -154,7 +155,7 @@ class TestAuthMiddleware:
 
         async def setup_db():
             nonlocal _db
-            _db = await aiosqlite.connect(":memory:")
+            _db = await connect_database(":memory:")
             _db.row_factory = aiosqlite.Row
             await _db.execute("PRAGMA foreign_keys = ON")
             await create_all_tables(_db)

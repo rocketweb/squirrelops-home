@@ -8,7 +8,7 @@ observations, and event logging.
 from __future__ import annotations
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
@@ -63,11 +63,12 @@ async def create_all_tables(db) -> None:
     Convenience wrapper for tests and fresh databases. For production
     use, prefer ``apply_migrations()`` from the migrations module.
     """
-    await db.executescript(SCHEMA_V1_SQL)
+    from squirrelops_home_sensor.db.coordinator import execute_script, transaction
     from squirrelops_home_sensor.db.migrations import apply_migrations
 
+    async with transaction(db, label="create_all_tables"):
+        await execute_script(db, SCHEMA_V1_SQL)
     await apply_migrations(db)
-    await db.commit()
 
 
 # ---------------------------------------------------------------------------
