@@ -84,7 +84,14 @@ from typing import Any
 
 import aiosqlite
 
+from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher, RedirectRefusedError
+from squirrelops_home_sensor.db.coordinator import (
+    Transaction,
+    TransactionObserver,
+    connect_database,
+    transaction,
+)
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
@@ -198,7 +205,7 @@ def _caller() -> str:
     while frame is not None:
         name = frame.f_code.co_filename
         if name.endswith(("alerts/dispatcher.py", "alerts/outbox.py")) and (
-            frame.f_code.co_name not in ("_serialized", "_transaction", "execute", "commit")
+            frame.f_code.co_name not in ("_transaction", "execute", "_execute")
         ):
             return frame.f_code.co_name
         frame = frame.f_back  # type: ignore[assignment]
@@ -211,17 +218,21 @@ def _caller() -> str:
 
 
 def instrument(db: aiosqlite.Connection, sched: Scheduler) -> None:
-    """Count every database call in flight, whoever makes it."""
-    original = db._execute
+    """Count every database operation in flight, whoever queues it: the
+    coordinator's own BEGIN, COMMIT and ROLLBACK included."""
+    original = db._submit  # type: ignore[attr-defined]
 
-    async def counted(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        future = original(*args, **kwargs)
         sched.inflight += 1
-        try:
-            return await original(fn, *args, **kwargs)
-        finally:
+
+        def done(_: Any) -> None:
             sched.inflight -= 1
 
-    db._execute = counted  # type: ignore[method-assign]
+        future.add_done_callback(done)
+        return future
+
+    db._submit = counted  # type: ignore[attr-defined]
 
 
 class Faults:
@@ -273,19 +284,49 @@ class _CountingCursor:
         return row
 
 
-class PointDB:
-    """The dispatcher's view of the database: every statement may wait."""
+class _Statement:
+    def __init__(self, coro: Awaitable[Any]) -> None:
+        self._coro = coro
+        self._cursor: Any = None
 
-    def __init__(self, db: aiosqlite.Connection, world: World) -> None:
+    def __await__(self) -> Any:
+        return self._coro.__await__()  # type: ignore[attr-defined]
+
+    async def __aenter__(self) -> Any:
+        self._cursor = await self._coro
+        return self._cursor
+
+    async def __aexit__(self, *exc: Any) -> None:
+        close = getattr(self._cursor, "close", None)
+        if close is not None:
+            await close()
+
+
+class PointDB:
+    """A view of the database on which every statement may wait.
+
+    The dispatcher's view also takes the injected faults; the foreign
+    writers' view (the API routes, Clear History, retention, the recorders)
+    does not, so their statements park at random points, mid-transaction
+    included, without failing.
+    """
+
+    def __init__(self, db: aiosqlite.Connection, world: World, *, faults: bool = True) -> None:
         self._db = db
         self._world = world
+        self._faults = faults
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._db, name)
 
-    async def execute(self, sql: str, parameters: Any = None) -> Any:
+    def execute(self, sql: str, parameters: Any = None) -> _Statement:
+        # Awaited, or used as ``async with``, as aiosqlite's is.
+        return _Statement(self._execute(sql, parameters))
+
+    async def _execute(self, sql: str, parameters: Any = None) -> Any:
         await self._world.sched.maybe_point(f"db:{_caller()}")
-        self._world.faults.check(sql, parameters)
+        if self._faults:
+            self._world.faults.check(sql, parameters)
         cursor = await self._db.execute(sql, parameters)
         if "FROM events" in sql:
             return _CountingCursor(cursor, self._world, "event_rows_read")
@@ -293,12 +334,9 @@ class PointDB:
             return _CountingCursor(cursor, self._world, "held_rows_read")
         return cursor
 
-    async def commit(self) -> None:
-        await self._world.sched.maybe_point(f"commit:{_caller()}")
-        await self._db.commit()
-
-    async def rollback(self) -> None:
-        await self._db.rollback()
+    async def executemany(self, sql: str, parameters: Any) -> Any:
+        await self._world.sched.maybe_point(f"db:{_caller()}")
+        return await self._db.executemany(sql, parameters)
 
 
 class ClockedEventLog(EventLog):
@@ -333,30 +371,40 @@ class HarnessBus(EventBus):
         await self._world.sched.point(f"callback:{event['event_type']}:{event['seq']}")
         await callback(event)
 
-    @contextlib.asynccontextmanager
-    async def serialized(self):  # type: ignore[override]
+
+
+class Interleaver(TransactionObserver):
+    """Makes every write transaction's wait for the coordinator a
+    scheduling point, and tracks the dispatcher's regions for the oracle.
+
+    Producers, the operator's API calls, Clear History, and retention all
+    take the coordinator as the dispatcher does, so any of them can be
+    started, parked, or cancelled between two of another's transactions or
+    in the middle of its own.
+    """
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+        self._started: dict[int, int] = {}
+
+    async def waiting(self, label: str) -> None:
         await self._world.sched.point(f"lock:{_caller()}")
-        async with self._lock:
+
+    async def acquired(self, label: str) -> None:
+        # Committed state, under the coordinator, before the rows go.
+        if label in ("clear_alert_history", "retention purge", "harness prune"):
+            await self._world.oracle.observe(self._world.db)
+            self._world.before_delete = await self._world.alive()
+
+    def entered(self, transaction: Transaction) -> None:
+        if transaction.label.startswith("dispatcher."):
             # A decision committed in this region was made within it.
-            started = self._world.oracle.tick
-            try:
-                yield
-            finally:
-                self._world.oracle.region_starts.append(started)
+            self._started[id(transaction)] = self._world.oracle.tick
 
-    @contextlib.asynccontextmanager
-    async def producer_lock(self):
-        """The ordering lock without a scheduling point: producers are atomic.
-
-        Producers and the operator's API calls also take one harness mutex,
-        so the oracle records each operator call against exactly the state
-        it changed.
-        """
-        async with self._world.writers, self._lock:
-            yield
-
-    async def publish_locked(self, event_type: str, payload: dict[str, Any]) -> int:
-        return await self._publish_serialized(event_type, payload)
+    def exited(self, transaction: Transaction, committed: bool) -> None:
+        started = self._started.pop(id(transaction), None)
+        if started is not None:
+            self._world.oracle.region_starts.append(started)
 
 
 # ---------------------------------------------------------------------------
@@ -870,13 +918,21 @@ async def _template() -> bytes:
     """The migrated schema, built once and copied into each world."""
     global _TEMPLATE
     if _TEMPLATE is None:
-        db = await aiosqlite.connect(":memory:")
+        db = await connect_database(":memory:")
         try:
             await create_all_tables(db)
             _TEMPLATE = await db._execute(db._conn.serialize)
         finally:
             await db.close()
     return _TEMPLATE
+
+
+# Work a random schedule may cancel wherever it waits: every writer of the
+# shared connection, the dispatcher's delivery pass included.
+_CANCELLABLE = (
+    "raise", "change", "dismiss", "action", "read-incident", "group", "clear",
+    "retention", "prune", "recorder", "drain",
+)
 
 
 class World:
@@ -907,19 +963,24 @@ class World:
         self.event_rows_read = 0
         self.held_rows_read = 0
         self.writers = asyncio.Lock()
+        self.before_delete: set[int] = set()
+        self.recorder: DecoyAlertHandler | None = None
         self.token = 0
         self.drain_task: asyncio.Task[Any] | None = None
         self.subscriptions: list[Any] = []
         self.trace: list[str] = []
 
     async def open(self) -> None:
-        self.db = await aiosqlite.connect(":memory:")
+        self.db = await connect_database(":memory:")
         self.db.row_factory = aiosqlite.Row
         template = await _template()
         await self.db._execute(self.db._conn.deserialize, template)
         await self.db.execute("PRAGMA foreign_keys = ON")
-        await self.db.commit()
         instrument(self.db, self.sched)
+        self.db.coordinator.observers.append(Interleaver(self))
+        # Producers, routes, Clear History, retention: every statement may
+        # wait, mid-transaction included, and no fault is injected.
+        self.fdb = PointDB(self.db, self, faults=False)
         self.bus = HarnessBus(ClockedEventLog(self.db, self.clock), self)
         self.dispatcher = self._new_dispatcher()
         await self._run_to_end(self.sched.spawn(self._start(self.dispatcher), "start"))
@@ -983,7 +1044,8 @@ class World:
         await self.sched.quiesce()
 
     async def observe(self) -> None:
-        if self.bus._lock.locked():
+        # Only committed state: never while a transaction is open.
+        if self.db.coordinator.locked():
             return
         await self.oracle.observe(self.db)
 
@@ -1046,7 +1108,16 @@ class World:
     def start(self, coro: Awaitable[Any], name: str) -> asyncio.Task[Any]:
         return self.sched.spawn(coro, name)
 
-    # -- producers (atomic, as the bus-serialized producers are) ------------
+    # -- producers ----------------------------------------------------------
+    #
+    # A producer writes its row and announces it in one write transaction,
+    # as the recorders do (``EventBus.transaction``). Its statements may wait
+    # mid-transaction, and it may be cancelled there: the transaction then
+    # rolls back and nothing is announced, so the oracle, which learns of
+    # events only once they are committed, never hears of it. The harness's
+    # ``writers`` mutex keeps producers and operator calls apart from each
+    # other so the oracle records each against the state it changed; the
+    # dispatcher, retention, and Clear History interleave with them freely.
 
     def _token(self) -> str:
         self.token += 1
@@ -1065,23 +1136,23 @@ class World:
         return payload
 
     async def raise_alert(self, severity: str = "high", title: str = "Decoy tripped") -> int:
-        async with self.bus.producer_lock():
+        async with self.writers, self.bus.transaction(self.fdb) as events:
             stamp = self.clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            cursor = await self.db.execute(
+            cursor = await self.fdb.execute(
                 """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip,
                        created_at) VALUES ('decoy.trip', ?, ?, '{}', '192.0.2.50', ?)""",
                 (severity, title, stamp),
             )
-            await self.db.commit()
             alert_id = int(cursor.lastrowid or 0)
-            self.oracle.generation.setdefault(alert_id, self.oracle.generation.get(alert_id, 0))
-            row = await self._row(alert_id)
-            await self.bus.publish_locked("alert.new", self._payload(alert_id, row, self._token()))
+            row = await self._row(alert_id, self.fdb)
+            await events.publish("alert.new", self._payload(alert_id, row, self._token()))
         self.note(f"raise alert {alert_id} {severity} {title!r}")
         return alert_id
 
-    async def _row(self, alert_id: int) -> dict[str, Any]:
-        cursor = await self.db.execute("SELECT * FROM home_alerts WHERE id = ?", (alert_id,))
+    async def _row(self, alert_id: int, db: Any = None) -> dict[str, Any]:
+        cursor = await (db or self.db).execute(
+            "SELECT * FROM home_alerts WHERE id = ?", (alert_id,)
+        )
         row = await cursor.fetchone()
         return dict(row) if row is not None else {}
 
@@ -1098,8 +1169,8 @@ class World:
         recorders do: an update, a resolution, or a reactivation (``reopen``
         clears what the operator set). The operator's own dismissal and
         action go through the API (``dismiss``, ``action``)."""
-        async with self.bus.producer_lock():
-            row = await self._row(alert_id)
+        async with self.writers, self.bus.transaction(self.fdb) as events:
+            row = await self._row(alert_id, self.fdb)
             if not row:
                 return False
             stamp = self.clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -1112,22 +1183,39 @@ class World:
                 detail = json.dumps({"resolved_at": stamp})
             if reopen:
                 read_at, actioned_at, detail = None, None, "{}"
-            await self.db.execute(
+            await self.fdb.execute(
                 """UPDATE home_alerts SET severity = ?, title = ?, read_at = ?,
                        actioned_at = ?, detail = ? WHERE id = ?""",
                 (severity, title, read_at, actioned_at, detail, alert_id),
             )
-            await self.db.commit()
-            row = await self._row(alert_id)
-            await self.bus.publish_locked(
-                "alert.updated", self._payload(alert_id, row, self._token())
-            )
+            row = await self._row(alert_id, self.fdb)
+            await events.publish("alert.updated", self._payload(alert_id, row, self._token()))
         self.note(
             f"change alert {alert_id} -> {severity} {title!r}"
             f"{' resolve' if resolve else ''}"
             f"{' reopen' if reopen else ''}"
         )
         return True
+
+    async def record_credential_trip(self) -> int | None:
+        """The real decoy recorder, given a credential-trip event: a Critical
+        ``decoy.credential_trip`` alert, or a fold into the source's open
+        one, written and announced in the recorder's own transaction."""
+        if self.recorder is None:
+            self.recorder = DecoyAlertHandler(db=self.fdb, event_bus=self.bus)  # type: ignore[arg-type]
+        payload = {
+            "source_ip": "192.0.2.66", "source_port": 40000, "dest_port": 445,
+            "credential_used": "admin:hunter2", "request_path": "/passwords.txt",
+            "timestamp": self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "detection_method": "decoy_http",
+        }
+        async with self.writers:
+            seq = await self.bus._log.append("decoy.credential_trip", payload)
+            await self.recorder._on_decoy_event(
+                {"seq": seq, "event_type": "decoy.credential_trip", "payload": payload}
+            )
+        self.note("recorder: credential trip")
+        return seq
 
     # -- the operator, through the production API routes --------------------
 
@@ -1137,7 +1225,7 @@ class World:
 
         return await self._operator(
             _just(alert_id), "dismiss",
-            lambda: mark_alert_read(alert_id, db=self.db, event_bus=self.bus, _auth={}),
+            lambda: mark_alert_read(alert_id, db=self.fdb, event_bus=self.bus, _auth={}),
         )
 
     async def action(self, alert_id: int) -> bool:
@@ -1147,7 +1235,7 @@ class World:
         return await self._operator(
             _just(alert_id), "action",
             lambda: mark_alert_actioned(
-                alert_id, ActionRequest(note="handled"), db=self.db, event_bus=self.bus,
+                alert_id, ActionRequest(note="handled"), db=self.fdb, event_bus=self.bus,
                 _auth={},
             ),
         )
@@ -1164,7 +1252,7 @@ class World:
 
         return await self._operator(
             members, f"read incident {incident_id}",
-            lambda: mark_incident_read(incident_id, db=self.db, event_bus=self.bus, _auth={}),
+            lambda: mark_incident_read(incident_id, db=self.fdb, event_bus=self.bus, _auth={}),
         )
 
     async def _operator(
@@ -1177,7 +1265,7 @@ class World:
 
         async with self.writers:
             # No producer runs from here to the oracle's note: the route
-            # takes the ordering lock itself, so the harness cannot hold it.
+            # takes the coordinator itself, so the harness cannot hold it.
             closed = await alert_ids()
             try:
                 await call()
@@ -1190,19 +1278,18 @@ class World:
     async def group_incident(self, alert_ids: list[int]) -> int:
         """Group alerts into an incident, as the incident grouper does: the
         alerts' rows change and no alert event is published."""
-        async with self.bus.producer_lock():
+        async with self.writers, transaction(self.fdb):
             stamp = self.clock().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            cursor = await self.db.execute(
+            cursor = await self.fdb.execute(
                 """INSERT INTO incidents (source_ip, severity, alert_count, first_alert_at,
                        last_alert_at) VALUES ('192.0.2.50', 'high', ?, ?, ?)""",
                 (len(alert_ids), stamp, stamp),
             )
             incident_id = int(cursor.lastrowid or 0)
-            await self.db.executemany(
+            await self.fdb.executemany(
                 "UPDATE home_alerts SET incident_id = ? WHERE id = ?",
                 [(incident_id, alert_id) for alert_id in alert_ids],
             )
-            await self.db.commit()
         self.note(f"group alerts {alert_ids} into incident {incident_id}")
         return incident_id
 
@@ -1222,45 +1309,41 @@ class World:
         return {int(r[0]) for r in await cursor.fetchall()}
 
     async def clear_history(self) -> None:
+        """``DELETE /alerts``'s work, on the shared connection. The oracle
+        observes the committed state and the alerts about to go once the
+        clear holds the coordinator (``Interleaver.acquired``)."""
         from squirrelops_home_sensor.alerts.history import clear_alert_history
 
         assert self.tmp_path is not None
-        async with self.bus.producer_lock():
-            # Committed state, under the lock: judge rows before they go.
-            await self.oracle.observe(self.db)
-            before = await self.alive()
-            await clear_alert_history(self.db, backup_dir=self.tmp_path / "backups")
-            self.oracle.forget_alerts(before - await self.alive())
+        async with self.writers:
+            await clear_alert_history(
+                self.fdb, backup_dir=self.tmp_path / "backups", event_bus=self.bus
+            )
+            self.oracle.forget_alerts(self.before_delete - await self.alive())
         self.note("clear history")
 
     async def retention_purge(self) -> None:
         from squirrelops_home_sensor.alerts.retention import AlertRetentionService
 
-        async with self.bus.producer_lock():
-            # Committed state, under the lock: judge rows before they go.
-            await self.oracle.observe(self.db)
-            before = await self.alive()
-            service = AlertRetentionService(db=self.db, retention_days=1, clock=self.clock)
+        async with self.writers:
+            service = AlertRetentionService(db=self.fdb, retention_days=1, clock=self.clock)
             await service.purge()
-            self.oracle.forget_alerts(before - await self.alive())
+            self.oracle.forget_alerts(self.before_delete - await self.alive())
         self.note("retention purge")
 
     async def prune_finished(self) -> None:
-        """Housekeeping that removes every finished row, as seven days would."""
-        async with self.bus.producer_lock():
-            # Committed state, under the lock: judge rows before they go.
-            await self.oracle.observe(self.db)
-            await self.db.execute(
+        """Housekeeping that removes every finished row, as seven days would.
+        The oracle judges the rows first (``Interleaver.acquired``)."""
+        async with self.writers, transaction(self.fdb, label="harness prune"):
+            await self.fdb.execute(
                 """DELETE FROM alert_deliveries
                    WHERE state IN ('delivered', 'expired', 'dropped', 'cancelled')"""
             )
-            await self.db.commit()
         self.note("prune finished delivery rows")
 
     async def delete_event(self, seq: int) -> None:
-        async with self.bus.producer_lock():
-            await self.db.execute("DELETE FROM events WHERE seq = ?", (seq,))
-            await self.db.commit()
+        async with self.writers, transaction(self.fdb):
+            await self.fdb.execute("DELETE FROM events WHERE seq = ?", (seq,))
 
     # -- configuration ------------------------------------------------------
 
@@ -1281,7 +1364,8 @@ class World:
         await asyncio.gather(*tasks, return_exceptions=True)
         self.sched.parked.clear()
         await self.quiesce()
-        await self.db.rollback()
+        # Every cancelled transaction rolled back; nothing is left open.
+        assert not self.db.coordinator.locked() and not self.db.in_transaction
         for sub in self.subscriptions:
             self.bus.unsubscribe(sub)
         self.drain_task = None
@@ -1334,6 +1418,9 @@ class World:
         add(1, self._op_retention)
         add(0.3, self._op_clear)
         add(1, self._op_test_send)
+        add(2, self._op_recorder)
+        if [p for p in self.sched.parked if self._cancellable(p)]:
+            add(3, self._op_cancel)
         total = sum(w for w, _ in ops)
         pick = rng.random() * total
         for weight, op in ops:
@@ -1440,6 +1527,26 @@ class World:
     async def _op_clear(self) -> None:
         if self.tmp_path is not None:
             self.start(self.clear_history(), "clear")
+
+    async def _op_recorder(self) -> None:
+        self.start(self.record_credential_trip(), "recorder")
+
+    @staticmethod
+    def _cancellable(parked: Parked) -> bool:
+        task = parked.task
+        return task is not None and not task.done() and task.get_name().split(":")[0] in (
+            _CANCELLABLE
+        )
+
+    async def _op_cancel(self) -> None:
+        """Cancel a writer where it waits: before its transaction, or in the
+        middle of it. Its transaction rolls back whole."""
+        entry = self.rng.choice([p for p in self.sched.parked if self._cancellable(p)])
+        assert entry.task is not None
+        entry.task.cancel()
+        if entry.task is self.drain_task:
+            self.drain_task = None
+        self.note(f"cancel {entry.task.get_name()} at {entry.label}")
 
     async def _op_test_send(self) -> None:
         method = self.rng.choice(QUEUED_METHODS)

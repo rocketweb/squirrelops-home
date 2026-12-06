@@ -399,7 +399,8 @@ async def test_an_event_read_before_clear_history_is_not_applied_to_a_reused_id(
     Clear History ran between two applies, a new alert took the cleared
     alert's id, and the rest of the batch was applied to the new alert with
     the old alert's raised time (found by a 250-step schedule). An event is
-    applied only if it is still in the log."""
+    applied only if it is still in the log. Since V26 the new alert also has
+    a new id; the interleaving is kept."""
     world = await _world(tmp_path)
     try:
         old = await world.do(world.raise_alert("high", "Decoy tripped"))
@@ -412,7 +413,7 @@ async def test_an_event_read_before_clear_history_is_not_applied_to_a_reused_id(
         await world.do(world.clear_history())
         await world.do(world.retention_purge())
         new = await world.do(world.raise_alert("critical", "Write activity"))
-        assert new == old, "the id is reused"
+        assert new != old, "alert ids are never reused (V26)"
         await world.settle()
         await _drain(world)
         await world.finish(keep_poison=False)
@@ -480,7 +481,8 @@ async def test_a_send_from_before_clear_history_leaves_a_new_alert_with_its_id_a
     the claimed row, and SQLite reused both the alert id and the delivery id),
     copied the old row's age onto it and deleted its severity history. A
     minute later the fresh Critical alert expired undelivered: I5 (expired
-    before any owed event of it was 24 hours old)."""
+    before any owed event of it was 24 hours old). Since V26 neither id is
+    reused; the interleaving is kept."""
     world = await _world(tmp_path)
     try:
         old = await _raise(world, "critical", "Write activity")
@@ -490,7 +492,7 @@ async def test_a_send_from_before_clear_history_leaves_a_new_alert_with_its_id_a
         await world.run_until(lambda p: p.label == "send:webhook")
         await world.do(world.clear_history())
         new = await world.do(world.raise_alert("critical", "Credential used"))
-        assert new == old, "the alert id is reused"
+        assert new != old, "alert ids are never reused (V26)"
         # The new alert is queued while the old send is still on the wire.
         await world.run_only(lambda p: not p.label.startswith("send:"))
         cursor = await world.db.execute(
@@ -547,7 +549,8 @@ async def test_the_poison_fault_goes_with_its_alert_not_its_id(tmp_path) -> None
     whatever reused the id, the outbox's own delivery reports included, and
     each report's give-up raised another a day later: a 300-step schedule
     (``OUTBOX_SEED=1605523355 OUTBOX_STEPS=300``) never quiesced. A new alert
-    that reuses a poisoned alert's id is queued and delivered."""
+    that reuses a poisoned alert's id is queued and delivered. Since V26 ids
+    are not reused; the test keeps the sequence."""
     world = await _world(tmp_path)
     try:
         old = await world.do(world.raise_alert("high", "Decoy tripped"))
@@ -555,7 +558,7 @@ async def test_the_poison_fault_goes_with_its_alert_not_its_id(tmp_path) -> None
         await world.settle()
         await world.do(world.clear_history())
         new = await _raise(world, "critical", "Write activity")
-        assert new == old, "the alert id is reused"
+        assert new != old, "alert ids are never reused (V26)"
         await _drain(world)
         sent = world.oracle.receipts.get(("webhook", world.oracle.alert_key(new)), [])
         assert [(r.event_type, r.event.title) for r in sent] == [("alert.new", "Write activity")]

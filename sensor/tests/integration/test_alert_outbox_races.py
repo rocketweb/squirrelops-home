@@ -18,6 +18,7 @@ import pytest
 
 from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
 from squirrelops_home_sensor.alerts.outbox import DeliveryOutbox
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
 from tests.integration.outbox_harness import (
@@ -67,14 +68,14 @@ async def _publish_update(db, event_bus, alert_id: int, *, severity: str, title:
     ``update_alert`` cannot be used inside a handler: its settle() would wait
     for the drain that is waiting on this handler.
     """
-    await db.execute(
-        "UPDATE home_alerts SET severity = ?, title = ? WHERE id = ?",
-        (severity, title, alert_id),
-    )
-    await db.commit()
-    await event_bus.publish(
-        "alert.updated", {**_payload(alert_id, severity, title, "decoy.trip"), **extra}
-    )
+    async with event_bus.transaction(db) as events:
+        await db.execute(
+            "UPDATE home_alerts SET severity = ?, title = ? WHERE id = ?",
+            (severity, title, alert_id),
+        )
+        await events.publish(
+            "alert.updated", {**_payload(alert_id, severity, title, "decoy.trip"), **extra}
+        )
     # Let the dispatcher's event bus callback run its enqueue.
     for _ in range(50):
         await asyncio.sleep(0)
@@ -498,9 +499,11 @@ class TestLongOutage:
         await db.commit()
         outbox = DeliveryOutbox(db)
 
-        health, delay = await outbox.record_failure(
-            "webhook", "AlertDeliveryError", clock(), backoff_base=30.0, backoff_max=900.0
-        )
+        # Outbox steps run inside the dispatcher's write transaction.
+        async with transaction(db):
+            health, delay = await outbox.record_failure(
+                "webhook", "AlertDeliveryError", clock(), backoff_base=30.0, backoff_max=900.0
+            )
 
         assert delay == 900.0
         assert health.consecutive_failures == 1025
