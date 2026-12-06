@@ -269,9 +269,10 @@ async with transaction(db):
   fanned out to subscribers only after it commits, in sequence order.
   `bus.publish(...)` outside a transaction opens one for the event; inside
   one it joins it.
-- Read inside the transaction anything that decides the write. Reads outside
-  a transaction are allowed, but they can see another writer's uncommitted
-  work, and nothing stops the row changing before your write.
+- Read inside the transaction anything that decides the write: whether to
+  raise, suppress, or update an alert, and what it says. Reads outside a
+  transaction see only committed data (below), but nothing stops the row
+  changing before your write.
 - Keep transactions short. Never send on the network, call the privileged
   helper, sleep, or wait on another task inside one: every other writer waits.
   Do the side effect first and record it in a short transaction afterwards, or
@@ -283,6 +284,61 @@ async with transaction(db):
 - An update by id that finds no row means the row is gone (Clear History or
   retention deleted it). Alert, incident, and delivery ids are never reused
   (migration V26), so treat that as gone: change nothing and announce nothing.
+
+### Reading: WAL and committed reads
+
+The database runs in SQLite's WAL journal mode. `connect_database` sets it
+when the connection opens; the mode is stored in the database file, so the
+file always has `squirrelops.db-wal` and `squirrelops.db-shm` beside it while
+the sensor runs. When the sensor closes the database cleanly it checkpoints
+the WAL into the main file and removes both.
+
+Readers outside a write transaction only ever see committed data:
+
+- Statements from the code that holds the open transaction (and every write)
+  run on the shared connection, as before.
+- Every other `execute` and `execute_fetchall` is a committed read. It runs
+  on one of `READ_POOL_SIZE` (3) read-only connections to the same file
+  (`ReadPool` in `db/coordinator.py`; `query_only` on, no transaction
+  control, no `ATTACH`). In WAL mode a reader never waits for the writer and
+  never sees a page the writer has not committed. The read runs to
+  completion on the reader's thread and returns its rows whole
+  (`CommittedCursor`), so no statement stays open between awaits and pins
+  an old snapshot.
+- So the API's GET handlers, `verify_client_cert`, `/system/status` and its
+  replay cursor, WebSocket authentication and replay, every event-bus
+  subscriber's reads (the recorders' lookups, the dispatcher's), and the
+  scan loop's reads all read the last committed snapshot, with no change
+  at their call sites. A read that decides a write still belongs inside
+  that write's transaction, on the shared connection.
+- A private `:memory:` database (tests) cannot be opened twice. There,
+  committed reads wait until no transaction is open and run whole on the
+  shared connection before any later `BEGIN`: the same guarantee,
+  serialized. `db.committed_reads` says which (`"reader pool"` or
+  `"serialized"`). Tests that need a writer and a reader at once use a file
+  database (`open_db`).
+- Events reach subscribers, the WebSocket fan-out included, only after the
+  transaction that wrote them commits (`after_commit`). WebSocket replay
+  reads the log in pages of committed events, up to the highest sequence
+  committed when it began; one writer commits at a time in sequence order,
+  so no lower sequence can commit after a higher one is read.
+
+Why it matters: SQLite reuses an AUTOINCREMENT id or event sequence whose
+transaction rolled back (the `sqlite_sequence` update rolls back with the
+row). Before 2.3.0 a reader on the shared connection could return an alert
+id or replay cursor from a transaction that then rolled back, and the next
+committed alert reused it: the app skipped that alert on replay, and Dismiss
+on the stale id marked it read. V26 stops reuse of committed ids; committed
+reads stop the app ever seeing one that was not.
+
+Anything that copies the database must take the WAL into account. Use
+SQLite's backup API (Clear History's recovery backup, the name-probe lab's
+scratch copy, the package preinstall's `.backup`), never a plain file copy of
+`squirrelops.db` alone, and switch the copy to `journal_mode=DELETE` so it is
+one standalone file. To inspect a stopped sensor's database by hand, run
+`sqlite3` as the sensor's user (`sudo -u _squirrelops`), or open it with
+`?immutable=1` when no `-wal` file exists: a connection as another user can
+leave `-wal` and `-shm` files the sensor cannot open.
 
 ### Nesting
 
@@ -340,6 +396,10 @@ in the background, say) writes as a producer does, inside
 
 ### Concurrency tests
 
+- `tests/integration/test_committed_reads.py` reproduces the fourth review's
+  uncommitted-read failures (an alert id and replay cursor that rolled back,
+  a scanner exemption that never committed) with real writers paused inside
+  their transactions on a file database.
 - `tests/integration/test_shared_connection_writes.py` reproduces the third
   release review's shared-connection failures with real writers paused
   between two of their statements, and the stale-writer cases after Clear

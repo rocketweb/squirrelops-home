@@ -164,16 +164,31 @@ def _prepare_backup_path(backup_dir: Path) -> Path:
     return backup_dir / f"alerts-before-clear-{timestamp}.sqlite3"
 
 
+def _sidecars(path: Path) -> list[Path]:
+    return [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+
+
 def _check_backup(backup_path: Path) -> None:
-    """Integrity-check a finished backup; remove it if it is unusable."""
+    """Make a finished backup standalone and integrity-check it; remove it if
+    it is unusable.
+
+    The live database is in WAL mode and a backup keeps that mode. The copy
+    is switched to rollback journal mode, so restoring it is copying one
+    file: nothing it holds can be left behind in a ``-wal`` file.
+    """
     target = sqlite3.connect(str(backup_path))
     try:
+        mode = target.execute("PRAGMA journal_mode = DELETE").fetchone()
         check = target.execute("PRAGMA quick_check").fetchone()
     finally:
         target.close()
-    if check is None or check[0] != "ok":
+    if mode is None or str(mode[0]).lower() != "delete" or check is None or check[0] != "ok":
         backup_path.unlink(missing_ok=True)
+        for sidecar in _sidecars(backup_path):
+            sidecar.unlink(missing_ok=True)
         raise RuntimeError("Alert history backup failed SQLite integrity check")
+    for sidecar in _sidecars(backup_path):
+        sidecar.unlink(missing_ok=True)
 
 
 async def _backup(db: aiosqlite.Connection, backup_path: Path) -> None:
@@ -186,6 +201,8 @@ async def _backup(db: aiosqlite.Connection, backup_path: Path) -> None:
     except BaseException:
         target.close()
         backup_path.unlink(missing_ok=True)
+        for sidecar in _sidecars(backup_path):
+            sidecar.unlink(missing_ok=True)
         raise
     target.close()
     await asyncio.to_thread(_check_backup, backup_path)

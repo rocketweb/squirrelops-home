@@ -166,20 +166,31 @@ async def _replay_events(
 ) -> None:
     """Replay events with seq > since_seq, then send replay_complete.
 
-    Uses batched fetching to bound memory usage when the event log is large.
+    Every read here is a committed read (the shared connection sends reads
+    from outside the write transaction to its read pool), so replay never
+    sends an event whose transaction could still roll back. The log is read
+    in pages of ``_REPLAY_BATCH_SIZE`` up to the highest sequence committed
+    when replay began; anything committed later reaches this client live,
+    since it registered before asking. One writer commits at a time, in
+    sequence order, so no lower sequence can commit after a higher one is
+    read.
     """
-    cursor = await db.execute(
-        "SELECT seq, event_type, payload, created_at FROM events WHERE seq > ? ORDER BY seq",
-        (since_seq,),
-    )
+    cursor = await db.execute("SELECT COALESCE(MAX(seq), 0) FROM events")
+    row = await cursor.fetchone()
+    through = int(row[0]) if row else 0
 
-    # Columns: seq(0), event_type(1), payload(2), created_at(3)
     last_seq = since_seq
     total_sent = 0
-    while True:
-        rows = await cursor.fetchmany(_REPLAY_BATCH_SIZE)
+    while last_seq < through:
+        cursor = await db.execute(
+            "SELECT seq, event_type, payload FROM events "
+            "WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+            (last_seq, through, _REPLAY_BATCH_SIZE),
+        )
+        rows = await cursor.fetchall()
         if not rows:
             break
+        # Columns: seq(0), event_type(1), payload(2)
         for row in rows:
             payload = row[2]
             if isinstance(payload, str):
@@ -198,11 +209,7 @@ async def _replay_events(
             total_sent += 1
 
     if total_sent == 0 and since_seq == 0:
-        # Check if there are any events at all
-        cursor = await db.execute("SELECT MAX(seq) FROM events")
-        max_row = await cursor.fetchone()
-        if max_row and max_row[0] is not None:
-            last_seq = max_row[0]
+        last_seq = through
 
     await ws.send_json({
         "type": "replay_complete",

@@ -70,6 +70,11 @@ Sensor (Python):
   from `db/coordinator.py`. The connection refuses `commit()`, `rollback()`, raw `BEGIN` or
   `SAVEPOINT`, and any write from code outside the open transaction; never hold one across a
   network or helper call. See "Database Writes" in `docs/DEVELOPMENT.md`.
+- Reads from outside a write transaction go to a read-only connection pool and see only
+  committed data (the database is in WAL mode). A read that decides whether an alert is raised,
+  suppressed, or what it says belongs inside that alert's transaction. Copy the database only
+  with SQLite's backup API, never `squirrelops.db` alone. See "Reading: WAL and committed reads"
+  in `docs/DEVELOPMENT.md`.
 - Alert, incident, and delivery ids are never reused (V26): an update by id that matches no row
   means the row is gone. Treat it as gone, not as an error.
 - `DeviceManager` uses SQLite-assigned IDs (`cursor.lastrowid`), not a counter that resets on

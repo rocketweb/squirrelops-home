@@ -2125,7 +2125,7 @@ First inspect the recorded legacy rows and the live state. These commands do
 not change the system:
 
 ```bash
-sudo sqlite3 -separator ' | ' \
+sudo /usr/bin/sqlite3 -readonly -separator ' | ' \
   /Library/SquirrelOps/sensor/data/squirrelops.db \
   'SELECT DISTINCT ip_address, interface FROM virtual_ips WHERE released_at IS NULL;'
 sudo /sbin/pfctl -a com.apple/squirrelops -sr

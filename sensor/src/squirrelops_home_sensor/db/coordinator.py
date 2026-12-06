@@ -43,13 +43,36 @@ Who may write
       ``PRAGMA query_only`` on, so a write from outside the coordinator
       raises ``WriteOutsideTransactionError`` instead of joining (and
       later being committed or discarded with) someone else's transaction.
-    - Reads outside a transaction are allowed. They see the committed state,
-      or the holder's uncommitted state while a transaction is open; a read
-      that must be consistent with a write belongs inside the transaction.
+    - Reads outside a transaction are allowed and see only committed data
+      (below); a read that must be consistent with a write belongs inside
+      the transaction.
 
     Test fixtures may seed rows with direct statements while no transaction
     is open (``set_test_mode``). Sensor code never may: a statement with any
     sensor frame on its stack is held to the production rule.
+
+Committed reads
+    The database runs in WAL journal mode (set when the connection opens;
+    the mode is stored in the file). A statement from code that does not
+    hold the open transaction never runs on the shared connection while a
+    transaction could be open on it: ``execute`` and ``execute_fetchall``
+    send it to a small pool of read-only connections to the same file
+    (``READ_POOL_SIZE``), where it reads the last committed snapshot, never
+    a writer's uncommitted rows. The read runs to completion on the reader's
+    thread and its rows are returned whole (``CommittedCursor``), so no
+    statement stays open between awaits and pins an old snapshot. The
+    holder's statements, and every write, stay on the shared connection.
+
+    A private in-memory database (tests) cannot be opened twice. Its
+    committed reads wait until no transaction is open and then run whole on
+    the shared connection, before any later ``BEGIN``: the same guarantee,
+    serialized.
+
+    SQLite reuses an AUTOINCREMENT id or event sequence whose transaction
+    rolled back (the ``sqlite_sequence`` update rolls back with it), so an
+    id read from an uncommitted transaction could later name a different,
+    committed row. Committed reads are what keep every id the app sees one
+    that was committed, and V26 keeps a committed id from being reused.
 
 Lock order
     There is one lock: the coordinator's. The event bus's ordering lock is
@@ -89,6 +112,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+from aiosqlite.context import contextmanager as _aiosqlite_result
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +122,8 @@ DEFAULT_LONG_HOLD_SECONDS = 2.0
 # How long SQLite waits for another connection's lock (an external backup
 # reader, say) before a statement fails.
 BUSY_TIMEOUT_MS = 10_000
+# Read-only connections that serve reads from outside the write transaction.
+READ_POOL_SIZE = 3
 
 # Transaction-control statements are issued only by the coordinator, with
 # text no other code uses. SQLite authorizes a statement when it is prepared
@@ -249,6 +275,8 @@ class WriteCoordinator:
         self.observers: list[TransactionObserver] = []
         self._lock = asyncio.Lock()
         self._active: Transaction | None = None
+        self._idle = asyncio.Event()
+        self._idle.set()
         self._savepoint_counter = 0
 
     # -- state -------------------------------------------------------------
@@ -271,6 +299,20 @@ class WriteCoordinator:
     def holds(self) -> bool:
         """Whether the current context holds the open transaction."""
         return self.current() is not None
+
+    def _set_active(self, transaction: Transaction | None) -> None:
+        self._active = transaction
+        if transaction is None:
+            self._idle.set()
+        else:
+            self._idle.clear()
+
+    async def _wait_until_idle(self) -> None:
+        """Return once no transaction is open. The caller must queue its
+        statement before it next awaits: then it runs before any later
+        ``BEGIN``, which is queued behind it."""
+        while self._active is not None:
+            await self._idle.wait()
 
     def require_no_transaction(self, what: str) -> None:
         """Refuse slow work (a network send, a sleep) inside a transaction."""
@@ -341,7 +383,7 @@ class WriteCoordinator:
             self._lock.release()
             raise
         transaction = Transaction(self, name, time.monotonic(), _task=asyncio.current_task())
-        self._active = transaction
+        self._set_active(transaction)
         token = _HOLDING.set(transaction)
         committed = False
         cancelled = False
@@ -415,7 +457,7 @@ class WriteCoordinator:
                         logger.exception("Transaction observer failed")
             finally:
                 _HOLDING.reset(token)
-                self._active = None
+                self._set_active(None)
                 try:
                     if committed:
                         self._run_callbacks(transaction)
@@ -583,13 +625,232 @@ def _foreign_key_violations(conn: sqlite3.Connection) -> list[tuple[Any, ...]]:
 
 _FALSE_VALUES = {"0", "off", "false", "no"}
 
+_WRITE_REFUSED = (
+    "write outside a write transaction: open "
+    "coordinator.transaction() (or EventBus.transaction()) for it"
+)
+_CONTROL_REFUSED = (
+    "transaction control belongs to the write coordinator: use "
+    "coordinator.transaction(), never BEGIN, COMMIT, ROLLBACK, "
+    "SAVEPOINT or executescript inside a transaction"
+)
+
+
+def _translate(exc: sqlite3.DatabaseError, read_only: bool) -> BaseException | None:
+    """The guard's own error for a statement SQLite refused, if it is one."""
+    if (
+        read_only
+        and isinstance(exc, sqlite3.OperationalError)
+        and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY
+    ):
+        return WriteOutsideTransactionError(_WRITE_REFUSED)
+    if str(exc) == "not authorized":
+        return TransactionControlError(_CONTROL_REFUSED)
+    return None
+
+
+_ReadResult = tuple[list[Any], Any, int, "int | None"]
+
+
+def _read_rows(
+    conn: sqlite3.Connection, sql: str, parameters: Any, row_factory: Any
+) -> _ReadResult:
+    """Run one read to completion on the connection's thread.
+
+    Every row is fetched and the statement closed before returning, so the
+    read's snapshot ends here and nothing is left open between awaits.
+    """
+    conn.row_factory = row_factory
+    cursor = conn.execute(sql, parameters)
+    try:
+        return cursor.fetchall(), cursor.description, cursor.rowcount, cursor.lastrowid
+    finally:
+        cursor.close()
+
+
+def _committed_read(sql: str, parameters: Any) -> None:
+    """Marks a committed read queued through ``CoordinatedConnection._execute``.
+
+    Never called: ``_execute`` sends a call naming it to the read path, so a
+    test hook on ``_execute`` sees committed reads as it sees every other
+    statement.
+    """
+    raise AssertionError("committed reads are dispatched, not called")
+
+
+class CommittedCursor(aiosqlite.Cursor):
+    """The rows of one committed read, already fetched in full.
+
+    Behaves as an ``aiosqlite.Cursor`` for reading. It cannot run another
+    statement: use the connection's ``execute``.
+    """
+
+    def __init__(self, result: _ReadResult, iter_chunk_size: int) -> None:
+        # The base class wraps a live sqlite3 cursor; this one has none.
+        self.iter_chunk_size = iter_chunk_size
+        self._rows, self._description, self._rowcount, self._lastrowid = result
+        self._position = 0
+
+    async def execute(self, sql: str, parameters: Iterable[Any] | None = None) -> Any:
+        raise sqlite3.ProgrammingError("a committed read's cursor cannot run a statement")
+
+    async def executemany(self, sql: str, parameters: Iterable[Iterable[Any]]) -> Any:
+        raise sqlite3.ProgrammingError("a committed read's cursor cannot run a statement")
+
+    async def executescript(self, sql_script: str) -> Any:
+        raise sqlite3.ProgrammingError("a committed read's cursor cannot run a statement")
+
+    async def fetchone(self) -> Any:
+        if self._position >= len(self._rows):
+            return None
+        row = self._rows[self._position]
+        self._position += 1
+        return row
+
+    async def fetchmany(self, size: int | None = None) -> list[Any]:
+        count = 1 if size is None else max(size, 0)
+        rows = self._rows[self._position : self._position + count]
+        self._position += len(rows)
+        return rows
+
+    async def fetchall(self) -> list[Any]:
+        rows = self._rows[self._position :]
+        self._position = len(self._rows)
+        return rows
+
+    async def close(self) -> None:
+        self._position = len(self._rows)
+
+    @property
+    def rowcount(self) -> int:
+        return self._rowcount
+
+    @property
+    def lastrowid(self) -> int | None:
+        return self._lastrowid
+
+    @property
+    def arraysize(self) -> int:
+        return 1
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        raise sqlite3.NotSupportedError("a committed read's rows are already fetched")
+
+    @property
+    def description(self) -> Any:
+        return self._description
+
+    @property
+    def row_factory(self) -> Any:
+        return None
+
+    @row_factory.setter
+    def row_factory(self, factory: Any) -> None:
+        raise sqlite3.NotSupportedError("a committed read's rows are already built")
+
+    @property
+    def connection(self) -> Any:
+        raise sqlite3.NotSupportedError("a committed read has no open connection")
+
+
+def _configure_reader(conn: sqlite3.Connection) -> None:
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA query_only = 1")
+    conn.set_authorizer(_authorize_reader)
+
+
+def _authorize_reader(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    db_name: str | None,
+    trigger: str | None,
+) -> int:
+    """A reader runs single statements: no transaction control, no way out
+    of ``query_only``, and no other database attached."""
+    if action in (
+        sqlite3.SQLITE_TRANSACTION,
+        sqlite3.SQLITE_SAVEPOINT,
+        sqlite3.SQLITE_ATTACH,
+        sqlite3.SQLITE_DETACH,
+    ):
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_PRAGMA and arg2 is not None:
+        if (arg1 or "").lower() in ("query_only", "journal_mode", "foreign_keys"):
+            return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _reader_read(
+    conn: sqlite3.Connection, sql: str, parameters: Any, row_factory: Any
+) -> _ReadResult:
+    try:
+        return _read_rows(conn, sql, parameters, row_factory)
+    except sqlite3.DatabaseError as exc:
+        translated = _translate(exc, read_only=True)
+        if translated is not None:
+            raise translated from exc
+        raise
+
+
+class ReadPool:
+    """Read-only connections to the shared connection's database file.
+
+    Each is an ``aiosqlite`` connection with its own thread, in autocommit
+    mode with ``query_only`` on. A read goes to the connection with the
+    fewest reads queued. In WAL mode a reader never waits for the writer and
+    never sees its uncommitted pages.
+    """
+
+    def __init__(self, connector: Callable[[], sqlite3.Connection], size: int) -> None:
+        self._connector = connector
+        self._size = size
+        self._readers: list[aiosqlite.Connection] = []
+        self._queued: list[int] = []
+
+    async def open(self) -> None:
+        try:
+            for _ in range(self._size):
+                reader = aiosqlite.Connection(self._connector, 64)
+                self._readers.append(reader)
+                self._queued.append(0)
+                await reader
+                await reader._execute(_configure_reader, reader._conn)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def read(self, sql: str, parameters: Any, row_factory: Any) -> _ReadResult:
+        if not self._readers:
+            raise ValueError("Connection closed")
+        index = min(range(len(self._readers)), key=self._queued.__getitem__)
+        reader = self._readers[index]
+        self._queued[index] += 1
+        try:
+            return await reader._execute(
+                _reader_read, reader._conn, sql, parameters, row_factory
+            )
+        finally:
+            self._queued[index] -= 1
+
+    async def close(self) -> None:
+        readers, self._readers, self._queued = self._readers, [], []
+        for reader in readers:
+            try:
+                await reader.close()
+            except Exception:
+                logger.exception("Could not close a database reader")
+
 
 class CoordinatedConnection(aiosqlite.Connection):
     """The sensor's shared aiosqlite connection, guarded by its coordinator.
 
     Open it with ``connect_database``. It runs in autocommit mode: SQLite
     transactions exist only between the coordinator's ``BEGIN IMMEDIATE``
-    and its ``COMMIT`` or ``ROLLBACK``.
+    and its ``COMMIT`` or ``ROLLBACK``. Reads from outside the open
+    transaction go to its ``ReadPool`` and see only committed data.
     """
 
     def __init__(
@@ -598,25 +859,99 @@ class CoordinatedConnection(aiosqlite.Connection):
         iter_chunk_size: int,
         *,
         long_hold_seconds: float = DEFAULT_LONG_HOLD_SECONDS,
+        read_pool_size: int = READ_POOL_SIZE,
     ) -> None:
         super().__init__(connector, iter_chunk_size)
         self.coordinator = WriteCoordinator(self, long_hold_seconds=long_hold_seconds)
+        self._read_pool_size = read_pool_size
+        self._read_pool: ReadPool | None = None
         # Connection-thread state.
         self._thread_mode = _Mode.COORDINATOR
         self._query_only: bool | None = None
 
+    @property
+    def committed_reads(self) -> str:
+        """How reads from outside the write transaction are served:
+        ``"reader pool"`` (WAL, separate connections) or ``"serialized"``
+        (a private in-memory database: on this connection, between
+        transactions)."""
+        return "reader pool" if self._read_pool is not None else "serialized"
+
     async def _connect(self) -> CoordinatedConnection:
         await super()._connect()
         try:
-            await self._submit(_Mode.COORDINATOR, _configure, (self,), {}, raw=True)
+            journal_mode = await self._submit(
+                _Mode.COORDINATOR, _configure, (self,), {}, raw=True
+            )
+            if journal_mode == "wal" and self._read_pool_size > 0:
+                pool = ReadPool(self._connector, self._read_pool_size)
+                await pool.open()
+                self._read_pool = pool
+            elif journal_mode != "memory":
+                logger.warning(
+                    "The sensor database is in %s journal mode, not WAL; reads "
+                    "outside write transactions are serialized with them",
+                    journal_mode,
+                )
         except BaseException:
             await self.close()
             raise
         return self
 
+    async def close(self) -> None:
+        # Readers first: the last connection to close checkpoints the WAL
+        # into the database file and removes it, and that should be the
+        # writer.
+        pool, self._read_pool = self._read_pool, None
+        if pool is not None:
+            await pool.close()
+        await super().close()
+
+    # Reads from outside the transaction take the committed-read path.
+    @_aiosqlite_result
+    async def execute(
+        self, sql: str, parameters: Iterable[Any] | None = None
+    ) -> aiosqlite.Cursor:
+        if parameters is None:
+            parameters = []
+        if self.coordinator._mode() is _Mode.OUTSIDE:
+            return await self._execute(_committed_read, sql, parameters)
+        cursor = await self._execute(self._conn.execute, sql, parameters)
+        return aiosqlite.Cursor(self, cursor)
+
+    @_aiosqlite_result
+    async def execute_fetchall(
+        self, sql: str, parameters: Iterable[Any] | None = None
+    ) -> Iterable[sqlite3.Row]:
+        if parameters is None:
+            parameters = []
+        if self.coordinator._mode() is _Mode.OUTSIDE:
+            cursor = await self._execute(_committed_read, sql, parameters)
+            return await cursor.fetchall()
+        return await self._execute(self._execute_fetchall, sql, parameters)
+
     # Every operation of the connection and its cursors goes through here.
     async def _execute(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn is _committed_read:
+            return await self._read_committed(*args)
         return await self._submit(self.coordinator._mode(), fn, args, kwargs)
+
+    async def _read_committed(self, sql: str, parameters: Any) -> CommittedCursor:
+        """One read that sees only committed data."""
+        if not self._running or not self._connection:
+            raise ValueError("Connection closed")
+        row_factory = self._conn.row_factory
+        pool = self._read_pool
+        if pool is not None:
+            result = await pool.read(sql, parameters, row_factory)
+        else:
+            await self.coordinator._wait_until_idle()
+            # Queued now, before this task next yields: it runs before any
+            # BEGIN queued after it.
+            result = await self._submit(
+                _Mode.OUTSIDE, _read_rows, (sql, parameters, row_factory), {}, raw=True
+            )
+        return CommittedCursor(result, self._iter_chunk_size)
 
     def _submit(
         self,
@@ -654,20 +989,10 @@ class CoordinatedConnection(aiosqlite.Connection):
             if raw:
                 return fn(conn, *args, **kwargs)
             return fn(*args, **kwargs)
-        except sqlite3.OperationalError as exc:
-            if read_only and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY:
-                raise WriteOutsideTransactionError(
-                    "write outside a write transaction: open "
-                    "coordinator.transaction() (or EventBus.transaction()) for it"
-                ) from exc
-            raise
         except sqlite3.DatabaseError as exc:
-            if str(exc) == "not authorized":
-                raise TransactionControlError(
-                    "transaction control belongs to the write coordinator: use "
-                    "coordinator.transaction(), never BEGIN, COMMIT, ROLLBACK, "
-                    "SAVEPOINT or executescript inside a transaction"
-                ) from exc
+            translated = _translate(exc, read_only)
+            if translated is not None:
+                raise translated from exc
             raise
         finally:
             self._thread_mode = _Mode.COORDINATOR
@@ -689,7 +1014,7 @@ class CoordinatedConnection(aiosqlite.Connection):
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_PRAGMA and arg2 is not None:
             pragma = (arg1 or "").lower()
-            if pragma == "query_only":
+            if pragma in ("query_only", "journal_mode"):
                 return sqlite3.SQLITE_DENY
             if pragma == "foreign_keys" and arg2.strip().lower() in _FALSE_VALUES:
                 return sqlite3.SQLITE_DENY
@@ -715,11 +1040,16 @@ class CoordinatedConnection(aiosqlite.Connection):
         )
 
 
-def _configure(conn: sqlite3.Connection, connection: CoordinatedConnection) -> None:
+def _configure(conn: sqlite3.Connection, connection: CoordinatedConnection) -> str:
+    """Set up the shared connection; return the database's journal mode."""
     conn.row_factory = aiosqlite.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    # Persistent: stored in the database file. A private in-memory database
+    # answers "memory".
+    journal_mode = str(conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
     conn.set_authorizer(connection._authorize)
+    return journal_mode
 
 
 def connect_database(
@@ -727,12 +1057,14 @@ def connect_database(
     *,
     long_hold_seconds: float = DEFAULT_LONG_HOLD_SECONDS,
     iter_chunk_size: int = 64,
+    read_pool_size: int = READ_POOL_SIZE,
     **kwargs: Any,
 ) -> CoordinatedConnection:
     """Open a coordinated connection: ``await`` it or use ``async with``.
 
-    Rows are ``aiosqlite.Row``, foreign keys are on, and every write must be
-    inside ``coordinator.transaction()``.
+    Rows are ``aiosqlite.Row``, foreign keys are on, the database is in WAL
+    mode, every write must be inside ``coordinator.transaction()``, and
+    reads from outside a transaction see only committed data.
     """
     location = str(database)
 
@@ -740,7 +1072,10 @@ def connect_database(
         return sqlite3.connect(location, isolation_level=None, **kwargs)
 
     connection = CoordinatedConnection(
-        connector, iter_chunk_size, long_hold_seconds=long_hold_seconds
+        connector,
+        iter_chunk_size,
+        long_hold_seconds=long_hold_seconds,
+        read_pool_size=read_pool_size,
     )
     return connection
 
