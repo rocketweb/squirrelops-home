@@ -1953,6 +1953,12 @@ async def run_sensor(
 
         device_alert_handler = DeviceAlertHandler(db=db, event_bus=event_bus)
         device_alert_handler.subscribe_to(event_bus)
+        # Alerts written before their device was named (by an earlier version,
+        # or while the sensor was down) take the device's current name.
+        try:
+            await device_alert_handler.refresh_titles()
+        except Exception:
+            logger.exception("Could not bring device alert titles up to date")
 
         # 7c3. Name-poisoning tripwire. It always runs its own schedule and
         # reads the live configuration before every probe, so turning it on

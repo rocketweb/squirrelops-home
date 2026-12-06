@@ -15,6 +15,9 @@ public enum WSEventProcessor {
     private struct SequencedAlert {
         let seq: Int
         let alert: AlertSummary
+        /// The sensor retitled a device alert to its device's current name.
+        /// Shown in place; never a notification, never a new row.
+        var isRename = false
     }
 
     private enum DecoyMutation {
@@ -74,7 +77,11 @@ public enum WSEventProcessor {
 
         case "alert.updated":
             if let alert = decodeAlert(from: payload) {
-                pendingAlertUpdates.append(SequencedAlert(seq: seq, alert: alert))
+                pendingAlertUpdates.append(SequencedAlert(
+                    seq: seq,
+                    alert: alert,
+                    isRename: extractString(payload, key: "update_kind") == "renamed"
+                ))
                 scheduleFlush(into: state)
             }
 
@@ -185,7 +192,11 @@ public enum WSEventProcessor {
         let deviceUpdates = pendingDeviceUpdates
         let onlineChanges = pendingOnlineChanges
         let alerts = pendingAlerts.map(\.alert)
-        let alertUpdates = pendingAlertUpdates.map(\.alert)
+        let alertUpdates = pendingAlertUpdates.filter { !$0.isRename }.map(\.alert)
+        let alertRenames = renamesToApply(
+            pendingAlertUpdates,
+            newer: pendingAlerts + pendingAlertUpdates.filter { !$0.isRename }
+        )
         let decoys = pendingDecoys
         let systemStatus = pendingSystemStatus
 
@@ -198,7 +209,7 @@ public enum WSEventProcessor {
         flushTask = nil
 
         let hasDeviceChanges = !deviceUpdates.isEmpty || !onlineChanges.isEmpty
-        let hasAlertChanges = !alerts.isEmpty || !alertUpdates.isEmpty
+        let hasAlertChanges = !alerts.isEmpty || !alertUpdates.isEmpty || !alertRenames.isEmpty
         let hasAny = hasDeviceChanges || hasAlertChanges || !decoys.isEmpty || systemStatus != nil
         guard hasAny else { return }
 
@@ -329,6 +340,18 @@ public enum WSEventProcessor {
                 }
             }
 
+            // Renames last, so one arriving with its alert's alert.new in the
+            // same flush still lands. A notification already requested for
+            // that alert carries the name; a rename never requests one.
+            for rename in alertRenames {
+                if let index = current.firstIndex(where: { $0.id == rename.id }) {
+                    current[index] = rename
+                }
+                if let index = alertsNeedingNotification.firstIndex(where: { $0.id == rename.id }) {
+                    alertsNeedingNotification[index] = rename
+                }
+            }
+
             state.alerts = current
             if !alertsNeedingNotification.isEmpty {
                 state.onAlertNotificationsRequested?(alertsNeedingNotification)
@@ -342,6 +365,25 @@ public enum WSEventProcessor {
     }
 
     // MARK: - Private Helpers
+
+    /// The latest rename of each alert, unless a later event for that alert
+    /// is in the same flush: that event already carries the newer state.
+    private static func renamesToApply(
+        _ updates: [SequencedAlert],
+        newer others: [SequencedAlert]
+    ) -> [AlertSummary] {
+        var latest: [Int: SequencedAlert] = [:]
+        for update in updates where update.isRename {
+            if let seen = latest[update.alert.id], seen.seq > update.seq { continue }
+            latest[update.alert.id] = update
+        }
+        return latest.values
+            .filter { rename in
+                !others.contains { $0.alert.id == rename.alert.id && $0.seq > rename.seq }
+            }
+            .sorted { $0.seq < $1.seq }
+            .map(\.alert)
+    }
 
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()

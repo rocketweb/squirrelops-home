@@ -235,6 +235,107 @@ struct WSEventProcessorTests {
         #expect(state.alerts[0].title == "New device detected")
     }
 
+    private func deviceAlert(
+        title: String, renamed: Bool = false, readAt: String? = nil
+    ) -> [String: AnyCodableValue] {
+        var payload: [String: AnyCodableValue] = [
+            "id": .int(71),
+            "alert_type": .string("device.new"),
+            "severity": .string("medium"),
+            "title": .string(title),
+            "source_ip": .string("192.0.2.77"),
+            "created_at": .string("2026-12-05T10:00:00Z"),
+            "read_at": readAt.map(AnyCodableValue.string) ?? .null,
+        ]
+        if renamed { payload["update_kind"] = .string("renamed") }
+        return payload
+    }
+
+    @Test("A renamed device alert takes the device's name without a notification")
+    func renamedDeviceAlertIsShownWithoutNotification() {
+        let state = AppState()
+        var requested: [AlertSummary] = []
+        state.onAlertNotificationsRequested = { requested.append(contentsOf: $0) }
+        WSEventProcessor.process(
+            .event(seq: 1, eventType: "alert.new",
+                   payload: deviceAlert(title: "New device: 00:00:5e:00:53:01 (192.0.2.77)")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        requested.removeAll()
+
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.title) == ["New device: den-printer (192.0.2.77)"])
+        #expect(requested.isEmpty)
+    }
+
+    @Test("A rename of an alert the app has not loaded adds no row")
+    func renameOfUnloadedAlertAddsNothing() {
+        let state = AppState()
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.isEmpty)
+    }
+
+    @Test("A rename in the same flush as its alert names the new alert and its notification")
+    func renameInSameFlushNamesTheNewAlert() {
+        let state = AppState()
+        var requested: [AlertSummary] = []
+        state.onAlertNotificationsRequested = { requested.append(contentsOf: $0) }
+        WSEventProcessor.process(
+            .event(seq: 1, eventType: "alert.new",
+                   payload: deviceAlert(title: "New device: 00:00:5e:00:53:01 (192.0.2.77)")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.title) == ["New device: den-printer (192.0.2.77)"])
+        #expect(requested.map(\.title) == ["New device: den-printer (192.0.2.77)"])
+    }
+
+    @Test("A later dismissal in the same flush wins over an earlier rename")
+    func laterDismissalWinsOverEarlierRename() {
+        let state = AppState()
+        WSEventProcessor.process(
+            .event(seq: 1, eventType: "alert.new",
+                   payload: deviceAlert(title: "New device: 00:00:5e:00:53:01 (192.0.2.77)")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 3, eventType: "alert.updated",
+                   payload: deviceAlert(
+                       title: "New device: den-printer (192.0.2.77)",
+                       readAt: "2026-12-05T10:05:00Z"
+                   )),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.first?.readAt == "2026-12-05T10:05:00Z")
+    }
+
     @Test("Folded decoy update replaces the visible activity summary")
     func foldedDecoyUpdateReplacesActivitySummary() {
         let state = AppState()

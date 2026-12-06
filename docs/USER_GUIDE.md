@@ -1156,6 +1156,14 @@ new message to every alert method, macOS notifications included, at most once
 per five minutes per alert; a change inside that window is sent when it ends.
 Connection-count changes alone are not redelivered.
 
+New Device, Device Needs Verification, and MAC Address Changed alerts name the
+device the way the Devices list does: your name for it, then its hostname, then
+its hardware address. The sensor usually sees a device before it learns the
+device's name, so the first title can show only the hardware address. When the
+device is named later, by its hostname or by you, the alert's title changes to
+match. That change is not news: it is not sent to any alert method and posts no
+notification.
+
 **Delivery to Slack, the Automation Webhook, Home Assistant Events, and push is
 retried.** Each alert waits in a queue on the sensor until its method accepts it,
 including across a sensor restart. This covers upgrades: alerts raised before

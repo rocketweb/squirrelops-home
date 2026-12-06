@@ -382,6 +382,25 @@ class TestCoalescing:
 
         assert len(webhook.sent) == 1
 
+    async def test_a_rename_is_not_delivered_and_leaves_the_episode_open(
+        self, db, event_bus, clock
+    ) -> None:
+        """A device alert's title follows the device's name. That is not news:
+        it pages no one, and a real change afterwards is still delivered."""
+        webhook = Endpoint()
+        dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", webhook)])
+        alert_id = await raise_alert(db, event_bus)
+        await dispatcher.drain_once()
+        await update_alert(
+            db, event_bus, alert_id, title="Decoy tripped by den-printer", update_kind="renamed"
+        )
+        await dispatcher.drain_once()
+        assert [p["title"] for p in webhook.sent] == ["Decoy tripped"]
+
+        await update_alert(db, event_bus, alert_id, title="Decoy tripped again")
+        await dispatcher.drain_once()
+        assert [p["title"] for p in webhook.sent] == ["Decoy tripped", "Decoy tripped again"]
+
     async def test_reactivation_starts_a_fresh_episode(self, db, event_bus, clock) -> None:
         webhook = Endpoint()
         dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", webhook)])
@@ -402,6 +421,16 @@ class TestCoalescing:
 
 
 class TestMethods:
+    async def test_log_method_does_not_log_a_rename(self, db, event_bus, clock) -> None:
+        log = Endpoint()
+        make_dispatcher(db, event_bus, clock, [("log", log)])
+        alert_id = await raise_alert(db, event_bus)
+        await update_alert(
+            db, event_bus, alert_id, title="Decoy tripped by den-printer", update_kind="renamed"
+        )
+
+        assert [p["title"] for p in log.sent] == ["Decoy tripped"]
+
     async def test_log_method_is_synchronous_and_never_queued(self, db, event_bus, clock) -> None:
         log = Endpoint()
         make_dispatcher(db, event_bus, clock, [("log", log)])
