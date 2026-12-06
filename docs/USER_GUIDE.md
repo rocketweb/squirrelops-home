@@ -421,6 +421,15 @@ The **Devices** tab shows all discovered devices in a searchable, sortable list.
 
 Use the search bar to filter by device name, hostname, IP address, MAC address, or vendor.
 
+Entries in the network's address table that are not devices never join the
+inventory: the subnet's broadcast and network addresses, multicast groups, and
+anything answering from a broadcast, multicast, or all-zero hardware address.
+Earlier versions listed the broadcast address (hardware address
+`ff:ff:ff:ff:ff:ff`) as a device and raised a New Device alert for it. On the
+first start after upgrading, the sensor removes any such device together with
+its device alerts. An alert of another kind that names it, such as a decoy
+trip, is kept without the link.
+
 ### Device Trust Status
 
 Every device has a trust status:

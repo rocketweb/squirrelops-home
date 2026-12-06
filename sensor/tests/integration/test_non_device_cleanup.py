@@ -10,7 +10,6 @@ Addresses are documentation ranges only (RFC 5737, RFC 7042).
 
 from __future__ import annotations
 
-import ipaddress
 import json
 from typing import Any
 
@@ -26,7 +25,6 @@ from squirrelops_home_sensor.devices.removal import (
 )
 from squirrelops_home_sensor.events.log import EventLog
 
-NETWORK = ipaddress.IPv4Network("192.0.2.0/24")
 NOW = "2026-12-01T00:00:00.000000Z"
 
 BROADCAST_ID = 7
@@ -156,7 +154,7 @@ class TestStartupCleanup:
         host_counts = await _device_row_counts(db, HOST_ID)
         assert all(count == 1 for count in host_counts.values())
 
-        result = await remove_non_device_inventory(db, EventLog(db), NETWORK)
+        result = await remove_non_device_inventory(db, EventLog(db))
 
         assert result.devices == 1
         assert result.alerts == 1
@@ -183,29 +181,32 @@ class TestStartupCleanup:
         await _seed_device(db, HOST_ID, "192.0.2.10", "00:00:5E:00:53:0A")
         await _seed_device(db, BROADCAST_ID, "192.0.2.255", "FF:FF:FF:FF:FF:FF")
 
-        first = await remove_non_device_inventory(db, EventLog(db), NETWORK)
+        first = await remove_non_device_inventory(db, EventLog(db))
         before = await _event_seqs(db)
-        second = await remove_non_device_inventory(db, EventLog(db), NETWORK)
+        second = await remove_non_device_inventory(db, EventLog(db))
 
         assert (first.devices, second.devices) == (1, 0)
         assert (second.alerts, second.events) == (0, 0)
         assert await _event_seqs(db) == before
 
-    async def test_subnet_edges_are_removed_only_when_the_subnet_is_known(
+    async def test_a_stored_device_at_a_subnet_edge_is_kept(
         self, db: aiosqlite.Connection
     ) -> None:
+        """Removal deletes data, so it uses only what no network change can
+        make wrong: the MAC and the kind of address. A device stored from a
+        wider network earlier can sit at this subnet's first or last address;
+        new sightings there are still refused."""
         await _seed_device(db, HOST_ID, "192.0.2.0", "00:00:5E:00:53:0B")
 
-        unknown = await remove_non_device_inventory(db, EventLog(db), None)
-        assert unknown.devices == 0
-        known = await remove_non_device_inventory(db, EventLog(db), NETWORK)
-        assert known.devices == 1
+        result = await remove_non_device_inventory(db, EventLog(db))
+
+        assert result.devices == 0
 
     async def test_multicast_and_link_local_rows(self, db: aiosqlite.Connection) -> None:
         await _seed_device(db, 11, "192.0.2.30", "01:00:5E:00:53:01")
         await _seed_device(db, 12, "169.254.10.20", "00:00:5E:00:53:0C")
 
-        result = await remove_non_device_inventory(db, EventLog(db), NETWORK)
+        result = await remove_non_device_inventory(db, EventLog(db))
 
         assert result.devices == 1
         ids = [row["id"] for row in await db.execute_fetchall("SELECT id FROM devices")]
@@ -232,7 +233,7 @@ class TestStartupCleanup:
             created_at=NOW, updated_at=NOW,
         )
 
-        result = await remove_non_device_inventory(db, EventLog(db), NETWORK)
+        result = await remove_non_device_inventory(db, EventLog(db))
 
         assert (result.devices, result.alerts) == (1, 1)
         trip = await db.execute_fetchall(
@@ -252,7 +253,7 @@ class TestStartupCleanup:
         await _seed_device(db, HOST_ID, "192.0.2.10", "00:00:5E:00:53:0A")
         before = await _event_seqs(db)
 
-        result = await remove_non_device_inventory(db, EventLog(db), NETWORK)
+        result = await remove_non_device_inventory(db, EventLog(db))
 
         assert (result.devices, result.alerts, result.events) == (0, 0, 0)
         assert await _event_seqs(db) == before

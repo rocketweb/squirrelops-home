@@ -22,7 +22,6 @@ import aiosqlite
 
 from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.devices.sighting_filter import (
-    MonitoredNetwork,
     device_sighting_rejection,
 )
 from squirrelops_home_sensor.events.log import EventLog
@@ -127,9 +126,13 @@ async def remove_devices(
 async def remove_non_device_inventory(
     db: aiosqlite.Connection,
     event_log: EventLog,
-    monitored_network: MonitoredNetwork | None,
 ) -> DeviceRemoval:
     """Remove every stored device whose address the sighting rule rejects.
+
+    Removal deletes data, so it judges only what no network change can make
+    wrong: the MAC and the kind of address. The subnet's network and
+    broadcast addresses are left out. A device stored while the LAN was
+    wider can hold one of them now; new sightings there are still refused.
 
     Idempotent: a second run finds nothing. The rows are read in the write
     transaction that removes them.
@@ -141,7 +144,7 @@ async def remove_non_device_inventory(
         rejected: list[int] = []
         for row in rows:
             device_id, ip_address, mac_address = row[0], row[1], row[2]
-            reason = device_sighting_rejection(ip_address, mac_address, monitored_network)
+            reason = device_sighting_rejection(ip_address, mac_address)
             if reason is not None:
                 logger.debug(
                     "Removing stored device %d that cannot be a device (%s): ip=%s mac=%s",

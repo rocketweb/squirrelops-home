@@ -686,7 +686,6 @@ class TestEntryPointStartup:
         mock_subsystems["remove_non_device_inventory"].assert_awaited_once_with(
             mock_subsystems["db"],
             mock_subsystems["event_bus"],
-            mock_subsystems["scan_loop"],
         )
         assert call_order.index("cleanup") < call_order.index("scan_loop.start")
         assert call_order.index("cleanup") < call_order.index("serve")
