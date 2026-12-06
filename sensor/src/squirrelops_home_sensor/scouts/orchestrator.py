@@ -12,6 +12,7 @@ After each scout cycle, evaluates candidates and deploys mimic decoys:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -3492,7 +3493,7 @@ class MimicOrchestrator:
                  )
                ORDER BY ip_address, persisted_decoy_id"""
         )
-        rows = list(await cursor.fetchall())
+        rows = await self._retire_off_network(list(await cursor.fetchall()))
         if not rows:
             self._network_ready = True
             self._startup_resume_endpoints = {}
@@ -3691,6 +3692,93 @@ class MimicOrchestrator:
         self._network_ready = True
         self._startup_resume_endpoints = startup_resume_endpoints
         return cleaned
+
+    async def _retire_off_network(self, rows: list[Any]) -> list[Any]:
+        """Retire saved addresses from a network the sensor has left.
+
+        After the Mac moves to another subnet, a saved address from the old
+        one can never be published again, and the helper refuses to
+        quarantine an address it does not own outside the current subnet:
+        one such address in the startup quarantine would stop every launch.
+        Each one is withdrawn first (the helper withdraws an alias it still
+        owns and reports an absent one as already absent), then left out of
+        the quarantine and of restoration: a mimic is retired (its records
+        kept for history), and the address's ``virtual_ips`` row is removed.
+        A Studio Build Mac address is withdrawn here and its host retired by
+        the deep orchestrator when it starts. An address that cannot be
+        withdrawn stays in the quarantine, failing closed as before.
+
+        Returns the rows to quarantine.
+        """
+        network = ipaddress.IPv4Network(self._ip_manager.subnet, strict=False)
+        kept: list[Any] = []
+        outside: dict[str, list[Any]] = {}
+        for row in rows:
+            try:
+                on_network = ipaddress.IPv4Address(row["ip_address"]) in network
+            except ValueError:
+                on_network = True  # Not an address to judge; handled as before.
+            if on_network:
+                kept.append(row)
+            else:
+                outside.setdefault(row["ip_address"], []).append(row)
+
+        for ip, entries in outside.items():
+            try:
+                withdrawn = await self._ip_manager.remove_alias(ip)
+            except Exception:
+                logger.exception("Could not withdraw saved virtual IP %s", ip)
+                withdrawn = False
+            if not withdrawn:
+                logger.error(
+                    "Saved virtual IP %s is outside the current network %s but "
+                    "could not be withdrawn; keeping it in the startup quarantine",
+                    ip,
+                    network,
+                )
+                kept.extend(entries)
+                continue
+            retired: dict[int, Any] = {}
+            async with transaction(self._db):
+                for row in entries:
+                    decoy_id = row["persisted_decoy_id"]
+                    if (
+                        decoy_id is None
+                        or row["decoy_type"] != "mimic"
+                        or int(decoy_id) in retired
+                    ):
+                        continue
+                    retired[int(decoy_id)] = row
+                    await self._delete_mimic_records(
+                        decoy_id=int(decoy_id),
+                        template_id=row["template_id"],
+                        virtual_ip=ip,
+                        retirement_reason="network_changed",
+                    )
+                await self._db.execute(
+                    "DELETE FROM virtual_ips WHERE ip_address = ?", (ip,)
+                )
+            if retired:
+                for decoy_id in retired:
+                    logger.warning(
+                        "Retired saved fake host %d at %s: it is outside the "
+                        "current network %s. Its records are kept for history.",
+                        decoy_id,
+                        ip,
+                        network,
+                    )
+            elif any(row["persisted_decoy_id"] is None for row in entries):
+                logger.warning(
+                    "Released saved virtual IP %s: it is outside the current "
+                    "network %s",
+                    ip,
+                    network,
+                )
+            else:
+                # A Studio Build Mac address: the deep orchestrator retires
+                # the host, and warns, when it starts.
+                logger.info("Withdrew saved virtual IP %s from a previous network", ip)
+        return kept
 
     @_serialized_lifecycle
     async def resume_active(self) -> int:

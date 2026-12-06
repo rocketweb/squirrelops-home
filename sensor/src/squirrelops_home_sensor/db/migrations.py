@@ -18,7 +18,8 @@ import ipaddress
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -3257,6 +3258,22 @@ async def _v23_rebuild_deliveries(db: aiosqlite.Connection) -> None:
 
 
 _ALERT_LEVELS = ("low", "medium", "high", "critical")
+# Each delivery method's minimum severity in the config the sensor starts
+# with, set by ``apply_migrations`` for the migrations it runs. None when the
+# caller has no config (a fresh database, a lab copy, a test).
+_DELIVERY_MIN_SEVERITY: ContextVar[Mapping[str, str] | None] = ContextVar(
+    "_DELIVERY_MIN_SEVERITY", default=None
+)
+
+
+def _v23_minimum(method: str) -> int:
+    """The rank in ``_ALERT_LEVELS`` of the minimum severity V22 applied to
+    ``method``, from the config at upgrade time: V22 read the same setting,
+    and a sensor is upgraded with the config it ran. ``low`` (V22's default)
+    when the method has no valid setting or no config was given."""
+    minimums = _DELIVERY_MIN_SEVERITY.get() or {}
+    configured = minimums.get(method, "low")
+    return _ALERT_LEVELS.index(configured) if configured in _ALERT_LEVELS else 0
 # V22's outbox constants, as released: finished rows were deleted this long
 # after they finished, and a row this old was expired.
 _V22_FINISHED_RETENTION = timedelta(days=7)
@@ -3307,6 +3324,15 @@ async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
     queued, and are not this row's. An ``alert.new`` row is the alert's
     first, so every earlier event is its own.
 
+    V22 also skipped an event below the method's minimum severity, so such
+    an event was never folded into the row. The minimum V22 applied is not
+    in the database; the config at upgrade time is the best evidence of it
+    (``_v23_minimum``). An event belongs to the row only if its severity
+    meets that minimum, or it is the row's own event (the minimum may have
+    been raised after it was queued). A rejected event left in the log must
+    not age the row: a Low raised a day before a Critical the row carries
+    would expire the Critical unsent.
+
     ``alert_delivery_levels`` gets the latest folded event of each severity,
     and ``raised_at`` when the first was raised if that is earlier than
     ``enqueued_at``. Events are read once, in one pass over the log.
@@ -3345,10 +3371,17 @@ async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
             (alert_id, method, delivery_id, event_seq),
         )
         previous = (await cursor.fetchone())[0] or 0
+        minimum = _v23_minimum(str(method))
         folded = [
             event for event in by_alert.get(int(alert_id), [])
             if previous < event[0] <= event_seq
-            and (event[0] == event_seq or not _v23_lifecycle(event[1]))
+            and (
+                event[0] == event_seq
+                or (
+                    not _v23_lifecycle(event[1])
+                    and event[1].get("severity") in _ALERT_LEVELS[minimum:]
+                )
+            )
         ]
         queued = _v23_time(enqueued_at)
         if not previous and event_type != "alert.new" and queued is not None:
@@ -3655,8 +3688,18 @@ async def _pending(
     return True
 
 
-async def apply_migrations(db: aiosqlite.Connection) -> None:
+async def apply_migrations(
+    db: aiosqlite.Connection,
+    *,
+    delivery_min_severity: Mapping[str, str] | None = None,
+) -> None:
     """Bring the schema to the current version, in ascending version order.
+
+    ``delivery_min_severity`` is each delivery method's minimum severity in
+    the config the sensor starts with (``configured_min_severities``). A
+    migration that carries delivery state over takes it as evidence of what
+    the previous release queued. Without it, every method is taken at
+    ``low``.
 
     A named migration (from ``_NAMED_FROM_VERSION``) is applied unless its
     own name is recorded at its version and its probe passes (``_pending``),
@@ -3671,6 +3714,16 @@ async def apply_migrations(db: aiosqlite.Connection) -> None:
     Raises ``MigrationError`` naming the step that failed. Safe to call
     multiple times: applied migrations are skipped.
     """
+    token = _DELIVERY_MIN_SEVERITY.set(
+        dict(delivery_min_severity) if delivery_min_severity is not None else None
+    )
+    try:
+        await _apply_pending(db)
+    finally:
+        _DELIVERY_MIN_SEVERITY.reset(token)
+
+
+async def _apply_pending(db: aiosqlite.Connection) -> None:
     try:
         if "name" not in await _schema_version_columns(db) and await _table_exists(
             db, "schema_version"

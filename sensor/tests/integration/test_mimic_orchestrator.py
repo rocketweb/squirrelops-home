@@ -137,6 +137,7 @@ async def mimic_setup(db, monkeypatch):
         release_reservation=lambda _: None,
         mark_possibly_active=lambda ip: ip_manager.active_ips.add(ip),
         active_ips=set(),
+        subnet="192.168.1.0/24",
         _allocator=allocator,
     )
     port_forward = SimpleNamespace(

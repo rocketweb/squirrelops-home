@@ -114,6 +114,14 @@ public final class AppState {
     /// that later changes count receives a new revision and can surface again.
     private var reviewedCriticalAlertRevisions: Set<CriticalAlertRevision> = []
 
+    /// Per alert id, the sequence of the newest WebSocket alert event applied
+    /// to `alerts`. `WSEventProcessor` skips an event at or below it: a
+    /// replayed frame can arrive after a newer live one. Alert ids are never
+    /// reused, so an entry holds until the history is cleared or the sensor
+    /// session ends.
+    @ObservationIgnored
+    var appliedAlertEventSequences: [Int: Int] = [:]
+
     public var isSilenced: Bool {
         guard let until = silenceUntil else { return false }
         return until > Date()
@@ -487,6 +495,7 @@ public final class AppState {
     public func applyAlertHistoryClearedEvent(throughSequence: Int? = nil) {
         WSEventProcessor.discardPendingAlertUpdates(throughSequence: throughSequence)
         alerts.removeAll()
+        appliedAlertEventSequences.removeAll()
         incidents.removeAll()
         reviewedCriticalAlertRevisions.removeAll()
         if let status = systemStatus {
@@ -509,6 +518,7 @@ public final class AppState {
         selfTestDetail = nil
         devices.removeAll()
         alerts.removeAll()
+        appliedAlertEventSequences.removeAll()
         incidents.removeAll()
         decoys.removeAll()
         reviewedCriticalAlertRevisions.removeAll()

@@ -94,8 +94,10 @@ queue survives a sensor restart. Delivery is at least once, within limits:
   recorded as `RedirectRefusedError` and retried under the method's backoff;
   the event and its signature never go to the `Location` host, and the
   `Location` value is not logged. Configure the endpoint's final URL.
-- Upgrading to 2.3.0 starts the queue empty: alerts raised before the upgrade
-  are not sent again.
+- Upgrading to 2.3.0 does not send alerts raised before the upgrade again. A
+  delivery still waiting at the upgrade is carried over with the severities
+  and age of the events the method took at its minimum severity in the
+  configuration at upgrade, so it is sent unless it is more than a day old.
 - Exactly-once is not promised: a crash between a successful send and recording
   it sends that event again on restart. Deduplicate on `alert.id` plus
   `alert.title` if that matters to your automation.

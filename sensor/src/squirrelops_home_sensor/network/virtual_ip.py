@@ -154,6 +154,15 @@ class VirtualIPManager:
         return set(self._active)
 
     @property
+    def subnet(self) -> str:
+        """The current network's CIDR (the helper-verified LAN on macOS).
+
+        A saved virtual address outside it is from a network the sensor has
+        left: the helper refuses to quarantine or publish it.
+        """
+        return self._allocator.subnet
+
+    @property
     def verified_ips(self) -> set[str]:
         """Virtual IPs whose complete OS publication is currently verified."""
         return set(self._verified_published)

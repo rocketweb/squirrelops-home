@@ -40,8 +40,9 @@ public enum WSEventProcessor {
 
     private static var pendingDeviceUpdates: [DeviceSummary] = []
     private static var pendingOnlineChanges: [(id: Int, online: Bool)] = []
-    private static var pendingAlerts: [SequencedAlert] = []
-    private static var pendingAlertUpdates: [SequencedAlert] = []
+    /// `alert.new` and `alert.updated` events in arrival order. Both are the
+    /// alert's full state at their sequence, so they apply alike.
+    private static var pendingAlertEvents: [SequencedAlert] = []
     private static var pendingDecoys: [DecoyMutation] = []
     private static var pendingSystemStatus: StatusResponse?
     private static var flushTask: Task<Void, Never>?
@@ -69,18 +70,13 @@ public enum WSEventProcessor {
                 scheduleFlush(into: state)
             }
 
-        case "alert.new":
+        case "alert.new", "alert.updated":
             if let alert = decodeAlert(from: payload) {
-                pendingAlerts.append(SequencedAlert(seq: seq, alert: alert))
-                scheduleFlush(into: state)
-            }
-
-        case "alert.updated":
-            if let alert = decodeAlert(from: payload) {
-                pendingAlertUpdates.append(SequencedAlert(
+                pendingAlertEvents.append(SequencedAlert(
                     seq: seq,
                     alert: alert,
-                    isRename: extractString(payload, key: "update_kind") == "renamed"
+                    isRename: eventType == "alert.updated"
+                        && extractString(payload, key: "update_kind") == "renamed"
                 ))
                 scheduleFlush(into: state)
             }
@@ -164,8 +160,7 @@ public enum WSEventProcessor {
         flushTask = nil
         pendingDeviceUpdates.removeAll()
         pendingOnlineChanges.removeAll()
-        pendingAlerts.removeAll()
-        pendingAlertUpdates.removeAll()
+        pendingAlertEvents.removeAll()
         pendingDecoys.removeAll()
         pendingSystemStatus = nil
     }
@@ -177,12 +172,10 @@ public enum WSEventProcessor {
     /// its sequence so an interleaved newer live event remains queued.
     public static func discardPendingAlertUpdates(throughSequence: Int? = nil) {
         guard let throughSequence else {
-            pendingAlerts.removeAll()
-            pendingAlertUpdates.removeAll()
+            pendingAlertEvents.removeAll()
             return
         }
-        pendingAlerts.removeAll { $0.seq <= throughSequence }
-        pendingAlertUpdates.removeAll { $0.seq <= throughSequence }
+        pendingAlertEvents.removeAll { $0.seq <= throughSequence }
     }
 
     /// Apply ALL pending updates as a single synchronous batch.
@@ -191,25 +184,19 @@ public enum WSEventProcessor {
     private static func flushAll(into state: AppState) {
         let deviceUpdates = pendingDeviceUpdates
         let onlineChanges = pendingOnlineChanges
-        let alerts = pendingAlerts.map(\.alert)
-        let alertUpdates = pendingAlertUpdates.filter { !$0.isRename }.map(\.alert)
-        let alertRenames = renamesToApply(
-            pendingAlertUpdates,
-            newer: pendingAlerts + pendingAlertUpdates.filter { !$0.isRename }
-        )
+        let alertEvents = pendingAlertEvents
         let decoys = pendingDecoys
         let systemStatus = pendingSystemStatus
 
         pendingDeviceUpdates.removeAll()
         pendingOnlineChanges.removeAll()
-        pendingAlerts.removeAll()
-        pendingAlertUpdates.removeAll()
+        pendingAlertEvents.removeAll()
         pendingDecoys.removeAll()
         pendingSystemStatus = nil
         flushTask = nil
 
         let hasDeviceChanges = !deviceUpdates.isEmpty || !onlineChanges.isEmpty
-        let hasAlertChanges = !alerts.isEmpty || !alertUpdates.isEmpty || !alertRenames.isEmpty
+        let hasAlertChanges = !alertEvents.isEmpty
         let hasAny = hasDeviceChanges || hasAlertChanges || !decoys.isEmpty || systemStatus != nil
         guard hasAny else { return }
 
@@ -313,42 +300,43 @@ public enum WSEventProcessor {
                 }
             }
 
-            // Apply updates (in-place replacement of existing alerts)
-            for update in alertUpdates {
-                if let index = current.firstIndex(where: { $0.id == update.id }) {
-                    if isMaterialNotificationRevision(from: current[index], to: update) {
-                        requestNotification(for: update)
-                    }
-                    current[index] = update
-                } else {
-                    // Updated alert we haven't seen — insert at top
-                    current.insert(update, at: 0)
-                    requestNotification(for: update)
+            // Each event is the alert's state at its sequence. Replayed and
+            // live frames can arrive out of order, so an event at or below
+            // the last sequence applied for its alert is older than what is
+            // shown: it changes neither the dashboard nor the notification.
+            for event in alertEvents {
+                let alert = event.alert
+                if let applied = state.appliedAlertEventSequences[alert.id],
+                   event.seq <= applied {
+                    continue
                 }
-            }
-
-            // Insert new alerts at top (de-duplicate: if ID already exists, update in place)
-            for alert in alerts {
+                if event.isRename {
+                    // A rename of an alert not shown adds no row and leaves
+                    // the sequence alone, so the alert's own event still
+                    // applies if it arrives. A notification already asked
+                    // for in this flush carries the name.
+                    guard let index = current.firstIndex(where: { $0.id == alert.id }) else {
+                        continue
+                    }
+                    state.appliedAlertEventSequences[alert.id] = event.seq
+                    current[index] = alert
+                    if let pending = alertsNeedingNotification.firstIndex(
+                        where: { $0.id == alert.id }
+                    ) {
+                        alertsNeedingNotification[pending] = alert
+                    }
+                    continue
+                }
+                state.appliedAlertEventSequences[alert.id] = event.seq
                 if let index = current.firstIndex(where: { $0.id == alert.id }) {
                     if isMaterialNotificationRevision(from: current[index], to: alert) {
                         requestNotification(for: alert)
                     }
                     current[index] = alert
                 } else {
+                    // An alert not shown yet: insert at top.
                     current.insert(alert, at: 0)
                     requestNotification(for: alert)
-                }
-            }
-
-            // Renames last, so one arriving with its alert's alert.new in the
-            // same flush still lands. A notification already requested for
-            // that alert carries the name; a rename never requests one.
-            for rename in alertRenames {
-                if let index = current.firstIndex(where: { $0.id == rename.id }) {
-                    current[index] = rename
-                }
-                if let index = alertsNeedingNotification.firstIndex(where: { $0.id == rename.id }) {
-                    alertsNeedingNotification[index] = rename
                 }
             }
 
@@ -365,25 +353,6 @@ public enum WSEventProcessor {
     }
 
     // MARK: - Private Helpers
-
-    /// The latest rename of each alert, unless a later event for that alert
-    /// is in the same flush: that event already carries the newer state.
-    private static func renamesToApply(
-        _ updates: [SequencedAlert],
-        newer others: [SequencedAlert]
-    ) -> [AlertSummary] {
-        var latest: [Int: SequencedAlert] = [:]
-        for update in updates where update.isRename {
-            if let seen = latest[update.alert.id], seen.seq > update.seq { continue }
-            latest[update.alert.id] = update
-        }
-        return latest.values
-            .filter { rename in
-                !others.contains { $0.alert.id == rename.alert.id && $0.seq > rename.seq }
-            }
-            .sorted { $0.seq < $1.seq }
-            .map(\.alert)
-    }
 
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()

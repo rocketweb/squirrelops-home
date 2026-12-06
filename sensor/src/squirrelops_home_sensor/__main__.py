@@ -295,14 +295,27 @@ async def open_db(db_path: Path) -> Any:
     return await connect_database(db_path)
 
 
-async def run_migrations(db: Any) -> None:
-    """Apply pending database migrations."""
+async def run_migrations(db: Any, config: dict[str, Any] | None = None) -> None:
+    """Apply pending database migrations.
+
+    ``config`` is the config the sensor starts with: a migration that
+    carries delivery state over reads each method's minimum severity from
+    it (see ``apply_migrations``).
+    """
+    from squirrelops_home_sensor.alerts.dispatcher import configured_min_severities
     from squirrelops_home_sensor.db.migrations import apply_migrations
 
-    await apply_migrations(db)
+    await apply_migrations(
+        db,
+        delivery_min_severity=(
+            configured_min_severities(config) if config is not None else None
+        ),
+    )
 
 
-async def bring_schema_current(db: Any, data_dir: Path) -> None:
+async def bring_schema_current(
+    db: Any, data_dir: Path, config: dict[str, Any] | None = None
+) -> None:
     """Run the migrations, or stop startup with one clear error.
 
     A database whose schema is not this release's would half-work: the
@@ -316,7 +329,7 @@ async def bring_schema_current(db: Any, data_dir: Path) -> None:
 
     failure_file = data_dir / SCHEMA_FAILURE_FILE
     try:
-        await run_migrations(db)
+        await run_migrations(db, config)
     except MigrationError as error:
         logger.critical(
             "Sensor cannot start: %s. Each migration is all or nothing, so the "
@@ -1376,6 +1389,72 @@ class _RuntimeResources:
         self.cleaned = False
 
 
+async def withdraw_leftover_aliases(db: Any, config: dict[str, Any]) -> int:
+    """Withdraw OS aliases an earlier run left, for a run that never
+    reconciled its own persisted network.
+
+    A run that crashed leaves its fake hosts' aliases published. The next run
+    withdraws them in its startup reconciliation, under the packet-filter
+    quarantine. A run that exits before that point (a schema migration that
+    fails, or any other startup error after the database opens) would leave
+    them published until a later run gets further, so its shutdown withdraws
+    every alias still recorded as live. The rows stay unreleased, so the next
+    run's reconciliation still quarantines and settles each one, and the
+    packet filter is left as it is (it can only deny more).
+
+    Only after the database opened: by then this process holds the API port,
+    so no other sensor is serving from this data directory. Only with a
+    helper-verified LAN (``_lan_context``); without one there is no helper to
+    ask. A port-in-use exit happens before the database opens and changes no
+    network state: the port's holder may be another sensor whose aliases
+    these are. Returns the number withdrawn.
+    """
+    context = config.get("_lan_context")
+    if not context:
+        return 0
+    try:
+        cursor = await db.execute(
+            "SELECT ip_address, interface FROM virtual_ips WHERE released_at IS NULL"
+        )
+        rows = [(str(row[0]), row[1]) for row in await cursor.fetchall()]
+    except Exception:
+        logger.warning(
+            "Could not read the saved virtual IPs; leaving any aliases from an "
+            "earlier run for the next startup",
+            exc_info=True,
+        )
+        return 0
+    if not rows:
+        return 0
+    from squirrelops_home_sensor.privileged.helper import create_privileged_ops
+
+    ops = create_privileged_ops()
+    withdrawn = 0
+    for ip, interface in rows:
+        try:
+            removed = await ops.remove_ip_alias(
+                ip, interface=str(interface or context["interface"])
+            )
+        except Exception:
+            logger.exception("Could not withdraw virtual IP alias %s", ip)
+            removed = False
+        if removed:
+            withdrawn += 1
+        else:
+            logger.error(
+                "Virtual IP alias %s from an earlier run could not be withdrawn; "
+                "its packet-filter isolation is retained",
+                ip,
+            )
+    logger.warning(
+        "Startup ended before reconciling saved virtual IPs: withdrew %d of %d "
+        "alias(es) left by an earlier run",
+        withdrawn,
+        len(rows),
+    )
+    return withdrawn
+
+
 async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
     """Unwind all attempted startup steps without skipping later cleanup."""
     if runtime.cleaned:
@@ -1535,6 +1614,14 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
             runtime.orchestrator.stop,
         )
 
+    if runtime.db is not None and not runtime.mimic_network_attempted:
+        # This run never reconciled the saved virtual IPs; withdraw any alias
+        # a crashed earlier run left published.
+        await stop_step(
+            "Withdrawing virtual IP aliases left by an earlier run",
+            lambda: withdraw_leftover_aliases(runtime.db, runtime.config),
+        )
+
     if runtime.db is not None:
         await stop_step("Closing database", runtime.db.close)
 
@@ -1652,7 +1739,7 @@ async def run_sensor(
 
         # 3. Run migrations. A schema that cannot be brought current stops
         # startup here, before anything else starts (see main()).
-        await bring_schema_current(db, Path(data_dir))
+        await bring_schema_current(db, Path(data_dir), config)
 
         # 3a. Start daily history retention only after the schema is current.
         # Each purge is one write transaction on the shared connection; it
