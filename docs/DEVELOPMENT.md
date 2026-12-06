@@ -338,7 +338,10 @@ Anything that copies the database must take the WAL into account. Use
 SQLite's backup API (Clear History's recovery backup, the name-probe lab's
 scratch copy, the package preinstall's `.backup`), never a plain file copy of
 `squirrelops.db` alone, and switch the copy to `journal_mode=DELETE` so it is
-one standalone file. To inspect a stopped sensor's database by hand, run
+one standalone file. Restoring a copy means stopping the sensor and deleting
+any `squirrelops.db-wal` and `squirrelops.db-shm` first: SQLite applies a
+`-wal` file to whatever database file sits beside it. To inspect a stopped
+sensor's database by hand, run
 `sqlite3` as the sensor's user (`sudo -u _squirrelops`), or open it with
 `?immutable=1` when no `-wal` file exists: a connection as another user can
 leave `-wal` and `-shm` files the sensor cannot open.
