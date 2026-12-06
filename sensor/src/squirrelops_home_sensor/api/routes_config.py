@@ -69,13 +69,15 @@ PROTECTED_FIELDS = {
 }
 
 # Keys inside the "sensor" section that are immutable at runtime: they decide
-# where the DB, CA, and encrypted secret store live (data_dir) or are the secret
-# key material itself (secret_passphrase). Allowing a paired client to change
+# where the DB, CA, and encrypted secret store live (data_dir), where the API
+# listens (port, bind_addresses), or are the secret key material itself
+# (secret_passphrase). Allowing a paired client to change
 # them would relocate or expose trust state.
 IMMUTABLE_SENSOR_KEYS = {
     "id",
     "data_dir",
     "port",
+    "bind_addresses",
     "tls",
     "secret_passphrase",
     "sensor_id",

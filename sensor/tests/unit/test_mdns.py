@@ -14,8 +14,9 @@ from squirrelops_home_sensor.mdns import (
 )
 
 
-def test_entry_point_supplies_route_selected_sensor_ip() -> None:
+def test_entry_point_supplies_route_selected_sensor_ip_for_a_wildcard_bind() -> None:
     import squirrelops_home_sensor.__main__ as entry
+    from squirrelops_home_sensor.api.listener import ListenPlan
 
     advertiser = MagicMock()
     with (
@@ -32,6 +33,7 @@ def test_entry_point_supplies_route_selected_sensor_ip() -> None:
         created = entry.create_mdns_advertiser(
             {"sensor": {"name": "TestSensor"}},
             8443,
+            ListenPlan(("0.0.0.0",), "operator", None),
         )
 
     assert created is advertiser
