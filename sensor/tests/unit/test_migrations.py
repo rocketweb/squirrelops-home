@@ -1284,6 +1284,155 @@ class TestMigrationV23Carryover:
         finally:
             await db.close()
 
+    @staticmethod
+    async def _v22_replay(path, events: list[tuple[str, dict, str]], at: str) -> None:
+        """Run the released V22 dispatcher's restart replay over ``events``.
+
+        Each event is ``(event_type, payload, created_at)``. The V22 sensor
+        restarts at ``at``, replays every alert event above its watermark
+        into its outbox, and stops before any send completes, leaving the
+        delivery rows exactly as V22 wrote them.
+        """
+        import asyncio
+        from datetime import datetime
+
+        from tests.legacy.v22_delivery.dispatcher import AlertDispatcher as V22Dispatcher
+
+        db = await aiosqlite.connect(str(path))
+        db.row_factory = aiosqlite.Row
+        try:
+            await db.execute("PRAGMA foreign_keys = ON")
+            for event_type, payload, created_at in events:
+                await db.execute(
+                    "INSERT INTO events (event_type, payload, created_at) VALUES (?, ?, ?)",
+                    (event_type, json.dumps(payload), created_at),
+                )
+            await db.commit()
+
+            sending = asyncio.Event()
+
+            async def webhook(payload):
+                sending.set()
+                await asyncio.Event().wait()
+
+            restart = datetime.fromisoformat(at)
+            dispatcher = V22Dispatcher(
+                [{"name": "webhook", "handler": webhook, "min_severity": "low"}],
+                db=db, clock=lambda: restart,
+            )
+            await dispatcher.start()
+            await asyncio.wait_for(sending.wait(), 5)
+            await dispatcher.stop()
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_keeps_a_critical_the_v22_replay_folded_before_enqueue(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Fourth review, High 3. A V22 sensor down from 09:45 to 09:59 missed
+        a Critical ``alert.new`` (09:50) and a Low update (09:55) of one alert.
+        Its restart replay queued one webhook row for the Critical event and
+        folded the Low update into it: one pending row, pointing at the Low
+        event, queued at 09:59. V23 took the row's first event to be the last
+        one raised before it was queued, the Low update, and dropped the
+        Critical level; with the webhook minimum at High the dispatcher
+        cancelled the row as ``BelowMinimum`` and the receiver heard nothing.
+        Fails at d759416 with ``[('low', 2)] == [('critical', 1), ('low', 2)]``."""
+        path = tmp_path / "v22.db"
+        db = await TestMigrationV23._v22_database(path, monkeypatch)
+        await db.execute(
+            """INSERT INTO home_alerts (id, alert_type, severity, title, detail, created_at)
+               VALUES (1, 'decoy.trip', 'low', 'Write activity', '{}',
+                       '2026-12-04T09:50:00.000Z')"""
+        )
+        await db.commit()
+        await db.close()
+        await self._v22_replay(
+            path,
+            [
+                ("alert.new", {"id": 1, "severity": "critical", "title": "Write activity"},
+                 "2026-12-04T09:50:00.000Z"),
+                ("alert.updated", {"id": 1, "severity": "low", "title": "Write activity"},
+                 "2026-12-04T09:55:00.000Z"),
+            ],
+            at="2026-12-04T09:59:00+00:00",
+        )
+
+        db = await connect_database(str(path))
+        try:
+            cursor = await db.execute(
+                "SELECT state, event_type, event_seq, enqueued_at FROM alert_deliveries"
+            )
+            # What V22 left: one pending row at the Low event, queued at 09:59.
+            [(state, event_type, event_seq, enqueued_at)] = [
+                tuple(row) for row in await cursor.fetchall()
+            ]
+            assert (state, event_type, event_seq) == ("pending", "alert.new", 2)
+            assert enqueued_at.startswith("2026-12-04T09:59")
+
+            await apply_migrations(db)
+
+            cursor = await db.execute(
+                "SELECT severity, event_seq FROM alert_delivery_levels ORDER BY event_seq"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                ("critical", 1), ("low", 2)
+            ]
+            cursor = await db.execute("SELECT raised_at FROM alert_deliveries")
+            assert (await cursor.fetchone())[0].startswith("2026-12-04T09:50")
+            received: list[dict] = []
+            await self._dispatcher(db, received, min_severity="high").drain_once()
+            cursor = await db.execute("SELECT state, last_error FROM alert_deliveries")
+            assert tuple(await cursor.fetchone()) == ("delivered", None)
+            assert [(p["id"], p["severity"], p["event_type"]) for p in received] == [
+                (1, "critical", "alert.new")
+            ]
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_ages_a_v22_replay_row_from_its_oldest_event(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Fourth review, Medium 7 (partial). The V22 replay folded an event
+        raised 25 hours before the restart and a recent Low update into one
+        row; V23 kept only the update's time, so the expired alert was sent
+        as fresh. Fails at d759416: ``raised_at`` is the update's 09:55, and
+        the row would be delivered."""
+        path = tmp_path / "v22.db"
+        db = await TestMigrationV23._v22_database(path, monkeypatch)
+        await db.execute(
+            """INSERT INTO home_alerts (id, alert_type, severity, title, detail, created_at)
+               VALUES (1, 'decoy.trip', 'high', 'Decoy tripped', '{}',
+                       '2026-12-03T08:58:00.000Z')"""
+        )
+        await db.commit()
+        await db.close()
+        await self._v22_replay(
+            path,
+            [
+                ("alert.new", {"id": 1, "severity": "high", "title": "Decoy tripped"},
+                 "2026-12-03T08:58:00.000Z"),
+                ("alert.updated", {"id": 1, "severity": "high", "title": "Port scan"},
+                 "2026-12-04T09:55:00.000Z"),
+            ],
+            at="2026-12-04T09:59:00+00:00",
+        )
+
+        db = await connect_database(str(path))
+        try:
+            await apply_migrations(db)
+            cursor = await db.execute("SELECT raised_at FROM alert_deliveries")
+            assert (await cursor.fetchone())[0].startswith("2026-12-03T08:58")
+            received: list[dict] = []
+            await self._dispatcher(db, received, min_severity="high").drain_once()
+            cursor = await db.execute("SELECT state FROM alert_deliveries")
+            assert (await cursor.fetchone())[0] == "expired"
+            assert received == []
+        finally:
+            await db.close()
+
     @pytest.mark.asyncio
     async def test_v23_takes_a_rows_age_from_its_event(self, tmp_path, monkeypatch) -> None:
         """Finding 7. A V22 row queued a minute before the upgrade for an
@@ -1330,9 +1479,11 @@ class TestMigrationV23Carryover:
         self, tmp_path, monkeypatch
     ) -> None:
         """The row before this one was delivered and pruned, so nothing
-        bounds the folded events from below but the row's own queue time: the
-        Critical event three days before it belonged to that earlier row and
-        must neither age this row nor be owed by it again."""
+        bounds the folded events from below. V22 pruned a finished row seven
+        days after it finished and expired a pending row a day after it was
+        queued, so an event raised more than six days before this update row
+        was queued belonged to the pruned row: the Critical event ten days
+        before it must neither age this row nor be owed by it again."""
         db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
         try:
             await db.executescript(
@@ -1341,7 +1492,7 @@ class TestMigrationV23Carryover:
                 VALUES (1, 'decoy.trip', 'low', 'Decoy tripped', '{}');
                 INSERT INTO events (seq, event_type, payload, created_at) VALUES
                     (1, 'alert.new', '{"id": 1, "severity": "critical", "title": "Decoy tripped"}',
-                     '2026-12-01T09:00:00.000Z'),
+                     '2026-11-24T09:00:00.000Z'),
                     (2, 'alert.updated', '{"id": 1, "severity": "low", "title": "Decoy tripped"}',
                      '2026-12-04T09:50:00.000Z');
                 INSERT INTO alert_deliveries

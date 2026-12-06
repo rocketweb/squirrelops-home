@@ -747,6 +747,40 @@ async def test_no_passing_run_for_48_hours_raises_not_verified_then_resolves(
     assert alert["device_count"] == 0
 
 
+async def test_a_pass_recorded_during_the_staleness_check_is_not_overridden(
+    db, service, clock,
+):
+    """Fourth review audit, self-test. ``check_staleness`` read the last
+    pass, then opened the alert's transaction; a passing run recorded in
+    between still left "not verified" raised after it. At d759416 the
+    alert ends open; now the read and the raise are one transaction under
+    the lock that records runs, so the pass comes after and resolves it."""
+    from squirrelops_home_sensor.db.coordinator import TransactionObserver, coordinator_for
+    from squirrelops_home_sensor.selftest.model import RunResult
+
+    clock.value = NOW + timedelta(hours=49)
+    stamp = clock.value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    recording: list[asyncio.Task[None]] = []
+
+    class PassOnFirstWait(TransactionObserver):
+        async def waiting(self, label: str) -> None:
+            if recording:
+                return
+            passed = RunResult(
+                mode="scheduled", result="passed", started_at=stamp, finished_at=stamp
+            )
+            recording.append(asyncio.create_task(service._record(passed)))
+            for _ in range(50):
+                await asyncio.sleep(0)
+
+    coordinator_for(db).observers.append(PassOnFirstWait())
+    await service.check_staleness()
+    await recording[0]
+
+    alerts = await _rows(db, "SELECT * FROM home_alerts")
+    assert [alert["device_count"] for alert in alerts] in ([], [0])
+
+
 # -- Delivery (stage 4) -------------------------------------------------------
 
 

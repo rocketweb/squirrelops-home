@@ -164,31 +164,77 @@ def _prepare_backup_path(backup_dir: Path) -> Path:
     return backup_dir / f"alerts-before-clear-{timestamp}.sqlite3"
 
 
+def _sidecars(path: Path) -> list[Path]:
+    return [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+
+
 def _check_backup(backup_path: Path) -> None:
-    """Integrity-check a finished backup; remove it if it is unusable."""
+    """Make a finished backup standalone and integrity-check it; remove it if
+    it is unusable.
+
+    The live database is in WAL mode and a backup keeps that mode. The copy
+    is switched to rollback journal mode, so restoring it is copying one
+    file: nothing it holds can be left behind in a ``-wal`` file.
+    """
     target = sqlite3.connect(str(backup_path))
     try:
+        mode = target.execute("PRAGMA journal_mode = DELETE").fetchone()
         check = target.execute("PRAGMA quick_check").fetchone()
     finally:
         target.close()
-    if check is None or check[0] != "ok":
+    if mode is None or str(mode[0]).lower() != "delete" or check is None or check[0] != "ok":
         backup_path.unlink(missing_ok=True)
+        for sidecar in _sidecars(backup_path):
+            sidecar.unlink(missing_ok=True)
         raise RuntimeError("Alert history backup failed SQLite integrity check")
+    for sidecar in _sidecars(backup_path):
+        sidecar.unlink(missing_ok=True)
 
 
 async def _backup(db: aiosqlite.Connection, backup_path: Path) -> None:
     """Copy the database to a private file. Run with the write coordinator
-    held and no transaction open (``before_begin``)."""
+    held and no transaction open (``before_begin``).
+
+    The copy runs on the shared connection's thread and uses ``target``
+    until it finishes, so ``target`` is closed only after it has, whatever
+    arrives meanwhile: closing it under a running copy crashes the process
+    inside SQLite. A cancellation is delivered once the copy has stopped
+    and its file is removed.
+    """
     target = sqlite3.connect(str(backup_path), check_same_thread=False)
+    copy: asyncio.Future[None] | None = None
+    cancelled = False
     try:
         os.chmod(backup_path, 0o600)
-        await db.backup(target)
+        copy = asyncio.ensure_future(db.backup(target))
+        while not copy.done():
+            try:
+                await asyncio.shield(copy)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        if not cancelled:
+            copy.result()
     except BaseException:
+        if copy is not None and not copy.done():
+            # Only an error before the copy was scheduled gets here with it
+            # still running; wait for it all the same.
+            await asyncio.wait([copy])
         target.close()
-        backup_path.unlink(missing_ok=True)
+        _remove_backup(backup_path)
         raise
     target.close()
+    if cancelled:
+        _remove_backup(backup_path)
+        raise asyncio.CancelledError
     await asyncio.to_thread(_check_backup, backup_path)
+
+
+def _remove_backup(backup_path: Path) -> None:
+    backup_path.unlink(missing_ok=True)
+    for sidecar in _sidecars(backup_path):
+        sidecar.unlink(missing_ok=True)
 
 
 async def clear_alert_history(
