@@ -380,11 +380,18 @@ failed first for the stated reason.
 - **V23 takes any `detail` text.** The episode backfill read `json_extract(detail)` without
   `json_valid`, and an unread alert with plain-text detail stopped the migration.
 - **V23 keeps what an open V22 row folded.** A V22 row folded every event of its alert after
-  the method's previous row. Of those still in the log, from the last one raised before the
-  row was queued (earlier ones belonged to an earlier, possibly pruned, row), the latest of
-  each severity goes to `alert_delivery_levels`, so a Critical folded before a Low update is
-  still owed at High; and `raised_at` is when the first was raised, never later than
-  `enqueued_at`, so an expired event is not sent as fresh.
+  the method's previous row, whenever those events were raised: a V22 restart replay queues
+  events raised before it, so a Critical `alert.new` and a Low update replayed together
+  become one row pointing at the Low event. The row's events are every event of the alert
+  still in the log after the previous row still in the table, or every one if there is
+  none. One exception: an `alert.updated` row with no earlier row left may follow a
+  delivered row V22 housekeeping pruned (seven days after it finished; a pending row was
+  queued within a day of V22's last pass), so its events raised more than six days before it
+  was queued are not its own. The latest of each severity goes to `alert_delivery_levels`,
+  so the replayed Critical is still owed at High; and `raised_at` is when the first was
+  raised, never later than `enqueued_at`, so an expired event is not sent as fresh. The
+  upgrade tests produce the V22 rows with the released V22 dispatcher
+  (`sensor/tests/legacy/v22_delivery/`).
 - **V23 carries every V22 loss.** Method problem state now comes from expired and dropped
   rows and from an open `system.delivery_failed` alert (problem open, no success since),
   inserting a method row where none existed. A loss with no success after it and no open

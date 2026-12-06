@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 
@@ -2877,6 +2877,10 @@ async def _v23_rebuild_deliveries(db: aiosqlite.Connection) -> None:
 
 
 _ALERT_LEVELS = ("low", "medium", "high", "critical")
+# V22's outbox constants, as released: finished rows were deleted this long
+# after they finished, and a row this old was expired.
+_V22_FINISHED_RETENTION = timedelta(days=7)
+_V22_DELIVERY_MAX_AGE = timedelta(hours=24)
 
 
 def _v23_time(raw: object) -> datetime | None:
@@ -2909,15 +2913,26 @@ async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
 
     A V22 row folded every event of its alert after the method's previous
     row for the alert (V22 skipped an event at or below the method's
-    highest queued sequence), up to its current event. Of those events
-    still in the log, the row's first is the last one raised before the row
-    was queued; any earlier one belonged to an earlier row, possibly pruned.
+    highest queued sequence), up to its current event, whenever those events
+    were raised: a restart replay queues events raised long before it. So a
+    row's events are those after the previous row still in the table, or,
+    with none, every event of the alert still in the log.
+
+    One exception. V22 housekeeping deleted finished rows seven days
+    (``_V22_FINISHED_RETENTION``) after they finished, and a pending row
+    that V22 had not expired was queued within a day
+    (``_V22_DELIVERY_MAX_AGE``) of V22's last pass. An ``alert.updated``
+    row with no earlier row left may follow such a pruned row; the events
+    that row carried were raised more than six days before this row was
+    queued, and are not this row's. An ``alert.new`` row is the alert's
+    first, so every earlier event is its own.
+
     ``alert_delivery_levels`` gets the latest folded event of each severity,
     and ``raised_at`` when the first was raised if that is earlier than
     ``enqueued_at``. Events are read once, in one pass over the log.
     """
     cursor = await db.execute(
-        """SELECT id, alert_id, method, event_seq, enqueued_at, raised_at
+        """SELECT id, alert_id, method, event_type, event_seq, enqueued_at, raised_at
            FROM alert_deliveries WHERE state IN ('pending', 'sending')"""
     )
     rows = list(await cursor.fetchall())
@@ -2928,7 +2943,7 @@ async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
         """SELECT seq, payload, created_at FROM events
            WHERE event_type IN ('alert.new', 'alert.updated') AND seq <= ?
            ORDER BY seq""",
-        (max(int(row[3]) for row in rows),),
+        (max(int(row[4]) for row in rows),),
     )
     by_alert: dict[int, list[tuple[int, dict, datetime | None]]] = {}
     for seq, raw, created_at in await cursor.fetchall():
@@ -2942,7 +2957,8 @@ async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
         if isinstance(alert_id, int) and alert_id in alerts:
             by_alert.setdefault(alert_id, []).append((int(seq), payload, _v23_time(created_at)))
 
-    for delivery_id, alert_id, method, event_seq, enqueued_at, raised_at in rows:
+    pruned_before = _V22_FINISHED_RETENTION - _V22_DELIVERY_MAX_AGE
+    for delivery_id, alert_id, method, event_type, event_seq, enqueued_at, raised_at in rows:
         cursor = await db.execute(
             """SELECT MAX(event_seq) FROM alert_deliveries
                WHERE alert_id = ? AND method = ? AND id != ? AND event_seq < ?""",
@@ -2955,11 +2971,13 @@ async def _v23_carry_open_rows(db: aiosqlite.Connection) -> None:
             and (event[0] == event_seq or not _v23_lifecycle(event[1]))
         ]
         queued = _v23_time(enqueued_at)
-        if queued is not None:
-            before = [e for e in folded if e[2] is not None and e[2] <= queued]
-            if before:
-                first = max(e[0] for e in before)
-                folded = [e for e in folded if e[0] >= first]
+        if not previous and event_type != "alert.new" and queued is not None:
+            folded = [
+                event for event in folded
+                if event[0] == event_seq
+                or event[2] is None
+                or event[2] >= queued - pruned_before
+            ]
         latest: dict[str, int] = {}
         for seq, payload, _ in folded:
             severity = payload.get("severity")
