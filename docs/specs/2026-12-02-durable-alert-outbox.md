@@ -439,7 +439,14 @@ shared-connection writer. Each is reproduced in `test_shared_connection_writes.p
   cancels a writer where it waits, before its transaction or between two of its statements,
   and the delivery pass too. The oracle observes only committed state: never while a
   transaction is open, and before Clear History, retention, or pruning deletes rows, with the
-  coordinator held (`TransactionObserver.acquired`).
+  coordinator held (`TransactionObserver.acquired`). It takes an event's raised time from when
+  the event was written (its `created_at`), not from when its transaction committed: a producer
+  can now wait mid-transaction while the harness clock moves (longer random batches found this
+  as false I5 expiries). The same batches found two more oracle faults, both false reports: an
+  acknowledgement now counts as received when the receiver got the same content (two refreshes
+  of a delivery problem alert can carry identical payloads, and a receipt was matched to the
+  newer), and a drop stamped the same instant as a resolution counts as after it (the two
+  transactions are serialized, and resolving needs a success after the last problem).
 - **Stress.** `test_write_concurrency_stress.py` runs the recorders, the API writes, Clear
   History, and the dispatcher at once with random and mid-transaction cancellations and checks
   `integrity_check`, `foreign_key_check`, and that every stored alert and incident has its

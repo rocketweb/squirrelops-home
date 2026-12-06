@@ -581,6 +581,15 @@ _FIXED_SEEDS = list(range(1, 41)) + [
     2061905973, 56566922,
     # The oracle judged a resolution against an expiry after it (I7).
     1281128371, 292356306,
+    # Writers on the shared connection: a producer parked mid-transaction
+    # across a clock step; the oracle took the event's raised time from its
+    # commit, not from when it was written (I5). Found with OUTBOX_STEPS=250
+    # (the first two) and 300 with OUTBOX_DB_POINTS=0.5 (the rest).
+    223510578, 1920602809, 1362143233, 1271577551, 1479789695,
+    # The oracle matched a receipt to the newest of two identical payloads
+    # (I5), and counted a drop stamped the instant of a resolution as before
+    # it (I7). Found with OUTBOX_STEPS=250.
+    1546229907, 2106569428,
 ]
 
 

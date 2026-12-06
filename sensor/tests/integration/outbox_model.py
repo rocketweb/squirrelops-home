@@ -346,6 +346,19 @@ class ClockedEventLog(EventLog):
 
     def __init__(self, db: aiosqlite.Connection, clock: Clock) -> None:
         super().__init__(db, clock=clock)
+        self._clock_now = clock
+        # When each event was written: its ``created_at``. A producer can
+        # wait between writing an event and committing it, and the clock can
+        # move meanwhile; the event was raised when it was written.
+        self.raised: dict[int, datetime] = {}
+
+    async def insert(self, event_type, payload, source_id=None, *, db=None) -> int:  # type: ignore[override]
+        # The stamp ``super().insert`` writes, read before its statement may
+        # wait at a scheduling point.
+        stamp = self._clock_now()
+        seq = await super().insert(event_type, payload, source_id, db=db)
+        self.raised[seq] = stamp
+        return seq
 
 
 class HarnessBus(EventBus):
@@ -606,7 +619,8 @@ class Oracle:
         event = Ev(
             seq=seq, alert=key, event_type=event_type,
             severity=str(payload.get("severity", "")), title=str(payload.get("title", "")),
-            lifecycle=lifecycle, episode=episode, raised=self.world.clock(),
+            lifecycle=lifecycle, episode=episode,
+            raised=self.world.bus._log.raised.get(seq, self.world.clock()),
             delivery_method=payload.get("delivery_method"), key=_canonical(payload),
             tick=self.bump(),
         )
@@ -769,7 +783,14 @@ class Oracle:
         method, event = row.method, self.by_seq.get(row.event_seq)
         receipts = self.receipts.get((method, row.alert), [])
         if row.state == "delivered":
-            if not any(r.event.seq == row.event_seq for r in receipts):
+            # Two events can carry identical payloads (a delivery problem
+            # alert refreshed with the same summary); a receipt matches the
+            # newest, so the acknowledged event counts as received when the
+            # receiver got the same content.
+            if not any(
+                r.event.seq == row.event_seq or (event is not None and r.event.key == event.key)
+                for r in receipts
+            ):
                 self.fail(
                     "I5",
                     f"{method} row for alert {row.alert[1]} acknowledged as of seq "
@@ -834,7 +855,11 @@ class Oracle:
             if method not in self.successes:
                 continue
             successes = [when for when in self.successes[method] if when <= at]
-            problems = [when for when in self.problem_times[method] if when <= at]
+            # A drop or expiry stamped the same instant as the resolution
+            # came after it: resolving needs a success after the last
+            # problem, and the two transactions are serialized, so one
+            # recorded first would have stopped the resolution.
+            problems = [when for when in self.problem_times[method] if when < at]
             if not successes:
                 self.fail("I7", f"{method} delivery problem resolved without any success")
             elif problems and max(successes) < max(problems):
