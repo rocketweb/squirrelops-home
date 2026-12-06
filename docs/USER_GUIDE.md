@@ -1012,6 +1012,18 @@ automatic when saved. An explicit interface or subnet that conflicts with the
 helper-selected LAN is rejected before publication. This selection does not
 disable a VPN, change system routes, or override a VPN's local-network blocking.
 
+**When the Mac moves to another network.** Fake hosts live at addresses on the
+network where they were created, and the helper refuses to publish or isolate
+an address outside the current one. At its next start the sensor retires every
+saved fake host whose address is outside the current network, stopped ones
+included, and logs one warning line for each. Their alerts, connections, and
+planted credentials stay in the history. Squirrel Scouts then builds fake
+hosts on the new network on its next cycle. A Studio Build Mac from the old
+network is retired the same way and set up again on the new network if it
+was running; one you stopped stays stopped until you enable it, which sets it
+up on the new network. Moving back to the old network does not bring retired
+fake hosts back.
+
 A reverse-DNS scan can also report the Mac's real hostname for those addresses.
 These are known Layer 2 limitations of this architecture. The fake services are
 designed to withstand ordinary service discovery, but this release does not
