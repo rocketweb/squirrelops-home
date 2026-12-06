@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.devices.classifier import (
     DeviceClassificationEvidence,
     DeviceClassifier,
@@ -42,6 +43,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Confidence thresholds (matching the spec defaults)
 # ---------------------------------------------------------------------------
+
+# The most devices one write transaction covers. A scan touches every device
+# on the LAN; each device's rows and the events announcing them are written
+# together, and a pass over many devices (startup reclassification, online
+# state announcements) is split into transactions of at most this many, so
+# no other writer waits behind a whole scan.
+DEVICE_WRITE_BATCH = 50
 
 AUTO_APPROVE_THRESHOLD = 0.75
 VERIFY_THRESHOLD = 0.20
@@ -399,7 +407,7 @@ class DeviceManager:
         logger.info("Loaded %d known devices from database", len(loaded))
 
         # Reclassify devices with Unknown vendor (may now resolve via bulk OUI DB)
-        reclassified = 0
+        updates: list[tuple[TrackedDevice, str, str]] = []
         for td in self._known_devices:
             if td.vendor == "Unknown" and td.mac_address is not None:
                 fp = CompositeFingerprint(mac_address=td.mac_address)
@@ -408,16 +416,22 @@ class DeviceManager:
                     allow_llm=False,
                 )
                 if classification.manufacturer != "Unknown":
-                    await self._db.execute(
-                        "UPDATE devices SET vendor = ?, device_type = ? WHERE id = ?",
-                        (classification.manufacturer, classification.device_type, td.device_id),
+                    updates.append(
+                        (td, classification.manufacturer, classification.device_type)
                     )
-                    td.vendor = classification.manufacturer
-                    td.device_type = classification.device_type
-                    reclassified += 1
-        if reclassified > 0:
-            await self._db.commit()
-            logger.info("Reclassified %d devices with updated OUI database", reclassified)
+        # Classified first, outside any transaction; written in bounded batches.
+        for start in range(0, len(updates), DEVICE_WRITE_BATCH):
+            batch = updates[start:start + DEVICE_WRITE_BATCH]
+            async with transaction(self._db):
+                await self._db.executemany(
+                    "UPDATE devices SET vendor = ?, device_type = ? WHERE id = ?",
+                    [(vendor, device_type, td.device_id) for td, vendor, device_type in batch],
+                )
+            for td, vendor, device_type in batch:
+                td.vendor = vendor
+                td.device_type = device_type
+        if updates:
+            logger.info("Reclassified %d devices with updated OUI database", len(updates))
 
     async def is_system_decoy_ip(self, ip_address: str) -> bool:
         """Return whether an address is currently reserved for a virtual decoy."""
@@ -431,28 +445,35 @@ class DeviceManager:
             if tracked.is_online != now_online:
                 transitions.append((tracked, now_online))
 
-        if seen_device_ids:
-            ordered_ids = sorted(seen_device_ids)
-            placeholders = ",".join("?" for _ in ordered_ids)
-            await self._db.execute(
-                f"""UPDATE devices
-                    SET is_online = CASE
-                        WHEN id IN ({placeholders}) THEN 1
-                        ELSE 0
-                    END""",
-                ordered_ids,
-            )
-        else:
-            await self._db.execute("UPDATE devices SET is_online = 0")
-        await self._db.commit()
+        # One statement sets every device's state; the announcements follow
+        # in bounded batches. The stored state is authoritative, so a crash
+        # between them loses only notices the next snapshot repeats.
+        async with transaction(self._db):
+            if seen_device_ids:
+                ordered_ids = sorted(seen_device_ids)
+                placeholders = ",".join("?" for _ in ordered_ids)
+                await self._db.execute(
+                    f"""UPDATE devices
+                        SET is_online = CASE
+                            WHEN id IN ({placeholders}) THEN 1
+                            ELSE 0
+                        END""",
+                    ordered_ids,
+                )
+            else:
+                await self._db.execute("UPDATE devices SET is_online = 0")
 
-        for tracked, is_online in transitions:
-            await self._bus.publish(
-                EventType.DEVICE_ONLINE if is_online else EventType.DEVICE_OFFLINE,
-                {"device_id": tracked.device_id},
-                source_id=str(tracked.device_id),
-            )
-            tracked.is_online = is_online
+        for start in range(0, len(transitions), DEVICE_WRITE_BATCH):
+            batch = transitions[start:start + DEVICE_WRITE_BATCH]
+            async with self._bus.transaction(self._db) as events:
+                for tracked, is_online in batch:
+                    await events.publish(
+                        EventType.DEVICE_ONLINE if is_online else EventType.DEVICE_OFFLINE,
+                        {"device_id": tracked.device_id},
+                        source_id=str(tracked.device_id),
+                    )
+            for tracked, is_online in batch:
+                tracked.is_online = is_online
 
     async def process_scan_result(self, scan: ScanResult) -> int | None:
         """Process a single scan result through the full pipeline.
@@ -568,7 +589,51 @@ class DeviceManager:
             allow_llm=False,
         )
 
-        # Store in database — let SQLite auto-assign the ID
+        # The device's rows and its device.new are one write transaction.
+        async with self._bus.transaction(self._db) as events:
+            device_id = await self._insert_new_device(scan, fp, classification, now_iso)
+            tracked = TrackedDevice(
+                device_id=device_id,
+                ip_address=scan.ip_address,
+                mac_address=fp.mac_address,
+                hostname=scan.hostname,
+                vendor=classification.manufacturer,
+                device_type=classification.device_type,
+                model_name=classification.model,
+                fingerprint=fp,
+                connection_destinations=conn_dests,
+                open_ports=ports_set,
+                first_seen=now,
+                last_seen=now,
+                is_online=True,
+            )
+            # Full device summary for WebSocket clients.
+            await events.publish(
+                "device.new",
+                await self._build_device_payload(tracked, now_iso),
+                source_id=str(device_id),
+            )
+
+        # Track in memory once committed.
+        self._known_devices.append(tracked)
+        if (
+            classification.source == "fallback"
+            or classification.device_type == "unknown"
+        ):
+            self._pending_ai_classification_ids.add(device_id)
+            self._classification_evidence[device_id] = evidence
+        return device_id
+
+    async def _insert_new_device(
+        self,
+        scan: ScanResult,
+        fp: CompositeFingerprint,
+        classification: Any,
+        now_iso: str,
+    ) -> int:
+        """Insert a new device and its first fingerprint; the caller holds
+        the write transaction."""
+        # Let SQLite auto-assign the ID
         cursor = await self._db.execute(
             "INSERT INTO devices "
             "(ip_address, mac_address, hostname, vendor, device_type, "
@@ -592,38 +657,6 @@ class DeviceManager:
              fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
              fp.open_ports_hash, fp.composite_hash, fp.signal_count,
              classification.confidence, now_iso, now_iso),
-        )
-        await self._db.commit()
-
-        # Track in memory
-        tracked = TrackedDevice(
-            device_id=device_id,
-            ip_address=scan.ip_address,
-            mac_address=fp.mac_address,
-            hostname=scan.hostname,
-            vendor=classification.manufacturer,
-            device_type=classification.device_type,
-            model_name=classification.model,
-            fingerprint=fp,
-            connection_destinations=conn_dests,
-            open_ports=ports_set,
-            first_seen=now,
-            last_seen=now,
-            is_online=True,
-        )
-        self._known_devices.append(tracked)
-        if (
-            classification.source == "fallback"
-            or classification.device_type == "unknown"
-        ):
-            self._pending_ai_classification_ids.add(device_id)
-            self._classification_evidence[device_id] = evidence
-
-        # Publish event with full device summary for WebSocket clients
-        await self._bus.publish(
-            "device.new",
-            await self._build_device_payload(tracked, now_iso),
-            source_id=str(device_id),
         )
         return device_id
 
@@ -687,89 +720,116 @@ class DeviceManager:
         if new_mac is not None:
             tracked.mac_address = new_mac
 
-        # Update database — only overwrite hostname if scan provided one
-        if scan.hostname is not None:
-            await self._db.execute(
-                "UPDATE devices SET ip_address = ?, mac_address = ?, hostname = ?, "
-                "last_seen = ?, is_online = 1 "
-                "WHERE id = ?",
-                (scan.ip_address, merged_fp.mac_address, scan.hostname, now_iso, matched_id),
+        # The device's rows and every event announcing the change are one
+        # write transaction.
+        try:
+            await self._record_match(
+                tracked, matched_id, confidence, scan, merged_fp, old_mac, new_mac,
+                was_online, now_iso,
             )
-        else:
-            await self._db.execute(
-                "UPDATE devices SET ip_address = ?, mac_address = ?, last_seen = ?, "
-                "is_online = 1 "
-                "WHERE id = ?",
-                (scan.ip_address, merged_fp.mac_address, now_iso, matched_id),
-            )
-
-        await self._db.execute(
-            "INSERT INTO device_fingerprints "
-            "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
-            "connection_pattern_hash, open_ports_hash, composite_hash, "
-            "signal_count, confidence, first_seen, last_seen) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (matched_id, merged_fp.mac_address, merged_fp.mdns_hostname,
-             merged_fp.dhcp_fingerprint_hash, merged_fp.connection_pattern_hash,
-             merged_fp.open_ports_hash, merged_fp.composite_hash, merged_fp.signal_count,
-             confidence, now_iso, now_iso),
-        )
-        auto_approve_threshold = self._auto_approve_threshold()
-        verify_threshold = self._verify_threshold()
-        if confidence >= auto_approve_threshold:
-            await self._auto_approve_device_if_unknown(matched_id, now_iso)
-
-        await self._db.commit()
-        if not was_online:
-            await self._bus.publish(
-                EventType.DEVICE_ONLINE,
-                {"device_id": matched_id},
-                source_id=str(matched_id),
-            )
-        tracked.is_online = True
-
-        # Determine which events to emit
-        # MAC changed?
-        if old_mac is not None and new_mac is not None and old_mac != new_mac:
-            await self._bus.publish(
-                "device.mac_changed",
-                {
-                    "device_id": matched_id,
-                    "old_mac": old_mac,
-                    "new_mac": new_mac,
-                    "confidence": confidence,
-                },
-                source_id=str(matched_id),
-            )
-
-        # Build full device summary for WebSocket clients
-        device_payload = await self._build_device_payload(tracked, now_iso)
-
-        # Confidence-based events
-        if confidence >= auto_approve_threshold:
-            # High confidence -- silent update
-            await self._bus.publish(
-                "device.updated",
-                device_payload,
-                source_id=str(matched_id),
-            )
-        elif confidence >= verify_threshold:
-            # Medium confidence -- verification needed
-            await self._bus.publish(
-                "device.verification_needed",
-                device_payload,
-                source_id=str(matched_id),
-            )
-        else:
-            # Low confidence -- treated as updated but flagged
-            await self._bus.publish(
-                "device.updated",
-                {**device_payload, "low_confidence": True},
-                source_id=str(matched_id),
-            )
+        except BaseException:
+            tracked.is_online = was_online
+            raise
         return matched_id
 
+    async def _record_match(
+        self,
+        tracked: TrackedDevice,
+        matched_id: int,
+        confidence: float,
+        scan: ScanResult,
+        merged_fp: CompositeFingerprint,
+        old_mac: str | None,
+        new_mac: str | None,
+        was_online: bool,
+        now_iso: str,
+    ) -> None:
+        """Write a matched device's rows and announce them, in one write
+        transaction."""
+        auto_approve_threshold = self._auto_approve_threshold()
+        verify_threshold = self._verify_threshold()
+        async with self._bus.transaction(self._db) as events:
+            # Only overwrite hostname if the scan provided one.
+            if scan.hostname is not None:
+                await self._db.execute(
+                    "UPDATE devices SET ip_address = ?, mac_address = ?, hostname = ?, "
+                    "last_seen = ?, is_online = 1 "
+                    "WHERE id = ?",
+                    (scan.ip_address, merged_fp.mac_address, scan.hostname, now_iso, matched_id),
+                )
+            else:
+                await self._db.execute(
+                    "UPDATE devices SET ip_address = ?, mac_address = ?, last_seen = ?, "
+                    "is_online = 1 "
+                    "WHERE id = ?",
+                    (scan.ip_address, merged_fp.mac_address, now_iso, matched_id),
+                )
+
+            await self._db.execute(
+                "INSERT INTO device_fingerprints "
+                "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
+                "connection_pattern_hash, open_ports_hash, composite_hash, "
+                "signal_count, confidence, first_seen, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (matched_id, merged_fp.mac_address, merged_fp.mdns_hostname,
+                 merged_fp.dhcp_fingerprint_hash, merged_fp.connection_pattern_hash,
+                 merged_fp.open_ports_hash, merged_fp.composite_hash, merged_fp.signal_count,
+                 confidence, now_iso, now_iso),
+            )
+            if confidence >= auto_approve_threshold:
+                await self._auto_approve_device_if_unknown(matched_id, now_iso)
+
+            if not was_online:
+                await events.publish(
+                    EventType.DEVICE_ONLINE,
+                    {"device_id": matched_id},
+                    source_id=str(matched_id),
+                )
+            # The summary below reports the device online.
+            tracked.is_online = True
+
+            # Determine which events to emit
+            # MAC changed?
+            if old_mac is not None and new_mac is not None and old_mac != new_mac:
+                await events.publish(
+                    "device.mac_changed",
+                    {
+                        "device_id": matched_id,
+                        "old_mac": old_mac,
+                        "new_mac": new_mac,
+                        "confidence": confidence,
+                    },
+                    source_id=str(matched_id),
+                )
+
+            # Build full device summary for WebSocket clients
+            device_payload = await self._build_device_payload(tracked, now_iso)
+
+            # Confidence-based events
+            if confidence >= auto_approve_threshold:
+                # High confidence -- silent update
+                await events.publish(
+                    "device.updated",
+                    device_payload,
+                    source_id=str(matched_id),
+                )
+            elif confidence >= verify_threshold:
+                # Medium confidence -- verification needed
+                await events.publish(
+                    "device.verification_needed",
+                    device_payload,
+                    source_id=str(matched_id),
+                )
+            else:
+                # Low confidence -- treated as updated but flagged
+                await events.publish(
+                    "device.updated",
+                    {**device_payload, "low_confidence": True},
+                    source_id=str(matched_id),
+                )
+
     async def _auto_approve_device_if_unknown(self, device_id: int, now_iso: str) -> None:
+        """Approve an unreviewed device; the caller holds the write transaction."""
         cursor = await self._db.execute(
             "SELECT status FROM device_trust WHERE device_id = ?",
             (device_id,),
@@ -863,79 +923,81 @@ class DeviceManager:
                 port, svc, banner, identity = int(item), None, None, None
             normalized.append((port, svc, banner, identity))
 
-        cursor = await self._db.execute(
-            "SELECT port, service_name, banner, banner_identity "
-            "FROM device_open_ports WHERE device_id = ? AND protocol = 'tcp'",
-            (device_id,),
-        )
-        stored: dict[int, tuple[str | None, str | None, str | None]] = {
-            row[0]: (row[1], row[2], row[3]) for row in await cursor.fetchall()
-        }
-
-        current_ports = {port for port, _, _, _ in normalized}
-        retained_ports = sorted(current_ports.union(preserve_ports))
-
-        changes: list[tuple[int, str, str | None, str | None]] = []
-        for port, svc, banner, identity in normalized:
-            if port not in stored:
-                changes.append((port, "opened", svc, banner))
-                continue
-            stored_svc, _, stored_identity = stored[port]
-            if (
-                identity is not None
-                and stored_identity is not None
-                and identity != stored_identity
-            ):
-                changes.append((port, "banner_changed", svc or stored_svc, banner))
-        for port in sorted(set(stored) - set(retained_ports)):
-            stored_svc, stored_banner, _ = stored[port]
-            changes.append((port, "closed", stored_svc, stored_banner))
-        for port, change, svc, banner in changes:
-            await self._db.execute(
-                """INSERT INTO device_port_events
-                   (device_id, port, protocol, change, service_name, banner, observed_at)
-                   VALUES (?, ?, 'tcp', ?, ?, ?, ?)""",
-                (
-                    device_id,
-                    port,
-                    change,
-                    _bounded(svc, _EVENT_SERVICE_LIMIT),
-                    _bounded(banner, _EVENT_BANNER_LIMIT),
-                    now,
-                ),
-            )
-
-        if retained_ports:
-            placeholders = ",".join("?" for _ in retained_ports)
-            await self._db.execute(
-                f"""DELETE FROM device_open_ports
-                    WHERE device_id = ? AND port NOT IN ({placeholders})""",
-                (device_id, *retained_ports),
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM device_open_ports WHERE device_id = ?",
+        # The stored ports are read and replaced in one write transaction
+        # (the caller's, if it holds one).
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                "SELECT port, service_name, banner, banner_identity "
+                "FROM device_open_ports WHERE device_id = ? AND protocol = 'tcp'",
                 (device_id,),
             )
+            stored: dict[int, tuple[str | None, str | None, str | None]] = {
+                row[0]: (row[1], row[2], row[3]) for row in await cursor.fetchall()
+            }
 
-        for port, svc, banner, identity in normalized:
-            await self._db.execute(
-                """INSERT INTO device_open_ports
-                   (device_id, port, protocol, service_name, banner,
-                    banner_identity, first_seen, last_seen)
-                   VALUES (?, ?, 'tcp', ?, ?, ?, ?, ?)
-                   ON CONFLICT(device_id, port, protocol)
-                   DO UPDATE SET
-                       last_seen = excluded.last_seen,
-                       service_name = COALESCE(excluded.service_name, device_open_ports.service_name),
-                       banner = COALESCE(excluded.banner, device_open_ports.banner),
-                       banner_identity = COALESCE(
-                           excluded.banner_identity,
-                           device_open_ports.banner_identity
-                       )""",
-                (device_id, port, svc, banner, identity, now, now),
-            )
-        await self._db.commit()
+            current_ports = {port for port, _, _, _ in normalized}
+            retained_ports = sorted(current_ports.union(preserve_ports))
+
+            changes: list[tuple[int, str, str | None, str | None]] = []
+            for port, svc, banner, identity in normalized:
+                if port not in stored:
+                    changes.append((port, "opened", svc, banner))
+                    continue
+                stored_svc, _, stored_identity = stored[port]
+                if (
+                    identity is not None
+                    and stored_identity is not None
+                    and identity != stored_identity
+                ):
+                    changes.append((port, "banner_changed", svc or stored_svc, banner))
+            for port in sorted(set(stored) - set(retained_ports)):
+                stored_svc, stored_banner, _ = stored[port]
+                changes.append((port, "closed", stored_svc, stored_banner))
+            for port, change, svc, banner in changes:
+                await self._db.execute(
+                    """INSERT INTO device_port_events
+                       (device_id, port, protocol, change, service_name, banner, observed_at)
+                       VALUES (?, ?, 'tcp', ?, ?, ?, ?)""",
+                    (
+                        device_id,
+                        port,
+                        change,
+                        _bounded(svc, _EVENT_SERVICE_LIMIT),
+                        _bounded(banner, _EVENT_BANNER_LIMIT),
+                        now,
+                    ),
+                )
+
+            if retained_ports:
+                placeholders = ",".join("?" for _ in retained_ports)
+                await self._db.execute(
+                    f"""DELETE FROM device_open_ports
+                        WHERE device_id = ? AND port NOT IN ({placeholders})""",
+                    (device_id, *retained_ports),
+                )
+            else:
+                await self._db.execute(
+                    "DELETE FROM device_open_ports WHERE device_id = ?",
+                    (device_id,),
+                )
+
+            for port, svc, banner, identity in normalized:
+                await self._db.execute(
+                    """INSERT INTO device_open_ports
+                       (device_id, port, protocol, service_name, banner,
+                        banner_identity, first_seen, last_seen)
+                       VALUES (?, ?, 'tcp', ?, ?, ?, ?, ?)
+                       ON CONFLICT(device_id, port, protocol)
+                       DO UPDATE SET
+                           last_seen = excluded.last_seen,
+                           service_name = COALESCE(excluded.service_name, device_open_ports.service_name),
+                           banner = COALESCE(excluded.banner, device_open_ports.banner),
+                           banner_identity = COALESCE(
+                               excluded.banner_identity,
+                               device_open_ports.banner_identity
+                           )""",
+                    (device_id, port, svc, banner, identity, now, now),
+                )
 
     async def enrich_device_ports(
         self,
@@ -1006,6 +1068,23 @@ class DeviceManager:
             )
             return
 
+        previous = (tracked.open_ports, tracked.last_seen, tracked.fingerprint)
+        try:
+            await self._record_new_port_set(tracked, ports_set, port_data, preserved_ports)
+        except BaseException:
+            tracked.open_ports, tracked.last_seen, tracked.fingerprint = previous
+            raise
+
+    async def _record_new_port_set(
+        self,
+        tracked: TrackedDevice,
+        ports_set: frozenset[int],
+        port_data: list[Any],
+        preserved_ports: frozenset[int],
+    ) -> None:
+        """Store a device's changed port set and announce it, in one write
+        transaction: fingerprint, ports and their change history, and
+        ``device.updated``."""
         tracked.open_ports = ports_set
         now = datetime.now(UTC)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -1028,37 +1107,36 @@ class DeviceManager:
         )
         tracked.fingerprint = fp
 
-        # Update fingerprint in DB
-        await self._db.execute(
-            "INSERT INTO device_fingerprints "
-            "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
-            "connection_pattern_hash, open_ports_hash, composite_hash, "
-            "signal_count, confidence, first_seen, last_seen) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (tracked.device_id, fp.mac_address, fp.mdns_hostname,
-             fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
-             fp.open_ports_hash, fp.composite_hash, fp.signal_count,
-             None, now_iso, now_iso),
-        )
-        await self._db.execute(
-            "UPDATE devices SET last_seen = ? WHERE id = ?",
-            (now_iso, tracked.device_id),
-        )
-        await self._db.commit()
+        async with self._bus.transaction(self._db) as events:
+            await self._db.execute(
+                "INSERT INTO device_fingerprints "
+                "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
+                "connection_pattern_hash, open_ports_hash, composite_hash, "
+                "signal_count, confidence, first_seen, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tracked.device_id, fp.mac_address, fp.mdns_hostname,
+                 fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
+                 fp.open_ports_hash, fp.composite_hash, fp.signal_count,
+                 None, now_iso, now_iso),
+            )
+            await self._db.execute(
+                "UPDATE devices SET last_seen = ? WHERE id = ?",
+                (now_iso, tracked.device_id),
+            )
 
-        # Persist individual port numbers with service metadata
-        await self._persist_open_ports(
-            tracked.device_id,
-            port_data,
-            preserve_ports=preserved_ports,
-        )
+            # Persist individual port numbers with service metadata
+            await self._persist_open_ports(
+                tracked.device_id,
+                port_data,
+                preserve_ports=preserved_ports,
+            )
 
-        # Publish device.updated with full summary
-        await self._bus.publish(
-            "device.updated",
-            await self._build_device_payload(tracked, now_iso),
-            source_id=str(tracked.device_id),
-        )
+            # device.updated with full summary
+            await events.publish(
+                "device.updated",
+                await self._build_device_payload(tracked, now_iso),
+                source_id=str(tracked.device_id),
+            )
 
     async def enrich_device_discovery(
         self,
@@ -1115,36 +1193,23 @@ class DeviceManager:
         # Hostname: mDNS wins over UPnP friendly name
         new_hostname = mdns_hostname or upnp_friendly_name
         if new_hostname and new_hostname != tracked.hostname:
-            tracked.hostname = new_hostname
             changed = True
 
         # Model name from UPnP
-        if upnp_model_name:
-            tracked.model_name = upnp_model_name
-            await self._db.execute(
-                "UPDATE devices SET model_name = ? WHERE id = ?",
-                (upnp_model_name, tracked.device_id),
-            )
-            changed = True
+        set_model = bool(upnp_model_name)
+        changed = changed or set_model
 
         # Vendor reclassification: only if currently Unknown
-        if upnp_manufacturer and tracked.vendor == "Unknown":
-            tracked.vendor = upnp_manufacturer
-            await self._db.execute(
-                "UPDATE devices SET vendor = ? WHERE id = ?",
-                (upnp_manufacturer, tracked.device_id),
-            )
-            changed = True
+        set_vendor = bool(upnp_manufacturer) and tracked.vendor == "Unknown"
+        changed = changed or set_vendor
 
         if not changed:
             return
 
-        tracked.last_seen = now
-
-        # Update hostname and last_seen in DB
-        await self._db.execute(
-            "UPDATE devices SET hostname = ?, last_seen = ? WHERE id = ?",
-            (tracked.hostname, now_iso, tracked.device_id),
+        hostname = (
+            new_hostname
+            if new_hostname and new_hostname != tracked.hostname
+            else tracked.hostname
         )
 
         # Recompute fingerprint with mdns_hostname signal
@@ -1162,27 +1227,55 @@ class DeviceManager:
             connection_pattern_hash=tracked.fingerprint.connection_pattern_hash,
             open_ports_hash=tracked.fingerprint.open_ports_hash,
         )
+
+        # The rows and their device.updated are one write transaction; the
+        # tracked copy changes only once it has committed.
+        async with self._bus.transaction(self._db) as events:
+            if set_model:
+                await self._db.execute(
+                    "UPDATE devices SET model_name = ? WHERE id = ?",
+                    (upnp_model_name, tracked.device_id),
+                )
+            if set_vendor:
+                await self._db.execute(
+                    "UPDATE devices SET vendor = ? WHERE id = ?",
+                    (upnp_manufacturer, tracked.device_id),
+                )
+            # Update hostname and last_seen in DB
+            await self._db.execute(
+                "UPDATE devices SET hostname = ?, last_seen = ? WHERE id = ?",
+                (hostname, now_iso, tracked.device_id),
+            )
+            await self._db.execute(
+                "INSERT INTO device_fingerprints "
+                "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
+                "connection_pattern_hash, open_ports_hash, composite_hash, "
+                "signal_count, confidence, first_seen, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tracked.device_id, fp.mac_address, fp.mdns_hostname,
+                 fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
+                 fp.open_ports_hash, fp.composite_hash, fp.signal_count,
+                 None, now_iso, now_iso),
+            )
+            updated = replace(
+                tracked,
+                hostname=hostname,
+                model_name=upnp_model_name if set_model else tracked.model_name,
+                vendor=upnp_manufacturer if set_vendor else tracked.vendor,
+                fingerprint=fp,
+                last_seen=now,
+            )
+            # device.updated with full summary (enrich_device_discovery)
+            await events.publish(
+                "device.updated",
+                await self._build_device_payload(updated, now_iso),
+                source_id=str(tracked.device_id),
+            )
+        tracked.hostname = updated.hostname
+        tracked.model_name = updated.model_name
+        tracked.vendor = updated.vendor
         tracked.fingerprint = fp
-
-        await self._db.execute(
-            "INSERT INTO device_fingerprints "
-            "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
-            "connection_pattern_hash, open_ports_hash, composite_hash, "
-            "signal_count, confidence, first_seen, last_seen) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (tracked.device_id, fp.mac_address, fp.mdns_hostname,
-             fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
-             fp.open_ports_hash, fp.composite_hash, fp.signal_count,
-             None, now_iso, now_iso),
-        )
-        await self._db.commit()
-
-        # Publish device.updated with full summary (enrich_device_discovery)
-        await self._bus.publish(
-            "device.updated",
-            await self._build_device_payload(tracked, now_iso),
-            source_id=str(tracked.device_id),
-        )
+        tracked.last_seen = now
 
     async def finalize_pending_classifications(
         self,
@@ -1226,42 +1319,59 @@ class DeviceManager:
 
             current_vendor = str(tracked.vendor or "").strip().lower()
             current_type = str(tracked.device_type or "").strip().lower()
-            if current_vendor in {"", "unknown"}:
-                tracked.vendor = classification.manufacturer
-            if current_type in {"", "unknown"}:
-                tracked.device_type = classification.device_type
-            if not tracked.model_name and classification.model:
-                tracked.model_name = classification.model
-
-            now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            await self._db.execute(
-                """UPDATE devices
-                   SET vendor = ?, device_type = ?, model_name = ?, last_seen = ?
-                   WHERE id = ?""",
-                (
-                    tracked.vendor,
-                    tracked.device_type,
-                    tracked.model_name,
-                    now_iso,
-                    tracked.device_id,
+            classified = replace(
+                tracked,
+                vendor=(
+                    classification.manufacturer
+                    if current_vendor in {"", "unknown"}
+                    else tracked.vendor
+                ),
+                device_type=(
+                    classification.device_type
+                    if current_type in {"", "unknown"}
+                    else tracked.device_type
+                ),
+                model_name=(
+                    classification.model
+                    if not tracked.model_name and classification.model
+                    else tracked.model_name
                 ),
             )
-            await self._db.execute(
-                """UPDATE device_fingerprints
-                   SET confidence = ?, last_seen = ?
-                   WHERE id = (
-                       SELECT id FROM device_fingerprints
-                       WHERE device_id = ?
-                       ORDER BY id DESC LIMIT 1
-                   )""",
-                (classification.confidence, now_iso, tracked.device_id),
-            )
-            await self._db.commit()
-            await self._bus.publish(
-                "device.updated",
-                await self._build_device_payload(tracked, now_iso),
-                source_id=str(tracked.device_id),
-            )
+
+            # The model was asked above, outside any transaction; the rows
+            # and their device.updated are one write transaction per device.
+            now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            async with self._bus.transaction(self._db) as events:
+                await self._db.execute(
+                    """UPDATE devices
+                       SET vendor = ?, device_type = ?, model_name = ?, last_seen = ?
+                       WHERE id = ?""",
+                    (
+                        classified.vendor,
+                        classified.device_type,
+                        classified.model_name,
+                        now_iso,
+                        tracked.device_id,
+                    ),
+                )
+                await self._db.execute(
+                    """UPDATE device_fingerprints
+                       SET confidence = ?, last_seen = ?
+                       WHERE id = (
+                           SELECT id FROM device_fingerprints
+                           WHERE device_id = ?
+                           ORDER BY id DESC LIMIT 1
+                       )""",
+                    (classification.confidence, now_iso, tracked.device_id),
+                )
+                await events.publish(
+                    "device.updated",
+                    await self._build_device_payload(classified, now_iso),
+                    source_id=str(tracked.device_id),
+                )
+            tracked.vendor = classified.vendor
+            tracked.device_type = classified.device_type
+            tracked.model_name = classified.model_name
             updated += 1
 
         return updated
@@ -1300,72 +1410,95 @@ class DeviceManager:
             if ha_dev is None:
                 continue
 
-            # Check if device has a custom_name set by user
-            cursor = await self._db.execute(
-                "SELECT custom_name FROM devices WHERE id = ?",
-                (tracked.device_id,),
-            )
-            row = await cursor.fetchone()
-            has_custom_name = row is not None and row["custom_name"] is not None
+            # Each matched device's read, rows, and device.updated are one
+            # write transaction: the operator cannot set a custom name
+            # between the check and the hostname write.
+            async with self._bus.transaction(self._db) as events:
+                updated = await self._enrich_one_from_ha(tracked, ha_dev, area_map, events)
+            if updated is not None:
+                tracked.hostname = updated.hostname
+                tracked.model_name = updated.model_name
+                tracked.vendor = updated.vendor
+                tracked.area = updated.area
+                tracked.last_seen = updated.last_seen
 
-            changed = False
-            now = datetime.now(UTC)
-            now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    async def _enrich_one_from_ha(
+        self,
+        tracked: TrackedDevice,
+        ha_dev: Any,
+        area_map: dict[str, str],
+        events: Any,
+    ) -> TrackedDevice | None:
+        """Write one Home Assistant device's changes in the caller's
+        transaction. Returns the device as updated, or None if nothing
+        changed; the caller updates its tracked copy once committed."""
+        cursor = await self._db.execute(
+            "SELECT custom_name FROM devices WHERE id = ?",
+            (tracked.device_id,),
+        )
+        row = await cursor.fetchone()
+        has_custom_name = row is not None and row["custom_name"] is not None
 
-            # Hostname: only if HA has a name AND no custom_name is set
-            if ha_dev.name and not has_custom_name:
-                tracked.hostname = ha_dev.name
-                changed = True
+        changed = False
+        now = datetime.now(UTC)
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        hostname, model_name = tracked.hostname, tracked.model_name
+        vendor, area = tracked.vendor, tracked.area
 
-            # Model name from HA
-            if ha_dev.model:
-                tracked.model_name = ha_dev.model
-                changed = True
+        # Hostname: only if HA has a name AND no custom_name is set
+        if ha_dev.name and not has_custom_name:
+            hostname = ha_dev.name
+            changed = True
 
-            # Vendor: only if currently Unknown
-            if ha_dev.manufacturer and tracked.vendor == "Unknown":
-                tracked.vendor = ha_dev.manufacturer
-                changed = True
+        # Model name from HA
+        if ha_dev.model:
+            model_name = ha_dev.model
+            changed = True
 
-            # Area from area_map lookup
-            area_name = area_map.get(ha_dev.area_id) if ha_dev.area_id else None
-            if area_name != tracked.area:
-                tracked.area = area_name
-                changed = True
+        # Vendor: only if currently Unknown
+        if ha_dev.manufacturer and tracked.vendor == "Unknown":
+            vendor = ha_dev.manufacturer
+            changed = True
 
-            if not changed:
-                continue
+        # Area from area_map lookup
+        area_name = area_map.get(ha_dev.area_id) if ha_dev.area_id else None
+        if area_name != tracked.area:
+            area = area_name
+            changed = True
 
-            tracked.last_seen = now
+        if not changed:
+            return None
 
-            # Update DB
-            await self._db.execute(
-                "UPDATE devices SET hostname = ?, model_name = ?, vendor = ?, "
-                "area = ?, last_seen = ? WHERE id = ?",
-                (tracked.hostname, tracked.model_name, tracked.vendor,
-                 tracked.area, now_iso, tracked.device_id),
-            )
+        await self._db.execute(
+            "UPDATE devices SET hostname = ?, model_name = ?, vendor = ?, "
+            "area = ?, last_seen = ? WHERE id = ?",
+            (hostname, model_name, vendor, area, now_iso, tracked.device_id),
+        )
 
-            # Recompute fingerprint
-            fp = tracked.fingerprint
-            tracked.fingerprint = fp
-
-            await self._db.execute(
-                "INSERT INTO device_fingerprints "
-                "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
-                "connection_pattern_hash, open_ports_hash, composite_hash, "
-                "signal_count, confidence, first_seen, last_seen) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (tracked.device_id, fp.mac_address, fp.mdns_hostname,
-                 fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
-                 fp.open_ports_hash, fp.composite_hash, fp.signal_count,
-                 None, now_iso, now_iso),
-            )
-            await self._db.commit()
-
-            # Publish device.updated with full summary
-            await self._bus.publish(
-                "device.updated",
-                await self._build_device_payload(tracked, now_iso),
-                source_id=str(tracked.device_id),
-            )
+        fp = tracked.fingerprint
+        await self._db.execute(
+            "INSERT INTO device_fingerprints "
+            "(device_id, mac_address, mdns_hostname, dhcp_fingerprint_hash, "
+            "connection_pattern_hash, open_ports_hash, composite_hash, "
+            "signal_count, confidence, first_seen, last_seen) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (tracked.device_id, fp.mac_address, fp.mdns_hostname,
+             fp.dhcp_fingerprint_hash, fp.connection_pattern_hash,
+             fp.open_ports_hash, fp.composite_hash, fp.signal_count,
+             None, now_iso, now_iso),
+        )
+        updated = replace(
+            tracked,
+            hostname=hostname,
+            model_name=model_name,
+            vendor=vendor,
+            area=area,
+            last_seen=now,
+        )
+        # device.updated with full summary
+        await events.publish(
+            "device.updated",
+            await self._build_device_payload(updated, now_iso),
+            source_id=str(tracked.device_id),
+        )
+        return updated

@@ -47,6 +47,7 @@ from typing import Any, Protocol
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.profile import (
     NameProbeProfile,
     compile_name_probe_profile,
@@ -329,10 +330,11 @@ class FindingRecorder(Protocol):
         self,
         finding: PoisoningFinding,
         *,
-        consume: Callable[[], Awaitable[None]] | None = None,
+        consume: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
     ) -> None:
         """Store the finding's alert, running ``consume`` in the same transaction.
 
+        ``consume`` receives the connection holding the write transaction.
         Either the alert and everything ``consume`` writes are stored, or
         neither is.
         """
@@ -489,16 +491,18 @@ class NameProbe:
 
         Reads the database only; nothing goes on the wire.
         """
-        async with self._db.execute("SELECT count(*) FROM devices WHERE is_online = 1") as cursor:
-            row = await cursor.fetchone()
-        online = float(row[0]) if row else 0.0
-        await self._db.execute(
-            "INSERT INTO name_probe_activity (hour, mean, samples) VALUES (?, ?, 1) "
-            "ON CONFLICT(hour) DO UPDATE SET "
-            "mean = mean + ? * (excluded.mean - mean), samples = samples + 1",
-            (self._clock().hour, online, probe_schedule.SAMPLE_ALPHA),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            async with self._db.execute(
+                "SELECT count(*) FROM devices WHERE is_online = 1"
+            ) as cursor:
+                row = await cursor.fetchone()
+            online = float(row[0]) if row else 0.0
+            await self._db.execute(
+                "INSERT INTO name_probe_activity (hour, mean, samples) VALUES (?, ?, 1) "
+                "ON CONFLICT(hour) DO UPDATE SET "
+                "mean = mean + ? * (excluded.mean - mean), samples = samples + 1",
+                (self._clock().hour, online, probe_schedule.SAMPLE_ALPHA),
+            )
 
     async def refresh_rhythm(self) -> None:
         """Follow the LAN's learned rhythm once there is one, else the profile's."""
@@ -696,12 +700,13 @@ class NameProbe:
         ]
         if due:
             entry = min(due, key=lambda candidate: candidate.due_at)
-            entry.due_at = _format(now + timedelta(seconds=self.recurring_gap()))
-            await self._db.execute(
-                "UPDATE name_probe_recurring SET due_at = ? WHERE name = ?",
-                (entry.due_at, entry.name),
-            )
-            await self._db.commit()
+            due_at = _format(now + timedelta(seconds=self.recurring_gap()))
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE name_probe_recurring SET due_at = ? WHERE name = ?",
+                    (due_at, entry.name),
+                )
+            entry.due_at = due_at
             return entry.name
 
         name, shape = await self._draw(
@@ -716,12 +721,12 @@ class NameProbe:
             low, high = self._profile.recurring_life_seconds
             entry = _Recurring(name, _format(now + timedelta(seconds=self.recurring_gap())))
             retire_at = _format(now + timedelta(seconds=self._rng.uniform(low, high)))
-            await self._db.execute(
-                "INSERT OR IGNORE INTO name_probe_recurring (name, added_at, due_at, retire_at) "
-                "VALUES (?, ?, ?, ?)",
-                (name, stamp, entry.due_at, retire_at),
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.execute(
+                    "INSERT OR IGNORE INTO name_probe_recurring "
+                    "(name, added_at, due_at, retire_at) VALUES (?, ?, ?, ?)",
+                    (name, stamp, entry.due_at, retire_at),
+                )
             recurring.append(entry)
         return name
 
@@ -732,20 +737,23 @@ class NameProbe:
         now uses it. Its digest stays in the history, so it never comes back.
         """
         stamp = self._timestamp()
-        async with self._db.execute(
-            "SELECT name, due_at, retire_at FROM name_probe_recurring ORDER BY added_at"
-        ) as cursor:
-            rows = await cursor.fetchall()
-        kept: list[_Recurring] = []
-        retired: list[tuple[str]] = []
-        for name, due_at, retire_at in rows:
-            if retire_at <= stamp or canonical(name) in reserved:
-                retired.append((name,))
-            else:
-                kept.append(_Recurring(name, due_at))
-        if retired:
-            await self._db.executemany("DELETE FROM name_probe_recurring WHERE name = ?", retired)
-            await self._db.commit()
+        # The read and the retirements it decides are one write transaction.
+        async with transaction(self._db):
+            async with self._db.execute(
+                "SELECT name, due_at, retire_at FROM name_probe_recurring ORDER BY added_at"
+            ) as cursor:
+                rows = await cursor.fetchall()
+            kept: list[_Recurring] = []
+            retired: list[tuple[str]] = []
+            for name, due_at, retire_at in rows:
+                if retire_at <= stamp or canonical(name) in reserved:
+                    retired.append((name,))
+                else:
+                    kept.append(_Recurring(name, due_at))
+            if retired:
+                await self._db.executemany(
+                    "DELETE FROM name_probe_recurring WHERE name = ?", retired
+                )
         return kept
 
     async def _draw(
@@ -768,12 +776,13 @@ class NameProbe:
             vocabulary, reserved=reserved, max_length=max_length, is_used=is_used
         )
         digest = self._digest(name)
+        # Stored before the name is used, so a name is never asked twice.
+        async with transaction(self._db):
+            await self._db.execute(
+                "INSERT OR IGNORE INTO name_probe_history (digest, probed_at) VALUES (?, ?)",
+                (digest, self._timestamp()),
+            )
         used.add(digest)
-        await self._db.execute(
-            "INSERT OR IGNORE INTO name_probe_history (digest, probed_at) VALUES (?, ?)",
-            (digest, self._timestamp()),
-        )
-        await self._db.commit()
         return name, shape
 
     def _digest(self, name: str) -> str:
@@ -948,14 +957,14 @@ class NameProbe:
                         name,
                     )
                 )
-        await self._db.executemany(
-            """INSERT INTO name_probe_observations
-               (probed_at, protocol, answered_by_ip, answered_by_mac, answer,
-                probe_round, stage, probed_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            rows,
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.executemany(
+                """INSERT INTO name_probe_observations
+                   (probed_at, protocol, answered_by_ip, answered_by_mac, answer,
+                    probe_round, stage, probed_name)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
 
     async def _mark_confirmed(
         self, round_id: str, source_ip: str, held_ids: list[int], db: aiosqlite.Connection
@@ -963,8 +972,9 @@ class NameProbe:
         """Mark this lookup's answers from the source, and the held evidence it
         confirmed, so neither confirms anything again.
 
-        Runs on ``db``, the connection holding the recorder's alert
-        transaction, and does not commit.
+        Runs on ``db`` inside the recorder's alert write transaction (the
+        shared connection's coordinator), so the evidence is used up only if
+        the alert is stored.
         """
         await db.execute(
             "UPDATE name_probe_observations SET confirmed = 1 "

@@ -54,6 +54,7 @@ from squirrelops_home_sensor.alerts.types import (
     Severity,
     severity_for_alert_type,
 )
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
 
 logger = logging.getLogger(__name__)
@@ -984,23 +985,24 @@ class PinStore:
         value: Mapping[str, Any],
         *,
         accepted_by: str | None,
-        commit: bool = True,
     ) -> Pin:
-        """Supersede the active pin for ``kind`` and record ``value``."""
+        """Supersede the active pin for ``kind`` and record ``value``.
+
+        One write transaction, or part of the caller's.
+        """
         now = _now_iso()
-        await self._db.execute(
-            """UPDATE network_identity_pins
-               SET superseded_at = ?
-               WHERE kind = ? AND superseded_at IS NULL""",
-            (now, kind),
-        )
-        cursor = await self._db.execute(
-            """INSERT INTO network_identity_pins (kind, value, accepted_by, accepted_at)
-               VALUES (?, ?, ?, ?)""",
-            (kind, canonical_json(value), accepted_by, now),
-        )
-        if commit:
-            await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE network_identity_pins
+                   SET superseded_at = ?
+                   WHERE kind = ? AND superseded_at IS NULL""",
+                (now, kind),
+            )
+            cursor = await self._db.execute(
+                """INSERT INTO network_identity_pins (kind, value, accepted_by, accepted_at)
+                   VALUES (?, ?, ?, ?)""",
+                (kind, canonical_json(value), accepted_by, now),
+            )
         pin_id = cursor.lastrowid
         if pin_id is None:
             raise RuntimeError("pin insert did not return an id")
@@ -1153,42 +1155,45 @@ class NetworkIdentityMonitor:
         return current.observation
 
     async def _evaluate_locked(self, observation: Observation) -> list[_PendingEvent]:
-        kind = observation.kind
-        observed = observation.value
-        if observed is None:
-            raise ValueError("cannot evaluate an unknown observation")
-        pin = await self._store.active(kind)
+        """Judge one observation against its pin in one write transaction:
+        the pin read, a first-use pin, and the alert raised or resolved."""
+        async with transaction(self._db):
+            kind = observation.kind
+            observed = observation.value
+            if observed is None:
+                raise ValueError("cannot evaluate an unknown observation")
+            pin = await self._store.active(kind)
 
-        contested = kind == GATEWAY and "macs" in observed
-        if pin is None:
-            if contested:
-                # Nothing to pin: two devices claim the gateway on first use.
-                return await self._raise(
-                    observation, None, _contested_gateway_without_pin(observed)
+            contested = kind == GATEWAY and "macs" in observed
+            if pin is None:
+                if contested:
+                    # Nothing to pin: two devices claim the gateway on first use.
+                    return await self._raise(
+                        observation, None, _contested_gateway_without_pin(observed)
+                    )
+                if not observation.absence_reliable:
+                    # The source has not listened long enough for its list to be
+                    # complete. Pinning it would make a router that simply had
+                    # not announced yet look new later, and pinning an empty list
+                    # would report it as appearing on a network that had none.
+                    # Wait for a complete window, as an unseen DHCP server is
+                    # left unknown rather than pinned as "none".
+                    logger.debug("Deferring the first-use %s pin: listening window incomplete", kind)
+                    return []
+                await self._store.replace(kind, observed, accepted_by=None)
+                logger.info(
+                    "Pinned network identity %s on first use: %s", kind, canonical_json(observed)
                 )
-            if not observation.absence_reliable:
-                # The source has not listened long enough for its list to be
-                # complete. Pinning it would make a router that simply had
-                # not announced yet look new later, and pinning an empty list
-                # would report it as appearing on a network that had none.
-                # Wait for a complete window, as an unseen DHCP server is
-                # left unknown rather than pinned as "none".
-                logger.debug("Deferring the first-use %s pin: listening window incomplete", kind)
                 return []
-            await self._store.replace(kind, observed, accepted_by=None)
-            logger.info(
-                "Pinned network identity %s on first use: %s", kind, canonical_json(observed)
-            )
-            return []
 
-        difference = compare(kind, pin.value, observed)
-        if difference.entries:
-            return await self._raise(observation, pin, difference)
-        if not observation.absence_reliable and _is_empty(kind, observed):
-            return []
-        return await self._resolve(
-            kind, note="Automatically resolved: the network matches the accepted identity again"
-        )
+            difference = compare(kind, pin.value, observed)
+            if difference.entries:
+                return await self._raise(observation, pin, difference)
+            if not observation.absence_reliable and _is_empty(kind, observed):
+                return []
+            return await self._resolve(
+                kind, note="Automatically resolved: the network matches the accepted identity again"
+            )
 
     async def accept(
         self,
@@ -1225,18 +1230,21 @@ class NetworkIdentityMonitor:
                     "That value is not what the sensor currently observes. "
                     "Refresh and review the latest alert before accepting."
                 )
-            new_pin = await self._store.replace(kind, canonical, accepted_by=accepted_by)
-            events: list[_PendingEvent] = []
-            # Resolve only if what the sensor sees now is covered by the new
-            # pin. Confirming the old router while an impersonation alert is
-            # open must leave that alert open, as must confirming any pin
-            # while the sensor cannot see the kind.
-            if (
-                current is not None
-                and current.value is not None
-                and not compare(kind, canonical, current.value).entries
-            ):
-                events = await self._resolve(kind, note="Accepted as an intended change")
+            # The new pin and the resolution it brings are one write
+            # transaction.
+            async with transaction(self._db):
+                new_pin = await self._store.replace(kind, canonical, accepted_by=accepted_by)
+                events: list[_PendingEvent] = []
+                # Resolve only if what the sensor sees now is covered by the
+                # new pin. Confirming the old router while an impersonation
+                # alert is open must leave that alert open, as must confirming
+                # any pin while the sensor cannot see the kind.
+                if (
+                    current is not None
+                    and current.value is not None
+                    and not compare(kind, canonical, current.value).entries
+                ):
+                    events = await self._resolve(kind, note="Accepted as an intended change")
         await self._emit(events)
         resolved_id = events[0].alert_id if events else None
         return AcceptResult(pin=new_pin, resolved_alert_id=resolved_id, events=events)
@@ -1301,8 +1309,8 @@ class NetworkIdentityMonitor:
         summary = _summary(kind, difference, claimants)
         title = difference.title
 
-        # The alert row and its event commit together, under the ordering
-        # lock Clear History also takes.
+        # The alert row and its event are one write transaction, which Clear
+        # History cannot interleave with.
         async with self._bus.transaction(self._db) as transaction:
             existing = await self._open_alert(kind)
             if existing is None:

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.queries import get_device_baseline, has_baseline
 from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
 from squirrelops_home_sensor.devices.baseline import AnomalyDetector, BaselineCollector
@@ -39,7 +39,7 @@ async def test_dedup_key_survives_title_change_and_matches_legacy_title(db):
 @pytest.fixture
 async def db():
     """In-memory SQLite DB with full schema and a test device."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         await conn.executescript(SCHEMA_V1_SQL)
         await conn.execute(
             """INSERT INTO devices

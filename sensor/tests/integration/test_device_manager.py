@@ -10,6 +10,7 @@ import pathlib
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.devices.classifier import DeviceClassifier, LLMClassifier
 from squirrelops_home_sensor.devices.manager import DeviceManager, ScanResult
@@ -31,7 +32,7 @@ SIGNATURES_PATH = SENSOR_ROOT / "signatures" / "device_signatures.json"
 @pytest.fixture
 async def db():
     """In-memory SQLite with full schema applied."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await apply_migrations(conn)

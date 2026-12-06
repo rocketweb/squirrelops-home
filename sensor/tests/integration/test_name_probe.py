@@ -8,6 +8,7 @@ and alert are exercised without multicast. The wire itself is covered in
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import random
@@ -21,6 +22,7 @@ import pytest
 
 from squirrelops_home_sensor.alerts.name_poisoning import TITLE, NamePoisoningAlertRecorder
 from squirrelops_home_sensor.alerts.types import AlertType
+from squirrelops_home_sensor.db.coordinator import connect_database, transaction
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.decoys.profile import compile_name_probe_profile
 from squirrelops_home_sensor.events.bus import EventBus
@@ -379,7 +381,7 @@ async def test_latest_arp_snapshot_attributes_a_host_not_yet_in_inventory(db, ev
 
 async def _schedule(network: StubNetwork, rounds: int) -> list[tuple[int, tuple[float, ...]]]:
     """What a fresh install's rounds send, as lookups and waits per round."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await create_all_tables(conn)
     try:
@@ -524,7 +526,7 @@ class _Crash(BaseException):
 
 async def _file_db(tmp_path) -> aiosqlite.Connection:
     """The sensor's shared connection on a database file, as in production."""
-    conn = await aiosqlite.connect(str(tmp_path / "squirrelops.db"))
+    conn = await connect_database(str(tmp_path / "squirrelops.db"))
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await create_all_tables(conn)
@@ -551,16 +553,27 @@ async def test_other_writers_cannot_commit_evidence_without_its_alert(
         others: list[asyncio.Task[Any]] = []
 
         async def ordinary_write() -> None:
-            await db.execute("UPDATE devices SET vendor = 'Example Vendor B' WHERE ip_address = ?", (POISONER_IP,))
-            await db.commit()
+            # As sensor code writes: in its own write transaction.
+            async with transaction(db):
+                await db.execute(
+                    "UPDATE devices SET vendor = 'Example Vendor B' WHERE ip_address = ?",
+                    (POISONER_IP,),
+                )
+
+        def other_task(coro: Any) -> asyncio.Task[Any]:
+            # Other sensor work runs in its own task, not one the recorder
+            # started inside its transaction (which would be part of it).
+            return asyncio.get_running_loop().create_task(
+                coro, context=contextvars.Context()
+            )
 
         async def interrupted_insert(self, *args, **kwargs):
             if "publish" in writers:
                 others.append(
-                    asyncio.create_task(bus.publish("system.scan_complete", {"device_count": 1}))
+                    other_task(bus.publish("system.scan_complete", {"device_count": 1}))
                 )
             if "write" in writers:
-                others.append(asyncio.create_task(ordinary_write()))
+                others.append(other_task(ordinary_write()))
             await asyncio.sleep(0.2)
             raise sqlite3.OperationalError("disk I/O error")
 
@@ -689,7 +702,7 @@ async def _run_weeks(
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """A fresh install's lookups over weeks of rounds, with their times, and
     when each recurring name was due to retire."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await create_all_tables(conn)
     clock = FakeClock()
@@ -953,7 +966,7 @@ async def test_disabled_tripwire_sends_nothing_and_enabling_takes_effect_live(db
 
 async def _plans(network: StubNetwork, rounds: int) -> list[Any]:
     """What a fresh install's lookups would connect as, round after round."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await create_all_tables(conn)
     try:

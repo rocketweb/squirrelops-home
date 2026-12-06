@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import TransactionObserver, connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.devices.classifier import (
     DeviceClassificationEvidence,
@@ -54,7 +55,7 @@ SIGNATURES_PATH = SENSOR_ROOT / "signatures" / "device_signatures.json"
 
 @pytest.fixture
 async def db():
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await apply_migrations(conn)
@@ -305,14 +306,21 @@ class TestScanLoopExecution:
     ) -> None:
         await scan_loop.run_single_scan()
         first_id = device_manager.get_known_devices()[0].device_id
-        monkeypatch.setattr(
-            db,
-            "commit",
-            AsyncMock(side_effect=OSError("disk unavailable")),
-        )
 
-        with pytest.raises(OSError, match="disk unavailable"):
-            await device_manager.reconcile_online_state({first_id})
+
+        def failing_commit(conn: object) -> None:
+            raise OSError("disk unavailable")
+
+        # The write coordinator's commit step fails: the transaction rolls back.
+        with monkeypatch.context() as patch:
+            patch.setattr("squirrelops_home_sensor.db.coordinator._commit", failing_commit)
+            with pytest.raises(OSError, match="disk unavailable"):
+                await device_manager.reconcile_online_state({first_id})
+
+        rows = await (await db.execute(
+            "SELECT is_online FROM devices ORDER BY id"
+        )).fetchall()
+        assert [row["is_online"] for row in rows] == [1, 1]
 
         assert [device.is_online for device in device_manager.get_known_devices()] == [
             True,
@@ -1285,7 +1293,7 @@ class TestReclassifyOnLoad:
     @pytest.mark.asyncio
     async def test_unknown_device_gets_reclassified(self, tmp_path):
         """A device stored as Unknown but with a known Apple MAC gets reclassified on load."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -1316,7 +1324,7 @@ class TestReclassifyOnLoad:
     @pytest.mark.asyncio
     async def test_already_classified_not_changed(self, tmp_path):
         """A device that already has a non-Unknown vendor should NOT be reclassified."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -2290,3 +2298,112 @@ class TestArpAttributionSnapshot:
         assert len(loop._arp_sightings._by_ip["192.0.2.58"]) == HISTORY_DEPTH
         # An observation older than what is kept names nobody rather than a guess.
         assert loop.arp_sighting("192.0.2.58", 1000.5) is None
+
+
+# ---------------------------------------------------------------------------
+# Bounded write transactions
+# ---------------------------------------------------------------------------
+
+
+class _TransactionSizes(TransactionObserver):
+    """Counts, per write transaction of the shared connection, the statements
+    its holder ran and the events it announced."""
+
+    def __init__(self, db: aiosqlite.Connection, bus: EventBus) -> None:
+        self.statements: list[int] = []
+        self.events: list[int] = []
+        self._open: int | None = None
+        coordinator = db.coordinator  # type: ignore[attr-defined]
+        coordinator.observers.append(self)
+        original_execute = db._execute
+
+        async def counting(fn, *args, **kwargs):
+            if self._open is not None and coordinator.holds():
+                self._open += 1
+            return await original_execute(fn, *args, **kwargs)
+
+        db._execute = counting  # type: ignore[method-assign]
+        original_broadcast = bus._broadcast
+
+        def broadcast(seq, event_type, payload, source_id):
+            # After-commit callbacks run after ``exited``: the event belongs
+            # to the transaction that closed last.
+            self.events[-1] += 1
+            original_broadcast(seq, event_type, payload, source_id)
+
+        bus._broadcast = broadcast  # type: ignore[method-assign]
+
+    async def waiting(self, label: str) -> None:
+        return None
+
+    def entered(self, transaction) -> None:
+        self._open = 0
+
+    def exited(self, transaction, committed: bool) -> None:
+        self.statements.append(self._open or 0)
+        self.events.append(0)
+        self._open = None
+
+
+class TestBoundedWriteTransactions:
+    """No write transaction of a scan grows with the number of devices: each
+    device is written in its own transaction, and passes over every device
+    are split into batches of at most ``DEVICE_WRITE_BATCH``."""
+
+    DEVICES = 240
+
+    async def test_a_large_scan_writes_in_bounded_transactions(
+        self,
+        documentation_scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+        db: aiosqlite.Connection,
+        event_bus: EventBus,
+    ) -> None:
+        from squirrelops_home_sensor.devices.manager import DEVICE_WRITE_BATCH
+
+        hosts = [
+            (f"192.0.2.{index + 1}", f"00:00:5E:00:53:{index:02X}")
+            for index in range(self.DEVICES)
+        ]
+        mock_ops.arp_scan.return_value = hosts
+        mock_port_scanner.scan_with_banners.return_value = {
+            ip: [PortResult(port=22, service_name="ssh"), PortResult(port=80)]
+            for ip, _ in hosts
+        }
+        sizes = _TransactionSizes(db, event_bus)
+
+        await documentation_scan_loop.run_single_scan()
+
+        assert len(device_manager.get_known_devices()) == self.DEVICES
+        # At least one transaction per device, none of them scan-sized.
+        assert len(sizes.statements) >= self.DEVICES
+        assert max(sizes.statements) <= 40, max(sizes.statements)
+        assert max(sizes.events) <= DEVICE_WRITE_BATCH
+
+        # All but one device drops off the LAN: their offline notices go out
+        # in batches, not in one transaction.
+        sizes.statements.clear()
+        sizes.events.clear()
+        mock_ops.arp_scan.return_value = hosts[:1]
+        mock_port_scanner.scan_with_banners.return_value = {}
+        offline: list[dict] = []
+
+        async def capture(event: dict) -> None:
+            offline.append(event)
+
+        event_bus.subscribe([EventType.DEVICE_OFFLINE], capture)
+        await documentation_scan_loop.run_single_scan()
+        await asyncio.sleep(0)
+
+        assert len(offline) == self.DEVICES - 1
+        assert max(sizes.events) <= DEVICE_WRITE_BATCH
+        assert sum(1 for count in sizes.events if count) >= (
+            (self.DEVICES - 1) // DEVICE_WRITE_BATCH
+        )
+        assert max(sizes.statements) <= 4 * DEVICE_WRITE_BATCH
+        rows = await (await db.execute(
+            "SELECT COUNT(*) FROM devices WHERE is_online = 0"
+        )).fetchone()
+        assert rows[0] == self.DEVICES - 1

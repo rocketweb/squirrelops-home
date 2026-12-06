@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 import aiosqlite
 
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -50,59 +51,61 @@ class DeviceReviewService:
         cutoff_str = _format_iso(cutoff)
         now_str = _format_iso(datetime.now(UTC))
 
-        # Find devices that:
-        # 1. Were first seen before the cutoff
-        # 2. Have no trust row OR trust status is 'unknown'
-        # 3. Don't already have a review reminder alert
-        cursor = await self._db.execute(
-            """SELECT d.id, d.ip_address, d.hostname, d.mac_address
-               FROM devices d
-               LEFT JOIN device_trust dt ON dt.device_id = d.id
-               WHERE d.first_seen < ?
-                 AND (dt.device_id IS NULL OR dt.status = 'unknown')
-                 AND d.id NOT IN (
-                     SELECT device_id FROM home_alerts
-                     WHERE alert_type = ?
-                       AND device_id IS NOT NULL
-                 )""",
-            (cutoff_str, AlertType.DEVICE_REVIEW_REMINDER.value),
-        )
-        rows = await cursor.fetchall()
-
-        count = 0
-        for row in rows:
-            device_id = row["id"]
-            ip = row["ip_address"]
-            hostname = row["hostname"]
-
-            name = hostname or ip
-            title = f"Device '{name}' needs review"
-            detail = (
-                f"Device at {ip} was discovered over "
-                f"{self._threshold_hours} hours ago and has not been "
-                f"approved or rejected."
+        # The check and the inserts are one write transaction, so two runs
+        # cannot both find a device without a reminder.
+        async with transaction(self._db):
+            # Find devices that:
+            # 1. Were first seen before the cutoff
+            # 2. Have no trust row OR trust status is 'unknown'
+            # 3. Don't already have a review reminder alert
+            cursor = await self._db.execute(
+                """SELECT d.id, d.ip_address, d.hostname, d.mac_address
+                   FROM devices d
+                   LEFT JOIN device_trust dt ON dt.device_id = d.id
+                   WHERE d.first_seen < ?
+                     AND (dt.device_id IS NULL OR dt.status = 'unknown')
+                     AND d.id NOT IN (
+                         SELECT device_id FROM home_alerts
+                         WHERE alert_type = ?
+                           AND device_id IS NOT NULL
+                     )""",
+                (cutoff_str, AlertType.DEVICE_REVIEW_REMINDER.value),
             )
+            rows = await cursor.fetchall()
 
-            await self._db.execute(
-                """INSERT INTO home_alerts
-                   (alert_type, severity, title, detail, source_ip,
-                    source_mac, device_id, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    AlertType.DEVICE_REVIEW_REMINDER.value,
-                    Severity.LOW.value,
-                    title,
-                    detail,
-                    ip,
-                    row["mac_address"],
-                    device_id,
-                    now_str,
-                ),
-            )
-            count += 1
+            count = 0
+            for row in rows:
+                device_id = row["id"]
+                ip = row["ip_address"]
+                hostname = row["hostname"]
+
+                name = hostname or ip
+                title = f"Device '{name}' needs review"
+                detail = (
+                    f"Device at {ip} was discovered over "
+                    f"{self._threshold_hours} hours ago and has not been "
+                    f"approved or rejected."
+                )
+
+                await self._db.execute(
+                    """INSERT INTO home_alerts
+                       (alert_type, severity, title, detail, source_ip,
+                        source_mac, device_id, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        AlertType.DEVICE_REVIEW_REMINDER.value,
+                        Severity.LOW.value,
+                        title,
+                        detail,
+                        ip,
+                        row["mac_address"],
+                        device_id,
+                        now_str,
+                    ),
+                )
+                count += 1
 
         if count > 0:
-            await self._db.commit()
             logger.info("Created %d device review reminder(s)", count)
 
         return count
