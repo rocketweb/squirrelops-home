@@ -37,8 +37,9 @@ public enum WSEventProcessor {
 
     private static var pendingDeviceUpdates: [DeviceSummary] = []
     private static var pendingOnlineChanges: [(id: Int, online: Bool)] = []
-    private static var pendingAlerts: [SequencedAlert] = []
-    private static var pendingAlertUpdates: [SequencedAlert] = []
+    /// `alert.new` and `alert.updated` events in arrival order. Both are the
+    /// alert's full state at their sequence, so they apply alike.
+    private static var pendingAlertEvents: [SequencedAlert] = []
     private static var pendingDecoys: [DecoyMutation] = []
     private static var pendingSystemStatus: StatusResponse?
     private static var flushTask: Task<Void, Never>?
@@ -66,15 +67,9 @@ public enum WSEventProcessor {
                 scheduleFlush(into: state)
             }
 
-        case "alert.new":
+        case "alert.new", "alert.updated":
             if let alert = decodeAlert(from: payload) {
-                pendingAlerts.append(SequencedAlert(seq: seq, alert: alert))
-                scheduleFlush(into: state)
-            }
-
-        case "alert.updated":
-            if let alert = decodeAlert(from: payload) {
-                pendingAlertUpdates.append(SequencedAlert(seq: seq, alert: alert))
+                pendingAlertEvents.append(SequencedAlert(seq: seq, alert: alert))
                 scheduleFlush(into: state)
             }
 
@@ -157,8 +152,7 @@ public enum WSEventProcessor {
         flushTask = nil
         pendingDeviceUpdates.removeAll()
         pendingOnlineChanges.removeAll()
-        pendingAlerts.removeAll()
-        pendingAlertUpdates.removeAll()
+        pendingAlertEvents.removeAll()
         pendingDecoys.removeAll()
         pendingSystemStatus = nil
     }
@@ -170,12 +164,10 @@ public enum WSEventProcessor {
     /// its sequence so an interleaved newer live event remains queued.
     public static func discardPendingAlertUpdates(throughSequence: Int? = nil) {
         guard let throughSequence else {
-            pendingAlerts.removeAll()
-            pendingAlertUpdates.removeAll()
+            pendingAlertEvents.removeAll()
             return
         }
-        pendingAlerts.removeAll { $0.seq <= throughSequence }
-        pendingAlertUpdates.removeAll { $0.seq <= throughSequence }
+        pendingAlertEvents.removeAll { $0.seq <= throughSequence }
     }
 
     /// Apply ALL pending updates as a single synchronous batch.
@@ -184,21 +176,19 @@ public enum WSEventProcessor {
     private static func flushAll(into state: AppState) {
         let deviceUpdates = pendingDeviceUpdates
         let onlineChanges = pendingOnlineChanges
-        let alerts = pendingAlerts.map(\.alert)
-        let alertUpdates = pendingAlertUpdates.map(\.alert)
+        let alertEvents = pendingAlertEvents
         let decoys = pendingDecoys
         let systemStatus = pendingSystemStatus
 
         pendingDeviceUpdates.removeAll()
         pendingOnlineChanges.removeAll()
-        pendingAlerts.removeAll()
-        pendingAlertUpdates.removeAll()
+        pendingAlertEvents.removeAll()
         pendingDecoys.removeAll()
         pendingSystemStatus = nil
         flushTask = nil
 
         let hasDeviceChanges = !deviceUpdates.isEmpty || !onlineChanges.isEmpty
-        let hasAlertChanges = !alerts.isEmpty || !alertUpdates.isEmpty
+        let hasAlertChanges = !alertEvents.isEmpty
         let hasAny = hasDeviceChanges || hasAlertChanges || !decoys.isEmpty || systemStatus != nil
         guard hasAny else { return }
 
@@ -302,28 +292,24 @@ public enum WSEventProcessor {
                 }
             }
 
-            // Apply updates (in-place replacement of existing alerts)
-            for update in alertUpdates {
-                if let index = current.firstIndex(where: { $0.id == update.id }) {
-                    if isMaterialNotificationRevision(from: current[index], to: update) {
-                        requestNotification(for: update)
-                    }
-                    current[index] = update
-                } else {
-                    // Updated alert we haven't seen — insert at top
-                    current.insert(update, at: 0)
-                    requestNotification(for: update)
+            // Each event is the alert's state at its sequence. Replayed and
+            // live frames can arrive out of order, so an event at or below
+            // the last sequence applied for its alert is older than what is
+            // shown: it changes neither the dashboard nor the notification.
+            for event in alertEvents {
+                let alert = event.alert
+                if let applied = state.appliedAlertEventSequences[alert.id],
+                   event.seq <= applied {
+                    continue
                 }
-            }
-
-            // Insert new alerts at top (de-duplicate: if ID already exists, update in place)
-            for alert in alerts {
+                state.appliedAlertEventSequences[alert.id] = event.seq
                 if let index = current.firstIndex(where: { $0.id == alert.id }) {
                     if isMaterialNotificationRevision(from: current[index], to: alert) {
                         requestNotification(for: alert)
                     }
                     current[index] = alert
                 } else {
+                    // An alert not shown yet: insert at top.
                     current.insert(alert, at: 0)
                     requestNotification(for: alert)
                 }

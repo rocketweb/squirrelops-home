@@ -335,6 +335,113 @@ struct WSEventProcessorTests {
         #expect(state.alerts.map(\.id) == [2])
     }
 
+    private func alertPayload(
+        id: Int,
+        severity: String,
+        title: String = "Decoy tripped"
+    ) -> [String: AnyCodableValue] {
+        [
+            "id": .int(id),
+            "alert_type": .string("decoy.trip"),
+            "severity": .string(severity),
+            "title": .string(title),
+            "created_at": .string("2026-12-05T10:00:00Z"),
+        ]
+    }
+
+    @Test("An older replayed update in the same flush never overwrites a live Critical")
+    func olderReplayedUpdateInSameFlushIsSkipped() {
+        // Fifth release review, High 3: the sensor sent 502 Critical (live)
+        // before 501 High (replay page two). Applied in arrival order, the
+        // dashboard and the notification both ended at High.
+        let state = AppState()
+        var notified: [[AlertSummary]] = []
+        state.onAlertNotificationsRequested = { notified.append($0) }
+        WSEventProcessor.process(
+            .event(seq: 500, eventType: "alert.new", payload: alertPayload(id: 1, severity: "medium")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        notified.removeAll()
+
+        WSEventProcessor.process(
+            .event(seq: 502, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "critical")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 501, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.severity) == ["critical"])
+        #expect(notified.map { $0.map(\.severity) } == [["critical"]])
+    }
+
+    @Test("An older replayed update in a later flush changes nothing")
+    func olderReplayedUpdateInLaterFlushIsSkipped() {
+        let state = AppState()
+        var notified: [[AlertSummary]] = []
+        state.onAlertNotificationsRequested = { notified.append($0) }
+        WSEventProcessor.process(
+            .event(seq: 502, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "critical")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        WSEventProcessor.process(
+            .event(seq: 501, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 502, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "critical")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.severity) == ["critical"])
+        #expect(notified.map { $0.map(\.severity) } == [["critical"]])
+    }
+
+    @Test("A newer update in the same flush as its alert.new is what is shown")
+    func newerUpdateWinsOverItsAlertNewInOneFlush() {
+        let state = AppState()
+        var notified: [[AlertSummary]] = []
+        state.onAlertNotificationsRequested = { notified.append($0) }
+        WSEventProcessor.process(
+            .event(seq: 10, eventType: "alert.new", payload: alertPayload(id: 7, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(
+                seq: 11,
+                eventType: "alert.updated",
+                payload: alertPayload(id: 7, severity: "critical", title: "Write activity")
+            ),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.severity) == ["critical"])
+        #expect(state.alerts.map(\.title) == ["Write activity"])
+        #expect(notified.map { $0.map(\.severity) } == [["critical"]])
+    }
+
+    @Test("Other alerts are not held back by one alert's sequence")
+    func sequenceGuardIsPerAlert() {
+        let state = AppState()
+        WSEventProcessor.process(
+            .event(seq: 20, eventType: "alert.new", payload: alertPayload(id: 1, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 19, eventType: "alert.new", payload: alertPayload(id: 2, severity: "low")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(Set(state.alerts.map(\.id)) == [1, 2])
+    }
+
     @Test("system.status_changed event updates system status")
     func systemStatusChanged() {
         let state = AppState()
