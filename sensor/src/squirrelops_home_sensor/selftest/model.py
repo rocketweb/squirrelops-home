@@ -97,6 +97,7 @@ class RunResult:
             {
                 "decoy_id": decoy.decoy_id,
                 "name": decoy.name,
+                "port": decoy.port or None,
                 "stage": decoy.failed_stage,
                 "stage_name": STAGE_NAMES.get(decoy.failed_stage or 0),
                 "reason": decoy.reason,

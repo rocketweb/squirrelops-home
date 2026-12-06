@@ -182,8 +182,9 @@ async def test_disconnected_handler_fails_at_stage_three_and_raises_alert(
     detail = json.loads(alert["detail"])
     assert detail["failing"][0]["decoy_id"] == DECOY_ID
     assert detail["failing"][0]["stage"] == 3
-    assert alert["title"] == "Detection self-test failed: Dev Server (alert path)"
-    assert detail["explanation"].startswith("Dev Server failed at alert path: ")
+    assert detail["failing"][0]["port"] == decoy.port
+    assert alert["title"] == f"Detection self-test failed: Dev Server port {decoy.port} (alert path)"
+    assert detail["explanation"].startswith(f"Dev Server port {decoy.port} failed at alert path: ")
 
 
 async def test_next_passing_run_resolves_the_one_open_alert(

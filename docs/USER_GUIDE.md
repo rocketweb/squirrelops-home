@@ -943,7 +943,7 @@ failing.
 - Each decoy card shows *Verified today 04:12*, *Not verified yet*, or
   *Self-test failed at stage N*.
 - A failed run raises one High alert, **Detection Self-Test**, naming each
-  failing decoy and stage. It resolves itself on the next passing run. If no
+  failing decoy, its port, and the stage. It resolves itself on the next passing run. If no
   run has passed for 48 hours (counted from the sensor's start when none ever
   has), the same alert opens with the reason *not verified*.
 

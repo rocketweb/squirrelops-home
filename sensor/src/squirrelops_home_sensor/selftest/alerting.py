@@ -30,10 +30,19 @@ _REMEDIATION = (
 )
 
 
+def _label(item: dict[str, Any]) -> str:
+    """A fake host publishes several services under one name; the port says which."""
+    label = item.get("name") or item.get("method") or "decoy"
+    port = item.get("port")
+    if item.get("name") and isinstance(port, int) and not isinstance(port, bool) and port > 0:
+        return f"{label} port {port}"
+    return str(label)
+
+
 def _failing_summary(failing: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for item in failing:
-        label = item.get("name") or item.get("method") or "decoy"
+        label = _label(item)
         stage = item.get("stage_name") or f"stage {item.get('stage')}"
         parts.append(f"{label} ({stage})")
     return ", ".join(parts)
@@ -47,7 +56,7 @@ def _explanation(reason: str, failing: list[dict[str, Any]]) -> str:
         )
     lines = []
     for item in failing:
-        label = item.get("name") or item.get("method") or "decoy"
+        label = _label(item)
         stage = item.get("stage_name") or f"stage {item.get('stage')}"
         why = item.get("reason") or "failed"
         lines.append(f"{label} failed at {stage}: {why}")

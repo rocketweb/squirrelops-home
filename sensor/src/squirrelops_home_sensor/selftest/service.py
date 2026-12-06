@@ -265,8 +265,10 @@ class SelfTestService:
                 decoy_id=target.decoy_id,
                 name=target.name,
                 decoy_type=target.decoy_type,
-                address=target.connect_host,
-                port=target.connect_port,
+                # Where the decoy is published, as the operator knows it; the
+                # probe itself reaches the private listener port.
+                address=target.advertised_host,
+                port=target.advertised_port,
                 status=status,  # type: ignore[arg-type]
                 last_stage_passed=passed,
                 failed_stage=failed,

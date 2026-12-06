@@ -2544,6 +2544,9 @@ public struct TripwireFailure: Codable, Sendable, Equatable {
     public let decoyId: Int?
     public let method: String?
     public let name: String?
+    /// The port the decoy is published on. A fake host publishes several
+    /// services under one name, so the port says which one failed.
+    public let port: Int?
     public let stage: Int?
     public let stageName: String?
     public let reason: String?
@@ -2552,6 +2555,7 @@ public struct TripwireFailure: Codable, Sendable, Equatable {
         decoyId: Int? = nil,
         method: String? = nil,
         name: String? = nil,
+        port: Int? = nil,
         stage: Int? = nil,
         stageName: String? = nil,
         reason: String? = nil
@@ -2559,21 +2563,26 @@ public struct TripwireFailure: Codable, Sendable, Equatable {
         self.decoyId = decoyId
         self.method = method
         self.name = name
+        self.port = port
         self.stage = stage
         self.stageName = stageName
         self.reason = reason
     }
 
-    /// "Dev Server (alert path)" or "slack (delivery)".
+    /// "docs.local port 445 (listener)", "Dev Server (alert path)", or
+    /// "slack (delivery)".
     public var label: String {
-        let subject = name ?? method ?? "Decoy"
+        var subject = name ?? method ?? "Decoy"
+        if name != nil, let port, port > 0 {
+            subject += " port \(port)"
+        }
         guard let stageName, !stageName.isEmpty else { return subject }
         return "\(subject) (\(stageName))"
     }
 
     enum CodingKeys: String, CodingKey {
         case decoyId = "decoy_id"
-        case method, name, stage
+        case method, name, port, stage
         case stageName = "stage_name"
         case reason
     }

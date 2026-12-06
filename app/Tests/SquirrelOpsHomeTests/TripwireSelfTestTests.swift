@@ -184,6 +184,23 @@ struct TripwireModelTests {
         #expect(status.tripwire?.failing.first?.label == "Dev Server (alert path)")
     }
 
+    @Test("A failing service names its port, so a fake host's services stay apart")
+    func failureLabelNamesThePort() throws {
+        let json = """
+        [{"decoy_id": 2, "name": "docs.local", "port": 445, "stage": 1,
+          "stage_name": "listener", "reason": "connection timed out"},
+         {"decoy_id": 3, "name": "docs.local", "port": 548, "stage": 1,
+          "stage_name": "listener", "reason": "connection timed out"},
+         {"method": "slack", "stage": 4, "stage_name": "delivery", "reason": "HTTP 500"}]
+        """
+        let failing = try JSONDecoder().decode([TripwireFailure].self, from: Data(json.utf8))
+        #expect(failing.map(\.label) == [
+            "docs.local port 445 (listener)",
+            "docs.local port 548 (listener)",
+            "slack (delivery)",
+        ])
+    }
+
     @Test("A sensor without the self-test has no tripwire block")
     func olderSensor() throws {
         let json = """

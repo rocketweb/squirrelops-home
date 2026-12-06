@@ -246,6 +246,15 @@ connection. A snapshot test checks, for every classic decoy type, a fake host's
 HTTP and banner listeners, and the Studio Build Mac's API listener, that a
 registered probe receives the same bytes as an unregistered client.
 
+On macOS a decoy's virtual IP lives on `lo0`, so a probe from the sensor host
+reaches it over loopback. The helper's PF default-deny for each virtual IP
+therefore covers every ingress interface except `lo0`: a packet arrives on
+`lo0` only from a process on the same Mac, never from a LAN peer, so passing
+it there changes nothing a neighbor can reach. Every other interface still
+drops anything that did not come through a tagged redirect or a published
+port. A process on the sensor's own Mac that connects to a decoy is recorded as
+a decoy connection like any other.
+
 The table has no API. The one way in is a probe ticket for **Test from this
 Mac**: `POST /system/self-test/ticket` requires a verified client certificate,
 refuses callers on the sensor host, and binds the entry to the address the

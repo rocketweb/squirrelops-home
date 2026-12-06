@@ -134,6 +134,9 @@ async def test_probe_leaves_no_campaign_for_a_new_source(db, event_bus, workbenc
     result = await service.run(mode="scheduled")
 
     assert result.result == "passed", result.decoys
+    # The result names the port the decoy is published on, not the private
+    # listener port the probe reached it through.
+    assert result.decoys[0].port == 11434
     assert await _campaign(db, "127.0.0.1") is None
     rows = await (await db.execute("SELECT * FROM home_alerts")).fetchall()
     assert list(rows) == []
