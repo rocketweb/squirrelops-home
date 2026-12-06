@@ -613,18 +613,24 @@ class SelfTestService:
         return None if row is None else row[0]
 
     async def check_staleness(self) -> None:
-        """Raise "not verified" when no full run has passed for 48 hours."""
-        last_passed = _parse_iso(await self._last_passed_at())
-        since = last_passed or self._started_at
-        now = self._now()
-        if now - since <= STALE_AFTER:
-            return
-        await self._alert.raise_failure(
-            reason="not verified",
-            failing=[],
-            now=_iso(now),
-            last_passed_at=None if last_passed is None else _iso(last_passed),
-        )
+        """Raise "not verified" when no full run has passed for 48 hours.
+
+        The last pass is read in the transaction that raises the alert, and
+        under the lock that records runs, so a passing run recorded meanwhile
+        is either seen or comes after (and resolves the alert).
+        """
+        async with self._record_lock, transaction(self._db):
+            last_passed = _parse_iso(await self._last_passed_at())
+            since = last_passed or self._started_at
+            now = self._now()
+            if now - since <= STALE_AFTER:
+                return
+            await self._alert.raise_failure(
+                reason="not verified",
+                failing=[],
+                now=_iso(now),
+                last_passed_at=None if last_passed is None else _iso(last_passed),
+            )
 
     async def tripwire_status(self) -> dict[str, Any]:
         """The ``tripwire`` block of ``GET /system/status``."""

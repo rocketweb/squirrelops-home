@@ -921,6 +921,45 @@ class TestAudit:
         assert calls == []
 
     @pytest.mark.asyncio
+    async def test_a_gateway_change_found_during_the_read_discards_it(
+        self, seeded, ledger
+    ) -> None:
+        """Fourth review audit, Router Guard. The pin was checked before the
+        audit talked to the router and never again: Router Guard finding the
+        gateway changed while the audit was reading it did not stop the
+        audit applying what that gateway said. At d759416 the read is
+        applied and the outcome is ``ok``. Now the check is asked again in
+        the transaction that would apply the read."""
+        verdicts = iter([True, False])
+
+        async def pin_ok(gateway_ip: str) -> bool:
+            return next(verdicts)
+
+        async def discover(gateway_ip: str):
+            return GatewayDiscovery(
+                (WanConnectionService(
+                    "urn:schemas-upnp-org:service:WANIPConnection:1", f"http://{GATEWAY}/ip"
+                ),),
+                responders=5,
+                gateway_answered=True,
+            )
+
+        audit = InternetExposureAudit(
+            ledger=ledger,
+            gateway=lambda: GatewayContext(gateway_ip=GATEWAY, sensor_ip=SENSOR),
+            discover=discover,
+            client_factory=lambda gateway_ip: FakeClient(
+                PortMappingTable((_m(2222, 22),), True, True)
+            ),
+            nat_pmp_probe=None,
+            gateway_pin_intact=pin_ok,
+        )
+        outcome = await audit.run()
+        assert outcome.status == "gateway_unverified"
+        assert await _mappings(seeded) == []
+        assert (await ledger.status())["last_status"] == "gateway_unverified"
+
+    @pytest.mark.asyncio
     async def test_reads_every_wan_service_on_the_gateway(self, seeded, ledger) -> None:
         services = [
             WanConnectionService("urn:schemas-upnp-org:service:WANIPConnection:1", f"http://{GATEWAY}/ip"),

@@ -205,6 +205,8 @@ class RouterReport:
 class RecordResult:
     new_alerts: int
     updated_alerts: int
+    # The gateway stopped being vouched for before the read was applied.
+    gateway_unverified: bool = False
 
 
 @dataclass(frozen=True)
@@ -287,11 +289,23 @@ class ExposureLedger:
 
     # -- Recording a read ----------------------------------------------------
 
-    async def record(self, report: RouterReport, *, status: str = "ok") -> RecordResult:
+    async def record(
+        self,
+        report: RouterReport,
+        *,
+        status: str = "ok",
+        gateway_still_trusted: Callable[[], Awaitable[bool]] | None = None,
+    ) -> RecordResult:
         """Apply one audit's findings. Returns how many alerts it raised.
 
         Every entry in ``report.table`` must name the WAN service it came
         from (``PortMappingEntry.wan_service``); the audit sets it.
+
+        ``gateway_still_trusted`` is asked again inside the write
+        transaction, before anything is applied: Router Guard may have
+        found the gateway changed while the audit was talking to it. If it
+        no longer vouches for the gateway, the read is discarded and the
+        run is recorded as ``gateway_unverified``.
         """
         if report.table is not None and any(not e.wan_service for e in report.table.entries):
             raise ValueError("Every port mapping entry must name its WAN service")
@@ -301,6 +315,11 @@ class ExposureLedger:
         async with self._bus.transaction(self._db) as transaction:
             now_iso = _iso(self._clock())
             state = await self._load_state()
+            if gateway_still_trusted is not None and not await gateway_still_trusted():
+                state.last_run_at = now_iso
+                state.last_status = "gateway_unverified"
+                await self._save_state(state, now_iso)
+                return RecordResult(0, 0, gateway_unverified=True)
             table = report.table
 
             if table is not None:
@@ -1197,7 +1216,22 @@ class InternetExposureAudit:
                     "Internet exposure audit could not read the gateway's UPnP "
                     "description; the router's UPnP state is unknown"
                 )
-            result = await self._ledger.record(report, status=status)
+            pin_intact = self._gateway_pin_intact
+            result = await self._ledger.record(
+                report,
+                status=status,
+                gateway_still_trusted=(
+                    None
+                    if pin_intact is None
+                    else lambda: pin_intact(context.gateway_ip)
+                ),
+            )
+            if result.gateway_unverified:
+                logger.warning(
+                    "Internet exposure audit discarded: the gateway pin stopped "
+                    "being intact while the router was read"
+                )
+                return AuditOutcome("gateway_unverified")
             return AuditOutcome(status, result.new_alerts)
 
     async def _query(self, context: GatewayContext) -> tuple[RouterReport, str]:

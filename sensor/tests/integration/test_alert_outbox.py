@@ -522,6 +522,32 @@ class TestBounds:
         assert [p["alert_type"] for p in webhook.sent][-1] == "system.delivery_failed"
         assert not [r for r in slack_rows if r["alert_id"] == problem["id"]]
 
+    async def test_a_recovery_recorded_after_the_failing_check_raises_no_problem(
+        self, db, event_bus, clock
+    ) -> None:
+        """Fourth review audit, dispatcher. The delivery pass read the
+        method's health (failing for over 30 minutes) in one transaction and
+        reported the problem in a later one without checking it again; a
+        test send that succeeded in between still got a fresh
+        ``system.delivery_failed`` with no failure behind it. At d759416 one
+        such alert is open; now the report re-checks inside its transaction."""
+        from squirrelops_home_sensor.alerts.outbox import DeliveryOutbox
+
+        slack = Endpoint(failing=True)
+        dispatcher = make_dispatcher(db, event_bus, clock, [("slack", slack)])
+        await raise_alert(db, event_bus)
+        await dispatcher.drain_once()
+        clock.advance(31 * 60)
+        stale = await DeliveryOutbox(db).health("slack")
+        assert stale.failing_since is not None
+
+        slack.failing = False
+        assert await dispatcher.send_test_event("slack") == (True, None)
+        await dispatcher._check_failing("slack", stale, clock())
+        await settle()
+
+        assert await delivery_alerts(db) == []
+
     async def test_overflow_drops_the_oldest_lowest_severity_and_keeps_critical(
         self, db, event_bus, clock
     ) -> None:

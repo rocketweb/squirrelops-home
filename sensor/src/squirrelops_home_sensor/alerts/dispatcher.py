@@ -1149,22 +1149,35 @@ class AlertDispatcher:
         if health.failing_since is None:
             return
         if now - parse_iso(health.failing_since) >= self._failing_alert_after:
-            await self._report_delivery_problem(method)
+            await self._report_delivery_problem(method, only_if_failing=True)
 
-    async def _report_delivery_problem(self, method: str) -> None:
+    def _failing_long_enough(self, health: MethodHealth, now: datetime) -> bool:
+        return (
+            health.failing_since is not None
+            and now - parse_iso(health.failing_since) >= self._failing_alert_after
+        )
+
+    async def _report_delivery_problem(
+        self, method: str, *, only_if_failing: bool = False
+    ) -> None:
         """Raise or refresh the one open ``system.delivery_failed`` for a method.
 
         The alert row, the event announcing it, and clearing the method's
         ``report_due`` are one transaction: a restart before it leaves the
-        report due, and the next delivery pass makes it.
+        report due, and the next delivery pass makes it. ``only_if_failing``
+        is a report for a method that has been failing too long: that is
+        checked again in the transaction, since a success (a test send, say)
+        may have been recorded after the caller read the method's health.
         """
         now = self._clock()
         now_iso = iso(now)
         label = method_label(method)
         try:
             async with self._transaction():
-                counts = await self._outbox.counts(method, iso(now - DELIVERY_MAX_AGE))
                 health = await self._outbox.health(method)
+                if only_if_failing and not self._failing_long_enough(health, now):
+                    return
+                counts = await self._outbox.counts(method, iso(now - DELIVERY_MAX_AGE))
                 detail = {
                     "method": method,
                     "method_label": label,

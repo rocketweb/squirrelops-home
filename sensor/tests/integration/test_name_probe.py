@@ -451,6 +451,33 @@ async def test_an_answer_held_from_an_earlier_round_is_confirmed_later(db, event
 
 
 @pytest.mark.asyncio
+async def test_held_evidence_purged_before_the_alert_write_confirms_nothing(
+    db, event_bus, monkeypatch
+) -> None:
+    """Fourth review audit, name probe. The held answers are read before the
+    alert's write transaction; retention can purge them in between. At
+    d759416 the alert was raised from evidence that no longer existed (the
+    rowcount of the update that used it up was never checked). Now the
+    confirmation is withdrawn and nothing is raised."""
+    await _device(db, POISONER_IP, POISONER_MAC)
+    probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP), rng=random.Random(4))
+    assert await probe.run_round(follow_up=False) == []
+
+    read_held = probe._held_evidence
+
+    async def held_then_purged(name: str, now: str):
+        held = await read_held(name, now)
+        # Retention, in its own write transaction.
+        async with transaction(db):
+            await db.execute("DELETE FROM name_probe_observations")
+        return held
+
+    monkeypatch.setattr(probe, "_held_evidence", held_then_purged)
+    assert await probe.run_round(follow_up=False) == []
+    assert await _alerts(db) == []
+
+
+@pytest.mark.asyncio
 async def test_held_evidence_expires(db, event_bus) -> None:
     probe = _probe(db, event_bus, StubNetwork(poison_all=POISONER_IP))
     await probe.run_round(follow_up=False)

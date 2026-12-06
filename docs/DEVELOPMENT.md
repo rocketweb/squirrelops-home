@@ -272,7 +272,10 @@ async with transaction(db):
 - Read inside the transaction anything that decides the write: whether to
   raise, suppress, or update an alert, and what it says. Reads outside a
   transaction see only committed data (below), but nothing stops the row
-  changing before your write.
+  changing before your write. A value that must be read before slow work
+  (a router query, a network probe) is checked again inside the
+  transaction that writes, as the exposure audit does with the Router Guard
+  pin.
 - Keep transactions short. Never send on the network, call the privileged
   helper, sleep, or wait on another task inside one: every other writer waits.
   Do the side effect first and record it in a short transaction afterwards, or

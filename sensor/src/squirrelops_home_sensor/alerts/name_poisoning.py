@@ -56,6 +56,13 @@ _MAX_ADDRESSES = 16
 Consume = Callable[[aiosqlite.Connection], Awaitable[None]]
 
 
+class EvidenceWithdrawnError(Exception):
+    """Raised by a ``consume`` callback whose evidence no longer stands.
+
+    The recorder rolls the alert back and records nothing.
+    """
+
+
 @dataclass(frozen=True)
 class _Pending:
     """An alert event, written in the same transaction as its row."""
@@ -77,12 +84,16 @@ class NamePoisoningAlertRecorder:
         self._bus = event_bus
         self._lock = asyncio.Lock()
 
-    async def record(self, finding: Any, *, consume: Consume | None = None) -> None:
+    async def record(self, finding: Any, *, consume: Consume | None = None) -> bool:
         """Store the alert for ``finding`` and run ``consume`` atomically.
+
+        Returns whether the alert was stored.
 
         ``consume`` receives the transaction's connection, does its writes on
         it, and must not commit. If either fails, or the task is interrupted,
-        everything rolls back. Subscribers hear of the alert after the commit.
+        everything rolls back. ``consume`` raising ``EvidenceWithdrawnError`` rolls
+        back and records nothing, quietly. Subscribers hear of the alert after
+        the commit.
         """
         async with self._lock:
             try:
@@ -95,6 +106,9 @@ class NamePoisoningAlertRecorder:
                         pending.payload,
                         source_id=f"issue:{pending.issue_key}",
                     )
+            except EvidenceWithdrawnError as withdrawn:
+                logger.info("Name-poisoning confirmation withdrawn: %s", withdrawn)
+                return False
             except Exception:
                 logger.exception("Failed to record a name-poisoning alert")
                 raise
@@ -104,6 +118,7 @@ class NamePoisoningAlertRecorder:
                     pending.payload["id"],
                     pending.payload["source_ip"],
                 )
+            return True
 
     async def _stage(self, finding: Any, db: aiosqlite.Connection) -> _Pending:
         """Write the alert row in the caller's transaction; return its event."""

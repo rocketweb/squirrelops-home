@@ -47,6 +47,7 @@ from typing import Any, Protocol
 
 import aiosqlite
 
+from squirrelops_home_sensor.alerts.name_poisoning import EvidenceWithdrawnError
 from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.profile import (
     NameProbeProfile,
@@ -331,12 +332,13 @@ class FindingRecorder(Protocol):
         finding: PoisoningFinding,
         *,
         consume: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
-    ) -> None:
+    ) -> bool:
         """Store the finding's alert, running ``consume`` in the same transaction.
 
         ``consume`` receives the connection holding the write transaction.
         Either the alert and everything ``consume`` writes are stored, or
-        neither is.
+        neither is. Returns whether they were; ``consume`` raising
+        ``EvidenceWithdrawnError`` stores neither and returns False.
         """
         ...
 
@@ -618,16 +620,20 @@ class NameProbe:
         held = await self._held_evidence(name, probed_at) if positives else []
         await self._record(round_id, stage, probed_at, name, protocols, positives)
         findings = self._match(held, positives, probed_at, round_id)
-        for finding, held_ids in findings:
+        recorded: list[PoisoningFinding] = []
+        for finding, held in findings:
             # The evidence is used up only if the alert is stored with it, so
-            # a failed or interrupted write leaves it to confirm again.
-            await self._recorder.record(
+            # a failed or interrupted write leaves it to confirm again. It was
+            # read before the alert's transaction: if it is gone by then, the
+            # recorder stores nothing (``_mark_confirmed``).
+            if await self._recorder.record(
                 finding,
-                consume=partial(self._mark_confirmed, round_id, finding.source_ip, held_ids),
-            )
-        if positives and not findings:
+                consume=partial(self._mark_confirmed, round_id, finding.source_ip, held),
+            ):
+                recorded.append(finding)
+        if positives and not recorded:
             logger.info("Name-probe: an unexpected answer is held as evidence pending confirmation")
-        return [finding for finding, _ in findings]
+        return recorded
 
     async def _lookup(
         self,
@@ -902,8 +908,8 @@ class NameProbe:
         positives: list[tuple[_Source, NameAnswer]],
         confirmed_at: str,
         round_id: str,
-    ) -> list[tuple[PoisoningFinding, list[int]]]:
-        findings: list[tuple[PoisoningFinding, list[int]]] = []
+    ) -> list[tuple[PoisoningFinding, list[_Held]]]:
+        findings: list[tuple[PoisoningFinding, list[_Held]]] = []
         for source, _answer in positives:
             if any(source.same_as(_Source(f.source_ip, f.source_mac)) for f, _ in findings):
                 continue
@@ -923,7 +929,7 @@ class NameProbe:
                 finding.protocols.add(answer.protocol)
                 if answer.address:
                     finding.addresses.add(answer.address)
-            findings.append((finding, [h.row_id for h in earlier]))
+            findings.append((finding, earlier))
         return findings
 
     # -- Persistence --------------------------------------------------------------
@@ -967,7 +973,7 @@ class NameProbe:
             )
 
     async def _mark_confirmed(
-        self, round_id: str, source_ip: str, held_ids: list[int], db: aiosqlite.Connection
+        self, round_id: str, source_ip: str, held: list[_Held], db: aiosqlite.Connection
     ) -> None:
         """Mark this lookup's answers from the source, and the held evidence it
         confirmed, so neither confirms anything again.
@@ -975,15 +981,35 @@ class NameProbe:
         Runs on ``db`` inside the recorder's alert write transaction (the
         shared connection's coordinator), so the evidence is used up only if
         the alert is stored.
+
+        The held evidence was read before that transaction. If any of it is
+        gone (retention purged it) or already confirmed something, this
+        confirmation does not stand: ``EvidenceWithdrawnError`` rolls the alert
+        back. A row is matched by what it recorded as well as its id: these
+        ids are rowids, and a purged row's id is reused by the next insert.
         """
+        still_held = 0
+        for evidence in held:
+            cursor = await db.execute(
+                "UPDATE name_probe_observations SET confirmed = 1 "
+                "WHERE id = ? AND confirmed = 0 AND probed_at = ? "
+                "AND answered_by_ip = ? AND protocol = ?",
+                (
+                    evidence.row_id,
+                    evidence.probed_at,
+                    evidence.source.ip,
+                    evidence.answer.protocol,
+                ),
+            )
+            still_held += cursor.rowcount
+        if still_held != len(held):
+            raise EvidenceWithdrawnError(
+                f"{len(held) - still_held} of {len(held)} held answers are gone"
+            )
         await db.execute(
             "UPDATE name_probe_observations SET confirmed = 1 "
             "WHERE probe_round = ? AND answered_by_ip = ?",
             (round_id, source_ip),
-        )
-        await db.executemany(
-            "UPDATE name_probe_observations SET confirmed = 1 WHERE id = ?",
-            [(row_id,) for row_id in held_ids],
         )
 
 
