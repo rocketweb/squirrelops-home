@@ -32,6 +32,7 @@ from squirrelops_home_sensor.api.pairing_authority import (
     sign_client_cert,
 )
 from squirrelops_home_sensor.api.pairing_validation import validated_client_name
+from squirrelops_home_sensor.db.coordinator import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +140,8 @@ class LocalEnrollmentAuthority:
         csr_fingerprint = hashlib.sha256(csr_der).hexdigest()
 
         async with self._lock:
-            try:
+            # One write transaction: an error rolls back the expiry sweep too.
+            async with transaction(self._db):
                 now = self._now().astimezone(UTC)
                 await self._db.execute(
                     "DELETE FROM pairing WHERE status = 'pending' "
@@ -163,7 +165,6 @@ class LocalEnrollmentAuthority:
                         raise LocalEnrollmentError(
                             "Enrollment request identifier does not match the original request."
                         )
-                    await self._db.commit()
                     return self._response_from_row(existing)
 
                 cursor = await self._db.execute(
@@ -201,7 +202,6 @@ class LocalEnrollmentAuthority:
                 pairing_id = cursor.lastrowid
                 if pairing_id is None:
                     raise RuntimeError("Local enrollment did not return a pairing ID.")
-                await self._db.commit()
                 return LocalEnrollmentResponse(
                     request_id=request_id,
                     pairing_id=int(pairing_id),
@@ -213,38 +213,37 @@ class LocalEnrollmentAuthority:
                     client_cert_pem=client_cert_pem,
                     cert_fingerprint=fingerprint,
                 )
-            except BaseException:
-                await self._db.rollback()
-                raise
 
     async def confirm(self, *, request_id: str, cert_fingerprint: str) -> int | None:
         request_id = _validated_request_id(request_id)
         async with self._lock:
             now = self._now().astimezone(UTC).isoformat()
-            await self._db.execute(
-                """UPDATE pairing
-                   SET status = 'active',
-                       enrollment_csr_fingerprint = NULL,
-                       enrollment_client_cert_pem = NULL,
-                       enrollment_expires_at = NULL
-                   WHERE status = 'pending'
-                     AND enrollment_request_id = ?
-                     AND client_cert_fingerprint = ?
-                     AND enrollment_expires_at > ?""",
-                (request_id, cert_fingerprint, now),
-            )
-            await self._db.commit()
-            # This active-only lookup serves two purposes: it confirms that an
-            # unexpired pending row changed state, and keeps retries idempotent
-            # after a previous confirmation already activated the same row.
-            cursor = await self._db.execute(
-                """SELECT id FROM pairing
-                   WHERE enrollment_request_id = ?
-                     AND client_cert_fingerprint = ?
-                     AND status = 'active'""",
-                (request_id, cert_fingerprint),
-            )
-            row = await cursor.fetchone()
+            # The activation and the lookup that confirms it are one write
+            # transaction.
+            async with transaction(self._db):
+                await self._db.execute(
+                    """UPDATE pairing
+                       SET status = 'active',
+                           enrollment_csr_fingerprint = NULL,
+                           enrollment_client_cert_pem = NULL,
+                           enrollment_expires_at = NULL
+                       WHERE status = 'pending'
+                         AND enrollment_request_id = ?
+                         AND client_cert_fingerprint = ?
+                         AND enrollment_expires_at > ?""",
+                    (request_id, cert_fingerprint, now),
+                )
+                # This active-only lookup serves two purposes: it confirms that an
+                # unexpired pending row changed state, and keeps retries idempotent
+                # after a previous confirmation already activated the same row.
+                cursor = await self._db.execute(
+                    """SELECT id FROM pairing
+                       WHERE enrollment_request_id = ?
+                         AND client_cert_fingerprint = ?
+                         AND status = 'active'""",
+                    (request_id, cert_fingerprint),
+                )
+                row = await cursor.fetchone()
             return int(row[0]) if row is not None else None
 
 

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from squirrelops_home_sensor.api.deps import get_db, verify_client_cert
 from squirrelops_home_sensor.api.routes_scouts import get_mimic_orchestrator
+from squirrelops_home_sensor.db.coordinator import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -408,23 +409,25 @@ async def update_decoy_config(
     _auth: dict = Depends(verify_client_cert),
 ):
     """Update decoy-specific configuration. Merges with existing config, restarts decoy."""
-    row = await _get_decoy_or_404(db, decoy_id)
-    if row["decoy_type"] == "deep":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Studio Mini configuration is release-managed and cannot be edited",
+    # Read, merge, and write in one transaction: a concurrent change to the
+    # config cannot be lost between the read and the write.
+    async with transaction(db):
+        row = await _get_decoy_or_404(db, decoy_id)
+        if row["decoy_type"] == "deep":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Studio Mini configuration is release-managed and cannot be edited",
+            )
+        existing_config = _parse_config(row["config"])
+
+        # Merge: new keys overwrite, existing keys preserved
+        merged = {**existing_config, **body}
+        now = datetime.now(UTC).isoformat()
+
+        await db.execute(
+            "UPDATE decoys SET config = ?, updated_at = ? WHERE id = ?",
+            (json_mod.dumps(merged), now, decoy_id),
         )
-    existing_config = _parse_config(row["config"])
-
-    # Merge: new keys overwrite, existing keys preserved
-    merged = {**existing_config, **body}
-    now = datetime.now(UTC).isoformat()
-
-    await db.execute(
-        "UPDATE decoys SET config = ?, updated_at = ? WHERE id = ?",
-        (json_mod.dumps(merged), now, decoy_id),
-    )
-    await db.commit()
 
     # Restart the decoy so the new config takes effect
     if row["status"] == "active":

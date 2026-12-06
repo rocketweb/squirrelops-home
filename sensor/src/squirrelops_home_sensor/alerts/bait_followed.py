@@ -107,29 +107,33 @@ class BaitFollowedRecorder:
         )
         observed_at = _bounded(payload.get("timestamp"), 64) or _now()
 
-        await self._db.execute(
-            """INSERT INTO canary_observations
-               (credential_id, canary_hostname, queried_by_ip, queried_by_mac,
-                event_seq, observed_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (credential_id, honey_name[:255], source_ip, source_mac, source_event_seq, observed_at),
-        )
-        await self._db.commit()
-
-        if device is not None and device["trusted_scanner"]:
-            logger.info(
-                "Recorded a honey-name lookup from trusted scanner %s without raising an alert",
-                source_ip,
-            )
-            return None
-
-        decoy_id = credential["decoy_id"] if credential["decoy_exists"] else None
-        decoy_name = _bounded(payload.get("decoy_name"), 128) or credential["decoy_name"]
-        planted_location = credential["planted_location"]
-        fetched_at = await self._last_fetch(decoy_id, source_ip, planted_location, observed_at)
-        issue_key = issue_key_for(credential_id, source_ip, source_mac)
-
+        # The observation, and the alert it raises, are one write
+        # transaction: a crash or a cancellation keeps both or neither.
         async with self._bus.transaction(self._db) as transaction:
+            await self._db.execute(
+                """INSERT INTO canary_observations
+                   (credential_id, canary_hostname, queried_by_ip, queried_by_mac,
+                    event_seq, observed_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    credential_id, honey_name[:255], source_ip, source_mac,
+                    source_event_seq, observed_at,
+                ),
+            )
+
+            if device is not None and device["trusted_scanner"]:
+                logger.info(
+                    "Recorded a honey-name lookup from trusted scanner %s without raising an alert",
+                    source_ip,
+                )
+                return None
+
+            decoy_id = credential["decoy_id"] if credential["decoy_exists"] else None
+            decoy_name = _bounded(payload.get("decoy_name"), 128) or credential["decoy_name"]
+            planted_location = credential["planted_location"]
+            fetched_at = await self._last_fetch(decoy_id, source_ip, planted_location, observed_at)
+            issue_key = issue_key_for(credential_id, source_ip, source_mac)
+
             existing = await self._open_alert(issue_key)
             if existing is None and source_mac:
                 existing = await self._open_alert(issue_key_for(credential_id, source_ip, None))

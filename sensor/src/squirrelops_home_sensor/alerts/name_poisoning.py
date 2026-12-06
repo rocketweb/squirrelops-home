@@ -17,9 +17,9 @@ The alert row, its ``alert.new`` or ``alert.updated`` event, and the caller's
 ``consume`` step, which marks the evidence the finding used, are one
 transaction. Either all are stored or none is, so a failed or interrupted
 write leaves the evidence free to confirm again, and a stored alert always
-has the event outbound delivery replays. The transaction runs on its own
-connection holding the database's write lock (``EventBus.isolated_transaction``):
-other work on the sensor's shared connection cannot commit part of it.
+has the event outbound delivery replays. It is a write transaction of the
+shared connection's coordinator (``EventBus.transaction``): no other writer
+can commit part of it or roll it back.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ class NamePoisoningAlertRecorder:
         """
         async with self._lock:
             try:
-                async with self._bus.isolated_transaction(self._db) as transaction:
+                async with self._bus.transaction(self._db) as transaction:
                     if consume is not None:
                         await consume(transaction.db)
                     pending = await self._stage(finding, transaction.db)
@@ -106,7 +106,7 @@ class NamePoisoningAlertRecorder:
                 )
 
     async def _stage(self, finding: Any, db: aiosqlite.Connection) -> _Pending:
-        """Write the alert row on ``db`` without committing; return its event."""
+        """Write the alert row in the caller's transaction; return its event."""
         source_ip: str = finding.source_ip
         source_mac: str | None = finding.source_mac
         issue_key = issue_key_for(source_ip, source_mac)

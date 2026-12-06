@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 from squirrelops_home_sensor.api.deps import get_db, get_privileged_ops, verify_client_cert
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.netvalidation import is_safe_scan_target
 from squirrelops_home_sensor.scanner.service_names import get_service_name
 
@@ -152,26 +153,27 @@ async def probe_ports(
         ports=body.ports,
     )
 
-    probe_results = []
-    for sr in results:
-        svc_name = get_service_name(sr.port)
-        probe_results.append(ProbeResult(
+    probe_results = [
+        ProbeResult(
             ip=sr.ip,
             port=sr.port,
-            service_name=svc_name,
+            service_name=get_service_name(sr.port),
             banner=sr.banner,
-        ))
-
-        # Persist results back to device_open_ports
-        await db.execute(
-            """UPDATE device_open_ports
-               SET service_name = COALESCE(?, device_open_ports.service_name),
-                   banner = COALESCE(?, device_open_ports.banner)
-               WHERE port = ? AND device_id IN (
-                   SELECT id FROM devices WHERE ip_address = ?
-               )""",
-            (svc_name, sr.banner, sr.port, sr.ip),
         )
+        for sr in results
+    ]
 
-    await db.commit()
+    # Persist results back to device_open_ports, after the scan: no write
+    # transaction is held across the network.
+    async with transaction(db):
+        for result in probe_results:
+            await db.execute(
+                """UPDATE device_open_ports
+                   SET service_name = COALESCE(?, device_open_ports.service_name),
+                       banner = COALESCE(?, device_open_ports.banner)
+                   WHERE port = ? AND device_id IN (
+                       SELECT id FROM devices WHERE ip_address = ?
+                   )""",
+                (result.service_name, result.banner, result.port, result.ip),
+            )
     return probe_results

@@ -10,8 +10,8 @@ Runs as a daily background task. Purges:
     seven days, and ``self_test_runs`` older than the retention period
 
 Active incidents and their linked alerts are always preserved regardless
-of age. Sequence numbers (events.seq) are never reused because the
-table uses AUTOINCREMENT.
+of age. Sequence numbers (events.seq) and alert, incident, and delivery
+ids are never reused: those tables use AUTOINCREMENT (migration V26).
 """
 
 from __future__ import annotations
@@ -21,9 +21,10 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import aiosqlite
+
+from squirrelops_home_sensor.db.coordinator import transaction
 
 logger = logging.getLogger(__name__)
 _DAILY_INTERVAL_SECONDS = 24 * 60 * 60
@@ -101,8 +102,9 @@ class AlertRetentionService:
         )
 
         result = PurgeResult()
-        await self._db.execute("SAVEPOINT alert_retention")
-        try:
+        # One write transaction: a purge applies whole or not at all, and no
+        # other writer's work is committed or rolled back with it.
+        async with transaction(self._db, label="retention purge"):
             result.alerts_purged = await self._purge_alerts(cutoff_str)
             result.incidents_purged = await self._purge_incidents(cutoff_str)
             result.self_test_connections_purged = (
@@ -125,12 +127,6 @@ class AlertRetentionService:
             )
             await self._detach_old_event_references(cutoff_str)
             result.events_purged = await self._purge_events(cutoff_str)
-        except BaseException:
-            await self._db.execute("ROLLBACK TO SAVEPOINT alert_retention")
-            await self._db.execute("RELEASE SAVEPOINT alert_retention")
-            raise
-        await self._db.execute("RELEASE SAVEPOINT alert_retention")
-        await self._db.commit()
 
         if result.total_purged > 0:
             logger.info(
@@ -157,8 +153,7 @@ class AlertRetentionService:
         active incidents and those with a notice still owed to a delivery
         method (queued, being sent, held, or in an alert event the outbox has
         not read yet): deleting one would cancel the notice without telling
-        anyone, and its id could be reused by a new alert before the outbox
-        reads the old event. A notice is delivered, or reported and finished,
+        anyone. A notice is delivered, or reported and finished,
         within 24 hours, and the next purge removes the alert."""
         await self._db.execute(
             """UPDATE security_insight_state
@@ -318,15 +313,15 @@ class AlertRetentionService:
 class AlertRetentionScheduler:
     """Run retention immediately at startup and once per day thereafter.
 
-    Each purge uses a dedicated SQLite connection so its savepoint cannot
-    accidentally include work from another coroutine sharing the sensor's
-    primary connection.
+    Each purge is one write transaction on the sensor's shared connection
+    (see ``db/coordinator.py``): no other writer can commit part of it or
+    roll it back.
     """
 
     def __init__(
         self,
         *,
-        db_path: Path,
+        db: aiosqlite.Connection,
         retention_days: int = 90,
         interval_seconds: float = _DAILY_INTERVAL_SECONDS,
     ) -> None:
@@ -334,7 +329,7 @@ class AlertRetentionScheduler:
             raise ValueError("interval_seconds must be positive")
         if not 1 <= retention_days <= 3650:
             raise ValueError("retention_days must be between 1 and 3650")
-        self._db_path = Path(db_path)
+        self._db = db
         self._retention_days = retention_days
         self._interval_seconds = interval_seconds
         self._shutdown = asyncio.Event()
@@ -386,18 +381,11 @@ class AlertRetentionScheduler:
                 continue
 
     async def _purge_once(self) -> PurgeResult:
-        db = await aiosqlite.connect(str(self._db_path))
-        try:
-            db.row_factory = aiosqlite.Row
-            await db.execute("PRAGMA foreign_keys = ON")
-            await db.execute("PRAGMA busy_timeout = 30000")
-            service = AlertRetentionService(
-                db=db,
-                retention_days=self._retention_days,
-            )
-            return await service.purge()
-        finally:
-            await db.close()
+        service = AlertRetentionService(
+            db=self._db,
+            retention_days=self._retention_days,
+        )
+        return await service.purge()
 
 
 def _format_iso(dt: datetime) -> str:

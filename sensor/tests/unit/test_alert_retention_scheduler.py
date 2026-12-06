@@ -24,7 +24,7 @@ def test_retention_service_rejects_destructive_day_bounds(
         )
     with pytest.raises(ValueError, match="between 1 and 3650"):
         AlertRetentionScheduler(
-            db_path=tmp_path / "squirrelops.db",
+            db=object(),  # type: ignore[arg-type]
             retention_days=retention_days,
         )
 
@@ -35,7 +35,7 @@ async def test_scheduler_runs_immediately_and_retries_after_a_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     scheduler = AlertRetentionScheduler(
-        db_path=tmp_path / "squirrelops.db",
+        db=object(),  # type: ignore[arg-type]
         retention_days=90,
         interval_seconds=0.01,
     )
@@ -62,7 +62,7 @@ async def test_scheduler_runs_immediately_and_retries_after_a_failure(
 @pytest.mark.asyncio
 async def test_scheduler_stop_is_idempotent_before_start(tmp_path) -> None:
     scheduler = AlertRetentionScheduler(
-        db_path=tmp_path / "squirrelops.db",
+        db=object(),  # type: ignore[arg-type]
         retention_days=90,
     )
 

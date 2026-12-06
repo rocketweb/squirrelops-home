@@ -33,6 +33,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.selftest.alerting import TripwireAlert
 from squirrelops_home_sensor.selftest.model import (
     SKIPPED_TWICE_REASON,
@@ -564,41 +565,43 @@ class SelfTestService:
 
     async def _record(self, result: RunResult) -> None:
         async with self._record_lock:
-            cursor = await self._db.execute(
-                """INSERT INTO self_test_runs
-                   (started_at, finished_at, mode, result, detail)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    result.started_at,
-                    result.finished_at,
+            # The run row and the alert it opens or resolves are one write
+            # transaction (the alert's own transaction joins it).
+            async with transaction(self._db):
+                cursor = await self._db.execute(
+                    """INSERT INTO self_test_runs
+                       (started_at, finished_at, mode, result, detail)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        result.started_at,
+                        result.finished_at,
+                        result.mode,
+                        result.result,
+                        json.dumps(result.detail(), sort_keys=True),
+                    ),
+                )
+                result.run_id = cursor.lastrowid
+                logger.log(
+                    logging.WARNING if result.result == "failed" else logging.INFO,
+                    "Tripwire self-test (%s): %s%s",
                     result.mode,
                     result.result,
-                    json.dumps(result.detail(), sort_keys=True),
-                ),
-            )
-            await self._db.commit()
-            result.run_id = cursor.lastrowid
-            logger.log(
-                logging.WARNING if result.result == "failed" else logging.INFO,
-                "Tripwire self-test (%s): %s%s",
-                result.mode,
-                result.result,
-                "" if not result.failing else f" ({len(result.failing)} failing)",
-            )
-            # An app probe covers one decoy and its user sees the outcome at
-            # once, so only full local runs open or resolve the alert.
-            if result.mode == "from_app":
-                return
-            if result.result == "failed":
-                await self._alert.raise_failure(
-                    reason="failed",
-                    failing=result.failing,
-                    now=result.finished_at,
-                    run_id=result.run_id,
-                    last_passed_at=await self._last_passed_at(),
+                    "" if not result.failing else f" ({len(result.failing)} failing)",
                 )
-            elif result.result in ("passed", "partial"):
-                await self._alert.resolve(now=result.finished_at, run_id=result.run_id)
+                # An app probe covers one decoy and its user sees the outcome at
+                # once, so only full local runs open or resolve the alert.
+                if result.mode == "from_app":
+                    return
+                if result.result == "failed":
+                    await self._alert.raise_failure(
+                        reason="failed",
+                        failing=result.failing,
+                        now=result.finished_at,
+                        run_id=result.run_id,
+                        last_passed_at=await self._last_passed_at(),
+                    )
+                elif result.result in ("passed", "partial"):
+                    await self._alert.resolve(now=result.finished_at, run_id=result.run_id)
 
     async def _last_passed_at(self) -> str | None:
         cursor = await self._db.execute(

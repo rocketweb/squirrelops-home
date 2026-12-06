@@ -249,14 +249,15 @@ def _resolve_network_interface(configured: str, sensor_ip: str) -> str:
 
 
 async def open_db(db_path: Path) -> Any:
-    """Open the SQLite database."""
-    import aiosqlite
+    """Open the sensor's shared SQLite connection.
+
+    Every write on it goes through its write coordinator
+    (``db.coordinator.transaction()``); see ``db/coordinator.py``.
+    """
+    from squirrelops_home_sensor.db.coordinator import connect_database
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    db = await aiosqlite.connect(str(db_path))
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA foreign_keys = ON")
-    return db
+    return await connect_database(db_path)
 
 
 async def run_migrations(db: Any) -> None:
@@ -266,14 +267,13 @@ async def run_migrations(db: Any) -> None:
     await apply_migrations(db)
 
 
-def create_retention_scheduler(config: dict[str, Any]) -> Any:
-    """Create the daily retention scheduler on its own SQLite connection."""
+def create_retention_scheduler(config: dict[str, Any], db: Any) -> Any:
+    """Create the daily retention scheduler on the shared connection."""
     from squirrelops_home_sensor.alerts.retention import AlertRetentionScheduler
 
-    data_dir = Path(config.get("sensor", {}).get("data_dir", "./data"))
     retention_days = int(config.get("alerts", {}).get("retention_days", 90))
     return AlertRetentionScheduler(
-        db_path=data_dir / "squirrelops.db",
+        db=db,
         retention_days=retention_days,
     )
 
@@ -1509,9 +1509,9 @@ async def run_sensor(
         await run_migrations(db)
 
         # 3a. Start daily history retention only after the schema is current.
-        # The scheduler uses a separate SQLite connection and runs once
-        # immediately, then every 24 hours.
-        retention_scheduler = create_retention_scheduler(config)
+        # Each purge is one write transaction on the shared connection; it
+        # runs once immediately, then every 24 hours.
+        retention_scheduler = create_retention_scheduler(config, db)
         runtime.retention_scheduler = retention_scheduler
         runtime.retention_start_attempted = True
         await retention_scheduler.start()

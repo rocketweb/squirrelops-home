@@ -15,9 +15,12 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
+from squirrelops_home_sensor.db.coordinator import connect_database
+from tests.fake_event_transactions import TransactionalFake
+
 # -- Lightweight event bus stub --------------------------------------
 
-class StubEventBus:
+class StubEventBus(TransactionalFake):
     """Minimal event bus for testing. Tracks published events and allows
     subscribers to receive them."""
 
@@ -26,7 +29,9 @@ class StubEventBus:
         self._subscribers: dict[str, list[Any]] = {}
         self._next_seq = 1
 
-    async def publish(self, event_type: str, payload: dict[str, Any]) -> int:
+    async def publish(
+        self, event_type: str, payload: dict[str, Any], source_id: str | None = None
+    ) -> int:
         seq = self._next_seq
         self._next_seq += 1
         self.published.append((event_type, payload))
@@ -93,7 +98,7 @@ CREATE TABLE events (
 @pytest_asyncio.fixture
 async def db():
     """Create an in-memory SQLite database with the required schema."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await conn.executescript(SCHEMA_SQL)
         await conn.commit()
