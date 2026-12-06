@@ -26,6 +26,11 @@
     </dict>
     <key>RunAtLoad</key>
     <true/>
+    <!-- Restart on every exit. launchd cannot vary KeepAlive or
+         ThrottleInterval by exit code, so the sensor backs off itself:
+         after exit code 78 (API port taken on one of its addresses) it waits
+         30 to 300 seconds before exiting; exit code 75 (verified LAN address
+         changed) restarts at once onto the new address. -->
     <key>KeepAlive</key>
     <true/>
     <!-- Ordered mDNS, scan/scout, guest and network cleanup exceeds the

@@ -188,6 +188,10 @@ def mock_subsystems() -> dict[str, Any]:
     mocks["create_app"] = mock_create_app
     mocks["app"] = mock_app
 
+    # API listen sockets: the real bind is exercised in
+    # test_api_listener_binding.py; here nothing touches a real port.
+    mocks["bind_listen_sockets"] = MagicMock(return_value=[])
+
     # Uvicorn server
     mock_server = MagicMock()
     mock_server.serve = AsyncMock()
@@ -316,6 +320,12 @@ def patched(mock_subsystems: dict[str, Any]):
             patch(
                 "squirrelops_home_sensor.__main__._RuntimeManagedServer",
                 mock_subsystems["uvicorn_server_cls"],
+            )
+        )
+        stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.bind_listen_sockets",
+                mock_subsystems["bind_listen_sockets"],
             )
         )
         stack.enter_context(
@@ -986,8 +996,8 @@ class TestEntryPointStartup:
         mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
         await run_sensor(config_path=str(config_file), port=9443, no_tls=False)
 
-        uvicorn_config = mock_subsystems["uvicorn_server_cls"].call_args.args[0]
-        assert uvicorn_config.host == "127.0.0.1"
+        mock_subsystems["bind_listen_sockets"].assert_called_once_with(("127.0.0.1",), 9443)
+        mock_subsystems["uvicorn_server"].serve.assert_awaited_once_with(sockets=[])
 
     @pytest.mark.asyncio
     async def test_helper_capability_failure_aborts_before_mimic_start(

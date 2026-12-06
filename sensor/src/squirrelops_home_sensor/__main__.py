@@ -7,19 +7,25 @@ Usage::
 Startup sequence:
     1. Parse CLI arguments
     2. Load configuration from YAML (or defaults)
-    3. Open SQLite database and run migrations
-    4. Initialise the internal event bus
-    5. Initialise the scan loop
-    6. Initialise the decoy orchestrator
-    7. Create the FastAPI application with dependency injection
-    8. Start the uvicorn server
-    9. On shutdown signal: stop scan loop, stop decoys, close database
+    3. Resolve the physical LAN and bind the API's listen addresses
+    4. Open SQLite database and run migrations
+    5. Initialise the internal event bus
+    6. Initialise the scan loop
+    7. Initialise the decoy orchestrator
+    8. Create the FastAPI application with dependency injection
+    9. Start the uvicorn server on the bound sockets
+    10. On shutdown signal: stop scan loop, stop decoys, close database
+
+Exit codes: 0 after a normal stop, 78 when the API port cannot be bound on an
+address the sensor needs, 75 when the verified LAN address changed and the
+sensor must start again on the new one. See squirrelops_home_sensor.api.listener.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import inspect
 import logging
 import os
@@ -35,6 +41,18 @@ from typing import Any
 
 import uvicorn
 
+from squirrelops_home_sensor.api.listener import (
+    ApiListenerExitError,
+    ApiListenerUnavailableError,
+    LanAddressChangedError,
+    LanAddressWatcher,
+    bind_listen_sockets,
+    clear_listener_failures,
+    close_sockets,
+    listen_on,
+    plan_listen_addresses,
+    record_listener_failure,
+)
 from squirrelops_home_sensor.app import create_app  # noqa: F401 -- patched in tests
 
 logger = logging.getLogger("squirrelops_home_sensor")
@@ -850,17 +868,28 @@ def create_secret_store(config: dict[str, Any]) -> Any:
     )
 
 
-def create_mdns_advertiser(config: dict[str, Any], port: int) -> Any:
-    """Create the mDNS service advertiser."""
-    from squirrelops_home_sensor.mdns import ServiceAdvertiser
+def create_mdns_advertiser(config: dict[str, Any], port: int, plan: Any) -> Any:
+    """Create the mDNS service advertiser for the address the API listens on.
+
+    ``plan`` is the API's ``ListenPlan``. Its LAN address is advertised
+    exactly. An operator's wildcard bind keeps the interface heuristics, and
+    an API on loopback only is not advertised at all. The constrained Linux
+    helper always advertises the host's LAN address, where Docker publishes
+    the port.
+    """
+    from squirrelops_home_sensor.mdns import NoAdvertisement, ServiceAdvertiser
 
     sensor_name = config.get("sensor", {}).get("name", "SquirrelOps")
-    route_selected_ip = _sensor_ip_for_config(config, "")
-    return ServiceAdvertiser(
-        name=sensor_name,
-        port=port,
-        preferred_ip=route_selected_ip or None,
-    )
+    if plan.wildcard:
+        route_selected_ip = _sensor_ip_for_config(config, "")
+        return ServiceAdvertiser(
+            name=sensor_name,
+            port=port,
+            preferred_ip=route_selected_ip or None,
+        )
+    if plan.lan_address is None:
+        return NoAdvertisement("the API listens on loopback only")
+    return ServiceAdvertiser(name=sensor_name, port=port, address=plan.lan_address)
 
 
 def create_orchestrator(
@@ -1315,6 +1344,10 @@ class _RuntimeResources:
         self.local_pairing_start_attempted = False
         self.local_enrollment: Any | None = None
         self.local_enrollment_start_attempted = False
+        self.api_sockets: list[socket.socket] = []
+        # Set when the sensor must exit with a documented code after an
+        # otherwise orderly shutdown (for example, the verified LAN moved).
+        self.exit_reason: ApiListenerExitError | None = None
         self.cleaned = False
 
 
@@ -1336,6 +1369,12 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
             errors.append(exc)
             logger.exception("%s failed during sensor shutdown", label)
             return None
+
+    if runtime.api_sockets:
+        # Uvicorn closes its servers on a normal stop; these may never have
+        # been served if startup failed after the bind.
+        close_sockets(runtime.api_sockets)
+        runtime.api_sockets = []
 
     if (
         runtime.retention_scheduler is not None
@@ -1560,6 +1599,26 @@ async def run_sensor(
         # Resolve the physical LAN before opening state or starting background
         # tasks. The helper remains the authority at every later mutation.
         await resolve_runtime_network(config)
+
+        # Claim the API's addresses before anything is published on the
+        # network or opened on disk: a taken port is then one error with
+        # nothing to unwind. The sockets listen only once the API can answer.
+        listen_plan = plan_listen_addresses(config, no_tls=no_tls)
+        listener_data_dir = config["sensor"].get("data_dir", "./data")
+        try:
+            runtime.api_sockets = bind_listen_sockets(listen_plan.addresses, port)
+        except ApiListenerUnavailableError as error:
+            error.retry_after = record_listener_failure(listener_data_dir)
+            raise
+        clear_listener_failures(listener_data_dir)
+        logger.info(
+            "API will listen on %s (%s)",
+            ", ".join(
+                f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+                for address in listen_plan.addresses
+            ),
+            listen_plan.source,
+        )
 
         # 2. Open database
         data_dir = config.get("sensor", {}).get("data_dir", "./data")
@@ -2024,16 +2083,17 @@ async def run_sensor(
             ClientCertWebSocketProtocol,
         )
 
-        bind_host = "127.0.0.1" if no_tls else "0.0.0.0"
         if no_tls:
             logger.warning(
                 "TLS disabled for development; API restricted to %s",
-                bind_host,
+                ", ".join(listen_plan.addresses),
             )
 
+        # The sockets bound at startup are served; host and port here only
+        # label uvicorn's configuration.
         uvicorn_config = uvicorn.Config(
             app=app,
-            host=bind_host,
+            host=listen_plan.addresses[0],
             port=port,
             log_level="info",
             log_config=None,
@@ -2044,8 +2104,8 @@ async def run_sensor(
         )
         server = _RuntimeManagedServer(uvicorn_config, runtime=runtime)
 
-        # 10. Start mDNS advertisement
-        mdns = create_mdns_advertiser(config, port)
+        # 10. Start mDNS advertisement of the address the API listens on
+        mdns = create_mdns_advertiser(config, port, listen_plan)
         runtime.mdns = mdns
         runtime.mdns_start_attempted = True
         await mdns.start()
@@ -2145,15 +2205,66 @@ async def run_sensor(
                 "with --show-pairing-code"
             )
 
+        lan_watch: asyncio.Task[None] | None = None
+        if listen_plan.follows_verified_lan and listen_plan.lan_address:
+            lan_watch = asyncio.create_task(
+                _watch_verified_lan(listen_plan.lan_address, runtime, server),
+                name="api-lan-watch",
+            )
         try:
-            await server.serve()
+            try:
+                listen_on(runtime.api_sockets, port)
+            except ApiListenerUnavailableError as error:
+                error.retry_after = record_listener_failure(listener_data_dir)
+                raise
+            await server.serve(sockets=runtime.api_sockets)
         except asyncio.CancelledError:
             logger.info("Shutdown signal received -- stopping sensor")
+        finally:
+            if lan_watch is not None:
+                lan_watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await lan_watch
+        if runtime.exit_reason is not None:
+            raise runtime.exit_reason
     finally:
         startup_or_run_failed = sys.exc_info()[0] is not None
         cleanup_errors = await _cleanup_runtime(runtime)
         if cleanup_errors and not startup_or_run_failed:
             raise RuntimeError("Sensor shutdown did not complete cleanly") from cleanup_errors[0]
+
+
+async def _watch_verified_lan(
+    bound_address: str,
+    runtime: _RuntimeResources,
+    server: Any,
+) -> None:
+    """Stop the sensor, for a restart, once the verified LAN address moved."""
+    from squirrelops_home_sensor.privileged.helper import create_privileged_ops
+
+    def restart(new_address: str) -> None:
+        runtime.exit_reason = LanAddressChangedError(bound_address, new_address)
+        logger.warning(
+            "Verified LAN address moved from %s to %s; stopping the sensor",
+            bound_address,
+            new_address,
+        )
+        server.should_exit = True
+
+    await LanAddressWatcher(
+        bound_address,
+        verify=create_privileged_ops().lan_context,
+        on_change=restart,
+    ).run()
+
+
+def exit_for_listener(error: ApiListenerExitError) -> None:
+    """Log one line, hold for the back-off, and exit with the documented code."""
+    logger.log(error.log_level, "%s", error.operator_message())
+    if error.retry_after > 0:
+        # Nothing is bound, published or open: SIGTERM may end this at once.
+        time.sleep(error.retry_after)
+    sys.exit(error.exit_code)
 
 
 # ---------------------------------------------------------------------------
@@ -2214,6 +2325,8 @@ def main() -> None:
         # restarts; SIGTERM still ends the wait at once.
         time.sleep(SCHEMA_FAILURE_RETRY_SECONDS)
         sys.exit(EXIT_SCHEMA_MIGRATION_FAILED)
+    except ApiListenerExitError as error:
+        exit_for_listener(error)
 
 
 if __name__ == "__main__":

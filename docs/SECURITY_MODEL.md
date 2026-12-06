@@ -21,8 +21,26 @@ authorized service rather than moving root privileges into the app or sensor.
 
 ## LAN API exposure
 
-The production sensor listens on all IPv4 interfaces so a paired app elsewhere
-on the LAN can reach it. Every protected HTTP route requires a verified client
+The production sensor's API listens on two addresses only: the physical LAN
+address the privileged helper verifies at startup, so a paired app elsewhere on
+the LAN can reach it, and `127.0.0.1`, for the app on the sensor's own Mac. It
+never binds the wildcard address, so VPN, tailnet and other interfaces, and the
+decoys' virtual addresses, carry no API listener. mDNS advertises exactly the
+LAN address the API listens on. Both addresses are bound before any decoy,
+virtual address, or packet-filter rule is created; if one is taken the sensor
+logs one critical line and exits with code 78 without publishing anything. When
+the verified LAN address later changes, the sensor stops in order and exits
+with code 75 so launchd starts it on the new address.
+
+The constrained Linux deployment listens on the sensor's private bridge address
+and loopback inside its container; Docker's port publication on the host
+decides which host addresses forward to it. An operator can replace the
+automatic addresses with `sensor.bind_addresses` in the configuration file or
+`SQUIRRELOPS_SENSOR__BIND_ADDRESSES`. A paired client can neither change nor
+persist that setting through `PUT /config`. `--no-tls` development runs listen
+on `127.0.0.1` only, whatever the setting says.
+
+Every protected HTTP route requires a verified client
 certificate, the WebSocket authenticates the same certificate, proxy headers
 are ignored, and plaintext development authentication is restricted to a
 literal loopback peer. mDNS is discovery only and is not an authorization

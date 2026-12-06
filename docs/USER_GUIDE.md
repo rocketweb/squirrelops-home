@@ -280,6 +280,47 @@ encrypted certificate exchange, and mutual TLS.
 
 `--no-tls` is also development-only. It always forces the API to bind to loopback, and non-TLS bearer or fingerprint authentication is rejected for non-loopback peers.
 
+### Where the Sensor API Listens
+
+The sensor's API, on port 8443, listens on two addresses only:
+
+- The Mac's physical LAN address, the one the privileged helper verifies when
+  the sensor starts (the log line `Verified physical LAN: interface=...
+  address=...`). Paired Macs elsewhere on the network use it.
+- `127.0.0.1`, for the app on the sensor's own Mac.
+
+It does not listen on VPN, tailnet, or other interfaces, or on the decoys'
+virtual addresses, so another service can use port 8443 on those addresses.
+mDNS advertises the LAN address the API listens on.
+
+If the Mac's LAN address changes, for example a new DHCP lease or a move from
+Wi-Fi to Ethernet that drops the old address, the sensor notices within about
+a minute, stops in order, and exits with code 75. launchd starts it again on
+the new address, where it advertises itself again. When the address is gone
+only briefly, as while Wi-Fi roams, nothing restarts.
+
+The Docker sensor listens on its private bridge address and `127.0.0.1`
+inside the container. Docker's port publication decides which host addresses
+reach it; the compose file's `"8443:8443"` publishes on every host address.
+To publish on the LAN address only, write it as `"192.0.2.10:8443:8443"` with
+your host's LAN address.
+
+To choose the addresses yourself, list them in the sensor configuration file
+(`/Library/SquirrelOps/sensor/config.yaml` for the package), then restart the
+sensor:
+
+```yaml
+sensor:
+  bind_addresses: ["192.0.2.10", "127.0.0.1"]
+```
+
+For Docker, set `SQUIRRELOPS_SENSOR__BIND_ADDRESSES=192.0.2.10,127.0.0.1`
+instead. The list replaces the automatic choice exactly: include `127.0.0.1`
+for the app on the same Mac or for the Docker health check. A listed address
+is not followed when the LAN changes. `0.0.0.0` is accepted with a warning and
+exposes the API on every interface again. `--no-tls` ignores the list, and a
+paired app cannot change it.
+
 ### Learning status and current limits
 
 The source includes baseline storage, an anomaly detector, a learning-status
@@ -1914,6 +1955,7 @@ Shows the installed Home distribution and sensor versions with a **Check for Upd
 - The sensor hasn't finished starting: wait 30 seconds after running the install script, then check logs
 - The Mac and sensor are on different subnets/VLANs: they must be on the same Layer 2 network for mDNS discovery
 - mDNS traffic is being blocked: check your router's firewall settings for multicast DNS (port 5353)
+- The sensor has no LAN address to offer: it advertises only the LAN address its API listens on, and a sensor listening on `127.0.0.1` alone is not advertised
 
 **Docker sensor:**
 ```bash
@@ -1924,6 +1966,53 @@ docker compose -f /opt/squirrelops/docker-compose.yml logs -f
 ```bash
 tail -f /Library/SquirrelOps/sensor/logs/squirrelops-sensor.log
 ```
+
+### Sensor Keeps Restarting: Port 8443 Is in Use
+
+**Symptoms:** The app shows "Could not connect to the server" or stays
+Disconnected, and the sensor log repeats a critical line such as
+`API port 8443 is already in use on 127.0.0.1:8443`.
+`sudo launchctl print system/com.squirrelops.sensor` shows
+`last exit code = 78`.
+
+Another program is listening on port 8443 on an address the sensor needs: its
+LAN address, `127.0.0.1`, or every address of the Mac. The sensor starts
+nothing else when this happens: no decoys, virtual addresses, or
+packet-filter rules. It logs one line and exits with code 78, and launchd
+starts it again. Each failure in a row waits longer before exiting, from 30
+seconds up to 5 minutes, so the log does not fill.
+
+Find the program holding the port:
+
+```bash
+sudo lsof -nP -iTCP:8443 -sTCP:LISTEN
+```
+
+A second copy of the sensor, such as one run from source while the package is
+installed, or a local web server or development proxy, are common causes.
+Stop that program or move it to another port, then start the sensor without
+waiting for its next attempt:
+
+```bash
+sudo launchctl kickstart -k system/com.squirrelops.sensor
+```
+
+Before 2.3.0 the sensor also failed this way when a service held port 8443 on
+a different address, for example Tailscale Serve on the Mac's tailnet address,
+because the sensor listened on every address. That no longer conflicts; see
+[Where the Sensor API Listens](#where-the-sensor-api-listens).
+
+If the line says the address is not assigned to this host, a
+`sensor.bind_addresses` entry names an address the Mac does not have. Correct
+or remove the entry.
+
+Sensor exit codes under launchd:
+
+| Code | Meaning |
+|------|---------|
+| 0 | Stopped normally |
+| 75 | The LAN address changed; launchd starts the sensor on the new one |
+| 78 | The API port could not be bound on an address the sensor needs |
 
 ### Can't Find the Setup Key
 
@@ -1960,6 +2049,8 @@ Then retrieve the new code using the methods above.
 - The sensor process has stopped
 - Network connectivity between the Mac and sensor device is broken
 - The sensor crashed and hasn't restarted
+- Port 8443 is in use on one of the sensor's addresses (see
+  [Sensor Keeps Restarting: Port 8443 Is in Use](#sensor-keeps-restarting-port-8443-is-in-use))
 - A decoy-heavy packaged upgrade is still restoring persisted virtual IPs and
   listeners under launchd
 
