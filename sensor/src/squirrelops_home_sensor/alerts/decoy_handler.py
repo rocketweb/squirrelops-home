@@ -256,18 +256,6 @@ class DecoyAlertHandler:
                             payload.get("source_ip", "unknown"),
                             payload.get("dest_port", "?"),
                         )
-                    elif await self._is_trusted_scanner(payload):
-                        # The operator said this device is theirs. Keep the
-                        # forensic record and the decoy counters, skip the
-                        # alert. Credential use never takes this branch.
-                        alert_id = None
-                        suppressed_as_trusted = True
-                        logger.info(
-                            "Recorded decoy activity from trusted scanner %s "
-                            "on port %s without raising an alert",
-                            payload.get("source_ip", "unknown"),
-                            payload.get("dest_port", "?"),
-                        )
                     elif payload.get("credential_used"):
                         # The matching credential event is critical and carries
                         # the same connection. Avoid a redundant high alert.
@@ -277,7 +265,7 @@ class DecoyAlertHandler:
                             "critical credential alert"
                         )
                     else:
-                        alert_id, is_new_alert = (
+                        alert_id, is_new_alert, suppressed_as_trusted = (
                             await self._create_or_update_trip_alert(
                                 payload,
                                 source_event_seq=source_event_seq,
@@ -408,20 +396,6 @@ class DecoyAlertHandler:
             )
         )
 
-    async def _is_trusted_scanner(self, payload: dict[str, Any]) -> bool:
-        """Whether the source is a device the operator marked as their own scanner.
-
-        The device is the one ``_source_device`` names, so a device that
-        takes a trusted scanner's old address does not inherit its
-        exemption. Read at event time, not cached: flipping the flag in the
-        app takes effect on the next connection, in either direction.
-        """
-        source_ip = payload.get("source_ip")
-        if not isinstance(source_ip, str) or not source_ip:
-            return False
-        device, _ = await self._source_device(payload)
-        return bool(device and device["trusted_scanner"])
-
     @staticmethod
     def _is_discovery_probe(payload: dict[str, Any]) -> bool:
         """Recognize protocol-defined client discovery that we solicited.
@@ -455,13 +429,16 @@ class DecoyAlertHandler:
         payload: dict[str, Any],
         *,
         source_event_seq: int,
-    ) -> tuple[int | None, bool]:
+    ) -> tuple[int | None, bool, bool]:
         """Create one unread alert per source and fold its scan burst into it.
 
         ``decoy_connections`` remains the one-row-per-connection forensic log.
         ``home_alerts`` is the human attention surface, so repeated hits from
         one source update the same unread alert instead of producing hundreds
         of indistinguishable high-severity rows.
+
+        Returns the alert's id (``None`` if none was written), whether it is
+        new, and whether the source is a trusted scanner, which raises none.
         """
         source_ip = str(payload.get("source_ip") or "unknown")
         async with self._event_bus.transaction(self._db) as transaction:
@@ -470,6 +447,21 @@ class DecoyAlertHandler:
             # one belongs to the device that held the address before. An alert
             # recorded before any hardware address was known can still fold.
             device, source_mac = await self._source_device(payload)
+            if device is not None and device["trusted_scanner"]:
+                # The operator said this device is theirs: keep the forensic
+                # record and the decoy counters, skip the alert. Decided in
+                # the transaction that would write the alert, so only a
+                # committed flag, as it stands now, can suppress one. The
+                # device is the one ``_source_device`` names: a device that
+                # takes a trusted scanner's old address does not inherit its
+                # exemption. Credential use never reaches this branch.
+                logger.info(
+                    "Recorded decoy activity from trusted scanner %s "
+                    "on port %s without raising an alert",
+                    source_ip,
+                    payload.get("dest_port", "?"),
+                )
+                return None, False, True
             cursor = await self._db.execute(
                 """SELECT alert.*, incident.status AS incident_status
                    FROM home_alerts alert
@@ -499,7 +491,7 @@ class DecoyAlertHandler:
                     payload,
                     source_event_seq=source_event_seq,
                 )
-                return alert_id, alert_id is not None
+                return alert_id, alert_id is not None, False
 
             now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             detail = self._merged_trip_detail(existing, payload, observed_at=now)
@@ -553,7 +545,7 @@ class DecoyAlertHandler:
                     payload,
                     source_event_seq=source_event_seq,
                 )
-                return alert_id, alert_id is not None
+                return alert_id, alert_id is not None, False
 
             incident_id = existing["incident_id"]
             if incident_id is not None:
@@ -619,7 +611,7 @@ class DecoyAlertHandler:
             int(detail["connection_count"]),
             endpoint_count,
         )
-        return int(existing["id"]), False
+        return int(existing["id"]), False, False
 
     @staticmethod
     def _merged_trip_detail(

@@ -92,24 +92,27 @@ class BaitFollowedRecorder:
         ):
             logger.error("Ignored a honey-name lookup with an invalid payload")
             return None
-        credential = await self._credential(credential_id)
-        if credential is None:
-            logger.warning("Ignored a lookup for a honey name with no planted credential")
-            return None
-
         # The hardware address recorded when the lookup arrived. A lookup
         # published before that was recorded carries only ``source_mac``.
         hardware = observed_hardware(payload)
         observed_mac = _mac(hardware.mac) if hardware.checked else _mac(payload.get("source_mac"))
-        device = await self._device(source_ip, observed_mac, unseen=hardware.checked)
-        source_mac = observed_mac or (
-            str(device["mac_address"]).lower() if device and device["mac_address"] else None
-        )
         observed_at = _bounded(payload.get("timestamp"), 64) or _now()
 
         # The observation, and the alert it raises, are one write
-        # transaction: a crash or a cancellation keeps both or neither.
+        # transaction: a crash or a cancellation keeps both or neither. The
+        # credential and the device, which decide whether there is an alert
+        # (the trusted-scanner exemption) and what it says, are read in it:
+        # only committed rows, as they stand when the alert is written, can
+        # decide it.
         async with self._bus.transaction(self._db) as transaction:
+            credential = await self._credential(credential_id)
+            if credential is None:
+                logger.warning("Ignored a lookup for a honey name with no planted credential")
+                return None
+            device = await self._device(source_ip, observed_mac, unseen=hardware.checked)
+            source_mac = observed_mac or (
+                str(device["mac_address"]).lower() if device and device["mac_address"] else None
+            )
             await self._db.execute(
                 """INSERT INTO canary_observations
                    (credential_id, canary_hostname, queried_by_ip, queried_by_mac,

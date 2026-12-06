@@ -31,13 +31,16 @@ from typing import Any
 import pytest
 
 from squirrelops_home_sensor.__main__ import open_db, run_migrations
+from squirrelops_home_sensor.alerts.bait_followed import BaitFollowedRecorder
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.api.routes_alerts import list_alerts, mark_alert_read
+from squirrelops_home_sensor.api.routes_devices import DeviceUpdateRequest, update_device
 from squirrelops_home_sensor.api.routes_system import status
 from squirrelops_home_sensor.api.ws import _replay_events
+from squirrelops_home_sensor.db.coordinator import TransactionObserver, coordinator_for
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
-from tests.integration.test_shared_connection_writes import Pause, _settle
+from tests.integration.test_shared_connection_writes import Pause, _seed_device, _settle
 
 pytestmark = pytest.mark.asyncio
 
@@ -280,6 +283,136 @@ async def test_the_database_runs_in_wal_mode_with_a_separate_reader(tmp_path) ->
         await db.close()
     # The last connection to close checkpoints and removes the sidecars.
     assert not Path(f"{path}-wal").exists()
+
+
+# ---------------------------------------------------------------------------
+# High 2: an exemption that never commits suppresses a real trip
+# ---------------------------------------------------------------------------
+
+
+async def test_an_uncommitted_scanner_exemption_cannot_suppress_a_trip(tmp_path) -> None:
+    """At d759416 the trip handler read ``trusted_scanner`` before it took
+    the coordinator, so it saw the device update's uncommitted flag and
+    suppressed the alert; the update then rolled back. The database ended
+    with an untrusted device, one connection record, and zero alerts. Fails
+    there with ``0 == 1``."""
+    db, bus, _ = await _open(tmp_path)
+    try:
+        device_id = await _seed_device(db, ip=TRIP_IP)
+        handler = DecoyAlertHandler(db=db, event_bus=bus)
+        decoy_id = await _seed_decoy(db)
+        payload = {
+            "source_ip": TRIP_IP, "source_port": 40001, "dest_port": 22,
+            "decoy_id": decoy_id, "timestamp": NOW,
+        }
+        seq = await bus.publish("decoy.trip", payload)
+
+        pause = Pause(db, lambda sql: sql.startswith("UPDATE devices SET trusted_scanner"))
+        update = asyncio.create_task(
+            update_device(
+                device_id, DeviceUpdateRequest(trusted_scanner=True), db=db, _auth={}
+            )
+        )
+        await asyncio.wait_for(pause.reached.wait(), 5)
+        trip = asyncio.create_task(_trip(handler, seq, payload))
+        await _settle()
+        update.cancel()
+        pause.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await update
+        await asyncio.wait_for(trip, 5)
+
+        assert await _scalar(db, "SELECT trusted_scanner FROM devices WHERE id = ?", device_id) == 0
+        assert await _scalar(db, "SELECT COUNT(*) FROM decoy_connections") == 1
+        assert await _scalar(db, "SELECT COUNT(*) FROM home_alerts") == 1
+    finally:
+        await db.close()
+
+
+async def test_a_revoked_exemption_committed_before_the_alert_write_is_honoured(
+    tmp_path,
+) -> None:
+    """The decision belongs in the transaction that writes the alert. At
+    d759416 the handler read the device (trusted), then waited for the
+    coordinator; the operator's revocation committed meanwhile, and the
+    handler still suppressed the alert from its earlier read. Fails there
+    with ``0 == 1``."""
+    db, bus, _ = await _open(tmp_path)
+    try:
+        device_id = await _seed_device(db, ip=TRIP_IP)
+        await db.execute("UPDATE devices SET trusted_scanner = 1 WHERE id = ?", (device_id,))
+        await db.commit()
+        handler = DecoyAlertHandler(db=db, event_bus=bus)
+        decoy_id = await _seed_decoy(db)
+        payload = {
+            "source_ip": TRIP_IP, "source_port": 40002, "dest_port": 22,
+            "decoy_id": decoy_id, "timestamp": NOW,
+        }
+        seq = await bus.publish("decoy.trip", payload)
+
+        class RevokeOnFirstWait(TransactionObserver):
+            done = False
+
+            async def waiting(self, label: str) -> None:
+                if not self.done:
+                    self.done = True
+                    await update_device(
+                        device_id, DeviceUpdateRequest(trusted_scanner=False),
+                        db=db, _auth={},
+                    )
+
+        coordinator_for(db).observers.append(RevokeOnFirstWait())
+        await _trip(handler, seq, payload)
+        assert await _scalar(db, "SELECT COUNT(*) FROM home_alerts") == 1
+    finally:
+        await db.close()
+
+
+async def test_an_uncommitted_exemption_cannot_suppress_a_honey_name_alert(
+    tmp_path,
+) -> None:
+    """The honey-name recorder read the device before its transaction and
+    used the saved flag inside it. At d759416 a lookup recorded while the
+    device update was paused raised no alert although the exemption rolled
+    back. Fails there with ``0 == 1``."""
+    db, bus, _ = await _open(tmp_path)
+    try:
+        device_id = await _seed_device(db, ip=TRIP_IP)
+        decoy_id = await _seed_decoy(db)
+        cursor = await db.execute(
+            """INSERT INTO planted_credentials (credential_type, credential_value,
+               planted_location, decoy_id, created_at)
+               VALUES ('env_file', 'example-only', '.env', ?, ?)""",
+            (decoy_id, NOW),
+        )
+        credential_id = int(cursor.lastrowid or 0)
+        await db.commit()
+        lookup = {
+            "source_ip": TRIP_IP, "honey_name": "db-example-01",
+            "credential_id": credential_id, "timestamp": NOW,
+        }
+        seq = await bus.publish("decoy.bait_followed", lookup)
+        recorder = BaitFollowedRecorder(db=db, event_bus=bus)
+
+        pause = Pause(db, lambda sql: sql.startswith("UPDATE devices SET trusted_scanner"))
+        update = asyncio.create_task(
+            update_device(
+                device_id, DeviceUpdateRequest(trusted_scanner=True), db=db, _auth={}
+            )
+        )
+        await asyncio.wait_for(pause.reached.wait(), 5)
+        record = asyncio.create_task(recorder.record(lookup, source_event_seq=seq))
+        await _settle()
+        update.cancel()
+        pause.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await update
+        await asyncio.wait_for(record, 5)
+
+        assert await _scalar(db, "SELECT COUNT(*) FROM canary_observations") == 1
+        assert await _scalar(db, "SELECT COUNT(*) FROM home_alerts") == 1
+    finally:
+        await db.close()
 
 
 async def _seed_decoy(db: Any) -> int:
