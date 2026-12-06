@@ -176,8 +176,13 @@ class EventLog:
         """Remove events that reference entities no longer in the database.
 
         This prevents WebSocket replay from delivering phantom events for
-        alerts or decoys that have been deleted. Returns the number of
-        events pruned.
+        alerts, decoys, or devices that have been deleted. Returns the number
+        of events pruned.
+
+        Device events carry the device id as their ``source_id``. Device ids
+        are not AUTOINCREMENT, so SQLite can give a removed device's id to
+        the next device, and a kept event would then describe the wrong one.
+        An event another row still references is kept.
         """
         import logging
 
@@ -198,10 +203,23 @@ class EventLog:
             )
             decoy_pruned = cursor.rowcount
 
-        total = alert_pruned + decoy_pruned
+            # Stale device events (device.* for deleted devices)
+            cursor = await self._db.execute(
+                "DELETE FROM events WHERE event_type LIKE 'device.%' "
+                "AND source_id NOT IN (SELECT CAST(id AS TEXT) FROM devices) "
+                "AND seq NOT IN (SELECT event_seq FROM home_alerts "
+                "WHERE event_seq IS NOT NULL) "
+                "AND seq NOT IN (SELECT event_seq FROM decoy_connections "
+                "WHERE event_seq IS NOT NULL) "
+                "AND seq NOT IN (SELECT event_seq FROM canary_observations "
+                "WHERE event_seq IS NOT NULL)"
+            )
+            device_pruned = cursor.rowcount
+
+        total = alert_pruned + decoy_pruned + device_pruned
         if total > 0:
             logger.info(
-                "Pruned %d orphaned events (%d alert, %d decoy)",
-                total, alert_pruned, decoy_pruned,
+                "Pruned %d orphaned events (%d alert, %d decoy, %d device)",
+                total, alert_pruned, decoy_pruned, device_pruned,
             )
         return total
