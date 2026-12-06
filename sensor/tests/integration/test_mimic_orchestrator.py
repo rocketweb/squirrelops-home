@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.network.virtual_ip import IPAllocator, VirtualIPManager
 from squirrelops_home_sensor.scouts.engine import ServiceProfile
 from squirrelops_home_sensor.scouts.orchestrator import (
@@ -2135,13 +2136,14 @@ async def test_startup_preserves_stopped_history_without_deleting_active_binding
     )
 
     async def remove_alias(ip):
-        await db.execute(
-            """UPDATE virtual_ips
-               SET released_at = '2026-01-01T00:01:00Z'
-               WHERE ip_address = ?""",
-            (ip,),
-        )
-        await db.commit()
+        # As VirtualIPManager.remove_alias does: its own write transaction.
+        async with transaction(db):
+            await db.execute(
+                """UPDATE virtual_ips
+                   SET released_at = '2026-01-01T00:01:00Z'
+                   WHERE ip_address = ?""",
+                (ip,),
+            )
         return True
 
     mimic_setup.ip_manager.remove_alias.side_effect = remove_alias

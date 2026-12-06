@@ -7,6 +7,7 @@ import aiosqlite
 import httpx
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.decoys.deep.ai_workbench import AIWorkbenchDecoy
 from squirrelops_home_sensor.decoys.deep.narrative import (
@@ -19,7 +20,7 @@ from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
 
 @pytest.fixture
 async def database(tmp_path):
-    db = await aiosqlite.connect(tmp_path / "workbench.db")
+    db = await connect_database(tmp_path / "workbench.db")
     db.row_factory = aiosqlite.Row
     await apply_migrations(db)
     await db.execute(

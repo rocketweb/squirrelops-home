@@ -23,6 +23,7 @@ from typing import Any
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.credentials import CredentialGenerator, GeneratedCredential
 from squirrelops_home_sensor.decoys.identity import (
     canonicalize_decoy_hostname,
@@ -678,19 +679,15 @@ class MimicOrchestrator:
                 # removal is reconciled whenever at least one authoritative
                 # service remains for the source.
                 continue
-            try:
-                if await self._reconcile_mimic_service_rows(
-                    int(host_row["id"]),
-                    device_id,
-                    profiles,
-                ):
-                    changed_hosts += 1
-            except Exception:
-                # All service-row/template mutations before the explicit
-                # commit are one SQLite transaction. Never leave a half-split
-                # host behind when any statement fails.
-                await self._db.rollback()
-                raise
+            # All service-row/template mutations of one host are one write
+            # transaction, which rolls back whole if any statement fails:
+            # never a half-split host.
+            if await self._reconcile_mimic_service_rows(
+                int(host_row["id"]),
+                device_id,
+                profiles,
+            ):
+                changed_hosts += 1
         return changed_hosts
 
     async def _reconcile_mimic_service_rows(
@@ -803,153 +800,160 @@ class MimicOrchestrator:
         retired_service_rows: list[Any] = []
         service_status = "stopped" if primary_removed else "active"
 
-        if template_id is not None:
-            await self._db.execute(
-                """UPDATE mimic_templates
-                   SET source_ip = ?, device_category = ?, routes_json = ?,
-                       server_header = ?, credential_types_json = ?,
-                       mdns_service_type = ?, mdns_name = ?, updated_at = ?
-                   WHERE id = ?""",
-                (
-                    template.source_ip,
-                    template.device_category,
-                    json.dumps(template.routes),
-                    template.server_header,
-                    json.dumps(template.credential_types),
-                    template.mdns_service_type,
-                    template.mdns_name,
-                    now,
-                    template_id,
-                ),
-            )
-
-        for key, config in fresh_by_key.items():
-            port, protocol = key
-            service_name = str(config.get("service_name") or f"Port {port}")
-            durable_config = {
-                "template_id": template_id,
-                "mdns_hostname": mdns_label(hostname),
-                "port_configs": [config],
-            }
-            encoded_config = json.dumps(durable_config)
-            existing = existing_by_key.get(key)
-            if existing is None:
-                insert_cursor = await self._db.execute(
-                    """INSERT INTO decoys
-                       (name, decoy_type, bind_address, port, status, config,
-                        created_at, updated_at, host_id, protocol,
-                        service_name, is_primary)
-                       VALUES (?, 'mimic', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
-                    (
-                        hostname,
-                        bind_address,
-                        port,
-                        service_status,
-                        encoded_config,
-                        now,
-                        now,
-                        host_id,
-                        protocol,
-                        service_name,
-                    ),
-                )
-                if insert_cursor.lastrowid is None:
-                    raise RuntimeError("Reconciled service insert returned no ID")
-                service_id = int(insert_cursor.lastrowid)
-                changed = True
-            else:
-                service_id = int(existing["id"])
-                if (
-                    existing["config"] != encoded_config
-                    or existing["service_name"] != service_name
-                    or existing["status"] != service_status
-                    or existing["retired_at"] is not None
-                ):
-                    await self._db.execute(
-                        """UPDATE decoys
-                           SET name = ?, status = ?, config = ?,
-                               service_name = ?, retired_at = NULL,
-                               retirement_reason = NULL, updated_at = ?
-                           WHERE id = ?""",
-                        (
-                            hostname,
-                            service_status,
-                            encoded_config,
-                            service_name,
-                            now,
-                            service_id,
-                        ),
-                    )
-                    changed = True
-            active_ids_by_port.setdefault(port, service_id)
-            active_ids_by_key[key] = service_id
-
-        for key, existing in existing_by_key.items():
-            if key in fresh_by_key:
-                continue
-            if existing["retired_at"] is None:
-                retired_service_rows.append(existing)
-                await self._db.execute(
-                    """UPDATE decoys
-                       SET status = 'stopped',
-                           retired_at = ?,
-                           retirement_reason = 'source_service_removed',
-                           updated_at = ?
-                       WHERE id = ?""",
-                    (now, now, existing["id"]),
-                )
-                changed = True
-
-        restart_id = primary_id
-        if primary_removed:
-            first_key = next(iter(fresh_by_key))
-            restart_id = active_ids_by_key[first_key]
-            await self._db.execute(
-                "UPDATE decoys SET is_primary = 0 WHERE host_id = ?",
-                (host_id,),
-            )
-            await self._db.execute(
-                "UPDATE decoys SET is_primary = 1 WHERE id = ?",
-                (restart_id,),
-            )
-            await self._db.execute(
-                "UPDATE virtual_ips SET decoy_id = ? WHERE decoy_id = ?",
-                (restart_id, primary_id),
-            )
-            changed = True
-
-        for credential_row in credential_rows:
-            owner_port = next(iter(credentials_by_port), None)
-            if owner_port is None:
-                continue
-            target_id = active_ids_by_port.get(owner_port)
-            if (
-                target_id is not None
-                and int(credential_row["decoy_id"]) != target_id
-            ):
-                await self._db.execute(
-                    "UPDATE planted_credentials SET decoy_id = ? WHERE id = ?",
-                    (target_id, credential_row["id"]),
-                )
-                changed = True
-
+        # The TLS identity, if the host needs one, is generated before the
+        # write transaction opens. The reads above run under the lifecycle
+        # lock, which owns every mimic row change, and any listener stop is
+        # done before the transaction too: it holds only the writes.
+        tls_identity: tuple[str, str] | None = None
         if (
             any(config.get("tls") for config in fresh_configs)
             and (not primary["tls_cert_pem"] or not primary["tls_key_pem"])
         ):
-            cert_pem, key_pem = generate_host_tls_identity(
+            tls_identity = generate_host_tls_identity(
                 hostname,
                 bind_address,
             )
-            await self._db.execute(
-                """UPDATE decoy_hosts
-                   SET tls_cert_pem = ?, tls_key_pem = ?, updated_at = ?
-                   WHERE id = ?""",
-                (cert_pem, key_pem, now, host_id),
-            )
-            changed = True
+        async with transaction(self._db):
+            if template_id is not None:
+                await self._db.execute(
+                    """UPDATE mimic_templates
+                       SET source_ip = ?, device_category = ?, routes_json = ?,
+                           server_header = ?, credential_types_json = ?,
+                           mdns_service_type = ?, mdns_name = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        template.source_ip,
+                        template.device_category,
+                        json.dumps(template.routes),
+                        template.server_header,
+                        json.dumps(template.credential_types),
+                        template.mdns_service_type,
+                        template.mdns_name,
+                        now,
+                        template_id,
+                    ),
+                )
 
-        await self._db.commit()
+            for key, config in fresh_by_key.items():
+                port, protocol = key
+                service_name = str(config.get("service_name") or f"Port {port}")
+                durable_config = {
+                    "template_id": template_id,
+                    "mdns_hostname": mdns_label(hostname),
+                    "port_configs": [config],
+                }
+                encoded_config = json.dumps(durable_config)
+                existing = existing_by_key.get(key)
+                if existing is None:
+                    insert_cursor = await self._db.execute(
+                        """INSERT INTO decoys
+                           (name, decoy_type, bind_address, port, status, config,
+                            created_at, updated_at, host_id, protocol,
+                            service_name, is_primary)
+                           VALUES (?, 'mimic', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                        (
+                            hostname,
+                            bind_address,
+                            port,
+                            service_status,
+                            encoded_config,
+                            now,
+                            now,
+                            host_id,
+                            protocol,
+                            service_name,
+                        ),
+                    )
+                    if insert_cursor.lastrowid is None:
+                        raise RuntimeError("Reconciled service insert returned no ID")
+                    service_id = int(insert_cursor.lastrowid)
+                    changed = True
+                else:
+                    service_id = int(existing["id"])
+                    if (
+                        existing["config"] != encoded_config
+                        or existing["service_name"] != service_name
+                        or existing["status"] != service_status
+                        or existing["retired_at"] is not None
+                    ):
+                        await self._db.execute(
+                            """UPDATE decoys
+                               SET name = ?, status = ?, config = ?,
+                                   service_name = ?, retired_at = NULL,
+                                   retirement_reason = NULL, updated_at = ?
+                               WHERE id = ?""",
+                            (
+                                hostname,
+                                service_status,
+                                encoded_config,
+                                service_name,
+                                now,
+                                service_id,
+                            ),
+                        )
+                        changed = True
+                active_ids_by_port.setdefault(port, service_id)
+                active_ids_by_key[key] = service_id
+
+            for key, existing in existing_by_key.items():
+                if key in fresh_by_key:
+                    continue
+                if existing["retired_at"] is None:
+                    retired_service_rows.append(existing)
+                    await self._db.execute(
+                        """UPDATE decoys
+                           SET status = 'stopped',
+                               retired_at = ?,
+                               retirement_reason = 'source_service_removed',
+                               updated_at = ?
+                           WHERE id = ?""",
+                        (now, now, existing["id"]),
+                    )
+                    changed = True
+
+            restart_id = primary_id
+            if primary_removed:
+                first_key = next(iter(fresh_by_key))
+                restart_id = active_ids_by_key[first_key]
+                await self._db.execute(
+                    "UPDATE decoys SET is_primary = 0 WHERE host_id = ?",
+                    (host_id,),
+                )
+                await self._db.execute(
+                    "UPDATE decoys SET is_primary = 1 WHERE id = ?",
+                    (restart_id,),
+                )
+                await self._db.execute(
+                    "UPDATE virtual_ips SET decoy_id = ? WHERE decoy_id = ?",
+                    (restart_id, primary_id),
+                )
+                changed = True
+
+            for credential_row in credential_rows:
+                owner_port = next(iter(credentials_by_port), None)
+                if owner_port is None:
+                    continue
+                target_id = active_ids_by_port.get(owner_port)
+                if (
+                    target_id is not None
+                    and int(credential_row["decoy_id"]) != target_id
+                ):
+                    await self._db.execute(
+                        "UPDATE planted_credentials SET decoy_id = ? WHERE id = ?",
+                        (target_id, credential_row["id"]),
+                    )
+                    changed = True
+
+            if tls_identity is not None:
+                cert_pem, key_pem = tls_identity
+                await self._db.execute(
+                    """UPDATE decoy_hosts
+                       SET tls_cert_pem = ?, tls_key_pem = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (cert_pem, key_pem, now, host_id),
+                )
+                changed = True
+
         if not changed:
             return False
         restarted = await self.restart_mimic(restart_id)
@@ -1193,152 +1197,153 @@ class MimicOrchestrator:
         host_id: int | None = None
         service_ids: list[int] = []
         try:
-            template_cursor = await self._db.execute(
-                """INSERT INTO mimic_templates
-                   (source_device_id, source_ip, device_category, routes_json,
-                    server_header, credential_types_json, mdns_service_type,
-                    mdns_name, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    device_id, template.source_ip, template.device_category,
-                    json.dumps(template.routes), template.server_header,
-                    json.dumps(template.credential_types), template.mdns_service_type,
-                    template.mdns_name, now, now,
-                ),
-            )
-            template_id = template_cursor.lastrowid
-            if template_id is None:
-                raise RuntimeError("Mimic template insert did not return an ID")
-
-            # Generate mDNS hostname for this mimic
-            existing_cursor = await self._db.execute(
-                """SELECT hostname
-                   FROM decoy_hosts
-                   WHERE retired_at IS NULL"""
-            )
-            existing_hostnames = await self._observed_real_hostnames()
-            existing_hostnames.extend(
-                str(row["hostname"])
-                for row in await existing_cursor.fetchall()
-            )
-            mdns_hostname = generate_mimic_hostname(
-                mdns_name=hostname or template.mdns_name,
-                device_category=template.device_category,
-                virtual_ip=virtual_ip,
-                existing_hostnames=existing_hostnames,
-                suggested_names=(
-                    [suggested_hostname]
-                    if suggested_hostname is not None
-                    else []
-                ),
-                allow_identifiers=allow_identifiers,
-            )
-            durable_hostname = await self._unique_generated_hostname(
-                mdns_hostname,
-                allow_identifiers=allow_identifiers,
-            )
-            mdns_hostname = mdns_label(durable_hostname)
-
-            # Keep the durable row stopped until PF, the alias, and the listener
-            # are all live. The dashboard must never advertise a partially
-            # provisioned mimic as active.
-            mimic_name = durable_hostname
-            tls_cert_pem: str | None = None
-            tls_key_pem: str | None = None
-            if any(config.get("tls") for config in port_configs):
-                tls_cert_pem, tls_key_pem = generate_host_tls_identity(
-                    mimic_name,
-                    virtual_ip,
+            # Template, host, services, and credentials are one write
+            # transaction: a failure leaves none of them.
+            async with transaction(self._db):
+                template_cursor = await self._db.execute(
+                    """INSERT INTO mimic_templates
+                       (source_device_id, source_ip, device_category, routes_json,
+                        server_header, credential_types_json, mdns_service_type,
+                        mdns_name, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        device_id, template.source_ip, template.device_category,
+                        json.dumps(template.routes), template.server_header,
+                        json.dumps(template.credential_types), template.mdns_service_type,
+                        template.mdns_name, now, now,
+                    ),
                 )
-            host_cursor = await self._db.execute(
-                """INSERT INTO decoy_hosts
-                   (hostname, bind_address, source_device_id, template_id,
-                    tls_cert_pem, tls_key_pem, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    mimic_name,
-                    virtual_ip,
-                    device_id,
-                    template_id,
-                    tls_cert_pem,
-                    tls_key_pem,
-                    now,
-                    now,
-                ),
-            )
-            host_id = host_cursor.lastrowid
-            if host_id is None:
-                raise RuntimeError("Mimic host insert did not return an ID")
+                template_id = template_cursor.lastrowid
+                if template_id is None:
+                    raise RuntimeError("Mimic template insert did not return an ID")
 
-            # Scout profiles are a live inventory and are reconciled away when
-            # a source service disappears. Persist one exact service behavior
-            # per stable decoy row so every advertised port has its own ID.
-            for index, port_config in enumerate(port_configs):
-                decoy_config = {
-                    "template_id": template_id,
-                    "mdns_hostname": mdns_hostname,
-                    "port_configs": [port_config],
-                }
-                decoy_cursor = await self._db.execute(
-                    """INSERT INTO decoys
-                       (name, decoy_type, bind_address, port, status, config,
-                        created_at, updated_at, host_id, protocol,
-                        service_name, is_primary)
-                       VALUES (?, 'mimic', ?, ?, 'stopped', ?, ?, ?, ?, ?,
-                               ?, ?)""",
+                # Generate mDNS hostname for this mimic
+                existing_cursor = await self._db.execute(
+                    """SELECT hostname
+                       FROM decoy_hosts
+                       WHERE retired_at IS NULL"""
+                )
+                existing_hostnames = await self._observed_real_hostnames()
+                existing_hostnames.extend(
+                    str(row["hostname"])
+                    for row in await existing_cursor.fetchall()
+                )
+                mdns_hostname = generate_mimic_hostname(
+                    mdns_name=hostname or template.mdns_name,
+                    device_category=template.device_category,
+                    virtual_ip=virtual_ip,
+                    existing_hostnames=existing_hostnames,
+                    suggested_names=(
+                        [suggested_hostname]
+                        if suggested_hostname is not None
+                        else []
+                    ),
+                    allow_identifiers=allow_identifiers,
+                )
+                durable_hostname = await self._unique_generated_hostname(
+                    mdns_hostname,
+                    allow_identifiers=allow_identifiers,
+                )
+                mdns_hostname = mdns_label(durable_hostname)
+
+                # Keep the durable row stopped until PF, the alias, and the listener
+                # are all live. The dashboard must never advertise a partially
+                # provisioned mimic as active.
+                mimic_name = durable_hostname
+                tls_cert_pem: str | None = None
+                tls_key_pem: str | None = None
+                if any(config.get("tls") for config in port_configs):
+                    tls_cert_pem, tls_key_pem = generate_host_tls_identity(
+                        mimic_name,
+                        virtual_ip,
+                    )
+                host_cursor = await self._db.execute(
+                    """INSERT INTO decoy_hosts
+                       (hostname, bind_address, source_device_id, template_id,
+                        tls_cert_pem, tls_key_pem, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         mimic_name,
                         virtual_ip,
-                        port_config["port"],
-                        json.dumps(decoy_config),
+                        device_id,
+                        template_id,
+                        tls_cert_pem,
+                        tls_key_pem,
                         now,
                         now,
-                        host_id,
-                        port_config.get("protocol", "tcp"),
-                        port_config.get("service_name")
-                        or get_service_name(int(port_config["port"]))
-                        or f"Port {port_config['port']}",
-                        1 if index == 0 else 0,
                     ),
                 )
-                if decoy_cursor.lastrowid is None:
-                    raise RuntimeError("Mimic service insert did not return an ID")
-                service_ids.append(int(decoy_cursor.lastrowid))
-            decoy_id = service_ids[0]
+                host_id = host_cursor.lastrowid
+                if host_id is None:
+                    raise RuntimeError("Mimic host insert did not return an ID")
 
-            service_ids_by_port = {
-                int(port_config["port"]): service_id
-                for service_id, port_config in zip(
-                    service_ids,
-                    port_configs,
-                    strict=True,
-                )
-            }
-            for cred in credentials:
-                owner_port = next(
-                    (
-                        port
-                        for port, scoped in credentials_by_port.items()
-                        if cred in scoped
-                    ),
-                    int(port_configs[0]["port"]),
-                )
-                await self._db.execute(
-                    """INSERT INTO planted_credentials
-                       (credential_type, credential_value, planted_location,
-                        decoy_id, canary_hostname, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (
-                        cred.credential_type, cred.credential_value,
-                        cred.planted_location,
-                        service_ids_by_port[owner_port],
-                        cred.canary_hostname,
-                        now,
-                    ),
-                )
-            await self._db.commit()
+                # Scout profiles are a live inventory and are reconciled away when
+                # a source service disappears. Persist one exact service behavior
+                # per stable decoy row so every advertised port has its own ID.
+                for index, port_config in enumerate(port_configs):
+                    decoy_config = {
+                        "template_id": template_id,
+                        "mdns_hostname": mdns_hostname,
+                        "port_configs": [port_config],
+                    }
+                    decoy_cursor = await self._db.execute(
+                        """INSERT INTO decoys
+                           (name, decoy_type, bind_address, port, status, config,
+                            created_at, updated_at, host_id, protocol,
+                            service_name, is_primary)
+                           VALUES (?, 'mimic', ?, ?, 'stopped', ?, ?, ?, ?, ?,
+                                   ?, ?)""",
+                        (
+                            mimic_name,
+                            virtual_ip,
+                            port_config["port"],
+                            json.dumps(decoy_config),
+                            now,
+                            now,
+                            host_id,
+                            port_config.get("protocol", "tcp"),
+                            port_config.get("service_name")
+                            or get_service_name(int(port_config["port"]))
+                            or f"Port {port_config['port']}",
+                            1 if index == 0 else 0,
+                        ),
+                    )
+                    if decoy_cursor.lastrowid is None:
+                        raise RuntimeError("Mimic service insert did not return an ID")
+                    service_ids.append(int(decoy_cursor.lastrowid))
+                decoy_id = service_ids[0]
+
+                service_ids_by_port = {
+                    int(port_config["port"]): service_id
+                    for service_id, port_config in zip(
+                        service_ids,
+                        port_configs,
+                        strict=True,
+                    )
+                }
+                for cred in credentials:
+                    owner_port = next(
+                        (
+                            port
+                            for port, scoped in credentials_by_port.items()
+                            if cred in scoped
+                        ),
+                        int(port_configs[0]["port"]),
+                    )
+                    await self._db.execute(
+                        """INSERT INTO planted_credentials
+                           (credential_type, credential_value, planted_location,
+                            decoy_id, canary_hostname, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            cred.credential_type, cred.credential_value,
+                            cred.planted_location,
+                            service_ids_by_port[owner_port],
+                            cred.canary_hostname,
+                            now,
+                        ),
+                    )
         except Exception:
-            await self._db.rollback()
             self._ip_manager.release_reservation(virtual_ip)
             logger.exception(
                 "Failed to persist provisioning state for mimic device %d",
@@ -1416,11 +1421,13 @@ class MimicOrchestrator:
             return False
 
         try:
-            await self._db.execute(
-                "UPDATE virtual_ips SET decoy_id = ? WHERE ip_address = ?",
-                (decoy_id, virtual_ip),
-            )
-            await self._db.commit()
+            # Short write transactions around the side effects: none spans
+            # the listener start or the packet-filter change.
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE virtual_ips SET decoy_id = ? WHERE ip_address = ?",
+                    (decoy_id, virtual_ip),
+                )
             await mimic.start()
 
             port_fwd = self._port_fwd
@@ -1438,19 +1445,18 @@ class MimicOrchestrator:
                 )
 
             active_at = datetime.now(UTC).isoformat()
-            await self._db.execute(
-                """UPDATE decoys
-                   SET status = 'active', updated_at = ?
-                   WHERE host_id = ?""",
-                (active_at, host_id),
-            )
-            await self._db.execute(
-                "UPDATE decoy_hosts SET updated_at = ? WHERE id = ?",
-                (active_at, host_id),
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.execute(
+                    """UPDATE decoys
+                       SET status = 'active', updated_at = ?
+                       WHERE host_id = ?""",
+                    (active_at, host_id),
+                )
+                await self._db.execute(
+                    "UPDATE decoy_hosts SET updated_at = ? WHERE id = ?",
+                    (active_at, host_id),
+                )
         except Exception:
-            await self._db.rollback()
             logger.exception("Failed to finish provisioning mimic decoy %d", decoy_id)
             await self._rollback_failed_provisioning(
                 decoy_id=decoy_id,
@@ -1598,37 +1604,39 @@ class MimicOrchestrator:
         retirement_reason: str = "removed",
     ) -> None:
         """Retire a deactivated mimic without destroying forensic evidence."""
-        service_rows = await self._service_rows_for_primary(decoy_id)
-        service_ids = [int(row["id"]) for row in service_rows] or [decoy_id]
-        host_id = (
-            int(service_rows[0]["host_id"])
-            if service_rows and service_rows[0]["host_id"] is not None
-            else None
-        )
-        placeholders = ",".join("?" for _ in service_ids)
-        retired_at = datetime.now(UTC).isoformat()
-        await self._db.execute(
-            f"""UPDATE decoys
-                SET status = 'stopped',
-                    retired_at = ?,
-                    retirement_reason = ?,
-                    updated_at = ?
-                WHERE id IN ({placeholders})""",
-            (retired_at, retirement_reason, retired_at, *service_ids),
-        )
-        if delete_virtual_ip:
-            await self._db.execute(
-                "DELETE FROM virtual_ips WHERE ip_address = ?",
-                (virtual_ip,),
+        # The rows read and the retirement they decide are one write
+        # transaction (the caller's, if it has one open).
+        async with transaction(self._db):
+            service_rows = await self._service_rows_for_primary(decoy_id)
+            service_ids = [int(row["id"]) for row in service_rows] or [decoy_id]
+            host_id = (
+                int(service_rows[0]["host_id"])
+                if service_rows and service_rows[0]["host_id"] is not None
+                else None
             )
-        if host_id is not None:
+            placeholders = ",".join("?" for _ in service_ids)
+            retired_at = datetime.now(UTC).isoformat()
             await self._db.execute(
-                """UPDATE decoy_hosts
-                   SET retired_at = ?, retirement_reason = ?, updated_at = ?
-                   WHERE id = ?""",
-                (retired_at, retirement_reason, retired_at, host_id),
+                f"""UPDATE decoys
+                    SET status = 'stopped',
+                        retired_at = ?,
+                        retirement_reason = ?,
+                        updated_at = ?
+                    WHERE id IN ({placeholders})""",
+                (retired_at, retirement_reason, retired_at, *service_ids),
             )
-        await self._db.commit()
+            if delete_virtual_ip:
+                await self._db.execute(
+                    "DELETE FROM virtual_ips WHERE ip_address = ?",
+                    (virtual_ip,),
+                )
+            if host_id is not None:
+                await self._db.execute(
+                    """UPDATE decoy_hosts
+                       SET retired_at = ?, retirement_reason = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (retired_at, retirement_reason, retired_at, host_id),
+                )
 
     async def _discard_unresumable_mimic(
         self,
@@ -1679,21 +1687,23 @@ class MimicOrchestrator:
             )
 
         try:
-            await self._delete_mimic_records(
-                decoy_id=decoy_id,
-                template_id=template_id,
-                virtual_ip=bind_address,
-                retirement_reason=f"unresumable: {reason}",
-            )
-            await self._db.execute(
-                "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
-                "AND json_extract(payload, '$.id') = ? "
-                "AND NOT EXISTS ("
-                "    SELECT 1 FROM home_alerts ha WHERE ha.event_seq = events.seq"
-                ")",
-                (decoy_id,),
-            )
-            await self._db.commit()
+            # Retirement and the replay-event cleanup are one write
+            # transaction, after the network cleanup above.
+            async with transaction(self._db):
+                await self._delete_mimic_records(
+                    decoy_id=decoy_id,
+                    template_id=template_id,
+                    virtual_ip=bind_address,
+                    retirement_reason=f"unresumable: {reason}",
+                )
+                await self._db.execute(
+                    "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
+                    "AND json_extract(payload, '$.id') = ? "
+                    "AND NOT EXISTS ("
+                    "    SELECT 1 FROM home_alerts ha WHERE ha.event_seq = events.seq"
+                    ")",
+                    (decoy_id,),
+                )
         except Exception as exc:
             self._network_ready = False
             raise MimicCleanupError(
@@ -1729,18 +1739,18 @@ class MimicOrchestrator:
         with no alias, no listener, and no packet-filter rules behind it.
         """
         now = datetime.now(UTC).isoformat()
-        await self._db.execute(
-            """UPDATE decoys
-               SET status = ?, updated_at = ?
-               WHERE (
-                   id = ? OR host_id = (
-                       SELECT host_id FROM decoys WHERE id = ?
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = ?, updated_at = ?
+                   WHERE (
+                       id = ? OR host_id = (
+                           SELECT host_id FROM decoys WHERE id = ?
+                       )
                    )
-               )
-               AND retired_at IS NULL""",
-            (status, now, decoy_id, decoy_id),
-        )
-        await self._db.commit()
+                   AND retired_at IS NULL""",
+                (status, now, decoy_id, decoy_id),
+            )
         try:
             await self._publish_group_status(decoy_id, status)
         except Exception:
@@ -1759,20 +1769,20 @@ class MimicOrchestrator:
         distinguish that outcome from a deliberate disable in the saved state.
         """
         now = datetime.now(UTC).isoformat()
-        await self._db.execute(
-            """UPDATE decoys
-               SET failure_count = failure_count + 1,
-                   last_failure_at = ?,
-                   updated_at = ?
-               WHERE (
-                   id = ? OR host_id = (
-                       SELECT host_id FROM decoys WHERE id = ?
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE decoys
+                   SET failure_count = failure_count + 1,
+                       last_failure_at = ?,
+                       updated_at = ?
+                   WHERE (
+                       id = ? OR host_id = (
+                           SELECT host_id FROM decoys WHERE id = ?
+                       )
                    )
-               )
-               AND retired_at IS NULL""",
-            (now, now, decoy_id, decoy_id),
-        )
-        await self._db.commit()
+                   AND retired_at IS NULL""",
+                (now, now, decoy_id, decoy_id),
+            )
 
     @_serialized_lifecycle
     async def _deactivate_failed_mimic(
@@ -1976,85 +1986,84 @@ class MimicOrchestrator:
         template_row: aiosqlite.Row,
         bind_address: str,
     ) -> tuple[str, str]:
-        """Load the durable host identity, backfilling legacy mimic names."""
-        identity_cursor = await self._db.execute(
-            """SELECT dh.id, dh.hostname
-               FROM decoys d
-               JOIN decoy_hosts dh ON dh.id = d.host_id
-               WHERE d.id = ?""",
-            (decoy_id,),
-        )
-        identity_row = await identity_cursor.fetchone()
-        if identity_row is not None:
-            mimic_name = str(identity_row["hostname"])
-            mdns_hostname = mdns_label(mimic_name)
-            service_rows = await self._service_rows_for_primary(decoy_id)
-            changed = False
-            for service_row in service_rows:
-                try:
-                    decoded_config = json.loads(service_row["config"] or "{}")
-                except (TypeError, json.JSONDecodeError):
-                    decoded_config = {}
-                service_config = (
-                    dict(decoded_config)
-                    if isinstance(decoded_config, dict)
-                    else {}
-                )
-                original_config = dict(service_config)
-                if service_config.get("mdns_hostname") != mdns_hostname:
-                    service_config["mdns_hostname"] = mdns_hostname
-                    changed = True
-                if (
-                    service_row["name"] != mimic_name
-                    or service_config != original_config
-                ):
-                    await self._db.execute(
-                        """UPDATE decoys
-                           SET name = ?, config = ?
-                           WHERE id = ?""",
-                        (
-                            mimic_name,
-                            json.dumps(service_config),
-                            service_row["id"],
-                        ),
-                    )
-                    changed = True
-            if changed:
-                await self._db.commit()
-            return mimic_name, mdns_hostname
+        """Load the durable host identity, backfilling legacy mimic names.
 
-        device_category = template_row["device_category"] or "generic"
-        mdns_hostname = generate_mimic_hostname(
-            mdns_name=None,
-            device_category=device_category,
-            virtual_ip=bind_address,
-        )
-        mimic_name = current_name
-        existing_hostname = config.get("mdns_hostname")
-
-        update_config = existing_hostname != mdns_hostname
-        if update_config:
-            config["mdns_hostname"] = mdns_hostname
-
-        previous_display_name = (
-            mimic_display_name(existing_hostname)
-            if isinstance(existing_hostname, str) and existing_hostname
-            else None
-        )
-        if (
-            should_refresh_mimic_name(current_name, existing_hostname)
-            or current_name == previous_display_name
-        ):
-            mimic_name = mimic_display_name(mdns_hostname)
-
-        if update_config or mimic_name != current_name:
-            await self._db.execute(
-                "UPDATE decoys SET name = ?, config = ? WHERE id = ?",
-                (mimic_name, json.dumps(config), decoy_id),
+        The identity read and any backfill it decides are one write
+        transaction; nothing here touches the network.
+        """
+        async with transaction(self._db):
+            identity_cursor = await self._db.execute(
+                """SELECT dh.id, dh.hostname
+                   FROM decoys d
+                   JOIN decoy_hosts dh ON dh.id = d.host_id
+                   WHERE d.id = ?""",
+                (decoy_id,),
             )
-            await self._db.commit()
+            identity_row = await identity_cursor.fetchone()
+            if identity_row is not None:
+                mimic_name = str(identity_row["hostname"])
+                mdns_hostname = mdns_label(mimic_name)
+                service_rows = await self._service_rows_for_primary(decoy_id)
+                for service_row in service_rows:
+                    try:
+                        decoded_config = json.loads(service_row["config"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        decoded_config = {}
+                    service_config = (
+                        dict(decoded_config)
+                        if isinstance(decoded_config, dict)
+                        else {}
+                    )
+                    original_config = dict(service_config)
+                    if service_config.get("mdns_hostname") != mdns_hostname:
+                        service_config["mdns_hostname"] = mdns_hostname
+                    if (
+                        service_row["name"] != mimic_name
+                        or service_config != original_config
+                    ):
+                        await self._db.execute(
+                            """UPDATE decoys
+                               SET name = ?, config = ?
+                               WHERE id = ?""",
+                            (
+                                mimic_name,
+                                json.dumps(service_config),
+                                service_row["id"],
+                            ),
+                        )
+                return mimic_name, mdns_hostname
 
-        return mimic_name, mdns_hostname
+            device_category = template_row["device_category"] or "generic"
+            mdns_hostname = generate_mimic_hostname(
+                mdns_name=None,
+                device_category=device_category,
+                virtual_ip=bind_address,
+            )
+            mimic_name = current_name
+            existing_hostname = config.get("mdns_hostname")
+
+            update_config = existing_hostname != mdns_hostname
+            if update_config:
+                config["mdns_hostname"] = mdns_hostname
+
+            previous_display_name = (
+                mimic_display_name(existing_hostname)
+                if isinstance(existing_hostname, str) and existing_hostname
+                else None
+            )
+            if (
+                should_refresh_mimic_name(current_name, existing_hostname)
+                or current_name == previous_display_name
+            ):
+                mimic_name = mimic_display_name(mdns_hostname)
+
+            if update_config or mimic_name != current_name:
+                await self._db.execute(
+                    "UPDATE decoys SET name = ?, config = ? WHERE id = ?",
+                    (mimic_name, json.dumps(config), decoy_id),
+                )
+
+            return mimic_name, mdns_hostname
 
     async def _register_mdns_batch(
         self,
@@ -2287,47 +2296,45 @@ class MimicOrchestrator:
                 )
 
         updated_at = datetime.now(UTC).isoformat()
-        await self._db.execute("SAVEPOINT mimic_hostname_update")
         try:
-            await self._db.execute(
-                """UPDATE decoy_hosts
-                   SET hostname = ?,
-                       tls_cert_pem = COALESCE(?, tls_cert_pem),
-                       tls_key_pem = COALESCE(?, tls_key_pem),
-                       updated_at = ?
-                   WHERE id = ?""",
-                (
-                    canonical,
-                    tls_cert_pem,
-                    tls_key_pem,
-                    updated_at,
-                    host_id,
-                ),
-            )
-            for row in service_rows:
-                try:
-                    config = json.loads(row["config"] or "{}")
-                except (TypeError, json.JSONDecodeError):
-                    config = {}
-                if not isinstance(config, dict):
-                    config = {}
-                config["mdns_hostname"] = new_label
+            # One write transaction for the host and its services; the mDNS
+            # change above is undone below if it fails.
+            async with transaction(self._db):
                 await self._db.execute(
-                    """UPDATE decoys
-                       SET name = ?, config = ?, updated_at = ?
+                    """UPDATE decoy_hosts
+                       SET hostname = ?,
+                           tls_cert_pem = COALESCE(?, tls_cert_pem),
+                           tls_key_pem = COALESCE(?, tls_key_pem),
+                           updated_at = ?
                        WHERE id = ?""",
                     (
                         canonical,
-                        json.dumps(config),
+                        tls_cert_pem,
+                        tls_key_pem,
                         updated_at,
-                        row["id"],
+                        host_id,
                     ),
                 )
-            await self._db.execute("RELEASE SAVEPOINT mimic_hostname_update")
-            await self._db.commit()
+                for row in service_rows:
+                    try:
+                        config = json.loads(row["config"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        config = {}
+                    if not isinstance(config, dict):
+                        config = {}
+                    config["mdns_hostname"] = new_label
+                    await self._db.execute(
+                        """UPDATE decoys
+                           SET name = ?, config = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (
+                            canonical,
+                            json.dumps(config),
+                            updated_at,
+                            row["id"],
+                        ),
+                    )
         except Exception:
-            await self._db.execute("ROLLBACK TO SAVEPOINT mimic_hostname_update")
-            await self._db.execute("RELEASE SAVEPOINT mimic_hostname_update")
             if (
                 mdns_label_changed
                 and active_mimic is not None
@@ -2577,74 +2584,70 @@ class MimicOrchestrator:
         primary_port: Any,
     ) -> list[dict[str, Any]]:
         """Load exact durable endpoints, backfilling records from older builds."""
-        group_cursor = await self._db.execute(
-            """SELECT service.id, service.port, service.protocol,
-                      service.service_name, service.config
-               FROM decoys requested
-               JOIN decoys service
-                ON requested.host_id IS NOT NULL
-                AND service.host_id = requested.host_id
-               WHERE requested.id = ?
-                 AND service.retired_at IS NULL
-               ORDER BY service.is_primary DESC, service.port, service.id""",
-            (decoy_id,),
-        )
-        group_rows = list(await group_cursor.fetchall())
-        if group_rows:
-            combined: list[dict[str, Any]] = []
-            seen: set[tuple[int, str]] = set()
-            backfilled = False
-            for row in group_rows:
-                try:
-                    service_config = json.loads(row["config"] or "{}")
-                except (TypeError, json.JSONDecodeError):
-                    service_config = {}
-                if not isinstance(service_config, dict):
-                    service_config = {}
-                normalized = self._normalize_persisted_port_configs(
-                    service_config.get("port_configs")
-                )
-                if not normalized:
-                    normalized = [{
-                        "port": int(row["port"]),
-                        "protocol": row["protocol"] or "tcp",
-                        "service_name": (
-                            row["service_name"]
-                            or get_service_name(int(row["port"]))
-                            or f"Port {row['port']}"
-                        ),
-                        "protocol_banner": "",
-                    }]
-                    service_config["port_configs"] = normalized
-                    await self._db.execute(
-                        "UPDATE decoys SET config = ? WHERE id = ?",
-                        (json.dumps(service_config), row["id"]),
-                    )
-                    backfilled = True
-                service = normalized[0]
-                key = (
-                    int(service["port"]),
-                    str(service.get("protocol") or "tcp"),
-                )
-                if key not in seen:
-                    combined.append(service)
-                    seen.add(key)
-            if backfilled:
-                await self._db.commit()
-            return combined
-
-        stored = self._normalize_persisted_port_configs(
-            config.get("port_configs")
-        )
-        port_configs = stored or self._legacy_port_configs(routes, primary_port)
-        if port_configs and config.get("port_configs") != port_configs:
-            config["port_configs"] = port_configs
-            await self._db.execute(
-                "UPDATE decoys SET config = ? WHERE id = ?",
-                (json.dumps(config), decoy_id),
+        async with transaction(self._db):
+            group_cursor = await self._db.execute(
+                """SELECT service.id, service.port, service.protocol,
+                          service.service_name, service.config
+                   FROM decoys requested
+                   JOIN decoys service
+                    ON requested.host_id IS NOT NULL
+                    AND service.host_id = requested.host_id
+                   WHERE requested.id = ?
+                     AND service.retired_at IS NULL
+                   ORDER BY service.is_primary DESC, service.port, service.id""",
+                (decoy_id,),
             )
-            await self._db.commit()
-        return port_configs
+            group_rows = list(await group_cursor.fetchall())
+            if group_rows:
+                combined: list[dict[str, Any]] = []
+                seen: set[tuple[int, str]] = set()
+                for row in group_rows:
+                    try:
+                        service_config = json.loads(row["config"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        service_config = {}
+                    if not isinstance(service_config, dict):
+                        service_config = {}
+                    normalized = self._normalize_persisted_port_configs(
+                        service_config.get("port_configs")
+                    )
+                    if not normalized:
+                        normalized = [{
+                            "port": int(row["port"]),
+                            "protocol": row["protocol"] or "tcp",
+                            "service_name": (
+                                row["service_name"]
+                                or get_service_name(int(row["port"]))
+                                or f"Port {row['port']}"
+                            ),
+                            "protocol_banner": "",
+                        }]
+                        service_config["port_configs"] = normalized
+                        await self._db.execute(
+                            "UPDATE decoys SET config = ? WHERE id = ?",
+                            (json.dumps(service_config), row["id"]),
+                        )
+                    service = normalized[0]
+                    key = (
+                        int(service["port"]),
+                        str(service.get("protocol") or "tcp"),
+                    )
+                    if key not in seen:
+                        combined.append(service)
+                        seen.add(key)
+                return combined
+
+            stored = self._normalize_persisted_port_configs(
+                config.get("port_configs")
+            )
+            port_configs = stored or self._legacy_port_configs(routes, primary_port)
+            if port_configs and config.get("port_configs") != port_configs:
+                config["port_configs"] = port_configs
+                await self._db.execute(
+                    "UPDATE decoys SET config = ? WHERE id = ?",
+                    (json.dumps(config), decoy_id),
+                )
+            return port_configs
 
     async def _load_or_create_tls_identity(
         self,
@@ -2658,39 +2661,42 @@ class MimicOrchestrator:
         if not any(bool(config.get("tls")) for config in port_configs):
             return None, None
 
-        cursor = await self._db.execute(
-            """SELECT dh.id, dh.tls_cert_pem, dh.tls_key_pem
-               FROM decoys d
-               LEFT JOIN decoy_hosts dh ON dh.id = d.host_id
-               WHERE d.id = ?""",
-            (decoy_id,),
-        )
-        row = await cursor.fetchone()
-        if (
-            row is not None
-            and row["tls_cert_pem"]
-            and row["tls_key_pem"]
-        ):
-            return str(row["tls_cert_pem"]), str(row["tls_key_pem"])
-
-        cert_pem, key_pem = generate_host_tls_identity(
-            hostname,
-            bind_address,
-        )
-        if row is not None and row["id"] is not None:
-            await self._db.execute(
-                """UPDATE decoy_hosts
-                   SET tls_cert_pem = ?, tls_key_pem = ?, updated_at = ?
-                   WHERE id = ?""",
-                (
-                    cert_pem,
-                    key_pem,
-                    datetime.now(UTC).isoformat(),
-                    row["id"],
-                ),
+        # The read, and the identity it decides to store, are one write
+        # transaction. Generation is synchronous CPU work; no await but the
+        # database's runs inside it.
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                """SELECT dh.id, dh.tls_cert_pem, dh.tls_key_pem
+                   FROM decoys d
+                   LEFT JOIN decoy_hosts dh ON dh.id = d.host_id
+                   WHERE d.id = ?""",
+                (decoy_id,),
             )
-            await self._db.commit()
-        return cert_pem, key_pem
+            row = await cursor.fetchone()
+            if (
+                row is not None
+                and row["tls_cert_pem"]
+                and row["tls_key_pem"]
+            ):
+                return str(row["tls_cert_pem"]), str(row["tls_key_pem"])
+
+            cert_pem, key_pem = generate_host_tls_identity(
+                hostname,
+                bind_address,
+            )
+            if row is not None and row["id"] is not None:
+                await self._db.execute(
+                    """UPDATE decoy_hosts
+                       SET tls_cert_pem = ?, tls_key_pem = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        cert_pem,
+                        key_pem,
+                        datetime.now(UTC).isoformat(),
+                        row["id"],
+                    ),
+                )
+            return cert_pem, key_pem
 
     def _generate_credentials(self, credential_types: list[str]) -> list[GeneratedCredential]:
         """Generate credentials based on template strategy."""
@@ -3002,15 +3008,15 @@ class MimicOrchestrator:
         # at the event sequence.
         service_ids = [int(item["id"]) for item in status_rows]
         placeholders = ",".join("?" for _ in service_ids)
-        await self._db.execute(
-            "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
-            f"AND json_extract(payload, '$.id') IN ({placeholders}) "
-            "AND NOT EXISTS ("
-            "    SELECT 1 FROM home_alerts ha WHERE ha.event_seq = events.seq"
-            ")",
-            service_ids,
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
+                f"AND json_extract(payload, '$.id') IN ({placeholders}) "
+                "AND NOT EXISTS ("
+                "    SELECT 1 FROM home_alerts ha WHERE ha.event_seq = events.seq"
+                ")",
+                service_ids,
+            )
 
         name = mimic.name if mimic else row["name"]
         await self._publish_group_status(
@@ -3261,18 +3267,18 @@ class MimicOrchestrator:
                         self._mdns_degraded.add(decoy_id)
 
             now = datetime.now(UTC).isoformat()
-            await self._db.execute(
-                """UPDATE decoys
-                   SET status = 'active', updated_at = ?
-                   WHERE (
-                       id = ? OR host_id = (
-                           SELECT host_id FROM decoys WHERE id = ?
+            async with transaction(self._db):
+                await self._db.execute(
+                    """UPDATE decoys
+                       SET status = 'active', updated_at = ?
+                       WHERE (
+                           id = ? OR host_id = (
+                               SELECT host_id FROM decoys WHERE id = ?
+                           )
                        )
-                   )
-                   AND retired_at IS NULL""",
-                (now, decoy_id, decoy_id),
-            )
-            await self._db.commit()
+                       AND retired_at IS NULL""",
+                    (now, decoy_id, decoy_id),
+                )
 
             for service_row in service_rows:
                 await self._event_bus.publish(
@@ -3611,71 +3617,73 @@ class MimicOrchestrator:
                     )
                 continue
 
-            for row, _key in stale_entries:
-                if (
-                    row["persisted_decoy_id"] is None
-                    or row["decoy_type"] != "mimic"
-                    or row["status"] != "stopped"
-                ):
-                    continue
-                await self._delete_mimic_records(
-                    decoy_id=int(row["persisted_decoy_id"]),
-                    template_id=row["template_id"],
-                    virtual_ip=ip,
-                    delete_virtual_ip=False,
-                    retirement_reason="stopped_after_network_cleanup",
-                )
-                logger.info(
-                    "Retired stopped mimic host %d after verified startup "
-                    "network cleanup; preserved its alert and connection evidence",
-                    row["persisted_decoy_id"],
-                )
+            # The address's network state is settled above; its rows change
+            # in one write transaction after it.
+            async with transaction(self._db):
+                for row, _key in stale_entries:
+                    if (
+                        row["persisted_decoy_id"] is None
+                        or row["decoy_type"] != "mimic"
+                        or row["status"] != "stopped"
+                    ):
+                        continue
+                    await self._delete_mimic_records(
+                        decoy_id=int(row["persisted_decoy_id"]),
+                        template_id=row["template_id"],
+                        virtual_ip=ip,
+                        delete_virtual_ip=False,
+                        retirement_reason="stopped_after_network_cleanup",
+                    )
+                    logger.info(
+                        "Retired stopped mimic host %d after verified startup "
+                        "network cleanup; preserved its alert and connection evidence",
+                        row["persisted_decoy_id"],
+                    )
 
-            retired_duplicate = False
-            for row, key in entries:
-                if key not in duplicate_keys:
-                    continue
-                retired_duplicate = True
-                await self._delete_mimic_records(
-                    decoy_id=int(row["persisted_decoy_id"]),
-                    template_id=row["template_id"],
-                    virtual_ip=ip,
-                    retirement_reason="duplicate_source_host",
-                )
-                logger.warning(
-                    "Retired duplicate mimic host %d for source device %d; "
-                    "preserved its alert and connection evidence",
-                    row["persisted_decoy_id"],
-                    row["source_device_id"],
-                )
+                retired_duplicate = False
+                for row, key in entries:
+                    if key not in duplicate_keys:
+                        continue
+                    retired_duplicate = True
+                    await self._delete_mimic_records(
+                        decoy_id=int(row["persisted_decoy_id"]),
+                        template_id=row["template_id"],
+                        virtual_ip=ip,
+                        retirement_reason="duplicate_source_host",
+                    )
+                    logger.warning(
+                        "Retired duplicate mimic host %d for source device %d; "
+                        "preserved its alert and connection evidence",
+                        row["persisted_decoy_id"],
+                        row["source_device_id"],
+                    )
 
-            active_id = (
-                int(active_entries[0][0]["persisted_decoy_id"])
-                if active_entries
-                else None
-            )
-            for row, _key in active_entries:
-                startup_resume_endpoints[
-                    int(row["persisted_decoy_id"])
-                ] = ip
-            if active_id is not None:
-                # The VIP row may point at a failed stopped deployment even
-                # though a durable active mimic owns the same binding. Reassign
-                # it before deleting the stopped duplicate so the active mimic
-                # can republish the address during resume.
-                await self._db.execute(
-                    """UPDATE virtual_ips
-                       SET decoy_id = ?
-                       WHERE ip_address = ?""",
-                    (active_id, ip),
+                active_id = (
+                    int(active_entries[0][0]["persisted_decoy_id"])
+                    if active_entries
+                    else None
                 )
+                for row, _key in active_entries:
+                    startup_resume_endpoints[
+                        int(row["persisted_decoy_id"])
+                    ] = ip
+                if active_id is not None:
+                    # The VIP row may point at a failed stopped deployment even
+                    # though a durable active mimic owns the same binding. Reassign
+                    # it before deleting the stopped duplicate so the active mimic
+                    # can republish the address during resume.
+                    await self._db.execute(
+                        """UPDATE virtual_ips
+                           SET decoy_id = ?
+                           WHERE ip_address = ?""",
+                        (active_id, ip),
+                    )
 
-            if active_id is None:
-                await self._db.execute(
-                    "DELETE FROM virtual_ips WHERE ip_address = ?",
-                    (ip,),
-                )
-            await self._db.commit()
+                if active_id is None:
+                    await self._db.execute(
+                        "DELETE FROM virtual_ips WHERE ip_address = ?",
+                        (ip,),
+                    )
 
             if stale_entries or retired_duplicate:
                 cleaned += 1

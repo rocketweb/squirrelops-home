@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.decoys.deep.orchestrator import (
     DEEP_SECRET_KEY,
@@ -192,7 +193,7 @@ async def test_deployment_secret_is_stable_and_stored_opaque() -> None:
 @pytest.mark.asyncio
 async def test_provision_publishes_one_grouped_host_fail_closed(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(db, calls)
@@ -226,7 +227,7 @@ async def test_provision_publishes_one_grouped_host_fail_closed(tmp_path) -> Non
 @pytest.mark.asyncio
 async def test_repeated_start_does_not_leak_a_second_guest(tmp_path):
     calls = []
-    async with aiosqlite.connect(tmp_path / "idempotent.db") as db:
+    async with connect_database(tmp_path / "idempotent.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -249,7 +250,7 @@ async def test_classic_startup_preserves_persisted_deep_host(
     """
     database = tmp_path / "persisted-deep.db"
     calls = []
-    async with aiosqlite.connect(database) as db:
+    async with connect_database(database) as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         first, _ = await _orchestrator(db, calls)
@@ -261,7 +262,7 @@ async def test_classic_startup_preserves_persisted_deep_host(
         before = [tuple(row) for row in await (await db.execute("SELECT * FROM decoys ORDER BY id")).fetchall()]
         credentials = [tuple(row) for row in await (await db.execute("SELECT * FROM planted_credentials ORDER BY id")).fetchall()]
 
-    async with aiosqlite.connect(database) as db:
+    async with connect_database(database) as db:
         db.row_factory = aiosqlite.Row
         if upgrade:
             await apply_migrations(db)
@@ -291,7 +292,7 @@ async def test_classic_startup_preserves_persisted_deep_host(
 async def test_unallocated_studio_is_explained_and_retried_after_cooldown(tmp_path):
     from unittest.mock import AsyncMock
     calls = []
-    async with aiosqlite.connect(tmp_path / "retry.db") as db:
+    async with connect_database(tmp_path / "retry.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -322,7 +323,7 @@ async def test_degraded_host_can_be_stopped_without_retry_resurrecting_it(tmp_pa
     class RejectedGuest(_Guest):
         async def start(self):
             raise RuntimeError("invalid artifact")
-    async with aiosqlite.connect(tmp_path / "stop-degraded.db") as db:
+    async with connect_database(tmp_path / "stop-degraded.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls, guest_factory=lambda **kw: RejectedGuest(calls, **kw))
@@ -338,7 +339,7 @@ async def test_degraded_host_can_be_stopped_without_retry_resurrecting_it(tmp_pa
 async def test_persisted_degraded_host_is_retried_at_startup(tmp_path) -> None:
     """Only ``stopped`` is operator intent; a saved ``degraded`` host should run."""
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "degraded.db") as db:
+    async with connect_database(tmp_path / "degraded.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         first, _ = await _orchestrator(db, calls)
@@ -375,7 +376,7 @@ class _GuestThatFailsOnce(_Guest):
 async def test_failed_restart_is_saved_as_degraded_not_as_an_operator_stop(tmp_path) -> None:
     calls: list[str] = []
     _GuestThatFailsOnce.boots = 0
-    async with aiosqlite.connect(tmp_path / "restart-fail.db") as db:
+    async with connect_database(tmp_path / "restart-fail.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(
@@ -415,7 +416,7 @@ async def test_ip_conflict_evacuation_is_saved_as_degraded_not_as_an_operator_st
     tmp_path,
 ) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "evacuate.db") as db:
+    async with connect_database(tmp_path / "evacuate.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(db, calls)
@@ -471,7 +472,7 @@ async def test_ip_conflict_evacuation_is_saved_as_degraded_not_as_an_operator_st
 @pytest.mark.asyncio
 async def test_ip_conflict_on_another_address_leaves_the_host_running(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "other-ip.db") as db:
+    async with connect_database(tmp_path / "other-ip.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -494,7 +495,7 @@ async def test_failed_enable_of_a_stopped_host_keeps_it_stopped(tmp_path) -> Non
     """Enable has no prior running intent to restore, so its contract is unchanged."""
     calls: list[str] = []
     _GuestThatFailsOnce.boots = 0
-    async with aiosqlite.connect(tmp_path / "enable-fail.db") as db:
+    async with connect_database(tmp_path / "enable-fail.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(
@@ -520,7 +521,7 @@ async def test_failed_enable_of_a_stopped_host_keeps_it_stopped(tmp_path) -> Non
 @pytest.mark.asyncio
 async def test_restart_withdraws_and_reverifies_address_before_republish(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _events = await _orchestrator(db, calls)
@@ -548,7 +549,7 @@ async def test_restart_withdraws_and_reverifies_address_before_republish(tmp_pat
 @pytest.mark.asyncio
 async def test_callback_from_worker_thread_uses_lifecycle_loop(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _events = await _orchestrator(db, calls)
@@ -577,7 +578,7 @@ async def test_invalid_guest_stays_degraded_and_never_publishes_ports(tmp_path) 
             self.calls.append("guest:reject")
             raise RuntimeError("guest digest rejected")
 
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _events = await _orchestrator(
@@ -614,7 +615,7 @@ async def test_runtime_crash_quarantines_and_withdraws_the_complete_host(tmp_pat
         guests.append(guest)
         return guest
 
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(
@@ -701,7 +702,7 @@ async def _planted_password(db) -> str:
 @pytest.mark.asyncio
 async def test_guest_login_with_the_planted_password_is_a_credential_trip(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -730,7 +731,7 @@ async def test_guest_login_with_the_planted_password_is_a_credential_trip(tmp_pa
 @pytest.mark.asyncio
 async def test_failed_guest_login_is_evidence_not_a_credential_trip(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -748,7 +749,7 @@ async def test_failed_guest_login_is_evidence_not_a_credential_trip(tmp_path) ->
 @pytest.mark.asyncio
 async def test_unresolved_login_still_raises_without_inventing_a_peer(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -766,7 +767,7 @@ async def test_unresolved_login_still_raises_without_inventing_a_peer(tmp_path) 
 @pytest.mark.asyncio
 async def test_login_as_an_unplanted_account_is_not_a_credential_trip(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -782,7 +783,7 @@ async def test_login_as_an_unplanted_account_is_not_a_credential_trip(tmp_path) 
 @pytest.mark.asyncio
 async def test_self_test_targets_cover_only_the_synthetic_api_listeners(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "targets.db") as db:
+    async with connect_database(tmp_path / "targets.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -834,7 +835,7 @@ async def test_grading_exclusion_reaches_the_shared_campaign_store(tmp_path) -> 
         asked.append((source_ip, source_port))
         return source_port == 50001
 
-    async with aiosqlite.connect(tmp_path / "grading.db") as db:
+    async with connect_database(tmp_path / "grading.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(
@@ -907,7 +908,7 @@ async def test_deep_trips_keep_the_hardware_seen_when_their_telemetry_arrived(tm
         ais.append(ai)
         return ai
 
-    async with aiosqlite.connect(tmp_path / "attribution.db") as db:
+    async with connect_database(tmp_path / "attribution.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(

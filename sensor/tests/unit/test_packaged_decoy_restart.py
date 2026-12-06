@@ -14,8 +14,8 @@ def test_restart_preserves_guest_rows_in_selected_runtime(tmp_path):
         import asyncio
         import sys
         from unittest.mock import AsyncMock
-        import aiosqlite
         import squirrelops_home_sensor.decoys.orchestrator as classic
+        from squirrelops_home_sensor.db.coordinator import connect_database, transaction
         from squirrelops_home_sensor.db.migrations import apply_migrations
 
         print("SENSOR_MODULE=" + classic.__file__, flush=True)
@@ -25,23 +25,22 @@ def test_restart_preserves_guest_rows_in_selected_runtime(tmp_path):
             return [tuple(row) for row in await cursor.fetchall()]
 
         async def main():
-            async with aiosqlite.connect(sys.argv[1]) as db:
-                db.row_factory = aiosqlite.Row
+            # The production connection: every write in a write transaction.
+            async with connect_database(sys.argv[1]) as db:
                 await apply_migrations(db)
-                for port in (445, 22, 11434, 1234, 8765):
-                    await db.execute(
-                        "INSERT INTO decoys (name, decoy_type, bind_address, port, "
-                        "status, created_at, updated_at) VALUES "
-                        "('Studio', 'deep', '192.0.2.240', ?, 'active', 'before', 'before')",
-                        (port,),
-                    )
-                await db.commit()
+                async with transaction(db):
+                    for port in (445, 22, 11434, 1234, 8765):
+                        await db.execute(
+                            "INSERT INTO decoys (name, decoy_type, bind_address, port, "
+                            "status, created_at, updated_at) VALUES "
+                            "('Studio', 'deep', '192.0.2.240', ?, 'active', 'before', 'before')",
+                            (port,),
+                        )
                 before = await snapshot(db)
 
             # Repeat the upgrade/startup sequence, then an ordinary restart.
             for attempt in range(2):
-                async with aiosqlite.connect(sys.argv[1]) as db:
-                    db.row_factory = aiosqlite.Row
+                async with connect_database(sys.argv[1]) as db:
                     await apply_migrations(db)
                     manager = classic.DecoyOrchestrator(
                         db=db, event_bus=AsyncMock(), max_decoys=3,

@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 
@@ -587,21 +588,19 @@ class VirtualIPManager:
 
         try:
             now = datetime.now(UTC).isoformat()
-            await self._db.execute(
-                """INSERT INTO virtual_ips (ip_address, interface, created_at)
-                   VALUES (?, ?, ?)
-                   ON CONFLICT(ip_address) DO UPDATE SET
-                       interface = excluded.interface,
-                       released_at = NULL,
-                       created_at = excluded.created_at""",
-                (ip, self._interface, now),
-            )
-            await self._db.commit()
+            # The helper call above is outside any write transaction; this
+            # one persists the alias and rolls back by itself on failure.
+            async with transaction(self._db):
+                await self._db.execute(
+                    """INSERT INTO virtual_ips (ip_address, interface, created_at)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(ip_address) DO UPDATE SET
+                           interface = excluded.interface,
+                           released_at = NULL,
+                           created_at = excluded.created_at""",
+                    (ip, self._interface, now),
+                )
         except Exception:
-            try:
-                await self._db.rollback()
-            except Exception:
-                logger.exception("Failed to roll back virtual IP database transaction")
             # Do not leave an untracked address on the host if persistence
             # fails.  An untracked alias would expose wildcard-bound services
             # without a mimic lifecycle capable of isolating or removing it.
@@ -650,18 +649,13 @@ class VirtualIPManager:
 
         now = datetime.now(UTC).isoformat()
         try:
-            await self._db.execute(
-                "UPDATE virtual_ips SET released_at = ? WHERE ip_address = ?",
-                (now, ip),
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE virtual_ips SET released_at = ? WHERE ip_address = ?",
+                    (now, ip),
+                )
         except Exception:
-            try:
-                await self._db.rollback()
-            except Exception:
-                logger.exception("Failed to roll back virtual IP database transaction")
-
-            # The durable row still reserves/restores this address. Recreate
+            # The write transaction rolled itself back. The durable row still reserves/restores this address. Recreate
             # the alias while PF remains in place so OS and database state
             # converge; regardless of the helper result, track it as possibly
             # live and force callers to retain isolation.
@@ -671,11 +665,11 @@ class VirtualIPManager:
             if restored:
                 self._verified_published.add(ip)
             try:
-                await self._db.execute(
-                    "UPDATE virtual_ips SET released_at = NULL WHERE ip_address = ?",
-                    (ip,),
-                )
-                await self._db.commit()
+                async with transaction(self._db):
+                    await self._db.execute(
+                        "UPDATE virtual_ips SET released_at = NULL WHERE ip_address = ?",
+                        (ip,),
+                    )
             except Exception:
                 logger.exception(
                     "Failed to restore active database state for virtual IP %s",

@@ -8,6 +8,7 @@ import aiosqlite
 import httpx
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.scouts.engine import (
     ScoutEngine,
     ServiceProfile,
@@ -61,7 +62,7 @@ CREATE TABLE IF NOT EXISTS service_profiles (
 @pytest.fixture
 async def db():
     """In-memory test database with scout schema."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await conn.executescript(_SCHEMA)
         await conn.execute(

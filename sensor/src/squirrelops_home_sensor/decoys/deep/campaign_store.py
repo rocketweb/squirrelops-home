@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.deep.narrative import (
     CampaignState,
     InteractionEvidence,
@@ -113,7 +114,9 @@ class NarrativeStore:
         """
         if persona_id != "studio-mini-v1":
             raise ValueError("Campaign persona must be the reviewed studio-mini identity")
-        async with self._lock:
+        # The read that decides the state and the upsert are one write
+        # transaction: no other writer can change the row in between.
+        async with self._lock, transaction(self._db):
             row = await self._row(decoy_id, source_ip)
             if row is None:
                 current = new_campaign(decoy_id, source_ip)
@@ -166,7 +169,6 @@ class NarrativeStore:
                     now,
                 ),
             )
-            await self._db.commit()
             return advanced
 
     def _excluded(self, source_ip: str, source_port: int | None) -> bool:

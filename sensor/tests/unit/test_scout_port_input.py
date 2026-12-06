@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.scanner.loop import DEFAULT_SCAN_PORTS
 from squirrelops_home_sensor.scouts.scheduler import SCOUT_SOURCE_PORTS, ScoutScheduler
@@ -30,7 +31,7 @@ _REVIEWED_SCOUT_PORTS = frozenset({
 
 @pytest.fixture
 async def db():
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await apply_migrations(conn)
         yield conn
