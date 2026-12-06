@@ -1285,12 +1285,15 @@ class TestMigrationV23Carryover:
             await db.close()
 
     @staticmethod
-    async def _v22_replay(path, events: list[tuple[str, dict, str]], at: str) -> None:
+    async def _v22_replay(
+        path, events: list[tuple[str, dict, str]], at: str, *, min_severity: str = "low"
+    ) -> None:
         """Run the released V22 dispatcher's restart replay over ``events``.
 
         Each event is ``(event_type, payload, created_at)``. The V22 sensor
-        restarts at ``at``, replays every alert event above its watermark
-        into its outbox, and stops before any send completes, leaving the
+        restarts at ``at`` with the webhook's minimum severity at
+        ``min_severity``, replays every alert event above its watermark into
+        its outbox, and stops before any send completes, leaving the
         delivery rows exactly as V22 wrote them.
         """
         import asyncio
@@ -1317,7 +1320,7 @@ class TestMigrationV23Carryover:
 
             restart = datetime.fromisoformat(at)
             dispatcher = V22Dispatcher(
-                [{"name": "webhook", "handler": webhook, "min_severity": "low"}],
+                [{"name": "webhook", "handler": webhook, "min_severity": min_severity}],
                 db=db, clock=lambda: restart,
             )
             await dispatcher.start()
@@ -1430,6 +1433,175 @@ class TestMigrationV23Carryover:
             cursor = await db.execute("SELECT state FROM alert_deliveries")
             assert (await cursor.fetchone())[0] == "expired"
             assert received == []
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_does_not_fold_an_event_v22_rejected_below_the_minimum(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Fifth review, High 1. The webhook minimum was High throughout. An
+        alert was raised Low 25 hours before a V22 restart, which V22 did not
+        queue, and updated to Critical five minutes before it, which V22
+        queued: one pending row at the Critical update. V23 folded every
+        event of the alert into the row, so ``raised_at`` moved back to the
+        rejected Low and the first delivery pass expired the row: the
+        Critical update was never sent. Only events V22 would have queued
+        for the method (at or above its minimum at upgrade time) or the
+        row's own event belong to the row."""
+        path = tmp_path / "v22.db"
+        db = await TestMigrationV23._v22_database(path, monkeypatch)
+        await db.execute(
+            """INSERT INTO home_alerts (id, alert_type, severity, title, detail, created_at)
+               VALUES (1, 'decoy.trip', 'critical', 'Decoy tripped', '{}',
+                       '2026-12-03T08:59:00.000Z')"""
+        )
+        await db.commit()
+        await db.close()
+        await self._v22_replay(
+            path,
+            [
+                ("alert.new", {"id": 1, "severity": "low", "title": "Decoy tripped"},
+                 "2026-12-03T08:59:00.000Z"),
+                ("alert.updated", {"id": 1, "severity": "critical", "title": "Write activity"},
+                 "2026-12-04T09:54:00.000Z"),
+            ],
+            at="2026-12-04T09:59:00+00:00",
+            min_severity="high",
+        )
+
+        db = await connect_database(str(path))
+        try:
+            cursor = await db.execute(
+                "SELECT state, event_type, event_seq FROM alert_deliveries"
+            )
+            # What V22 left: one pending row at the Critical update, nothing
+            # for the Low event it rejected.
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                ("pending", "alert.updated", 2)
+            ]
+
+            await apply_migrations(db, delivery_min_severity={"webhook": "high"})
+
+            cursor = await db.execute(
+                "SELECT severity, event_seq FROM alert_delivery_levels ORDER BY event_seq"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [("critical", 2)]
+            cursor = await db.execute("SELECT raised_at FROM alert_deliveries")
+            assert (await cursor.fetchone())[0].startswith("2026-12-04T09:54")
+            received: list[dict] = []
+            await self._dispatcher(db, received, min_severity="high").drain_once()
+            cursor = await db.execute("SELECT state, last_error FROM alert_deliveries")
+            assert tuple(await cursor.fetchone()) == ("delivered", None)
+            # The receiver was never told of this alert, so it is told afresh.
+            assert [(p["id"], p["severity"], p["event_type"]) for p in received] == [
+                (1, "critical", "alert.new")
+            ]
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v23_folds_events_v22_queued_at_the_minimum_with_a_low_current_event(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """V22 queued a Medium alert and folded a Critical and a Low update
+        into one row while the webhook minimum was Low; the minimum is High
+        at upgrade. The Critical meets it and the Low is the row's own event,
+        so both stay with the row; the Medium does not, and the row is aged
+        from the Critical, the earliest event the method still takes."""
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail)
+                VALUES (1, 'decoy.trip', 'low', 'Write activity', '{}');
+                INSERT INTO events (seq, event_type, payload, created_at) VALUES
+                    (1, 'alert.new', '{"id": 1, "severity": "medium", "title": "Write activity"}',
+                     '2026-12-04T09:40:00.000Z'),
+                    (2, 'alert.updated', '{"id": 1, "severity": "critical", "title": "Write activity"}',
+                     '2026-12-04T09:50:00.000Z'),
+                    (3, 'alert.updated', '{"id": 1, "severity": "low", "title": "Write activity"}',
+                     '2026-12-04T09:55:00.000Z');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at)
+                VALUES (1, 1, 'webhook', 'alert.updated', 3, 'pending', 1,
+                        '2026-12-04T09:51:00.000000Z', '2026-12-04T09:50:00.100000Z');
+                UPDATE alert_delivery_watermark SET last_seq = 3;
+                """
+            )
+            await db.commit()
+
+            await apply_migrations(db, delivery_min_severity={"webhook": "high"})
+
+            cursor = await db.execute(
+                "SELECT severity, event_seq FROM alert_delivery_levels "
+                "WHERE delivery_id = 1 ORDER BY event_seq"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                ("critical", 2), ("low", 3)
+            ]
+            cursor = await db.execute("SELECT raised_at FROM alert_deliveries WHERE id = 1")
+            assert (await cursor.fetchone())[0] == "2026-12-04T09:50:00.000000Z"
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_startup_migrations_take_the_minimums_from_the_config(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The sensor's startup migration reads each method's minimum from
+        the config it starts with, set or not, push under either key; an
+        invalid setting counts as V22's default, Low."""
+        from squirrelops_home_sensor.__main__ import run_migrations
+        from squirrelops_home_sensor.alerts.dispatcher import configured_min_severities
+
+        config = {
+            "alert_methods": {
+                "webhook": {"enabled": True, "webhook_url": "", "min_severity": "high"},
+                "apns": {"enabled": False, "min_severity": "medium"},
+                "slack": {"enabled": False},
+                "home_assistant": {"min_severity": "urgent"},
+            }
+        }
+        assert configured_min_severities(config) == {
+            "log": "low", "webhook": "high", "apns": "medium", "slack": "low",
+            "home_assistant": "urgent",
+        }
+        assert configured_min_severities({"alert_methods": None}) == {"log": "low"}
+
+        db = await TestMigrationV23._v22_database(tmp_path / "v22.db", monkeypatch)
+        try:
+            await db.executescript(
+                """
+                INSERT INTO home_alerts (id, alert_type, severity, title, detail)
+                VALUES (1, 'decoy.trip', 'critical', 'Decoy tripped', '{}');
+                INSERT INTO events (seq, event_type, payload, created_at) VALUES
+                    (1, 'alert.new', '{"id": 1, "severity": "low", "title": "Decoy tripped"}',
+                     '2026-12-03T08:59:00.000Z'),
+                    (2, 'alert.updated', '{"id": 1, "severity": "critical", "title": "Write"}',
+                     '2026-12-04T09:54:00.000Z');
+                INSERT INTO alert_deliveries
+                    (id, alert_id, method, event_type, event_seq, state, attempts,
+                     next_attempt_at, enqueued_at)
+                VALUES (1, 1, 'webhook', 'alert.updated', 2, 'pending', 0,
+                        '2026-12-04T09:59:00.000000Z', '2026-12-04T09:59:00.000000Z'),
+                       (2, 1, 'home_assistant', 'alert.updated', 2, 'pending', 0,
+                        '2026-12-04T09:59:00.000000Z', '2026-12-04T09:59:00.000000Z');
+                UPDATE alert_delivery_watermark SET last_seq = 2;
+                """
+            )
+            await db.commit()
+
+            await run_migrations(db, config)
+
+            cursor = await db.execute(
+                "SELECT id, raised_at FROM alert_deliveries ORDER BY id"
+            )
+            assert [tuple(row) for row in await cursor.fetchall()] == [
+                (1, "2026-12-04T09:54:00.000000Z"),
+                (2, "2026-12-03T08:59:00.000000Z"),
+            ]
         finally:
             await db.close()
 

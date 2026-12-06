@@ -295,14 +295,27 @@ async def open_db(db_path: Path) -> Any:
     return await connect_database(db_path)
 
 
-async def run_migrations(db: Any) -> None:
-    """Apply pending database migrations."""
+async def run_migrations(db: Any, config: dict[str, Any] | None = None) -> None:
+    """Apply pending database migrations.
+
+    ``config`` is the config the sensor starts with: a migration that
+    carries delivery state over reads each method's minimum severity from
+    it (see ``apply_migrations``).
+    """
+    from squirrelops_home_sensor.alerts.dispatcher import configured_min_severities
     from squirrelops_home_sensor.db.migrations import apply_migrations
 
-    await apply_migrations(db)
+    await apply_migrations(
+        db,
+        delivery_min_severity=(
+            configured_min_severities(config) if config is not None else None
+        ),
+    )
 
 
-async def bring_schema_current(db: Any, data_dir: Path) -> None:
+async def bring_schema_current(
+    db: Any, data_dir: Path, config: dict[str, Any] | None = None
+) -> None:
     """Run the migrations, or stop startup with one clear error.
 
     A database whose schema is not this release's would half-work: the
@@ -316,7 +329,7 @@ async def bring_schema_current(db: Any, data_dir: Path) -> None:
 
     failure_file = data_dir / SCHEMA_FAILURE_FILE
     try:
-        await run_migrations(db)
+        await run_migrations(db, config)
     except MigrationError as error:
         logger.critical(
             "Sensor cannot start: %s. Each migration is all or nothing, so the "
@@ -1627,7 +1640,7 @@ async def run_sensor(
 
         # 3. Run migrations. A schema that cannot be brought current stops
         # startup here, before anything else starts (see main()).
-        await bring_schema_current(db, Path(data_dir))
+        await bring_schema_current(db, Path(data_dir), config)
 
         # 3a. Start daily history retention only after the schema is current.
         # Each purge is one write transaction on the shared connection; it

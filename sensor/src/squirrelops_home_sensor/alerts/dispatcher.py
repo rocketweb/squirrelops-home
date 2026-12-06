@@ -1535,6 +1535,28 @@ _METHOD_KEYS = (("slack", "slack"), ("push", "apns"), ("webhook", "webhook"),
                 ("home_assistant", "home_assistant"))
 
 
+def configured_min_severities(config: dict[str, Any]) -> dict[str, str]:
+    """Each delivery method's minimum severity as the config sets it.
+
+    Read from every method section, whether or not the method can send, as
+    ``build_methods_from_config`` reads it (``low`` when unset). Schema
+    migrations take it as the best evidence of which events a method
+    queued before the upgrade.
+    """
+    minimums = {"log": "low"}
+    alert_methods = config.get("alert_methods", {})
+    if not isinstance(alert_methods, dict):
+        return minimums
+    for key, name in _METHOD_KEYS:
+        if key == "push":
+            section = alert_methods.get("push", alert_methods.get("apns", {}))
+        else:
+            section = alert_methods.get(key, {})
+        if isinstance(section, dict):
+            minimums[name] = str(section.get("min_severity", "low"))
+    return minimums
+
+
 def unconfigured_method_names(config: dict[str, Any]) -> list[str]:
     """Methods the config turns on that lack a setting they need to send.
 

@@ -520,7 +520,11 @@ class TestEntryPointStartup:
         await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
 
         mock_subsystems["open_db"].assert_called_once()
-        mock_subsystems["run_migrations"].assert_called_once_with(mock_subsystems["db"])
+        # The migrations get the config the sensor starts with: V23 reads
+        # each delivery method's minimum severity from it.
+        mock_subsystems["run_migrations"].assert_called_once_with(
+            mock_subsystems["db"], mock_subsystems["load_config"].return_value
+        )
         mock_subsystems["resolve_runtime_network"].assert_awaited_once()
 
     @pytest.mark.asyncio
