@@ -76,15 +76,15 @@ async def _device(db, device_id: int, *, trust: str | None = "unknown", **fields
     row = {
         "ip_address": "192.168.1.77", "mac_address": "aa:bb:cc:dd:ee:01",
         "hostname": "pixel-9", "vendor": "Google", "device_type": "smartphone",
-        "custom_name": None,
+        "custom_name": None, "model_name": None,
     }
     row.update(fields)
     await db.execute(
         "INSERT INTO devices (id, ip_address, mac_address, hostname, vendor, device_type, "
-        "custom_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "custom_name, model_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (device_id, row["ip_address"], row["mac_address"], row["hostname"], row["vendor"],
-         row["device_type"], row["custom_name"], "2026-10-18T01:00:00.000000Z",
-         "2026-10-18T01:00:00.000000Z"),
+         row["device_type"], row["custom_name"], row["model_name"],
+         "2026-10-18T01:00:00.000000Z", "2026-10-18T01:00:00.000000Z"),
     )
     if trust is not None:
         await db.execute(
@@ -95,7 +95,7 @@ async def _device(db, device_id: int, *, trust: str | None = "unknown", **fields
     await db.commit()
     return {
         "id": device_id, "trust_status": trust or "unknown", "is_online": True,
-        "model_name": None, "area": None,
+        "area": None,
         "first_seen": "2026-10-18T01:00:00.000000Z", "last_seen": "2026-10-18T01:00:05.000000Z",
         **row,
     }
@@ -157,6 +157,62 @@ async def test_new_device_title_prefers_the_operator_name_then_hostname_then_mac
         "New device: Kitchen tablet (192.168.1.10)",
         "New device: aa:bb:cc:dd:ee:02 (192.168.1.11)",
     ]
+
+
+@pytest.mark.asyncio
+async def test_new_device_title_uses_the_name_the_devices_list_shows(handler, bus, db):
+    # The Devices list falls back from the hostname to the model, then the
+    # vendor with the kind of device, then the vendor alone. The title does
+    # the same, and keeps the hardware address only where the list has no
+    # name at all.
+    cases = [
+        dict(hostname=None, model_name="Archer AX55", vendor="TP-Link",
+             device_type="network_equipment"),
+        dict(hostname=None, vendor="TP-Link", device_type="network_equipment"),
+        dict(hostname=None, vendor="Espressif", device_type="iot_device"),
+        dict(hostname=None, vendor="Nabu Casa", device_type="unknown"),
+        dict(hostname=None, vendor="Unknown", device_type="network_equipment"),
+    ]
+    for index, fields in enumerate(cases, start=1):
+        payload = await _device(
+            db, index, ip_address=f"192.0.2.{index}", mac_address=f"00:00:5e:00:53:0{index}",
+            **fields,
+        )
+        await bus.deliver("device.new", payload)
+
+    titles = [row["title"] for row in await _alerts(db)]
+    assert titles == [
+        "New device: Archer AX55 (192.0.2.1)",
+        "New device: TP-Link Router (192.0.2.2)",
+        "New device: Espressif IoT Device (192.0.2.3)",
+        "New device: Nabu Casa (192.0.2.4)",
+        "New device: 00:00:5e:00:53:05 (192.0.2.5)",
+    ]
+
+
+def test_device_kind_labels_match_the_app():
+    # The app's Devices list and the sensor's alert titles name a device from
+    # the same vendor-and-kind table. Two copies drift, so read the app's.
+    import ast
+    import re
+    from pathlib import Path
+
+    from squirrelops_home_sensor.alerts.device_handler import DEVICE_KIND_LABELS
+
+    swift = (
+        Path(__file__).resolve().parents[3]
+        / "app/Sources/SquirrelOpsHome/Views/Components/DeviceSummary+ViewHelpers.swift"
+    ).read_text()
+    table = re.search(
+        r"deviceTypeDisplayNames: \[String: String\] = \[(.*?)\]", swift, re.DOTALL
+    )
+    assert table is not None
+    app_labels = dict(
+        (ast.literal_eval(key), ast.literal_eval(value))
+        for key, value in re.findall(r'("[^"]*")\s*:\s*("[^"]*")', table.group(1))
+    )
+    assert app_labels
+    assert app_labels == DEVICE_KIND_LABELS
 
 
 @pytest.mark.asyncio
@@ -329,7 +385,7 @@ async def _set_device(db, device_id: int, **fields) -> None:
 async def _unnamed(db, device_id: int = 7) -> dict[str, Any]:
     return await _device(
         db, device_id, ip_address="192.0.2.77", mac_address="00:00:5e:00:53:01",
-        hostname=None,
+        hostname=None, vendor=None, device_type="unknown",
     )
 
 
@@ -350,6 +406,20 @@ async def test_a_new_device_alert_takes_the_name_the_device_is_given_later(handl
     assert updated["title"] == "New device: den-printer (192.0.2.77)"
     assert updated["update_kind"] == "renamed"
     assert updated["read_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_title_follows_the_vendor_and_kind_learned_later(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+
+    await _set_device(db, 7, vendor="TP-Link", device_type="network_equipment")
+    await bus.deliver("device.updated", payload)
+
+    [row] = await _alerts(db)
+    assert row["title"] == "New device: TP-Link Router (192.0.2.77)"
+    [updated] = bus.of_type("alert.updated")
+    assert updated["update_kind"] == "renamed"
 
 
 @pytest.mark.asyncio
