@@ -119,10 +119,6 @@ class WriteOutsideTransactionError(sqlite3.OperationalError):
     """A write statement from code that does not hold the write transaction."""
 
 
-class LongTransactionError(RuntimeError):
-    """Raised by tests that forbid long transactions (see ``long_holds``)."""
-
-
 class _Mode(enum.Enum):
     """Who issued a statement, decided on the event loop when it is queued."""
 
@@ -147,10 +143,6 @@ def set_test_mode(enabled: bool) -> None:
     """
     global _test_mode
     _test_mode = enabled
-
-
-def is_test_mode() -> bool:
-    return _test_mode
 
 
 def _sensor_on_stack() -> bool:
@@ -778,11 +770,6 @@ def transaction(
         foreign_keys=foreign_keys,
         before_begin=before_begin,
     )
-
-
-def holds_transaction(db: Any) -> bool:
-    """Whether the current context holds ``db``'s write transaction."""
-    return coordinator_for(db).holds()
 
 
 async def execute_script(db: Any, script: str) -> None:
