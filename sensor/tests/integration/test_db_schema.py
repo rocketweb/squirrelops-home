@@ -6,6 +6,7 @@ import aiosqlite
 import pytest
 
 from squirrelops_home_sensor.db import migrations as db_migrations
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.db.schema import (
     SCHEMA_VERSION,
@@ -77,7 +78,7 @@ class TestFreshDatabase:
 
     @pytest.mark.asyncio
     async def test_apply_migrations_creates_all_tables(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
 
@@ -101,7 +102,7 @@ class TestFreshDatabase:
 
     @pytest.mark.asyncio
     async def test_schema_version_is_set(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             version = await _get_schema_version(db)
@@ -133,7 +134,7 @@ class TestFreshDatabase:
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:
         """Running apply_migrations twice should not raise or duplicate data."""
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             await apply_migrations(db)
@@ -150,7 +151,7 @@ class TestEventsTable:
 
     @pytest.mark.asyncio
     async def test_events_has_autoincrement_pk(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             # Insert and verify autoincrement behavior
@@ -167,7 +168,7 @@ class TestEventsTable:
 
     @pytest.mark.asyncio
     async def test_events_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             for col in ["seq", "event_type", "payload", "source_id", "created_at"]:
@@ -177,7 +178,7 @@ class TestEventsTable:
 
     @pytest.mark.asyncio
     async def test_events_created_at_default(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             await db.execute(
@@ -194,7 +195,7 @@ class TestDeviceFingerprintsTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected_cols = [
@@ -214,7 +215,7 @@ class TestDeviceTrustTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             for col in ["device_id", "status", "approved_by", "updated_at"]:
@@ -222,7 +223,7 @@ class TestDeviceTrustTable:
 
     @pytest.mark.asyncio
     async def test_status_check_constraint(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = OFF")
             await apply_migrations(db)
             with pytest.raises(Exception):
@@ -237,7 +238,7 @@ class TestIncidentsTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -250,7 +251,7 @@ class TestIncidentsTable:
 
     @pytest.mark.asyncio
     async def test_status_check_constraint(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = OFF")
             await apply_migrations(db)
             with pytest.raises(Exception):
@@ -262,7 +263,7 @@ class TestIncidentsTable:
 
     @pytest.mark.asyncio
     async def test_severity_check_constraint(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = OFF")
             await apply_migrations(db)
             with pytest.raises(Exception):
@@ -278,7 +279,7 @@ class TestHomeAlertsTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -291,7 +292,7 @@ class TestHomeAlertsTable:
 
     @pytest.mark.asyncio
     async def test_foreign_key_to_incidents(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             fks = await _get_foreign_keys(db, "home_alerts")
@@ -304,7 +305,7 @@ class TestDecoysTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -318,7 +319,7 @@ class TestDecoysTable:
 
     @pytest.mark.asyncio
     async def test_status_check_constraint(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = OFF")
             await apply_migrations(db)
             with pytest.raises(Exception):
@@ -335,7 +336,7 @@ class TestPlantedCredentialsTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -348,7 +349,7 @@ class TestPlantedCredentialsTable:
 
     @pytest.mark.asyncio
     async def test_foreign_key_to_decoys(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             fks = await _get_foreign_keys(db, "planted_credentials")
@@ -361,7 +362,7 @@ class TestDecoyConnectionsTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -374,7 +375,7 @@ class TestDecoyConnectionsTable:
 
     @pytest.mark.asyncio
     async def test_foreign_key_to_decoys(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             fks = await _get_foreign_keys(db, "decoy_connections")
@@ -387,7 +388,7 @@ class TestPairingTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -403,7 +404,7 @@ class TestCanaryObservationsTable:
 
     @pytest.mark.asyncio
     async def test_has_required_columns(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             expected = [
@@ -415,7 +416,7 @@ class TestCanaryObservationsTable:
 
     @pytest.mark.asyncio
     async def test_foreign_key_to_planted_credentials(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             fks = await _get_foreign_keys(db, "canary_observations")
@@ -432,7 +433,7 @@ class TestIndexes:
 
     @pytest.mark.asyncio
     async def test_all_indexes_created(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await db.execute("PRAGMA foreign_keys = ON")
             await apply_migrations(db)
             indexes = await _get_indexes(db)
@@ -465,7 +466,7 @@ class TestV9MimicMigration:
     async def test_unspecified_legacy_binding_is_retired_and_released(
         self,
     ) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await _apply_through_v8(db)
@@ -521,7 +522,7 @@ class TestV9MimicMigration:
     async def test_partial_overlap_remaps_evidence_without_deleting_history(
         self,
     ) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await _apply_through_v8(db)
@@ -667,7 +668,7 @@ class TestV9MimicMigration:
     async def test_full_overlap_dispatches_evidence_to_retained_services(
         self,
     ) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await _apply_through_v8(db)
@@ -821,7 +822,7 @@ class TestV9MimicMigration:
     async def test_full_overlap_keeps_ambiguous_service_evidence_primary(
         self,
     ) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await _apply_through_v8(db)
@@ -973,7 +974,7 @@ class TestV9MimicMigration:
     async def test_full_overlap_conservatively_merges_failure_metadata(
         self,
     ) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await _apply_through_v8(db)
@@ -1071,7 +1072,7 @@ class TestV9MimicMigration:
     async def test_initial_split_keeps_ambiguous_service_evidence_primary(
         self,
     ) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             await _apply_through_v8(db)
@@ -1179,7 +1180,7 @@ class TestV9MimicMigration:
 class TestV14TripwireSelfTest:
     @pytest.mark.asyncio
     async def test_upgrade_adds_runs_table_and_marks_existing_rows_real(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             for version, migration in db_migrations._MIGRATIONS:
@@ -1210,7 +1211,7 @@ class TestV14TripwireSelfTest:
 
     @pytest.mark.asyncio
     async def test_runs_table_rejects_unknown_mode_and_result(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             await apply_migrations(db)
             for mode, result in (("nightly", "passed"), ("scheduled", "ok")):
                 with pytest.raises(aiosqlite.IntegrityError):
@@ -1230,7 +1231,7 @@ class TestV14TripwireSelfTest:
 class TestV22ServedFileTimes:
     @pytest.mark.asyncio
     async def test_upgrade_adds_an_empty_file_time_to_existing_bait(self) -> None:
-        async with aiosqlite.connect(":memory:") as db:
+        async with connect_database(":memory:") as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA foreign_keys = ON")
             for version, migration in db_migrations._MIGRATIONS:

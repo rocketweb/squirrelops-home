@@ -6,27 +6,55 @@ migrations in order. Version 0 means no schema exists yet.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import logging
+import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import execute_script, transaction
 from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
 
 logger = logging.getLogger(__name__)
 
+Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
 
+
+def _migration(*, foreign_keys: bool = True) -> Callable[[Migration], Migration]:
+    """Run a migration as one write transaction: it applies whole or not at
+    all, and on its own (as tests call it) as under ``apply_migrations``.
+
+    ``foreign_keys=False`` is for a rebuild that drops and replaces a parent
+    table: enforcement is off for the transaction, and the coordinator
+    refuses to commit a foreign key violation the rebuild introduced.
+    """
+
+    def wrap(migrate: Migration) -> Migration:
+        @functools.wraps(migrate)
+        async def run(db: aiosqlite.Connection) -> None:
+            async with transaction(
+                db, label=f"migration {migrate.__name__}", foreign_keys=foreign_keys
+            ):
+                await migrate(db)
+
+        return run
+
+    return wrap
+
+
+@_migration()
 async def _apply_v1(db: aiosqlite.Connection) -> None:
     """Apply schema version 1: create all initial tables and indexes."""
-    await db.executescript(SCHEMA_V1_SQL)
+    await execute_script(db, SCHEMA_V1_SQL)
     now = datetime.now(UTC).isoformat()
     await db.execute(
         "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
         (1, now),
     )
-    await db.commit()
 
 
 async def _column_exists(db: aiosqlite.Connection, table: str, column: str) -> bool:
@@ -36,6 +64,7 @@ async def _column_exists(db: aiosqlite.Connection, table: str, column: str) -> b
     return any(row[1] == column for row in rows)
 
 
+@_migration()
 async def _apply_v2(db: aiosqlite.Connection) -> None:
     """Apply schema version 2: add model_name column to devices."""
     if not await _column_exists(db, "devices", "model_name"):
@@ -45,9 +74,9 @@ async def _apply_v2(db: aiosqlite.Connection) -> None:
         "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
         (2, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v3(db: aiosqlite.Connection) -> None:
     """V3: Add area column to devices table."""
     if not await _column_exists(db, "devices", "area"):
@@ -57,7 +86,6 @@ async def _apply_v3(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (3, now),
     )
-    await db.commit()
 
 
 async def _table_exists(db: aiosqlite.Connection, table: str) -> bool:
@@ -69,10 +97,11 @@ async def _table_exists(db: aiosqlite.Connection, table: str) -> bool:
     return await cursor.fetchone() is not None
 
 
+@_migration()
 async def _apply_v4(db: aiosqlite.Connection) -> None:
     """V4: Add device_open_ports and security_insight_state tables."""
     if not await _table_exists(db, "device_open_ports"):
-        await db.executescript("""
+        await execute_script(db, """
             CREATE TABLE device_open_ports (
                 id          INTEGER PRIMARY KEY,
                 device_id   INTEGER NOT NULL REFERENCES devices(id),
@@ -87,7 +116,7 @@ async def _apply_v4(db: aiosqlite.Connection) -> None:
         """)
 
     if not await _table_exists(db, "security_insight_state"):
-        await db.executescript("""
+        await execute_script(db, """
             CREATE TABLE security_insight_state (
                 id          INTEGER PRIMARY KEY,
                 device_id   INTEGER NOT NULL REFERENCES devices(id),
@@ -107,9 +136,9 @@ async def _apply_v4(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (4, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v5(db: aiosqlite.Connection) -> None:
     """V5: Add service_name and banner columns to device_open_ports."""
     if not await _column_exists(db, "device_open_ports", "service_name"):
@@ -122,13 +151,13 @@ async def _apply_v5(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (5, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v6(db: aiosqlite.Connection) -> None:
     """V6: Add Squirrel Scouts tables -- service profiles, virtual IPs, mimic templates."""
     if not await _table_exists(db, "service_profiles"):
-        await db.executescript("""
+        await execute_script(db, """
             CREATE TABLE service_profiles (
                 id INTEGER PRIMARY KEY,
                 device_id INTEGER NOT NULL REFERENCES devices(id),
@@ -152,7 +181,7 @@ async def _apply_v6(db: aiosqlite.Connection) -> None:
         """)
 
     if not await _table_exists(db, "virtual_ips"):
-        await db.executescript("""
+        await execute_script(db, """
             CREATE TABLE virtual_ips (
                 id INTEGER PRIMARY KEY,
                 ip_address TEXT NOT NULL UNIQUE,
@@ -164,7 +193,7 @@ async def _apply_v6(db: aiosqlite.Connection) -> None:
         """)
 
     if not await _table_exists(db, "mimic_templates"):
-        await db.executescript("""
+        await execute_script(db, """
             CREATE TABLE mimic_templates (
                 id INTEGER PRIMARY KEY,
                 source_device_id INTEGER REFERENCES devices(id),
@@ -185,9 +214,9 @@ async def _apply_v6(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (6, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v7(db: aiosqlite.Connection) -> None:
     """V7: Deduplicate historical security alerts.
 
@@ -198,11 +227,48 @@ async def _apply_v7(db: aiosqlite.Connection) -> None:
     combination. Insight state entries that reference a discarded duplicate are
     repointed to the retained alert before cleanup.
     """
-    await db.execute("SAVEPOINT squirrelops_v7")
-    try:
-        # Step 1: Count duplicates so we can log useful info
-        cursor = await db.execute("""
-            SELECT COUNT(*) FROM home_alerts
+    # Step 1: Count duplicates so we can log useful info
+    cursor = await db.execute("""
+        SELECT COUNT(*) FROM home_alerts
+        WHERE incident_id IS NULL
+        AND id NOT IN (
+            SELECT MAX(id) FROM home_alerts
+            WHERE incident_id IS NULL
+            GROUP BY device_id, alert_type, title
+        )
+    """)
+    row = await cursor.fetchone()
+    dup_count = row[0] if row else 0
+
+    if dup_count > 0:
+        # Step 2: Repoint insight state before deleting referenced alerts.
+        await db.execute("""
+            UPDATE security_insight_state
+            SET alert_id = (
+                SELECT MAX(winner.id)
+                FROM home_alerts AS referenced
+                JOIN home_alerts AS winner
+                  ON winner.incident_id IS NULL
+                 AND winner.device_id IS referenced.device_id
+                 AND winner.alert_type = referenced.alert_type
+                 AND winner.title = referenced.title
+                WHERE referenced.id = security_insight_state.alert_id
+                  AND referenced.incident_id IS NULL
+            )
+            WHERE alert_id IN (
+                SELECT id FROM home_alerts
+                WHERE incident_id IS NULL
+                AND id NOT IN (
+                    SELECT MAX(id) FROM home_alerts
+                    WHERE incident_id IS NULL
+                    GROUP BY device_id, alert_type, title
+                )
+            )
+        """)
+
+        # Step 3: Delete duplicate standalone alerts, keeping only the latest.
+        await db.execute("""
+            DELETE FROM home_alerts
             WHERE incident_id IS NULL
             AND id NOT IN (
                 SELECT MAX(id) FROM home_alerts
@@ -210,64 +276,19 @@ async def _apply_v7(db: aiosqlite.Connection) -> None:
                 GROUP BY device_id, alert_type, title
             )
         """)
-        row = await cursor.fetchone()
-        dup_count = row[0] if row else 0
 
-        if dup_count > 0:
-            # Step 2: Repoint insight state before deleting referenced alerts.
-            await db.execute("""
-                UPDATE security_insight_state
-                SET alert_id = (
-                    SELECT MAX(winner.id)
-                    FROM home_alerts AS referenced
-                    JOIN home_alerts AS winner
-                      ON winner.incident_id IS NULL
-                     AND winner.device_id IS referenced.device_id
-                     AND winner.alert_type = referenced.alert_type
-                     AND winner.title = referenced.title
-                    WHERE referenced.id = security_insight_state.alert_id
-                      AND referenced.incident_id IS NULL
-                )
-                WHERE alert_id IN (
-                    SELECT id FROM home_alerts
-                    WHERE incident_id IS NULL
-                    AND id NOT IN (
-                        SELECT MAX(id) FROM home_alerts
-                        WHERE incident_id IS NULL
-                        GROUP BY device_id, alert_type, title
-                    )
-                )
-            """)
+        # Step 4: Clean up pre-existing orphaned insight state.
+        await db.execute("""
+            DELETE FROM security_insight_state
+            WHERE alert_id IS NOT NULL
+            AND alert_id NOT IN (SELECT id FROM home_alerts)
+        """)
 
-            # Step 3: Delete duplicate standalone alerts, keeping only the latest.
-            await db.execute("""
-                DELETE FROM home_alerts
-                WHERE incident_id IS NULL
-                AND id NOT IN (
-                    SELECT MAX(id) FROM home_alerts
-                    WHERE incident_id IS NULL
-                    GROUP BY device_id, alert_type, title
-                )
-            """)
-
-            # Step 4: Clean up pre-existing orphaned insight state.
-            await db.execute("""
-                DELETE FROM security_insight_state
-                WHERE alert_id IS NOT NULL
-                AND alert_id NOT IN (SELECT id FROM home_alerts)
-            """)
-
-        now = datetime.now(UTC).isoformat()
-        await db.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-            (7, now),
-        )
-        await db.execute("RELEASE SAVEPOINT squirrelops_v7")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v7")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v7")
-        raise
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (7, now),
+    )
 
     if dup_count > 0:
         logger.info(
@@ -436,17 +457,10 @@ async def _apply_v8_steps(db: aiosqlite.Connection) -> None:
         )
 
 
+@_migration()
 async def _apply_v8(db: aiosqlite.Connection) -> None:
     """Apply the V8 schema and data migration atomically."""
-    await db.execute("SAVEPOINT squirrelops_v8")
-    try:
-        await _apply_v8_steps(db)
-        await db.execute("RELEASE SAVEPOINT squirrelops_v8")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v8")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v8")
-        raise
+    await _apply_v8_steps(db)
 
 
 def _v9_hostname(raw: object, bind_address: str) -> str:
@@ -586,6 +600,7 @@ def _v9_service_config(
     return services
 
 
+@_migration()
 async def _apply_v9(db: aiosqlite.Connection) -> None:
     """V9: Persist host identities and one stable decoy row per service.
 
@@ -597,940 +612,370 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
     """
     import json
 
-    await db.execute("SAVEPOINT squirrelops_v9")
-    try:
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS decoy_hosts (
+               id INTEGER PRIMARY KEY,
+               hostname TEXT NOT NULL,
+               bind_address TEXT NOT NULL,
+               source_device_id INTEGER REFERENCES devices(id),
+               template_id INTEGER REFERENCES mimic_templates(id),
+               tls_cert_pem TEXT,
+               tls_key_pem TEXT,
+               retired_at TEXT,
+               retirement_reason TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+           )"""
+    )
+    if not await _column_exists(db, "decoys", "host_id"):
         await db.execute(
-            """CREATE TABLE IF NOT EXISTS decoy_hosts (
-                   id INTEGER PRIMARY KEY,
-                   hostname TEXT NOT NULL,
-                   bind_address TEXT NOT NULL,
-                   source_device_id INTEGER REFERENCES devices(id),
-                   template_id INTEGER REFERENCES mimic_templates(id),
-                   tls_cert_pem TEXT,
-                   tls_key_pem TEXT,
-                   retired_at TEXT,
-                   retirement_reason TEXT,
-                   created_at TEXT NOT NULL,
-                   updated_at TEXT NOT NULL
-               )"""
+            "ALTER TABLE decoys ADD COLUMN "
+            "host_id INTEGER REFERENCES decoy_hosts(id)"
         )
-        if not await _column_exists(db, "decoys", "host_id"):
-            await db.execute(
-                "ALTER TABLE decoys ADD COLUMN "
-                "host_id INTEGER REFERENCES decoy_hosts(id)"
-            )
-        if not await _column_exists(db, "decoys", "protocol"):
-            await db.execute("ALTER TABLE decoys ADD COLUMN protocol TEXT")
-        if not await _column_exists(db, "decoys", "service_name"):
-            await db.execute("ALTER TABLE decoys ADD COLUMN service_name TEXT")
-        if not await _column_exists(db, "decoys", "is_primary"):
-            await db.execute(
-                "ALTER TABLE decoys ADD COLUMN "
-                "is_primary INTEGER NOT NULL DEFAULT 0"
-            )
-        if not await _column_exists(db, "decoys", "retired_at"):
-            await db.execute("ALTER TABLE decoys ADD COLUMN retired_at TEXT")
-        if not await _column_exists(db, "decoys", "retirement_reason"):
-            await db.execute(
-                "ALTER TABLE decoys ADD COLUMN retirement_reason TEXT"
-            )
-        if not await _column_exists(db, "service_profiles", "favicon_body"):
-            await db.execute(
-                "ALTER TABLE service_profiles ADD COLUMN favicon_body BLOB"
-            )
-
-        cursor = await db.execute(
-            """SELECT *
-               FROM decoys
-               WHERE decoy_type = 'mimic'
-               ORDER BY bind_address,
-                        CASE status WHEN 'active' THEN 0 ELSE 1 END,
-                        id"""
+    if not await _column_exists(db, "decoys", "protocol"):
+        await db.execute("ALTER TABLE decoys ADD COLUMN protocol TEXT")
+    if not await _column_exists(db, "decoys", "service_name"):
+        await db.execute("ALTER TABLE decoys ADD COLUMN service_name TEXT")
+    if not await _column_exists(db, "decoys", "is_primary"):
+        await db.execute(
+            "ALTER TABLE decoys ADD COLUMN "
+            "is_primary INTEGER NOT NULL DEFAULT 0"
         )
-        mimic_rows = list(await cursor.fetchall())
-        rows_by_address: dict[str, list[aiosqlite.Row]] = {}
-        for row in mimic_rows:
-            rows_by_address.setdefault(row["bind_address"], []).append(row)
+    if not await _column_exists(db, "decoys", "retired_at"):
+        await db.execute("ALTER TABLE decoys ADD COLUMN retired_at TEXT")
+    if not await _column_exists(db, "decoys", "retirement_reason"):
+        await db.execute(
+            "ALTER TABLE decoys ADD COLUMN retirement_reason TEXT"
+        )
+    if not await _column_exists(db, "service_profiles", "favicon_body"):
+        await db.execute(
+            "ALTER TABLE service_profiles ADD COLUMN favicon_body BLOB"
+        )
 
-        used_hostnames: set[str] = set()
-        for bind_address, rows in rows_by_address.items():
-            try:
-                parsed_bind_address = ipaddress.ip_address(bind_address)
-                invalid_binding = (
-                    parsed_bind_address.version != 4
-                    or parsed_bind_address.is_unspecified
-                    or parsed_bind_address.is_loopback
-                    or parsed_bind_address.is_link_local
-                    or parsed_bind_address.is_multicast
-                    or not parsed_bind_address.is_private
-                )
-            except ValueError:
-                invalid_binding = True
-            primary_row = rows[0]
-            primary_config: dict = {}
-            try:
-                decoded = json.loads(primary_row["config"] or "{}")
-                if isinstance(decoded, dict):
-                    primary_config = decoded
-            except (TypeError, json.JSONDecodeError):
-                pass
-            raw_hostname = (
-                primary_config.get("mdns_hostname")
-                or primary_row["name"]
+    cursor = await db.execute(
+        """SELECT *
+           FROM decoys
+           WHERE decoy_type = 'mimic'
+           ORDER BY bind_address,
+                    CASE status WHEN 'active' THEN 0 ELSE 1 END,
+                    id"""
+    )
+    mimic_rows = list(await cursor.fetchall())
+    rows_by_address: dict[str, list[aiosqlite.Row]] = {}
+    for row in mimic_rows:
+        rows_by_address.setdefault(row["bind_address"], []).append(row)
+
+    used_hostnames: set[str] = set()
+    for bind_address, rows in rows_by_address.items():
+        try:
+            parsed_bind_address = ipaddress.ip_address(bind_address)
+            invalid_binding = (
+                parsed_bind_address.version != 4
+                or parsed_bind_address.is_unspecified
+                or parsed_bind_address.is_loopback
+                or parsed_bind_address.is_link_local
+                or parsed_bind_address.is_multicast
+                or not parsed_bind_address.is_private
             )
-            template_id = primary_config.get("template_id")
-            source_device_id = None
-            source_ip = None
-            source_hostname = None
-            template_routes: list[dict] = []
-            if isinstance(template_id, int) and not isinstance(template_id, bool):
-                source_cursor = await db.execute(
-                    """SELECT source_device_id, source_ip, mdns_name,
-                              routes_json
-                       FROM mimic_templates WHERE id = ?""",
-                    (template_id,),
-                )
-                source_row = await source_cursor.fetchone()
-                if source_row is not None:
-                    source_device_id = source_row[0]
-                    source_ip = source_row[1]
-                    source_hostname = source_row[2]
-                    try:
-                        decoded_routes = json.loads(source_row[3] or "[]")
-                    except (TypeError, json.JSONDecodeError):
-                        decoded_routes = []
-                    if isinstance(decoded_routes, list):
-                        template_routes = [
-                            dict(route)
-                            for route in decoded_routes
-                            if isinstance(route, dict)
-                        ]
-            hostname = _v9_unique_hostname(
-                _v9_hostname(raw_hostname, bind_address),
-                bind_address,
-                used_hostnames,
+        except ValueError:
+            invalid_binding = True
+        primary_row = rows[0]
+        primary_config: dict = {}
+        try:
+            decoded = json.loads(primary_row["config"] or "{}")
+            if isinstance(decoded, dict):
+                primary_config = decoded
+        except (TypeError, json.JSONDecodeError):
+            pass
+        raw_hostname = (
+            primary_config.get("mdns_hostname")
+            or primary_row["name"]
+        )
+        template_id = primary_config.get("template_id")
+        source_device_id = None
+        source_ip = None
+        source_hostname = None
+        template_routes: list[dict] = []
+        if isinstance(template_id, int) and not isinstance(template_id, bool):
+            source_cursor = await db.execute(
+                """SELECT source_device_id, source_ip, mdns_name,
+                          routes_json
+                   FROM mimic_templates WHERE id = ?""",
+                (template_id,),
             )
-            legacy_services = [
-                service
-                for row in rows
-                for service in _v9_service_config(
-                    row["config"],
-                    fallback_port=int(row["port"]),
-                )
-            ]
-            routes_by_port: dict[int, list[dict]] = {}
-            for route in template_routes:
+            source_row = await source_cursor.fetchone()
+            if source_row is not None:
+                source_device_id = source_row[0]
+                source_ip = source_row[1]
+                source_hostname = source_row[2]
                 try:
-                    route_port = int(route.get("port"))
-                except (TypeError, ValueError):
-                    continue
-                routes_by_port.setdefault(route_port, []).append(route)
-            enriched_services: dict[tuple[int, str], dict] = {}
-            for service in legacy_services:
-                enriched = dict(service)
-                routes = enriched.get("routes")
-                if not isinstance(routes, list) or not routes:
-                    routes = routes_by_port.get(int(enriched["port"]), [])
-                if routes:
-                    enriched_routes: list[dict] = []
-                    for route in routes:
-                        if not isinstance(route, dict):
-                            continue
-                        enriched_route = dict(route)
-                        if source_ip:
-                            enriched_route.setdefault("_source_ip", source_ip)
-                        if source_hostname:
-                            enriched_route.setdefault(
-                                "_source_hostname",
-                                source_hostname,
-                            )
-                        enriched_routes.append(enriched_route)
-                    enriched["routes"] = enriched_routes
-                    enriched.pop("protocol_banner", None)
-                enriched_services[
-                    (int(enriched["port"]), str(enriched["protocol"]))
-                ] = enriched
-            legacy_services = list(enriched_services.values())
-            tls_cert_pem = None
-            tls_key_pem = None
-            if any(
-                bool(service.get("tls"))
-                or int(service["port"]) in {443, 8443, 993, 995, 8883}
-                for service in legacy_services
-            ):
-                from squirrelops_home_sensor.decoys.tls_identity import (
-                    generate_host_tls_identity,
-                )
-
-                tls_cert_pem, tls_key_pem = generate_host_tls_identity(
-                    hostname,
-                    bind_address,
-                )
-            now = primary_row["updated_at"] or datetime.now(UTC).isoformat()
-            created_at = primary_row["created_at"] or now
-            retired_at = now if invalid_binding else None
-            retirement_reason = (
-                "invalid_legacy_bind_address"
-                if invalid_binding
-                else None
-            )
-            await db.execute(
-                """INSERT INTO decoy_hosts
-                   (hostname, bind_address, source_device_id, template_id,
-                    tls_cert_pem, tls_key_pem, retired_at,
-                    retirement_reason, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    hostname,
-                    bind_address,
-                    source_device_id,
-                    template_id,
-                    tls_cert_pem,
-                    tls_key_pem,
-                    retired_at,
-                    retirement_reason,
-                    created_at,
-                    now,
-                ),
-            )
-            host_cursor = await db.execute(
-                "SELECT id FROM decoy_hosts WHERE bind_address = ?",
-                (bind_address,),
-            )
-            host_row = await host_cursor.fetchone()
-            if host_row is None:
-                raise RuntimeError(
-                    f"Could not create host identity for {bind_address}"
-                )
-            host_id = int(host_row[0])
-
-            # Existing duplicate host rows are retained when they describe a
-            # distinct port. The first row remains the runtime owner.
-            used_services: set[tuple[int, str]] = set()
-            primary_id = int(primary_row["id"])
-            for source_index, row in enumerate(rows):
-                source_id = int(row["id"])
-                services = _v9_service_config(
-                    row["config"],
-                    fallback_port=int(row["port"]),
-                )
-                services = [
-                    dict(
-                        enriched_services.get(
-                            (
-                                int(service["port"]),
-                                str(service["protocol"]),
-                            ),
-                            service,
-                        )
-                    )
-                    for service in services
-                ]
-                if not services:
-                    continue
-
-                try:
-                    base_config = json.loads(row["config"] or "{}")
+                    decoded_routes = json.loads(source_row[3] or "[]")
                 except (TypeError, json.JSONDecodeError):
-                    base_config = {}
-                if not isinstance(base_config, dict):
-                    base_config = {}
-                label = hostname.removesuffix(".local")
+                    decoded_routes = []
+                if isinstance(decoded_routes, list):
+                    template_routes = [
+                        dict(route)
+                        for route in decoded_routes
+                        if isinstance(route, dict)
+                    ]
+        hostname = _v9_unique_hostname(
+            _v9_hostname(raw_hostname, bind_address),
+            bind_address,
+            used_hostnames,
+        )
+        legacy_services = [
+            service
+            for row in rows
+            for service in _v9_service_config(
+                row["config"],
+                fallback_port=int(row["port"]),
+            )
+        ]
+        routes_by_port: dict[int, list[dict]] = {}
+        for route in template_routes:
+            try:
+                route_port = int(route.get("port"))
+            except (TypeError, ValueError):
+                continue
+            routes_by_port.setdefault(route_port, []).append(route)
+        enriched_services: dict[tuple[int, str], dict] = {}
+        for service in legacy_services:
+            enriched = dict(service)
+            routes = enriched.get("routes")
+            if not isinstance(routes, list) or not routes:
+                routes = routes_by_port.get(int(enriched["port"]), [])
+            if routes:
+                enriched_routes: list[dict] = []
+                for route in routes:
+                    if not isinstance(route, dict):
+                        continue
+                    enriched_route = dict(route)
+                    if source_ip:
+                        enriched_route.setdefault("_source_ip", source_ip)
+                    if source_hostname:
+                        enriched_route.setdefault(
+                            "_source_hostname",
+                            source_hostname,
+                        )
+                    enriched_routes.append(enriched_route)
+                enriched["routes"] = enriched_routes
+                enriched.pop("protocol_banner", None)
+            enriched_services[
+                (int(enriched["port"]), str(enriched["protocol"]))
+            ] = enriched
+        legacy_services = list(enriched_services.values())
+        tls_cert_pem = None
+        tls_key_pem = None
+        if any(
+            bool(service.get("tls"))
+            or int(service["port"]) in {443, 8443, 993, 995, 8883}
+            for service in legacy_services
+        ):
+            from squirrelops_home_sensor.decoys.tls_identity import (
+                generate_host_tls_identity,
+            )
 
-                protocols_by_port: dict[int, set[str]] = {}
-                for port, protocol in used_services:
-                    protocols_by_port.setdefault(port, set()).add(protocol)
-                for service in services:
-                    protocols_by_port.setdefault(
-                        int(service["port"]),
-                        set(),
-                    ).add(str(service["protocol"]))
-                available = [
-                    service
-                    for service in services
-                    if (service["port"], service["protocol"]) not in used_services
-                ]
-                duplicate_services = [
-                    service
-                    for service in services
-                    if (service["port"], service["protocol"]) in used_services
-                ]
-                if not available:
-                    # A corrupt legacy duplicate must not violate the new
-                    # service identity. Dispatch exact evidence to each
-                    # retained service; only ambiguous evidence and aggregate
-                    # residuals belong on the primary service.
-                    service_targets: dict[tuple[int, str], int] = {}
-                    for service in services:
-                        port = int(service["port"])
-                        protocol = str(service["protocol"])
-                        target_cursor = await db.execute(
-                            """SELECT id FROM decoys
-                               WHERE host_id = ? AND port = ?
-                                 AND protocol = ?
-                               ORDER BY is_primary DESC, id LIMIT 1""",
-                            (host_id, port, protocol),
-                        )
-                        target = await target_cursor.fetchone()
-                        if target is None:
-                            raise RuntimeError(
-                                "Missing V9 service merge target"
-                            )
-                        service_targets[(port, protocol)] = int(target[0])
+            tls_cert_pem, tls_key_pem = generate_host_tls_identity(
+                hostname,
+                bind_address,
+            )
+        now = primary_row["updated_at"] or datetime.now(UTC).isoformat()
+        created_at = primary_row["created_at"] or now
+        retired_at = now if invalid_binding else None
+        retirement_reason = (
+            "invalid_legacy_bind_address"
+            if invalid_binding
+            else None
+        )
+        await db.execute(
+            """INSERT INTO decoy_hosts
+               (hostname, bind_address, source_device_id, template_id,
+                tls_cert_pem, tls_key_pem, retired_at,
+                retirement_reason, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                hostname,
+                bind_address,
+                source_device_id,
+                template_id,
+                tls_cert_pem,
+                tls_key_pem,
+                retired_at,
+                retirement_reason,
+                created_at,
+                now,
+            ),
+        )
+        host_cursor = await db.execute(
+            "SELECT id FROM decoy_hosts WHERE bind_address = ?",
+            (bind_address,),
+        )
+        host_row = await host_cursor.fetchone()
+        if host_row is None:
+            raise RuntimeError(
+                f"Could not create host identity for {bind_address}"
+            )
+        host_id = int(host_row[0])
 
-                    retained_ids = list(
-                        dict.fromkeys(
-                            [primary_id, *service_targets.values()]
-                        )
-                    )
-                    retained_placeholders = ",".join(
-                        "?" for _ in retained_ids
-                    )
-                    retained_cursor = await db.execute(
-                        f"""SELECT d.id, d.connection_count,
-                                   d.credential_trip_count,
-                                   COUNT(c.id) AS evidence_connections,
-                                   SUM(
-                                       CASE
-                                           WHEN c.credential_used IS NOT NULL
-                                             OR c.credential_id IS NOT NULL
-                                           THEN 1 ELSE 0
-                                       END
-                                   ) AS evidence_trips
-                            FROM decoys d
-                            LEFT JOIN decoy_connections c
-                              ON c.decoy_id = d.id
-                            WHERE d.id IN ({retained_placeholders})
-                            GROUP BY d.id""",
-                        retained_ids,
-                    )
-                    retained_residuals = {
-                        int(item["id"]): (
-                            max(
-                                0,
-                                int(item["connection_count"] or 0)
-                                - int(item["evidence_connections"] or 0),
-                            ),
-                            max(
-                                0,
-                                int(item["credential_trip_count"] or 0)
-                                - int(item["evidence_trips"] or 0),
-                            ),
-                        )
-                        for item in await retained_cursor.fetchall()
-                    }
-                    source_evidence_cursor = await db.execute(
-                        """SELECT COUNT(*) AS connection_count,
-                                  SUM(
-                                      CASE
-                                          WHEN credential_used IS NOT NULL
-                                            OR credential_id IS NOT NULL
-                                          THEN 1 ELSE 0
-                                      END
-                                  ) AS credential_trip_count
-                           FROM decoy_connections
-                           WHERE decoy_id = ?""",
-                        (source_id,),
-                    )
-                    source_evidence = await source_evidence_cursor.fetchone()
-                    source_connection_residual = max(
-                        0,
-                        int(row["connection_count"] or 0)
-                        - int(source_evidence["connection_count"] or 0),
-                    )
-                    source_trip_residual = max(
-                        0,
-                        int(row["credential_trip_count"] or 0)
-                        - int(
-                            source_evidence["credential_trip_count"] or 0
-                        ),
-                    )
-
-                    for (
-                        port,
-                        protocol,
-                    ), target_id in service_targets.items():
-                        owns_legacy_null = (
-                            len(protocols_by_port[port]) == 1
-                        )
-                        await db.execute(
-                            """UPDATE decoy_connections
-                               SET decoy_id = ?
-                               WHERE decoy_id = ? AND port = ?
-                                 AND (
-                                     lower(protocol) = ?
-                                     OR (protocol IS NULL AND ?)
-                                 )""",
-                            (
-                                target_id,
-                                source_id,
-                                port,
-                                protocol,
-                                1 if owns_legacy_null else 0,
-                            ),
-                        )
-                        await db.execute(
-                            """UPDATE home_alerts
-                               SET decoy_id = ?
-                               WHERE decoy_id = ?
-                                 AND CASE
-                                     WHEN NOT json_valid(detail) THEN 0
-                                     WHEN json_type(
-                                         detail,
-                                         '$.dest_port'
-                                     ) = 'integer'
-                                     THEN json_extract(
-                                         detail,
-                                         '$.dest_port'
-                                     ) = ?
-                                     WHEN (
-                                         json_type(
-                                             detail,
-                                             '$.dest_port'
-                                         ) IS NULL
-                                         OR json_type(
-                                             detail,
-                                             '$.dest_port'
-                                         ) = 'null'
-                                     )
-                                     AND json_type(
-                                         detail,
-                                         '$.port'
-                                     ) = 'integer'
-                                     THEN json_extract(
-                                         detail,
-                                         '$.port'
-                                     ) = ?
-                                     ELSE 0
-                                 END
-                                 AND (
-                                     lower(
-                                         json_extract(
-                                             detail,
-                                             '$.protocol'
-                                         )
-                                     ) = ?
-                                     OR (
-                                         json_extract(
-                                             detail,
-                                             '$.protocol'
-                                         ) IS NULL
-                                         AND ?
-                                     )
-                                 )""",
-                            (
-                                target_id,
-                                source_id,
-                                port,
-                                port,
-                                protocol,
-                                1 if owns_legacy_null else 0,
-                            ),
-                        )
-
-                    # Anything not attributable to an advertised service stays
-                    # attached to the durable primary row.
-                    await db.execute(
-                        "UPDATE home_alerts SET decoy_id = ? WHERE decoy_id = ?",
-                        (primary_id, source_id),
-                    )
-                    await db.execute(
-                        "UPDATE planted_credentials SET decoy_id = ? "
-                        "WHERE decoy_id = ?",
-                        (primary_id, source_id),
-                    )
-                    await db.execute(
-                        "UPDATE decoy_connections SET decoy_id = ? "
-                        "WHERE decoy_id = ?",
-                        (primary_id, source_id),
-                    )
-                    await db.execute(
-                        "UPDATE virtual_ips SET decoy_id = ? WHERE decoy_id = ?",
-                        (primary_id, source_id),
-                    )
-                    primary_metadata_cursor = await db.execute(
-                        """SELECT status, failure_count, last_failure_at
-                           FROM decoys WHERE id = ?""",
-                        (primary_id,),
-                    )
-                    primary_metadata = await primary_metadata_cursor.fetchone()
-                    if primary_metadata is None:
-                        raise RuntimeError(
-                            "Missing V9 primary service merge target"
-                        )
-                    # Failure history is cumulative. A degraded duplicate is
-                    # actionable, but its stopped lifecycle state must not
-                    # disable an otherwise healthy retained host.
-                    primary_status = str(primary_metadata["status"])
-                    duplicate_status = str(row["status"])
-                    merged_status = (
-                        "degraded"
-                        if primary_status == "active"
-                        and duplicate_status == "degraded"
-                        else primary_status
-                    )
-                    merged_failure_count = max(
-                        0,
-                        int(primary_metadata["failure_count"] or 0),
-                    ) + max(0, int(row["failure_count"] or 0))
-                    merged_last_failure_at = _v9_latest_failure_at(
-                        primary_metadata["last_failure_at"],
-                        row["last_failure_at"],
-                    )
-                    await db.execute(
-                        """UPDATE decoys
-                           SET status = ?, failure_count = ?,
-                               last_failure_at = ?
-                           WHERE id = ?""",
+        # Existing duplicate host rows are retained when they describe a
+        # distinct port. The first row remains the runtime owner.
+        used_services: set[tuple[int, str]] = set()
+        primary_id = int(primary_row["id"])
+        for source_index, row in enumerate(rows):
+            source_id = int(row["id"])
+            services = _v9_service_config(
+                row["config"],
+                fallback_port=int(row["port"]),
+            )
+            services = [
+                dict(
+                    enriched_services.get(
                         (
-                            merged_status,
-                            merged_failure_count,
-                            merged_last_failure_at,
-                            primary_id,
+                            int(service["port"]),
+                            str(service["protocol"]),
                         ),
+                        service,
                     )
-                    await db.execute("DELETE FROM decoys WHERE id = ?", (source_id,))
+                )
+                for service in services
+            ]
+            if not services:
+                continue
 
-                    evidence_cursor = await db.execute(
-                        f"""SELECT decoy_id,
-                                   COUNT(*) AS connection_count,
-                                   SUM(
-                                       CASE
-                                           WHEN credential_used IS NOT NULL
-                                             OR credential_id IS NOT NULL
-                                           THEN 1 ELSE 0
-                                       END
-                                   ) AS credential_trip_count
-                            FROM decoy_connections
-                            WHERE decoy_id IN ({retained_placeholders})
-                            GROUP BY decoy_id""",
-                        retained_ids,
-                    )
-                    evidence = {
-                        int(item["decoy_id"]): (
-                            int(item["connection_count"] or 0),
-                            int(item["credential_trip_count"] or 0),
-                        )
-                        for item in await evidence_cursor.fetchall()
-                    }
-                    for retained_id in retained_ids:
-                        known_connections, known_trips = evidence.get(
-                            retained_id,
-                            (0, 0),
-                        )
-                        prior_connection_residual, prior_trip_residual = (
-                            retained_residuals.get(retained_id, (0, 0))
-                        )
-                        await db.execute(
-                            """UPDATE decoys
-                               SET connection_count = ?,
-                                   credential_trip_count = ?
-                               WHERE id = ?""",
-                            (
-                                known_connections
-                                + prior_connection_residual
-                                + (
-                                    source_connection_residual
-                                    if retained_id == primary_id
-                                    else 0
-                                ),
-                                known_trips
-                                + prior_trip_residual
-                                + (
-                                    source_trip_residual
-                                    if retained_id == primary_id
-                                    else 0
-                                ),
-                                retained_id,
-                            ),
-                        )
-                    continue
+            try:
+                base_config = json.loads(row["config"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                base_config = {}
+            if not isinstance(base_config, dict):
+                base_config = {}
+            label = hostname.removesuffix(".local")
 
-                duplicate_moved_connections = 0
-                duplicate_moved_trips = 0
-                for duplicate in duplicate_services:
-                    duplicate_port = int(duplicate["port"])
-                    duplicate_protocol = str(duplicate["protocol"])
-                    owns_legacy_null = (
-                        len(protocols_by_port[duplicate_port]) == 1
-                    )
+            protocols_by_port: dict[int, set[str]] = {}
+            for port, protocol in used_services:
+                protocols_by_port.setdefault(port, set()).add(protocol)
+            for service in services:
+                protocols_by_port.setdefault(
+                    int(service["port"]),
+                    set(),
+                ).add(str(service["protocol"]))
+            available = [
+                service
+                for service in services
+                if (service["port"], service["protocol"]) not in used_services
+            ]
+            duplicate_services = [
+                service
+                for service in services
+                if (service["port"], service["protocol"]) in used_services
+            ]
+            if not available:
+                # A corrupt legacy duplicate must not violate the new
+                # service identity. Dispatch exact evidence to each
+                # retained service; only ambiguous evidence and aggregate
+                # residuals belong on the primary service.
+                service_targets: dict[tuple[int, str], int] = {}
+                for service in services:
+                    port = int(service["port"])
+                    protocol = str(service["protocol"])
                     target_cursor = await db.execute(
                         """SELECT id FROM decoys
-                           WHERE host_id = ? AND port = ? AND protocol = ?
+                           WHERE host_id = ? AND port = ?
+                             AND protocol = ?
                            ORDER BY is_primary DESC, id LIMIT 1""",
-                        (host_id, duplicate_port, duplicate_protocol),
+                        (host_id, port, protocol),
                     )
                     target = await target_cursor.fetchone()
                     if target is None:
                         raise RuntimeError(
-                            "Missing V9 partial-overlap service target"
+                            "Missing V9 service merge target"
                         )
-                    target_id = int(target[0])
-                    evidence_cursor = await db.execute(
-                        """SELECT COUNT(*) AS connection_count,
-                                  SUM(
-                                      CASE
-                                          WHEN credential_used IS NOT NULL
-                                            OR credential_id IS NOT NULL
-                                          THEN 1 ELSE 0
-                                      END
-                                  ) AS credential_trip_count
-                           FROM decoy_connections
-                           WHERE decoy_id = ? AND port = ?
-                             AND (
-                                 lower(protocol) = ?
-                                 OR (protocol IS NULL AND ?)
-                             )""",
-                        (
-                            source_id,
-                            duplicate_port,
-                            duplicate_protocol,
-                            1 if owns_legacy_null else 0,
-                        ),
-                    )
-                    duplicate_evidence = await evidence_cursor.fetchone()
-                    moved_connections = int(
-                        duplicate_evidence["connection_count"] or 0
-                    )
-                    moved_trips = int(
-                        duplicate_evidence["credential_trip_count"] or 0
-                    )
-                    duplicate_moved_connections += moved_connections
-                    duplicate_moved_trips += moved_trips
-                    await db.execute(
-                        """UPDATE decoy_connections
-                           SET decoy_id = ?
-                           WHERE decoy_id = ? AND port = ?
-                             AND (
-                                 lower(protocol) = ?
-                                 OR (protocol IS NULL AND ?)
-                             )""",
-                        (
-                            target_id,
-                            source_id,
-                            duplicate_port,
-                            duplicate_protocol,
-                            1 if owns_legacy_null else 0,
-                        ),
-                    )
-                    await db.execute(
-                        """UPDATE home_alerts
-                           SET decoy_id = ?
-                           WHERE decoy_id = ?
-                             AND CASE
-                                 WHEN NOT json_valid(detail) THEN 0
-                                 WHEN json_type(
-                                     detail,
-                                     '$.dest_port'
-                                 ) = 'integer'
-                                 THEN json_extract(
-                                     detail,
-                                     '$.dest_port'
-                                 ) = ?
-                                 AND (
-                                     lower(
-                                         json_extract(
-                                             detail,
-                                             '$.protocol'
-                                         )
-                                     ) = ?
-                                     OR (
-                                         json_extract(
-                                             detail,
-                                             '$.protocol'
-                                         ) IS NULL
-                                         AND ?
-                                     )
-                                 )
-                                 WHEN (
-                                     json_type(
-                                         detail,
-                                         '$.dest_port'
-                                     ) IS NULL
-                                     OR json_type(
-                                         detail,
-                                         '$.dest_port'
-                                     ) = 'null'
-                                 )
-                                 AND json_type(
-                                     detail,
-                                     '$.port'
-                                 ) = 'integer'
-                                 THEN json_extract(
-                                     detail,
-                                     '$.port'
-                                 ) = ?
-                                 AND (
-                                     lower(
-                                         json_extract(
-                                             detail,
-                                             '$.protocol'
-                                         )
-                                     ) = ?
-                                     OR (
-                                         json_extract(
-                                             detail,
-                                             '$.protocol'
-                                         ) IS NULL
-                                         AND ?
-                                     )
-                                 )
-                                 ELSE 0
-                             END""",
-                        (
-                            target_id,
-                            source_id,
-                            duplicate_port,
-                            duplicate_protocol,
-                            1 if owns_legacy_null else 0,
-                            duplicate_port,
-                            duplicate_protocol,
-                            1 if owns_legacy_null else 0,
-                        ),
-                    )
-                    await db.execute(
-                        """UPDATE decoys
-                           SET connection_count = connection_count + ?,
-                               credential_trip_count =
-                                   credential_trip_count + ?
-                           WHERE id = ?""",
-                        (moved_connections, moved_trips, target_id),
-                    )
-                if duplicate_services:
-                    await db.execute(
-                        """UPDATE planted_credentials
-                           SET decoy_id = ?
-                           WHERE decoy_id = ?""",
-                        (primary_id, source_id),
-                    )
-                    await db.execute(
-                        """UPDATE home_alerts
-                           SET decoy_id = ?
-                           WHERE decoy_id = ?
-                             AND CASE
-                                 WHEN NOT json_valid(detail) THEN 1
-                                 WHEN json_type(
-                                     detail,
-                                     '$.dest_port'
-                                 ) = 'integer'
-                                 THEN 0
-                                 WHEN (
-                                     json_type(
-                                         detail,
-                                         '$.dest_port'
-                                     ) IS NULL
-                                     OR json_type(
-                                         detail,
-                                         '$.dest_port'
-                                     ) = 'null'
-                                 )
-                                 AND json_type(
-                                     detail,
-                                     '$.port'
-                                 ) = 'integer'
-                                 THEN 0
-                                 ELSE 1
-                             END""",
-                        (primary_id, source_id),
-                    )
+                    service_targets[(port, protocol)] = int(target[0])
 
-                if source_id != primary_id:
-                    for ambiguous_port, protocols in protocols_by_port.items():
-                        if len(protocols) <= 1:
-                            continue
-                        ambiguous_cursor = await db.execute(
-                            """SELECT COUNT(*) AS connection_count,
-                                      SUM(
-                                          CASE
-                                              WHEN credential_used IS NOT NULL
-                                                OR credential_id IS NOT NULL
-                                              THEN 1 ELSE 0
-                                          END
-                                      ) AS credential_trip_count
-                               FROM decoy_connections
-                               WHERE decoy_id = ? AND port = ?
-                                 AND protocol IS NULL""",
-                            (source_id, ambiguous_port),
-                        )
-                        ambiguous = await ambiguous_cursor.fetchone()
-                        ambiguous_connections = int(
-                            ambiguous["connection_count"] or 0
-                        )
-                        ambiguous_trips = int(
-                            ambiguous["credential_trip_count"] or 0
-                        )
-                        duplicate_moved_connections += ambiguous_connections
-                        duplicate_moved_trips += ambiguous_trips
-                        await db.execute(
-                            """UPDATE decoy_connections
-                               SET decoy_id = ?
-                               WHERE decoy_id = ? AND port = ?
-                                 AND protocol IS NULL""",
-                            (primary_id, source_id, ambiguous_port),
-                        )
-                        await db.execute(
-                            """UPDATE home_alerts
-                               SET decoy_id = ?
-                               WHERE decoy_id = ?
-                                 AND CASE
-                                     WHEN NOT json_valid(detail) THEN 0
-                                     WHEN json_type(
-                                         detail,
-                                         '$.dest_port'
-                                     ) = 'integer'
-                                     THEN json_extract(
-                                         detail,
-                                         '$.dest_port'
-                                     ) = ?
-                                     WHEN (
-                                         json_type(
-                                             detail,
-                                             '$.dest_port'
-                                         ) IS NULL
-                                         OR json_type(
-                                             detail,
-                                             '$.dest_port'
-                                         ) = 'null'
-                                     )
-                                     AND json_type(
-                                         detail,
-                                         '$.port'
-                                     ) = 'integer'
-                                     THEN json_extract(
-                                         detail,
-                                         '$.port'
-                                     ) = ?
-                                     ELSE 0
-                                 END
-                                 AND json_extract(
-                                     detail,
-                                     '$.protocol'
-                                 ) IS NULL""",
-                            (
-                                primary_id,
-                                source_id,
-                                ambiguous_port,
-                                ambiguous_port,
-                            ),
-                        )
-                        await db.execute(
-                            """UPDATE decoys
-                               SET connection_count = connection_count + ?,
-                                   credential_trip_count =
-                                       credential_trip_count + ?
-                               WHERE id = ?""",
-                            (
-                                ambiguous_connections,
-                                ambiguous_trips,
-                                primary_id,
-                            ),
-                        )
-
-                service_ids: dict[tuple[int, str], int] = {}
-                known_cursor = await db.execute(
-                    """SELECT port, COUNT(*) AS count
+                retained_ids = list(
+                    dict.fromkeys(
+                        [primary_id, *service_targets.values()]
+                    )
+                )
+                retained_placeholders = ",".join(
+                    "?" for _ in retained_ids
+                )
+                retained_cursor = await db.execute(
+                    f"""SELECT d.id, d.connection_count,
+                               d.credential_trip_count,
+                               COUNT(c.id) AS evidence_connections,
+                               SUM(
+                                   CASE
+                                       WHEN c.credential_used IS NOT NULL
+                                         OR c.credential_id IS NOT NULL
+                                       THEN 1 ELSE 0
+                                   END
+                               ) AS evidence_trips
+                        FROM decoys d
+                        LEFT JOIN decoy_connections c
+                          ON c.decoy_id = d.id
+                        WHERE d.id IN ({retained_placeholders})
+                        GROUP BY d.id""",
+                    retained_ids,
+                )
+                retained_residuals = {
+                    int(item["id"]): (
+                        max(
+                            0,
+                            int(item["connection_count"] or 0)
+                            - int(item["evidence_connections"] or 0),
+                        ),
+                        max(
+                            0,
+                            int(item["credential_trip_count"] or 0)
+                            - int(item["evidence_trips"] or 0),
+                        ),
+                    )
+                    for item in await retained_cursor.fetchall()
+                }
+                source_evidence_cursor = await db.execute(
+                    """SELECT COUNT(*) AS connection_count,
+                              SUM(
+                                  CASE
+                                      WHEN credential_used IS NOT NULL
+                                        OR credential_id IS NOT NULL
+                                      THEN 1 ELSE 0
+                                  END
+                              ) AS credential_trip_count
                        FROM decoy_connections
-                       WHERE decoy_id = ?
-                       GROUP BY port""",
+                       WHERE decoy_id = ?""",
                     (source_id,),
                 )
-                known_counts = {
-                    int(item["port"]): int(item["count"])
-                    for item in await known_cursor.fetchall()
-                }
-                non_primary_known = sum(
-                    known_counts.get(int(service["port"]), 0)
-                    for service in available[1:]
-                )
-                primary_count = max(
-                    known_counts.get(int(available[0]["port"]), 0),
+                source_evidence = await source_evidence_cursor.fetchone()
+                source_connection_residual = max(
+                    0,
                     int(row["connection_count"] or 0)
-                    - duplicate_moved_connections
-                    - non_primary_known,
+                    - int(source_evidence["connection_count"] or 0),
+                )
+                source_trip_residual = max(
+                    0,
+                    int(row["credential_trip_count"] or 0)
+                    - int(
+                        source_evidence["credential_trip_count"] or 0
+                    ),
                 )
 
-                for service_index, service in enumerate(available):
-                    service_config = dict(base_config)
-                    service_config["mdns_hostname"] = label
-                    service_config["port_configs"] = [service]
-                    service_name = service["service_name"]
-                    protocol = service["protocol"]
-                    port = int(service["port"])
-                    connection_count = (
-                        primary_count
-                        if service_index == 0
-                        else known_counts.get(port, 0)
-                    )
-                    if service_index == 0:
-                        service_id = source_id
-                        await db.execute(
-                            """UPDATE decoys
-                               SET name = ?, host_id = ?, port = ?,
-                                   protocol = ?, service_name = ?,
-                                   is_primary = ?, config = ?,
-                                   connection_count = ?
-                               WHERE id = ?""",
-                            (
-                                hostname,
-                                host_id,
-                                port,
-                                protocol,
-                                service_name,
-                                1 if source_index == 0 else 0,
-                                json.dumps(service_config),
-                                connection_count,
-                                service_id,
-                            ),
-                        )
-                    else:
-                        insert_cursor = await db.execute(
-                            """INSERT INTO decoys
-                               (name, decoy_type, bind_address, port, status,
-                                config, connection_count,
-                                credential_trip_count, failure_count,
-                                last_failure_at, created_at, updated_at,
-                                host_id, protocol, service_name, is_primary)
-                               VALUES (?, 'mimic', ?, ?, ?, ?, ?, 0, ?, ?,
-                                       ?, ?, ?, ?, ?, 0)""",
-                            (
-                                hostname,
-                                bind_address,
-                                port,
-                                row["status"],
-                                json.dumps(service_config),
-                                connection_count,
-                                row["failure_count"],
-                                row["last_failure_at"],
-                                row["created_at"],
-                                row["updated_at"],
-                                host_id,
-                                protocol,
-                                service_name,
-                            ),
-                        )
-                        if insert_cursor.lastrowid is None:
-                            raise RuntimeError("V9 service insert returned no ID")
-                        service_id = int(insert_cursor.lastrowid)
-                    service_ids[(port, protocol)] = service_id
-                    used_services.add((port, protocol))
-
-                # Historical connection rows already contain the advertised
-                # port, so move each record to its now-stable service identity.
-                for (port, protocol), service_id in service_ids.items():
+                for (
+                    port,
+                    protocol,
+                ), target_id in service_targets.items():
                     owns_legacy_null = (
                         len(protocols_by_port[port]) == 1
                     )
                     await db.execute(
                         """UPDATE decoy_connections
                            SET decoy_id = ?
-                           WHERE decoy_id = ?
-                             AND port = ?
+                           WHERE decoy_id = ? AND port = ?
                              AND (
                                  lower(protocol) = ?
                                  OR (protocol IS NULL AND ?)
                              )""",
                         (
-                            service_id,
+                            target_id,
                             source_id,
                             port,
                             protocol,
@@ -1572,10 +1017,12 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
                                  ELSE 0
                              END
                              AND (
-                                 lower(json_extract(
-                                     detail,
-                                     '$.protocol'
-                                 )) = ?
+                                 lower(
+                                     json_extract(
+                                         detail,
+                                         '$.protocol'
+                                     )
+                                 ) = ?
                                  OR (
                                      json_extract(
                                          detail,
@@ -1585,7 +1032,7 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
                                  )
                              )""",
                         (
-                            service_id,
+                            target_id,
                             source_id,
                             port,
                             port,
@@ -1594,11 +1041,69 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
                         ),
                     )
 
-                # Recompute split counters from exact evidence. Any legacy
-                # aggregate residual that predates connection logging remains
-                # on the original/primary service so totals never decrease.
-                split_ids = list(service_ids.values())
-                split_placeholders = ",".join("?" for _ in split_ids)
+                # Anything not attributable to an advertised service stays
+                # attached to the durable primary row.
+                await db.execute(
+                    "UPDATE home_alerts SET decoy_id = ? WHERE decoy_id = ?",
+                    (primary_id, source_id),
+                )
+                await db.execute(
+                    "UPDATE planted_credentials SET decoy_id = ? "
+                    "WHERE decoy_id = ?",
+                    (primary_id, source_id),
+                )
+                await db.execute(
+                    "UPDATE decoy_connections SET decoy_id = ? "
+                    "WHERE decoy_id = ?",
+                    (primary_id, source_id),
+                )
+                await db.execute(
+                    "UPDATE virtual_ips SET decoy_id = ? WHERE decoy_id = ?",
+                    (primary_id, source_id),
+                )
+                primary_metadata_cursor = await db.execute(
+                    """SELECT status, failure_count, last_failure_at
+                       FROM decoys WHERE id = ?""",
+                    (primary_id,),
+                )
+                primary_metadata = await primary_metadata_cursor.fetchone()
+                if primary_metadata is None:
+                    raise RuntimeError(
+                        "Missing V9 primary service merge target"
+                    )
+                # Failure history is cumulative. A degraded duplicate is
+                # actionable, but its stopped lifecycle state must not
+                # disable an otherwise healthy retained host.
+                primary_status = str(primary_metadata["status"])
+                duplicate_status = str(row["status"])
+                merged_status = (
+                    "degraded"
+                    if primary_status == "active"
+                    and duplicate_status == "degraded"
+                    else primary_status
+                )
+                merged_failure_count = max(
+                    0,
+                    int(primary_metadata["failure_count"] or 0),
+                ) + max(0, int(row["failure_count"] or 0))
+                merged_last_failure_at = _v9_latest_failure_at(
+                    primary_metadata["last_failure_at"],
+                    row["last_failure_at"],
+                )
+                await db.execute(
+                    """UPDATE decoys
+                       SET status = ?, failure_count = ?,
+                           last_failure_at = ?
+                       WHERE id = ?""",
+                    (
+                        merged_status,
+                        merged_failure_count,
+                        merged_last_failure_at,
+                        primary_id,
+                    ),
+                )
+                await db.execute("DELETE FROM decoys WHERE id = ?", (source_id,))
+
                 evidence_cursor = await db.execute(
                     f"""SELECT decoy_id,
                                COUNT(*) AS connection_count,
@@ -1610,9 +1115,9 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
                                    END
                                ) AS credential_trip_count
                         FROM decoy_connections
-                        WHERE decoy_id IN ({split_placeholders})
+                        WHERE decoy_id IN ({retained_placeholders})
                         GROUP BY decoy_id""",
-                    split_ids,
+                    retained_ids,
                 )
                 evidence = {
                     int(item["decoy_id"]): (
@@ -1621,34 +1126,13 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
                     )
                     for item in await evidence_cursor.fetchall()
                 }
-                primary_service_id = service_ids[
-                    (
-                        int(available[0]["port"]),
-                        str(available[0]["protocol"]),
-                    )
-                ]
-                total_known_connections = sum(
-                    counts[0] for counts in evidence.values()
-                )
-                total_known_trips = sum(
-                    counts[1] for counts in evidence.values()
-                )
-                connection_residual = max(
-                    0,
-                    int(row["connection_count"] or 0)
-                    - duplicate_moved_connections
-                    - total_known_connections,
-                )
-                trip_residual = max(
-                    0,
-                    int(row["credential_trip_count"] or 0)
-                    - duplicate_moved_trips
-                    - total_known_trips,
-                )
-                for service_id in split_ids:
+                for retained_id in retained_ids:
                     known_connections, known_trips = evidence.get(
-                        service_id,
+                        retained_id,
                         (0, 0),
+                    )
+                    prior_connection_residual, prior_trip_residual = (
+                        retained_residuals.get(retained_id, (0, 0))
                     )
                     await db.execute(
                         """UPDATE decoys
@@ -1657,99 +1141,622 @@ async def _apply_v9(db: aiosqlite.Connection) -> None:
                            WHERE id = ?""",
                         (
                             known_connections
+                            + prior_connection_residual
                             + (
-                                connection_residual
-                                if service_id == primary_service_id
+                                source_connection_residual
+                                if retained_id == primary_id
                                 else 0
                             ),
                             known_trips
+                            + prior_trip_residual
                             + (
-                                trip_residual
-                                if service_id == primary_service_id
+                                source_trip_residual
+                                if retained_id == primary_id
                                 else 0
                             ),
-                            service_id,
+                            retained_id,
+                        ),
+                    )
+                continue
+
+            duplicate_moved_connections = 0
+            duplicate_moved_trips = 0
+            for duplicate in duplicate_services:
+                duplicate_port = int(duplicate["port"])
+                duplicate_protocol = str(duplicate["protocol"])
+                owns_legacy_null = (
+                    len(protocols_by_port[duplicate_port]) == 1
+                )
+                target_cursor = await db.execute(
+                    """SELECT id FROM decoys
+                       WHERE host_id = ? AND port = ? AND protocol = ?
+                       ORDER BY is_primary DESC, id LIMIT 1""",
+                    (host_id, duplicate_port, duplicate_protocol),
+                )
+                target = await target_cursor.fetchone()
+                if target is None:
+                    raise RuntimeError(
+                        "Missing V9 partial-overlap service target"
+                    )
+                target_id = int(target[0])
+                evidence_cursor = await db.execute(
+                    """SELECT COUNT(*) AS connection_count,
+                              SUM(
+                                  CASE
+                                      WHEN credential_used IS NOT NULL
+                                        OR credential_id IS NOT NULL
+                                      THEN 1 ELSE 0
+                                  END
+                              ) AS credential_trip_count
+                       FROM decoy_connections
+                       WHERE decoy_id = ? AND port = ?
+                         AND (
+                             lower(protocol) = ?
+                             OR (protocol IS NULL AND ?)
+                         )""",
+                    (
+                        source_id,
+                        duplicate_port,
+                        duplicate_protocol,
+                        1 if owns_legacy_null else 0,
+                    ),
+                )
+                duplicate_evidence = await evidence_cursor.fetchone()
+                moved_connections = int(
+                    duplicate_evidence["connection_count"] or 0
+                )
+                moved_trips = int(
+                    duplicate_evidence["credential_trip_count"] or 0
+                )
+                duplicate_moved_connections += moved_connections
+                duplicate_moved_trips += moved_trips
+                await db.execute(
+                    """UPDATE decoy_connections
+                       SET decoy_id = ?
+                       WHERE decoy_id = ? AND port = ?
+                         AND (
+                             lower(protocol) = ?
+                             OR (protocol IS NULL AND ?)
+                         )""",
+                    (
+                        target_id,
+                        source_id,
+                        duplicate_port,
+                        duplicate_protocol,
+                        1 if owns_legacy_null else 0,
+                    ),
+                )
+                await db.execute(
+                    """UPDATE home_alerts
+                       SET decoy_id = ?
+                       WHERE decoy_id = ?
+                         AND CASE
+                             WHEN NOT json_valid(detail) THEN 0
+                             WHEN json_type(
+                                 detail,
+                                 '$.dest_port'
+                             ) = 'integer'
+                             THEN json_extract(
+                                 detail,
+                                 '$.dest_port'
+                             ) = ?
+                             AND (
+                                 lower(
+                                     json_extract(
+                                         detail,
+                                         '$.protocol'
+                                     )
+                                 ) = ?
+                                 OR (
+                                     json_extract(
+                                         detail,
+                                         '$.protocol'
+                                     ) IS NULL
+                                     AND ?
+                                 )
+                             )
+                             WHEN (
+                                 json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) IS NULL
+                                 OR json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) = 'null'
+                             )
+                             AND json_type(
+                                 detail,
+                                 '$.port'
+                             ) = 'integer'
+                             THEN json_extract(
+                                 detail,
+                                 '$.port'
+                             ) = ?
+                             AND (
+                                 lower(
+                                     json_extract(
+                                         detail,
+                                         '$.protocol'
+                                     )
+                                 ) = ?
+                                 OR (
+                                     json_extract(
+                                         detail,
+                                         '$.protocol'
+                                     ) IS NULL
+                                     AND ?
+                                 )
+                             )
+                             ELSE 0
+                         END""",
+                    (
+                        target_id,
+                        source_id,
+                        duplicate_port,
+                        duplicate_protocol,
+                        1 if owns_legacy_null else 0,
+                        duplicate_port,
+                        duplicate_protocol,
+                        1 if owns_legacy_null else 0,
+                    ),
+                )
+                await db.execute(
+                    """UPDATE decoys
+                       SET connection_count = connection_count + ?,
+                           credential_trip_count =
+                               credential_trip_count + ?
+                       WHERE id = ?""",
+                    (moved_connections, moved_trips, target_id),
+                )
+            if duplicate_services:
+                await db.execute(
+                    """UPDATE planted_credentials
+                       SET decoy_id = ?
+                       WHERE decoy_id = ?""",
+                    (primary_id, source_id),
+                )
+                await db.execute(
+                    """UPDATE home_alerts
+                       SET decoy_id = ?
+                       WHERE decoy_id = ?
+                         AND CASE
+                             WHEN NOT json_valid(detail) THEN 1
+                             WHEN json_type(
+                                 detail,
+                                 '$.dest_port'
+                             ) = 'integer'
+                             THEN 0
+                             WHEN (
+                                 json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) IS NULL
+                                 OR json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) = 'null'
+                             )
+                             AND json_type(
+                                 detail,
+                                 '$.port'
+                             ) = 'integer'
+                             THEN 0
+                             ELSE 1
+                         END""",
+                    (primary_id, source_id),
+                )
+
+            if source_id != primary_id:
+                for ambiguous_port, protocols in protocols_by_port.items():
+                    if len(protocols) <= 1:
+                        continue
+                    ambiguous_cursor = await db.execute(
+                        """SELECT COUNT(*) AS connection_count,
+                                  SUM(
+                                      CASE
+                                          WHEN credential_used IS NOT NULL
+                                            OR credential_id IS NOT NULL
+                                          THEN 1 ELSE 0
+                                      END
+                                  ) AS credential_trip_count
+                           FROM decoy_connections
+                           WHERE decoy_id = ? AND port = ?
+                             AND protocol IS NULL""",
+                        (source_id, ambiguous_port),
+                    )
+                    ambiguous = await ambiguous_cursor.fetchone()
+                    ambiguous_connections = int(
+                        ambiguous["connection_count"] or 0
+                    )
+                    ambiguous_trips = int(
+                        ambiguous["credential_trip_count"] or 0
+                    )
+                    duplicate_moved_connections += ambiguous_connections
+                    duplicate_moved_trips += ambiguous_trips
+                    await db.execute(
+                        """UPDATE decoy_connections
+                           SET decoy_id = ?
+                           WHERE decoy_id = ? AND port = ?
+                             AND protocol IS NULL""",
+                        (primary_id, source_id, ambiguous_port),
+                    )
+                    await db.execute(
+                        """UPDATE home_alerts
+                           SET decoy_id = ?
+                           WHERE decoy_id = ?
+                             AND CASE
+                                 WHEN NOT json_valid(detail) THEN 0
+                                 WHEN json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) = 'integer'
+                                 THEN json_extract(
+                                     detail,
+                                     '$.dest_port'
+                                 ) = ?
+                                 WHEN (
+                                     json_type(
+                                         detail,
+                                         '$.dest_port'
+                                     ) IS NULL
+                                     OR json_type(
+                                         detail,
+                                         '$.dest_port'
+                                     ) = 'null'
+                                 )
+                                 AND json_type(
+                                     detail,
+                                     '$.port'
+                                 ) = 'integer'
+                                 THEN json_extract(
+                                     detail,
+                                     '$.port'
+                                 ) = ?
+                                 ELSE 0
+                             END
+                             AND json_extract(
+                                 detail,
+                                 '$.protocol'
+                             ) IS NULL""",
+                        (
+                            primary_id,
+                            source_id,
+                            ambiguous_port,
+                            ambiguous_port,
+                        ),
+                    )
+                    await db.execute(
+                        """UPDATE decoys
+                           SET connection_count = connection_count + ?,
+                               credential_trip_count =
+                                   credential_trip_count + ?
+                           WHERE id = ?""",
+                        (
+                            ambiguous_connections,
+                            ambiguous_trips,
+                            primary_id,
                         ),
                     )
 
-            await db.execute(
-                """UPDATE decoys
-                   SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END
-                   WHERE host_id = ?""",
-                (primary_id, host_id),
+            service_ids: dict[tuple[int, str], int] = {}
+            known_cursor = await db.execute(
+                """SELECT port, COUNT(*) AS count
+                   FROM decoy_connections
+                   WHERE decoy_id = ?
+                   GROUP BY port""",
+                (source_id,),
             )
-            await db.execute(
-                "UPDATE virtual_ips SET decoy_id = ? WHERE ip_address = ?",
-                (primary_id, bind_address),
+            known_counts = {
+                int(item["port"]): int(item["count"])
+                for item in await known_cursor.fetchall()
+            }
+            non_primary_known = sum(
+                known_counts.get(int(service["port"]), 0)
+                for service in available[1:]
             )
-            if invalid_binding:
+            primary_count = max(
+                known_counts.get(int(available[0]["port"]), 0),
+                int(row["connection_count"] or 0)
+                - duplicate_moved_connections
+                - non_primary_known,
+            )
+
+            for service_index, service in enumerate(available):
+                service_config = dict(base_config)
+                service_config["mdns_hostname"] = label
+                service_config["port_configs"] = [service]
+                service_name = service["service_name"]
+                protocol = service["protocol"]
+                port = int(service["port"])
+                connection_count = (
+                    primary_count
+                    if service_index == 0
+                    else known_counts.get(port, 0)
+                )
+                if service_index == 0:
+                    service_id = source_id
+                    await db.execute(
+                        """UPDATE decoys
+                           SET name = ?, host_id = ?, port = ?,
+                               protocol = ?, service_name = ?,
+                               is_primary = ?, config = ?,
+                               connection_count = ?
+                           WHERE id = ?""",
+                        (
+                            hostname,
+                            host_id,
+                            port,
+                            protocol,
+                            service_name,
+                            1 if source_index == 0 else 0,
+                            json.dumps(service_config),
+                            connection_count,
+                            service_id,
+                        ),
+                    )
+                else:
+                    insert_cursor = await db.execute(
+                        """INSERT INTO decoys
+                           (name, decoy_type, bind_address, port, status,
+                            config, connection_count,
+                            credential_trip_count, failure_count,
+                            last_failure_at, created_at, updated_at,
+                            host_id, protocol, service_name, is_primary)
+                           VALUES (?, 'mimic', ?, ?, ?, ?, ?, 0, ?, ?,
+                                   ?, ?, ?, ?, ?, 0)""",
+                        (
+                            hostname,
+                            bind_address,
+                            port,
+                            row["status"],
+                            json.dumps(service_config),
+                            connection_count,
+                            row["failure_count"],
+                            row["last_failure_at"],
+                            row["created_at"],
+                            row["updated_at"],
+                            host_id,
+                            protocol,
+                            service_name,
+                        ),
+                    )
+                    if insert_cursor.lastrowid is None:
+                        raise RuntimeError("V9 service insert returned no ID")
+                    service_id = int(insert_cursor.lastrowid)
+                service_ids[(port, protocol)] = service_id
+                used_services.add((port, protocol))
+
+            # Historical connection rows already contain the advertised
+            # port, so move each record to its now-stable service identity.
+            for (port, protocol), service_id in service_ids.items():
+                owns_legacy_null = (
+                    len(protocols_by_port[port]) == 1
+                )
+                await db.execute(
+                    """UPDATE decoy_connections
+                       SET decoy_id = ?
+                       WHERE decoy_id = ?
+                         AND port = ?
+                         AND (
+                             lower(protocol) = ?
+                             OR (protocol IS NULL AND ?)
+                         )""",
+                    (
+                        service_id,
+                        source_id,
+                        port,
+                        protocol,
+                        1 if owns_legacy_null else 0,
+                    ),
+                )
+                await db.execute(
+                    """UPDATE home_alerts
+                       SET decoy_id = ?
+                       WHERE decoy_id = ?
+                         AND CASE
+                             WHEN NOT json_valid(detail) THEN 0
+                             WHEN json_type(
+                                 detail,
+                                 '$.dest_port'
+                             ) = 'integer'
+                             THEN json_extract(
+                                 detail,
+                                 '$.dest_port'
+                             ) = ?
+                             WHEN (
+                                 json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) IS NULL
+                                 OR json_type(
+                                     detail,
+                                     '$.dest_port'
+                                 ) = 'null'
+                             )
+                             AND json_type(
+                                 detail,
+                                 '$.port'
+                             ) = 'integer'
+                             THEN json_extract(
+                                 detail,
+                                 '$.port'
+                             ) = ?
+                             ELSE 0
+                         END
+                         AND (
+                             lower(json_extract(
+                                 detail,
+                                 '$.protocol'
+                             )) = ?
+                             OR (
+                                 json_extract(
+                                     detail,
+                                     '$.protocol'
+                                 ) IS NULL
+                                 AND ?
+                             )
+                         )""",
+                    (
+                        service_id,
+                        source_id,
+                        port,
+                        port,
+                        protocol,
+                        1 if owns_legacy_null else 0,
+                    ),
+                )
+
+            # Recompute split counters from exact evidence. Any legacy
+            # aggregate residual that predates connection logging remains
+            # on the original/primary service so totals never decrease.
+            split_ids = list(service_ids.values())
+            split_placeholders = ",".join("?" for _ in split_ids)
+            evidence_cursor = await db.execute(
+                f"""SELECT decoy_id,
+                           COUNT(*) AS connection_count,
+                           SUM(
+                               CASE
+                                   WHEN credential_used IS NOT NULL
+                                     OR credential_id IS NOT NULL
+                                   THEN 1 ELSE 0
+                               END
+                           ) AS credential_trip_count
+                    FROM decoy_connections
+                    WHERE decoy_id IN ({split_placeholders})
+                    GROUP BY decoy_id""",
+                split_ids,
+            )
+            evidence = {
+                int(item["decoy_id"]): (
+                    int(item["connection_count"] or 0),
+                    int(item["credential_trip_count"] or 0),
+                )
+                for item in await evidence_cursor.fetchall()
+            }
+            primary_service_id = service_ids[
+                (
+                    int(available[0]["port"]),
+                    str(available[0]["protocol"]),
+                )
+            ]
+            total_known_connections = sum(
+                counts[0] for counts in evidence.values()
+            )
+            total_known_trips = sum(
+                counts[1] for counts in evidence.values()
+            )
+            connection_residual = max(
+                0,
+                int(row["connection_count"] or 0)
+                - duplicate_moved_connections
+                - total_known_connections,
+            )
+            trip_residual = max(
+                0,
+                int(row["credential_trip_count"] or 0)
+                - duplicate_moved_trips
+                - total_known_trips,
+            )
+            for service_id in split_ids:
+                known_connections, known_trips = evidence.get(
+                    service_id,
+                    (0, 0),
+                )
                 await db.execute(
                     """UPDATE decoys
-                       SET status = 'stopped',
-                           retired_at = ?,
-                           retirement_reason = ?
-                       WHERE host_id = ?""",
-                    (retired_at, retirement_reason, host_id),
-                )
-                await db.execute(
-                    "DELETE FROM virtual_ips WHERE ip_address = ?",
-                    (bind_address,),
+                       SET connection_count = ?,
+                           credential_trip_count = ?
+                       WHERE id = ?""",
+                    (
+                        known_connections
+                        + (
+                            connection_residual
+                            if service_id == primary_service_id
+                            else 0
+                        ),
+                        known_trips
+                        + (
+                            trip_residual
+                            if service_id == primary_service_id
+                            else 0
+                        ),
+                        service_id,
+                    ),
                 )
 
-        # Classic decoys are already one service per row. Add descriptive
-        # metadata without assigning them a virtual-host identity.
-        classic_cursor = await db.execute(
-            "SELECT id, port FROM decoys WHERE decoy_type != 'mimic'"
+        await db.execute(
+            """UPDATE decoys
+               SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END
+               WHERE host_id = ?""",
+            (primary_id, host_id),
         )
-        from squirrelops_home_sensor.scanner.service_names import get_service_name
-
-        for row in await classic_cursor.fetchall():
-            port = int(row["port"])
+        await db.execute(
+            "UPDATE virtual_ips SET decoy_id = ? WHERE ip_address = ?",
+            (primary_id, bind_address),
+        )
+        if invalid_binding:
             await db.execute(
                 """UPDATE decoys
-                   SET protocol = COALESCE(protocol, 'tcp'),
-                       service_name = COALESCE(service_name, ?)
-                   WHERE id = ?""",
-                (get_service_name(port) or f"Port {port}", row["id"]),
+                   SET status = 'stopped',
+                       retired_at = ?,
+                       retirement_reason = ?
+                   WHERE host_id = ?""",
+                (retired_at, retirement_reason, host_id),
+            )
+            await db.execute(
+                "DELETE FROM virtual_ips WHERE ip_address = ?",
+                (bind_address,),
             )
 
+    # Classic decoys are already one service per row. Add descriptive
+    # metadata without assigning them a virtual-host identity.
+    classic_cursor = await db.execute(
+        "SELECT id, port FROM decoys WHERE decoy_type != 'mimic'"
+    )
+    from squirrelops_home_sensor.scanner.service_names import get_service_name
+
+    for row in await classic_cursor.fetchall():
+        port = int(row["port"])
         await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_decoys_host ON decoys(host_id)"
+            """UPDATE decoys
+               SET protocol = COALESCE(protocol, 'tcp'),
+                   service_name = COALESCE(service_name, ?)
+               WHERE id = ?""",
+            (get_service_name(port) or f"Port {port}", row["id"]),
         )
-        await db.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS
-               idx_decoy_hosts_hostname_nocase
-               ON decoy_hosts(hostname COLLATE NOCASE)
-               WHERE retired_at IS NULL"""
-        )
-        await db.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS
-               idx_decoy_hosts_active_bind_address
-               ON decoy_hosts(bind_address)
-               WHERE retired_at IS NULL"""
-        )
-        await db.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS idx_decoys_host_service
-               ON decoys(host_id, port, protocol)
-               WHERE host_id IS NOT NULL"""
-        )
-        await db.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS idx_decoys_host_primary
-               ON decoys(host_id)
-               WHERE host_id IS NOT NULL AND is_primary = 1"""
-        )
-        now = datetime.now(UTC).isoformat()
-        await db.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
-            "VALUES (?, ?)",
-            (9, now),
-        )
-        await db.execute("RELEASE SAVEPOINT squirrelops_v9")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v9")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v9")
-        raise
+
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decoys_host ON decoys(host_id)"
+    )
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS
+           idx_decoy_hosts_hostname_nocase
+           ON decoy_hosts(hostname COLLATE NOCASE)
+           WHERE retired_at IS NULL"""
+    )
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS
+           idx_decoy_hosts_active_bind_address
+           ON decoy_hosts(bind_address)
+           WHERE retired_at IS NULL"""
+    )
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_decoys_host_service
+           ON decoys(host_id, port, protocol)
+           WHERE host_id IS NOT NULL"""
+    )
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_decoys_host_primary
+           ON decoys(host_id)
+           WHERE host_id IS NOT NULL AND is_primary = 1"""
+    )
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+        "VALUES (?, ?)",
+        (9, now),
+    )
 
 
 def _v10_canonical_hostname(raw: object, bind_address: str) -> str:
@@ -1798,6 +1805,7 @@ def _v10_unique_hostname(
         attempt += 1
 
 
+@_migration()
 async def _apply_v10(db: aiosqlite.Connection) -> None:
     """V10: enforce one active durable host per normalized mDNS label.
 
@@ -1815,170 +1823,163 @@ async def _apply_v10(db: aiosqlite.Connection) -> None:
         generate_host_tls_identity,
     )
 
-    await db.execute("SAVEPOINT squirrelops_v10")
-    try:
-        cursor = await db.execute(
-            """SELECT id, hostname, bind_address, tls_cert_pem, tls_key_pem
-               FROM decoy_hosts
-               WHERE retired_at IS NULL
-               ORDER BY id"""
+    cursor = await db.execute(
+        """SELECT id, hostname, bind_address, tls_cert_pem, tls_key_pem
+           FROM decoy_hosts
+           WHERE retired_at IS NULL
+           ORDER BY id"""
+    )
+    rows = list(await cursor.fetchall())
+    canonical_rows = [
+        (
+            row,
+            _v10_canonical_hostname(
+                row["hostname"],
+                str(row["bind_address"]),
+            ),
         )
-        rows = list(await cursor.fetchall())
-        canonical_rows = [
+        for row in rows
+    ]
+    reserved_labels = {
+        mdns_label(canonical)
+        for _row, canonical in canonical_rows
+    }
+    used_labels: set[str] = set()
+    reconciled_rows: list[tuple[aiosqlite.Row, str]] = []
+    now = datetime.now(UTC).isoformat()
+
+    for row, canonical in canonical_rows:
+        host_id = int(row["id"])
+        reconciled = _v10_unique_hostname(
+            canonical,
+            host_id,
+            used_labels,
+            reserved_labels,
+        )
+        reconciled_rows.append((row, reconciled))
+
+    # Move every changed row through a unique temporary label first. This
+    # prevents the existing V9 full-hostname index from rejecting a valid
+    # reconciliation when one row's final name is still occupied by a row
+    # that will itself be renamed later in this migration.
+    occupied_hostnames = {
+        str(row["hostname"]).casefold()
+        for row in rows
+    }
+    for row, reconciled in reconciled_rows:
+        if reconciled == row["hostname"]:
+            continue
+        host_id = int(row["id"])
+        attempt = 1
+        while True:
+            discriminator = (
+                f"{host_id}"
+                if attempt == 1
+                else f"{host_id}-{attempt}"
+            )
+            temporary = f"squirrelops-v10-migration-{discriminator}.local"
+            if temporary.casefold() not in occupied_hostnames:
+                occupied_hostnames.add(temporary.casefold())
+                break
+            attempt += 1
+        await db.execute(
+            "UPDATE decoy_hosts SET hostname = ? WHERE id = ?",
+            (temporary, host_id),
+        )
+
+    for row, reconciled in reconciled_rows:
+        if reconciled == row["hostname"]:
+            continue
+        host_id = int(row["id"])
+        bind_address = str(row["bind_address"])
+        cert_pem = row["tls_cert_pem"]
+        key_pem = row["tls_key_pem"]
+        if cert_pem is not None or key_pem is not None:
+            cert_pem, key_pem = generate_host_tls_identity(
+                reconciled,
+                bind_address,
+            )
+
+        await db.execute(
+            """UPDATE decoy_hosts
+               SET hostname = ?,
+                   tls_cert_pem = ?,
+                   tls_key_pem = ?,
+                   updated_at = ?
+               WHERE id = ?""",
             (
-                row,
-                _v10_canonical_hostname(
-                    row["hostname"],
-                    str(row["bind_address"]),
-                ),
-            )
-            for row in rows
-        ]
-        reserved_labels = {
-            mdns_label(canonical)
-            for _row, canonical in canonical_rows
-        }
-        used_labels: set[str] = set()
-        reconciled_rows: list[tuple[aiosqlite.Row, str]] = []
-        now = datetime.now(UTC).isoformat()
-
-        for row, canonical in canonical_rows:
-            host_id = int(row["id"])
-            reconciled = _v10_unique_hostname(
-                canonical,
+                reconciled,
+                cert_pem,
+                key_pem,
+                now,
                 host_id,
-                used_labels,
-                reserved_labels,
-            )
-            reconciled_rows.append((row, reconciled))
+            ),
+        )
 
-        # Move every changed row through a unique temporary label first. This
-        # prevents the existing V9 full-hostname index from rejecting a valid
-        # reconciliation when one row's final name is still occupied by a row
-        # that will itself be renamed later in this migration.
-        occupied_hostnames = {
-            str(row["hostname"]).casefold()
-            for row in rows
-        }
-        for row, reconciled in reconciled_rows:
-            if reconciled == row["hostname"]:
-                continue
-            host_id = int(row["id"])
-            attempt = 1
-            while True:
-                discriminator = (
-                    f"{host_id}"
-                    if attempt == 1
-                    else f"{host_id}-{attempt}"
-                )
-                temporary = f"squirrelops-v10-migration-{discriminator}.local"
-                if temporary.casefold() not in occupied_hostnames:
-                    occupied_hostnames.add(temporary.casefold())
-                    break
-                attempt += 1
+        service_cursor = await db.execute(
+            """SELECT id, config
+               FROM decoys
+               WHERE host_id = ?
+                 AND retired_at IS NULL
+               ORDER BY id""",
+            (host_id,),
+        )
+        for service in await service_cursor.fetchall():
+            try:
+                decoded = json.loads(service["config"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                decoded = {}
+            config = dict(decoded) if isinstance(decoded, dict) else {}
+            config["mdns_hostname"] = mdns_label(reconciled)
             await db.execute(
-                "UPDATE decoy_hosts SET hostname = ? WHERE id = ?",
-                (temporary, host_id),
-            )
-
-        for row, reconciled in reconciled_rows:
-            if reconciled == row["hostname"]:
-                continue
-            host_id = int(row["id"])
-            bind_address = str(row["bind_address"])
-            cert_pem = row["tls_cert_pem"]
-            key_pem = row["tls_key_pem"]
-            if cert_pem is not None or key_pem is not None:
-                cert_pem, key_pem = generate_host_tls_identity(
-                    reconciled,
-                    bind_address,
-                )
-
-            await db.execute(
-                """UPDATE decoy_hosts
-                   SET hostname = ?,
-                       tls_cert_pem = ?,
-                       tls_key_pem = ?,
-                       updated_at = ?
+                """UPDATE decoys
+                   SET name = ?, config = ?, updated_at = ?
                    WHERE id = ?""",
                 (
                     reconciled,
-                    cert_pem,
-                    key_pem,
+                    json.dumps(config),
                     now,
-                    host_id,
+                    service["id"],
                 ),
             )
 
-            service_cursor = await db.execute(
-                """SELECT id, config
-                   FROM decoys
-                   WHERE host_id = ?
-                     AND retired_at IS NULL
-                   ORDER BY id""",
-                (host_id,),
-            )
-            for service in await service_cursor.fetchall():
-                try:
-                    decoded = json.loads(service["config"] or "{}")
-                except (TypeError, json.JSONDecodeError):
-                    decoded = {}
-                config = dict(decoded) if isinstance(decoded, dict) else {}
-                config["mdns_hostname"] = mdns_label(reconciled)
-                await db.execute(
-                    """UPDATE decoys
-                       SET name = ?, config = ?, updated_at = ?
-                       WHERE id = ?""",
-                    (
-                        reconciled,
-                        json.dumps(config),
-                        now,
-                        service["id"],
-                    ),
-                )
-
-        # Normalize whitespace, a terminal root dot, the two supported durable
-        # suffixes, and case in the database itself. This remains authoritative
-        # even if another process or future write path bypasses the orchestrator.
-        await db.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS
-               idx_decoy_hosts_active_mdns_label_nocase
-               ON decoy_hosts (
-                   lower(
-                       CASE
-                           WHEN lower(rtrim(trim(hostname), '.'))
-                                LIKE '%.localdomain'
-                           THEN substr(
-                               rtrim(trim(hostname), '.'),
-                               1,
-                               length(rtrim(trim(hostname), '.')) - 12
-                           )
-                           WHEN lower(rtrim(trim(hostname), '.'))
-                                LIKE '%.local'
-                           THEN substr(
-                               rtrim(trim(hostname), '.'),
-                               1,
-                               length(rtrim(trim(hostname), '.')) - 6
-                           )
-                           ELSE rtrim(trim(hostname), '.')
-                       END
-                   )
+    # Normalize whitespace, a terminal root dot, the two supported durable
+    # suffixes, and case in the database itself. This remains authoritative
+    # even if another process or future write path bypasses the orchestrator.
+    await db.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS
+           idx_decoy_hosts_active_mdns_label_nocase
+           ON decoy_hosts (
+               lower(
+                   CASE
+                       WHEN lower(rtrim(trim(hostname), '.'))
+                            LIKE '%.localdomain'
+                       THEN substr(
+                           rtrim(trim(hostname), '.'),
+                           1,
+                           length(rtrim(trim(hostname), '.')) - 12
+                       )
+                       WHEN lower(rtrim(trim(hostname), '.'))
+                            LIKE '%.local'
+                       THEN substr(
+                           rtrim(trim(hostname), '.'),
+                           1,
+                           length(rtrim(trim(hostname), '.')) - 6
+                       )
+                       ELSE rtrim(trim(hostname), '.')
+                   END
                )
-               WHERE retired_at IS NULL"""
-        )
-        await db.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
-            "VALUES (?, ?)",
-            (10, now),
-        )
-        await db.execute("RELEASE SAVEPOINT squirrelops_v10")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v10")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v10")
-        raise
+           )
+           WHERE retired_at IS NULL"""
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+        "VALUES (?, ?)",
+        (10, now),
+    )
 
 
+@_migration()
 async def _apply_v11(db: aiosqlite.Connection) -> None:
     """V11: Add pending local enrollment lifecycle to paired clients."""
     columns = (
@@ -2001,9 +2002,9 @@ async def _apply_v11(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (11, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v12(db: aiosqlite.Connection) -> None:
     """V12: Persist one monotonic deep-deception narrative per source and host."""
     connection_columns = (
@@ -2043,9 +2044,9 @@ async def _apply_v12(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (12, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v13(db: aiosqlite.Connection) -> None:
     """V13: devices.trusted_scanner.
 
@@ -2063,9 +2064,9 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (13, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v14(db: aiosqlite.Connection) -> None:
     """V14: name-probe observations and history.
 
@@ -2074,7 +2075,7 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     table is pruned with alert retention. ``name_probe_history`` holds a keyed
     digest of every name ever probed, never the name, so a name is not reused.
     """
-    await db.executescript(
+    await execute_script(db, 
         """
         CREATE TABLE IF NOT EXISTS name_probe_observations (
             id INTEGER PRIMARY KEY,
@@ -2103,9 +2104,9 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (14, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v15(db: aiosqlite.Connection) -> None:
     """V15: the few earlier names the name-probe keeps asking for.
 
@@ -2115,7 +2116,7 @@ async def _apply_v15(db: aiosqlite.Connection) -> None:
     a retired name's row is deleted and its digest in ``name_probe_history``
     keeps it from ever being drawn again.
     """
-    await db.executescript(
+    await execute_script(db, 
         """
         CREATE TABLE IF NOT EXISTS name_probe_recurring (
             name TEXT PRIMARY KEY,
@@ -2130,9 +2131,9 @@ async def _apply_v15(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (15, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v16(db: aiosqlite.Connection) -> None:
     """V16: how busy this LAN is at each local hour, for the name-probe.
 
@@ -2140,7 +2141,7 @@ async def _apply_v16(db: aiosqlite.Connection) -> None:
     online, and how many samples went into it. The name-probe's rounds follow
     this rhythm once every hour has enough samples.
     """
-    await db.executescript(
+    await execute_script(db, 
         """
         CREATE TABLE IF NOT EXISTS name_probe_activity (
             hour INTEGER PRIMARY KEY CHECK(hour BETWEEN 0 AND 23),
@@ -2154,9 +2155,9 @@ async def _apply_v16(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (16, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v17(db: aiosqlite.Connection) -> None:
     """V17: network_identity_pins.
 
@@ -2190,10 +2191,10 @@ async def _apply_v17(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (17, now),
     )
-    await db.commit()
 
 
 
+@_migration()
 async def _apply_v20(db: aiosqlite.Connection) -> None:
     """V20: durable alert delivery (alert_deliveries, method health, watermark).
 
@@ -2271,9 +2272,9 @@ async def _apply_v20(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (20, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v21(db: aiosqlite.Connection) -> None:
     """V21: tripwire self-test results and self-test evidence marking.
 
@@ -2286,47 +2287,186 @@ async def _apply_v21(db: aiosqlite.Connection) -> None:
     the migration is safe to renumber; it follows the durable alert outbox
     (V20).
     """
-    await db.execute("SAVEPOINT squirrelops_v21")
-    try:
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS self_test_runs (
+            id          INTEGER PRIMARY KEY,
+            started_at  TEXT NOT NULL,
+            finished_at TEXT,
+            mode        TEXT NOT NULL
+                        CHECK(mode IN ('scheduled', 'on_demand', 'from_app')),
+            result      TEXT NOT NULL
+                        CHECK(result IN ('passed', 'failed', 'partial', 'skipped')),
+            detail      TEXT NOT NULL
+        )"""
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_self_test_runs_started "
+        "ON self_test_runs(started_at)"
+    )
+    if not await _column_exists(db, "decoy_connections", "self_test"):
         await db.execute(
-            """CREATE TABLE IF NOT EXISTS self_test_runs (
-                id          INTEGER PRIMARY KEY,
-                started_at  TEXT NOT NULL,
-                finished_at TEXT,
-                mode        TEXT NOT NULL
-                            CHECK(mode IN ('scheduled', 'on_demand', 'from_app')),
-                result      TEXT NOT NULL
-                            CHECK(result IN ('passed', 'failed', 'partial', 'skipped')),
-                detail      TEXT NOT NULL
-            )"""
+            "ALTER TABLE decoy_connections "
+            "ADD COLUMN self_test INTEGER NOT NULL DEFAULT 0"
         )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_conn_self_test "
+        "ON decoy_connections(self_test, timestamp) WHERE self_test = 1"
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (21, datetime.now(UTC).isoformat()),
+    )
+
+# Tables whose ids must never be reused, and, per table, extra places that
+# hold one of its ids without a foreign key: (sql, parameters). Columns with
+# a foreign key to the table are found from the schema.
+_V26_TABLES: tuple[str, ...] = ("incidents", "home_alerts", "alert_deliveries")
+_V26_INTEGER = "CASE WHEN typeof({0}) = 'integer' THEN {0} END"
+_V26_EVENT_IDS: dict[str, list[str]] = {
+    "home_alerts": [
+        "SELECT MAX({}) FROM events WHERE event_type IN ('alert.new', 'alert.updated') "
+        "AND json_valid(payload)".format(_V26_INTEGER.format("json_extract(payload, '$.id')")),
+        "SELECT MAX({}) FROM events WHERE json_valid(payload)".format(
+            _V26_INTEGER.format("json_extract(payload, '$.alert_id')")
+        ),
+    ],
+    "incidents": [
+        "SELECT MAX({}) FROM events WHERE event_type IN ('incident.new', 'incident.updated') "
+        "AND json_valid(payload)".format(
+            _V26_INTEGER.format("json_extract(payload, '$.incident_id')")
+        ),
+        "SELECT MAX({}) FROM events WHERE event_type IN ('incident.new', 'incident.updated') "
+        "AND json_valid(payload)".format(_V26_INTEGER.format("json_extract(payload, '$.id')")),
+        "SELECT MAX({}) FROM events WHERE event_type IN ('alert.new', 'alert.updated') "
+        "AND json_valid(payload)".format(
+            _V26_INTEGER.format("json_extract(payload, '$.incident_id')")
+        ),
+    ],
+    "alert_deliveries": [],
+}
+
+
+@_migration(foreign_keys=False)
+async def _apply_v26(db: aiosqlite.Connection) -> None:
+    """V26: alert, incident, and delivery ids are never reused.
+
+    ``home_alerts``, ``incidents``, and ``alert_deliveries`` had
+    ``INTEGER PRIMARY KEY`` ids, which SQLite hands out as one more than the
+    largest id present. Clear History deletes every alert and incident (and
+    with them every delivery row), and retention and housekeeping delete the
+    oldest, so a new row could take the id of one that was gone, and work
+    that started before the deletion (a recorder that had read the alert, a
+    send in flight, an event not yet applied) landed on the new row. Each
+    table is rebuilt with ``INTEGER PRIMARY KEY AUTOINCREMENT``, so an id is
+    used once: a stale update by id now finds no row.
+
+    The rebuild keeps every row, column, constraint, and index: the new table
+    is created from the table's own stored definition with only the key
+    changed, the rows are copied with their ids, the old table is dropped,
+    and the new one takes its name. Tables that reference these keep
+    referencing them by name. The migration runs with foreign key
+    enforcement off (``_migration(foreign_keys=False)``), as a parent table cannot be
+    dropped and replaced otherwise, and the coordinator refuses to commit it
+    if it leaves a foreign key violation that was not there before.
+
+    ``sqlite_sequence`` is then set so the next id of each table is above
+    every id still referenced anywhere: rows of the table, columns that
+    reference it, and ids in event payloads (an event can outlive the alert
+    it announced). Ids no longer referenced anywhere cannot be known.
+
+    Decoys are not rebuilt: a decoy row is retired, never deleted, so its id
+    cannot be reused.
+
+    A table already rebuilt is skipped and the sequence is only ever raised,
+    so the migration is idempotent and safe to renumber.
+    """
+    for table in _V26_TABLES:
+        await _v26_rebuild_autoincrement(db, table)
+    for table in _V26_TABLES:
+        await _v26_seed_sequence(db, table)
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (26, datetime.now(UTC).isoformat()),
+    )
+
+
+async def _v26_rebuild_autoincrement(db: aiosqlite.Connection, table: str) -> None:
+    cursor = await db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return
+    definition = str(row[0])
+    if "AUTOINCREMENT" in definition.upper():
+        return
+    rebuilt_name = f"{table}_v26"
+    pattern = re.compile(r"\bid\s+INTEGER\s+PRIMARY\s+KEY\b", re.IGNORECASE)
+    if len(pattern.findall(definition)) != 1:
+        raise RuntimeError(f"V26 cannot find the id key of {table}")
+    head = re.compile(rf"^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?\"?{table}\"?", re.I)
+    if not head.match(definition):
+        raise RuntimeError(f"V26 cannot read the definition of {table}")
+    rebuilt = head.sub(f"CREATE TABLE {rebuilt_name}", definition, count=1)
+    rebuilt = pattern.sub("id INTEGER PRIMARY KEY AUTOINCREMENT", rebuilt, count=1)
+
+    cursor = await db.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') "
+        "AND sql IS NOT NULL ORDER BY type, name",
+        (table,),
+    )
+    dependents = [str(r[0]) for r in await cursor.fetchall()]
+    cursor = await db.execute(f"PRAGMA table_info({table})")
+    columns = ", ".join(f'"{r[1]}"' for r in await cursor.fetchall())
+
+    await db.execute(f"DROP TABLE IF EXISTS {rebuilt_name}")
+    await db.execute(rebuilt)
+    await db.execute(
+        f"INSERT INTO {rebuilt_name} ({columns}) SELECT {columns} FROM {table} ORDER BY id"
+    )
+    await db.execute(f"DROP TABLE {table}")
+    await db.execute(f"ALTER TABLE {rebuilt_name} RENAME TO {table}")
+    for statement in dependents:
+        await db.execute(statement)
+
+
+async def _v26_seed_sequence(db: aiosqlite.Connection, table: str) -> None:
+    queries = [f"SELECT MAX(id) FROM {table}"]
+    cursor = await db.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    )
+    for (child,) in await cursor.fetchall():
+        keys = await db.execute(f"PRAGMA foreign_key_list({child})")
+        for key in await keys.fetchall():
+            if key[2] == table and key[4] in (None, "id"):
+                column = key[3]
+                queries.append(
+                    f"SELECT MAX({_V26_INTEGER.format(chr(34) + column + chr(34))}) "
+                    f"FROM {child}"
+                )
+    queries.extend(_V26_EVENT_IDS[table])
+    highest = 0
+    for query in queries:
+        cursor = await db.execute(query)
+        value = (await cursor.fetchone())[0]
+        if isinstance(value, int) and value > highest:
+            highest = value
+    cursor = await db.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,))
+    row = await cursor.fetchone()
+    if row is None:
         await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_self_test_runs_started "
-            "ON self_test_runs(started_at)"
+            "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, highest)
         )
-        if not await _column_exists(db, "decoy_connections", "self_test"):
-            await db.execute(
-                "ALTER TABLE decoy_connections "
-                "ADD COLUMN self_test INTEGER NOT NULL DEFAULT 0"
-            )
+    elif int(row[0] or 0) < highest:
         await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_conn_self_test "
-            "ON decoy_connections(self_test, timestamp) WHERE self_test = 1"
+            "UPDATE sqlite_sequence SET seq = ? WHERE name = ?", (highest, table)
         )
-        await db.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-            (21, datetime.now(UTC).isoformat()),
-        )
-        await db.execute("RELEASE SAVEPOINT squirrelops_v21")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v21")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v21")
-        raise
+
 
 # Ordered list of migration functions. Index 0 = migration to version 1.
 
 
+@_migration()
 async def _apply_v18(db: aiosqlite.Connection) -> None:
     """V18: device_port_events and device_port_baselines (known-device drift).
 
@@ -2396,9 +2536,9 @@ async def _apply_v18(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (18, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v19(db: aiosqlite.Connection) -> None:
     """V19: port_mappings and exposure_audit_state (internet exposure audit).
 
@@ -2472,9 +2612,9 @@ async def _apply_v19(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (19, now),
     )
-    await db.commit()
 
 
+@_migration()
 async def _apply_v22(db: aiosqlite.Connection) -> None:
     """V22: the modification time a served bait file reports.
 
@@ -2493,7 +2633,6 @@ async def _apply_v22(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (22, datetime.now(UTC).isoformat()),
     )
-    await db.commit()
 
 
 _V23_DELIVERIES = """CREATE TABLE alert_deliveries (
@@ -2517,6 +2656,7 @@ _V23_DELIVERIES = """CREATE TABLE alert_deliveries (
 )"""
 
 
+@_migration()
 async def _apply_v23(db: aiosqlite.Connection) -> None:
     """V23: delivery state machine for the durable alert outbox.
 
@@ -2566,127 +2706,119 @@ async def _apply_v23(db: aiosqlite.Connection) -> None:
     pass. ``home_alerts.detail`` may be any text. Every step checks before it
     acts, so the migration is idempotent and safe to renumber; it follows V22.
     """
-    await db.execute("SAVEPOINT squirrelops_v23")
-    try:
-        await db.execute(
-            """CREATE TABLE IF NOT EXISTS alert_delivery_notified (
-                   alert_id      INTEGER NOT NULL
-                                 REFERENCES home_alerts(id) ON DELETE CASCADE,
-                   method        TEXT NOT NULL,
-                   episode       INTEGER NOT NULL CHECK(episode >= 1),
-                   event_seq     INTEGER NOT NULL,
-                   severity      TEXT NOT NULL,
-                   title         TEXT NOT NULL,
-                   notified_at   TEXT NOT NULL,
-                   renotified_at TEXT,
-                   certain       INTEGER NOT NULL DEFAULT 1 CHECK(certain IN (0, 1)),
-                   PRIMARY KEY (alert_id, method)
-               )"""
-        )
-        await db.execute(
-            """CREATE TABLE IF NOT EXISTS alert_delivery_episodes (
-                   alert_id INTEGER PRIMARY KEY
-                            REFERENCES home_alerts(id) ON DELETE CASCADE,
-                   episode  INTEGER NOT NULL CHECK(episode >= 1),
-                   open     INTEGER NOT NULL CHECK(open IN (0, 1))
-               )"""
-        )
-        await db.execute(
-            """CREATE TABLE IF NOT EXISTS alert_delivery_held (
-                   seq           INTEGER PRIMARY KEY,
-                   alert_id      INTEGER NOT NULL
-                                 REFERENCES home_alerts(id) ON DELETE CASCADE,
-                   severity      TEXT,
-                   raised_at     TEXT NOT NULL,
-                   held_since    TEXT NOT NULL,
-                   attempts      INTEGER NOT NULL DEFAULT 1 CHECK(attempts >= 1),
-                   next_retry_at TEXT NOT NULL,
-                   last_error    TEXT
-               )"""
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_delivery_held_alert "
-            "ON alert_delivery_held(alert_id, seq)"
-        )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_delivery_notified (
+               alert_id      INTEGER NOT NULL
+                             REFERENCES home_alerts(id) ON DELETE CASCADE,
+               method        TEXT NOT NULL,
+               episode       INTEGER NOT NULL CHECK(episode >= 1),
+               event_seq     INTEGER NOT NULL,
+               severity      TEXT NOT NULL,
+               title         TEXT NOT NULL,
+               notified_at   TEXT NOT NULL,
+               renotified_at TEXT,
+               certain       INTEGER NOT NULL DEFAULT 1 CHECK(certain IN (0, 1)),
+               PRIMARY KEY (alert_id, method)
+           )"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_delivery_episodes (
+               alert_id INTEGER PRIMARY KEY
+                        REFERENCES home_alerts(id) ON DELETE CASCADE,
+               episode  INTEGER NOT NULL CHECK(episode >= 1),
+               open     INTEGER NOT NULL CHECK(open IN (0, 1))
+           )"""
+    )
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_delivery_held (
+               seq           INTEGER PRIMARY KEY,
+               alert_id      INTEGER NOT NULL
+                             REFERENCES home_alerts(id) ON DELETE CASCADE,
+               severity      TEXT,
+               raised_at     TEXT NOT NULL,
+               held_since    TEXT NOT NULL,
+               attempts      INTEGER NOT NULL DEFAULT 1 CHECK(attempts >= 1),
+               next_retry_at TEXT NOT NULL,
+               last_error    TEXT
+           )"""
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_delivery_held_alert "
+        "ON alert_delivery_held(alert_id, seq)"
+    )
 
-        cursor = await db.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'alert_deliveries'"
-        )
-        row = await cursor.fetchone()
-        rebuild = row is not None and "'sending'" not in str(row[0])
-        if rebuild:
-            await _v23_rebuild_deliveries(db)
-        await db.execute(
-            """CREATE TABLE IF NOT EXISTS alert_delivery_levels (
-                   delivery_id INTEGER NOT NULL
-                               REFERENCES alert_deliveries(id) ON DELETE CASCADE,
-                   severity    TEXT NOT NULL
-                               CHECK(severity IN ('low', 'medium', 'high', 'critical')),
-                   event_seq   INTEGER NOT NULL,
-                   episode     INTEGER NOT NULL CHECK(episode >= 1),
-                   PRIMARY KEY (delivery_id, severity)
-               )"""
-        )
-        if rebuild:
-            await _v23_carry_open_rows(db)
+    cursor = await db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'alert_deliveries'"
+    )
+    row = await cursor.fetchone()
+    rebuild = row is not None and "'sending'" not in str(row[0])
+    if rebuild:
+        await _v23_rebuild_deliveries(db)
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS alert_delivery_levels (
+               delivery_id INTEGER NOT NULL
+                           REFERENCES alert_deliveries(id) ON DELETE CASCADE,
+               severity    TEXT NOT NULL
+                           CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+               event_seq   INTEGER NOT NULL,
+               episode     INTEGER NOT NULL CHECK(episode >= 1),
+               PRIMARY KEY (delivery_id, severity)
+           )"""
+    )
+    if rebuild:
+        await _v23_carry_open_rows(db)
 
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_deliveries_due "
-            "ON alert_deliveries(method, state, next_attempt_at)"
-        )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_open "
-            "ON alert_deliveries(alert_id, method) WHERE state = 'pending'"
-        )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_sending "
-            "ON alert_deliveries(alert_id, method) WHERE state = 'sending'"
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_deliveries_alert "
-            "ON alert_deliveries(alert_id, method, state)"
-        )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_due "
+        "ON alert_deliveries(method, state, next_attempt_at)"
+    )
+    await db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_open "
+        "ON alert_deliveries(alert_id, method) WHERE state = 'pending'"
+    )
+    await db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_sending "
+        "ON alert_deliveries(alert_id, method) WHERE state = 'sending'"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_alert "
+        "ON alert_deliveries(alert_id, method, state)"
+    )
 
-        await db.execute(
-            """INSERT OR IGNORE INTO alert_delivery_levels
-                   (delivery_id, severity, event_seq, episode)
-               SELECT d.id, s.severity, d.event_seq, d.episode
-               FROM alert_deliveries d
-               JOIN (SELECT seq,
-                            CASE WHEN json_valid(payload)
-                                 THEN json_extract(payload, '$.severity') END AS severity
-                     FROM events) s ON s.seq = d.event_seq
-               WHERE d.state IN ('pending', 'sending')
-                 AND s.severity IN ('low', 'medium', 'high', 'critical')"""
-        )
+    await db.execute(
+        """INSERT OR IGNORE INTO alert_delivery_levels
+               (delivery_id, severity, event_seq, episode)
+           SELECT d.id, s.severity, d.event_seq, d.episode
+           FROM alert_deliveries d
+           JOIN (SELECT seq,
+                        CASE WHEN json_valid(payload)
+                             THEN json_extract(payload, '$.severity') END AS severity
+                 FROM events) s ON s.seq = d.event_seq
+           WHERE d.state IN ('pending', 'sending')
+             AND s.severity IN ('low', 'medium', 'high', 'critical')"""
+    )
 
-        carry_problems = not await _column_exists(
-            db, "alert_delivery_methods", "last_problem_at"
-        )
-        if carry_problems:
-            await db.execute("ALTER TABLE alert_delivery_methods ADD COLUMN last_problem_at TEXT")
-        if not await _column_exists(db, "alert_delivery_methods", "delivered_since_problem"):
-            await db.execute(
-                "ALTER TABLE alert_delivery_methods ADD COLUMN delivered_since_problem "
-                "INTEGER NOT NULL DEFAULT 0 CHECK(delivered_since_problem IN (0, 1))"
-            )
-        if not await _column_exists(db, "alert_delivery_methods", "report_due"):
-            await db.execute(
-                "ALTER TABLE alert_delivery_methods ADD COLUMN report_due "
-                "INTEGER NOT NULL DEFAULT 0 CHECK(report_due IN (0, 1))"
-            )
-        if carry_problems:
-            await _v23_carry_problem_state(db)
+    carry_problems = not await _column_exists(
+        db, "alert_delivery_methods", "last_problem_at"
+    )
+    if carry_problems:
+        await db.execute("ALTER TABLE alert_delivery_methods ADD COLUMN last_problem_at TEXT")
+    if not await _column_exists(db, "alert_delivery_methods", "delivered_since_problem"):
         await db.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-            (23, datetime.now(UTC).isoformat()),
+            "ALTER TABLE alert_delivery_methods ADD COLUMN delivered_since_problem "
+            "INTEGER NOT NULL DEFAULT 0 CHECK(delivered_since_problem IN (0, 1))"
         )
-        await db.execute("RELEASE SAVEPOINT squirrelops_v23")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v23")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v23")
-        raise
+    if not await _column_exists(db, "alert_delivery_methods", "report_due"):
+        await db.execute(
+            "ALTER TABLE alert_delivery_methods ADD COLUMN report_due "
+            "INTEGER NOT NULL DEFAULT 0 CHECK(report_due IN (0, 1))"
+        )
+    if carry_problems:
+        await _v23_carry_problem_state(db)
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (23, datetime.now(UTC).isoformat()),
+    )
 
 
 async def _v23_rebuild_deliveries(db: aiosqlite.Connection) -> None:
@@ -2869,7 +3001,8 @@ async def _v23_carry_problem_state(db: aiosqlite.Connection) -> None:
     def note(method: str, key: str, value: object) -> None:
         when = _v23_time(value)
         entry = evidence.setdefault(method, {"loss": None, "alert": None, "delivered": None})
-        if when is not None and (entry[key] is None or when > entry[key]):
+        current = entry[key]
+        if when is not None and (current is None or when > current):
             entry[key] = when
 
     cursor = await db.execute(
@@ -2927,6 +3060,7 @@ async def _v23_carry_problem_state(db: aiosqlite.Connection) -> None:
         )
 
 
+@_migration()
 async def _apply_v24(db: aiosqlite.Connection) -> None:
     """V24: the WAN connection service each port mapping came from.
 
@@ -2951,29 +3085,22 @@ async def _apply_v24(db: aiosqlite.Connection) -> None:
     when missing and the index is rebuilt by name, so the migration is safe
     to renumber or repeat.
     """
-    await db.execute("SAVEPOINT squirrelops_v24")
-    try:
-        if not await _column_exists(db, "port_mappings", "wan_service"):
-            await db.execute("ALTER TABLE port_mappings ADD COLUMN wan_service TEXT")
-        await db.execute("DROP INDEX IF EXISTS idx_port_mappings_active")
-        await db.execute(
-            """CREATE UNIQUE INDEX idx_port_mappings_active
-               ON port_mappings(wan_service, protocol, external_port, internal_ip, internal_port)
-               WHERE removed_at IS NULL"""
-        )
-        await db.execute(
-            "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-            (24, datetime.now(UTC).isoformat()),
-        )
-        await db.execute("RELEASE SAVEPOINT squirrelops_v24")
-        await db.commit()
-    except BaseException:
-        await db.execute("ROLLBACK TO SAVEPOINT squirrelops_v24")
-        await db.execute("RELEASE SAVEPOINT squirrelops_v24")
-        raise
+    if not await _column_exists(db, "port_mappings", "wan_service"):
+        await db.execute("ALTER TABLE port_mappings ADD COLUMN wan_service TEXT")
+    await db.execute("DROP INDEX IF EXISTS idx_port_mappings_active")
+    await db.execute(
+        """CREATE UNIQUE INDEX idx_port_mappings_active
+           ON port_mappings(wan_service, protocol, external_port, internal_ip, internal_port)
+           WHERE removed_at IS NULL"""
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (24, datetime.now(UTC).isoformat()),
+    )
 
 
 
+@_migration()
 async def _apply_v25(db: aiosqlite.Connection) -> None:
     """V25: the operator hold on a classic listener, kept in its row.
 
@@ -2997,11 +3124,10 @@ async def _apply_v25(db: aiosqlite.Connection) -> None:
         "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
         (25, datetime.now(UTC).isoformat()),
     )
-    await db.commit()
 
 
 # Ordered list of migration functions. Index 0 = migration to version 1.
-_MIGRATIONS: list[tuple[int, callable]] = [
+_MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _apply_v1),
     (2, _apply_v2),
     (3, _apply_v3),
@@ -3027,6 +3153,7 @@ _MIGRATIONS: list[tuple[int, callable]] = [
     (23, _apply_v23),
     (24, _apply_v24),
     (25, _apply_v25),
+    (26, _apply_v26),
 ]
 
 
@@ -3035,7 +3162,6 @@ _MIGRATIONS: list[tuple[int, callable]] = [
 # never ran. From this version on, every migration is applied unless its own
 # row is recorded.
 _GAP_FILL_FROM_VERSION = 14
-
 
 async def _recorded_versions(db: aiosqlite.Connection) -> set[int]:
     """Every version recorded in schema_version, or none on a new database."""
@@ -3070,6 +3196,7 @@ async def apply_migrations(db: aiosqlite.Connection) -> None:
             continue
         if target_version < _GAP_FILL_FROM_VERSION and target_version <= highest:
             continue
+        # Each migration is its own write transaction (see ``_migration``).
         await migrate_fn(db)
         recorded.add(target_version)
         highest = max(highest, target_version)
