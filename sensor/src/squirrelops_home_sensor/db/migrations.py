@@ -2,6 +2,13 @@
 
 Checks the current schema version in the database and applies any pending
 migrations in order. Version 0 means no schema exists yet.
+
+From version 14 on, a migration is identified by its version and a stable
+name, both recorded in ``schema_version``, and it carries a probe that checks
+the tables, columns, and indexes it creates. A version number alone does not
+prove that this release's migration ran: an unreleased build once recorded
+its own migration as 14, and the runner then skipped the real 14. See
+"Schema migrations" in ``docs/DEVELOPMENT.md`` for the rules.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import aiosqlite
@@ -22,28 +30,143 @@ from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
 logger = logging.getLogger(__name__)
 
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
+# What a migration's probe returns: the artifacts it creates that the
+# database lacks, as short descriptions ("table x", "column x.y", "index z").
+# Empty means the migration's schema is present.
+Probe = Callable[[aiosqlite.Connection], Awaitable[list[str]]]
 
 
-def _migration(*, foreign_keys: bool = True) -> Callable[[Migration], Migration]:
-    """Run a migration as one write transaction: it applies whole or not at
-    all, and on its own (as tests call it) as under ``apply_migrations``.
+@dataclass(frozen=True)
+class MigrationIdentity:
+    """Who a migration is: its version, a name that never changes once it has
+    shipped in any build, and the probe for what it creates."""
+
+    version: int
+    name: str
+    probe: Probe
+
+
+class MigrationError(RuntimeError):
+    """The schema could not be brought to the current version.
+
+    ``version`` and ``migration`` name the step that failed (``version`` is
+    None for the runner's own bookkeeping). Each migration is one
+    transaction, so the database is left as the last completed step left it.
+    """
+
+    def __init__(self, version: int | None, migration: str, reason: str) -> None:
+        self.version = version
+        self.migration = migration
+        self.reason = reason
+        step = f"V{version} ({migration})" if version is not None else migration
+        super().__init__(f"schema migration {step} failed: {reason}")
+
+
+class RegisteredMigration:
+    """A migration body run as one write transaction: it applies whole or not
+    at all, on its own (as tests call it) as under ``apply_migrations``.
+
+    A named migration (``identity``) also checks its own probe once the body
+    has run and records its version and name, in the same transaction: a
+    migration that did not produce its schema is rolled back, and a recorded
+    name always means the schema was there when it was recorded.
+    """
+
+    def __init__(
+        self,
+        migrate: Migration,
+        *,
+        foreign_keys: bool,
+        identity: MigrationIdentity | None,
+    ) -> None:
+        functools.update_wrapper(self, migrate)
+        self.body = migrate
+        self.label = migrate.__name__
+        self.foreign_keys = foreign_keys
+        self.identity = identity
+
+    async def __call__(self, db: aiosqlite.Connection) -> None:
+        async with transaction(
+            db, label=f"migration {self.label}", foreign_keys=self.foreign_keys
+        ):
+            await self.body(db)
+            identity = self.identity
+            if identity is None:
+                return
+            missing = await identity.probe(db)
+            if missing:
+                raise RuntimeError(
+                    f"V{identity.version} ({identity.name}) ran but its schema is "
+                    f"incomplete: missing {_summarize(missing)}"
+                )
+            await _record_identity(db, identity)
+
+
+def _migration(
+    *,
+    foreign_keys: bool = True,
+    version: int | None = None,
+    name: str | None = None,
+    probe: Probe | None = None,
+) -> Callable[[Migration], RegisteredMigration]:
+    """Register a migration body. See ``RegisteredMigration``.
+
+    From version 14 on, give ``version``, ``name``, and ``probe``. The name
+    never changes once it has shipped in any build, and the probe checks only
+    what stays true after every later migration (a later rebuild may change
+    an earlier table's shape).
 
     ``foreign_keys=False`` is for a rebuild that drops and replaces a parent
     table: enforcement is off for the transaction, and the coordinator
     refuses to commit a foreign key violation the rebuild introduced.
     """
+    named = (version, name, probe)
+    if any(part is not None for part in named) and not all(
+        part is not None for part in named
+    ):
+        raise ValueError("a named migration needs its version, name, and probe")
+    identity = (
+        MigrationIdentity(version, name, probe)
+        if version is not None and name is not None and probe is not None
+        else None
+    )
 
-    def wrap(migrate: Migration) -> Migration:
-        @functools.wraps(migrate)
-        async def run(db: aiosqlite.Connection) -> None:
-            async with transaction(
-                db, label=f"migration {migrate.__name__}", foreign_keys=foreign_keys
-            ):
-                await migrate(db)
-
-        return run
+    def wrap(migrate: Migration) -> RegisteredMigration:
+        return RegisteredMigration(migrate, foreign_keys=foreign_keys, identity=identity)
 
     return wrap
+
+
+def _summarize(missing: list[str]) -> str:
+    shown = ", ".join(missing[:4])
+    return shown if len(missing) <= 4 else f"{shown} and {len(missing) - 4} more"
+
+
+async def _schema_version_columns(db: aiosqlite.Connection) -> set[str]:
+    cursor = await db.execute("PRAGMA table_info(schema_version)")
+    return {row[1] for row in await cursor.fetchall()}
+
+
+async def _ensure_identity_column(db: aiosqlite.Connection) -> None:
+    """Add ``schema_version.name`` when the table exists without it. Rows
+    written before it keep NULL. Older builds insert ``(version,
+    applied_at)`` only, which still works."""
+    columns = await _schema_version_columns(db)
+    if columns and "name" not in columns:
+        await db.execute("ALTER TABLE schema_version ADD COLUMN name TEXT")
+
+
+async def _record_identity(db: aiosqlite.Connection, identity: MigrationIdentity) -> None:
+    """Record ``identity`` as applied now, over any row another migration of
+    the same version left. Run inside the migration's transaction."""
+    await _ensure_identity_column(db)
+    await db.execute(
+        """INSERT INTO schema_version (version, applied_at, name) VALUES (?, ?, ?)
+           ON CONFLICT(version) DO UPDATE SET
+               name = excluded.name, applied_at = excluded.applied_at
+           WHERE schema_version.name IS NOT excluded.name""",
+        (identity.version, datetime.now(UTC).isoformat(), identity.name),
+    )
 
 
 @_migration()
@@ -2066,7 +2189,244 @@ async def _apply_v13(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+# ---------------------------------------------------------------------------
+# Probes for the named migrations (V14 on). Each checks what its migration
+# creates and what still holds after every later migration: V23 rebuilds
+# ``alert_deliveries`` (so V20's probe does not ask for the columns V23 moved
+# out), V24 rebuilds ``idx_port_mappings_active`` (so V19's asks only that it
+# exists), and V26 rebuilds three tables with AUTOINCREMENT.
+# ---------------------------------------------------------------------------
+
+
+async def _need_columns(
+    db: aiosqlite.Connection, table: str, columns: tuple[str, ...]
+) -> list[str]:
+    """``table`` with every one of ``columns``, or what is missing."""
+    cursor = await db.execute(f"PRAGMA table_info({table})")
+    present = {row[1] for row in await cursor.fetchall()}
+    if not present:
+        return [f"table {table}"]
+    return [f"column {table}.{column}" for column in columns if column not in present]
+
+
+async def _need_indexes(db: aiosqlite.Connection, *names: str) -> list[str]:
+    cursor = await db.execute(
+        f"SELECT name FROM sqlite_master WHERE type = 'index' "
+        f"AND name IN ({', '.join('?' for _ in names)})",
+        names,
+    )
+    present = {row[0] for row in await cursor.fetchall()}
+    return [f"index {name}" for name in names if name not in present]
+
+
+async def _table_definition(db: aiosqlite.Connection, table: str) -> str | None:
+    cursor = await db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    )
+    row = await cursor.fetchone()
+    return str(row[0]) if row is not None else None
+
+
+async def _probe_v14(db: aiosqlite.Connection) -> list[str]:
+    return [
+        *await _need_columns(
+            db,
+            "name_probe_observations",
+            (
+                "id", "probed_at", "protocol", "answered_by_ip", "answered_by_mac",
+                "answer", "confirmed", "probe_round", "stage", "probed_name",
+            ),
+        ),
+        *await _need_indexes(
+            db, "idx_name_probe_observations_at", "idx_name_probe_observations_round"
+        ),
+        *await _need_columns(db, "name_probe_history", ("digest", "probed_at")),
+    ]
+
+
+async def _probe_v15(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(
+        db, "name_probe_recurring", ("name", "added_at", "due_at", "retire_at")
+    )
+
+
+async def _probe_v16(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "name_probe_activity", ("hour", "mean", "samples"))
+
+
+async def _probe_v17(db: aiosqlite.Connection) -> list[str]:
+    return [
+        *await _need_columns(
+            db,
+            "network_identity_pins",
+            ("id", "kind", "value", "accepted_by", "accepted_at", "superseded_at"),
+        ),
+        *await _need_indexes(db, "idx_pins_kind_active"),
+    ]
+
+
+async def _probe_v18(db: aiosqlite.Connection) -> list[str]:
+    return [
+        *await _need_columns(db, "device_open_ports", ("banner_identity",)),
+        *await _need_columns(
+            db,
+            "device_port_events",
+            (
+                "id", "device_id", "port", "protocol", "change", "service_name",
+                "banner", "observed_at",
+            ),
+        ),
+        *await _need_indexes(db, "idx_port_events_device"),
+        *await _need_columns(
+            db,
+            "device_port_baselines",
+            (
+                "device_id", "baseline_ports", "observed_ports", "candidate_ports",
+                "reported_ports", "conclusive_scans", "learning_started_at",
+                "established_at", "alert_id", "accepted_by", "accepted_at", "updated_at",
+            ),
+        ),
+    ]
+
+
+async def _probe_v19(db: aiosqlite.Connection) -> list[str]:
+    return [
+        *await _need_columns(
+            db,
+            "port_mappings",
+            (
+                "id", "protocol", "external_port", "internal_ip", "internal_port",
+                "device_id", "description", "accepted_at", "accepted_by", "first_seen",
+                "last_seen", "removed_at", "alert_id", "missed_reads", "sensor_target",
+            ),
+        ),
+        *await _need_indexes(db, "idx_port_mappings_active", "idx_port_mappings_alert"),
+        *await _need_columns(
+            db,
+            "exposure_audit_state",
+            (
+                "id", "established_at", "last_run_at", "last_status", "last_read_complete",
+                "upnp_active", "upnp_misses", "upnp_alert_id", "natpmp_active",
+                "natpmp_misses", "natpmp_alert_id", "updated_at",
+            ),
+        ),
+    ]
+
+
+async def _probe_v20(db: aiosqlite.Connection) -> list[str]:
+    missing = [
+        # The columns V23's rebuild keeps.
+        *await _need_columns(
+            db,
+            "alert_deliveries",
+            (
+                "id", "alert_id", "method", "event_type", "event_seq", "state", "attempts",
+                "next_attempt_at", "last_error", "last_attempt_at", "enqueued_at",
+                "delivered_at", "finished_at",
+            ),
+        ),
+        *await _need_indexes(
+            db, "idx_deliveries_due", "idx_deliveries_open", "idx_deliveries_alert"
+        ),
+        *await _need_columns(
+            db,
+            "alert_delivery_methods",
+            (
+                "method", "consecutive_failures", "retry_after", "failing_since",
+                "last_error", "last_attempt_at", "last_delivered_at",
+            ),
+        ),
+    ]
+    watermark = await _need_columns(db, "alert_delivery_watermark", ("id", "last_seq"))
+    if not watermark:
+        cursor = await db.execute("SELECT 1 FROM alert_delivery_watermark WHERE id = 1")
+        if await cursor.fetchone() is None:
+            watermark = ["row alert_delivery_watermark.id = 1"]
+    return [*missing, *watermark]
+
+
+async def _probe_v21(db: aiosqlite.Connection) -> list[str]:
+    return [
+        *await _need_columns(
+            db,
+            "self_test_runs",
+            ("id", "started_at", "finished_at", "mode", "result", "detail"),
+        ),
+        *await _need_indexes(db, "idx_self_test_runs_started", "idx_conn_self_test"),
+        *await _need_columns(db, "decoy_connections", ("self_test",)),
+    ]
+
+
+async def _probe_v22(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "planted_credentials", ("file_modified_at",))
+
+
+async def _probe_v23(db: aiosqlite.Connection) -> list[str]:
+    missing = [
+        *await _need_columns(db, "alert_deliveries", ("episode", "raised_at")),
+        *await _need_indexes(db, "idx_deliveries_sending", "idx_delivery_held_alert"),
+        *await _need_columns(
+            db,
+            "alert_delivery_notified",
+            (
+                "alert_id", "method", "episode", "event_seq", "severity", "title",
+                "notified_at", "renotified_at", "certain",
+            ),
+        ),
+        *await _need_columns(db, "alert_delivery_episodes", ("alert_id", "episode", "open")),
+        *await _need_columns(
+            db,
+            "alert_delivery_held",
+            (
+                "seq", "alert_id", "severity", "raised_at", "held_since", "attempts",
+                "next_retry_at", "last_error",
+            ),
+        ),
+        *await _need_columns(
+            db, "alert_delivery_levels", ("delivery_id", "severity", "event_seq", "episode")
+        ),
+        *await _need_columns(
+            db,
+            "alert_delivery_methods",
+            ("last_problem_at", "delivered_since_problem", "report_due"),
+        ),
+    ]
+    definition = await _table_definition(db, "alert_deliveries")
+    if definition is not None and "'sending'" not in definition:
+        missing.append("state 'sending' on alert_deliveries")
+    return missing
+
+
+async def _probe_v24(db: aiosqlite.Connection) -> list[str]:
+    missing = await _need_columns(db, "port_mappings", ("wan_service",))
+    cursor = await db.execute("PRAGMA index_info(idx_port_mappings_active)")
+    keys = [row[2] for row in sorted(await cursor.fetchall(), key=lambda row: row[0])]
+    if not keys or keys[0] != "wan_service":
+        missing.append("index idx_port_mappings_active led by wan_service")
+    return missing
+
+
+async def _probe_v26(db: aiosqlite.Connection) -> list[str]:
+    missing: list[str] = []
+    for table in _V26_TABLES:
+        definition = await _table_definition(db, table)
+        if definition is None:
+            missing.append(f"table {table}")
+            continue
+        if "AUTOINCREMENT" not in definition.upper():
+            missing.append(f"AUTOINCREMENT on {table}")
+            continue
+        cursor = await db.execute("SELECT 1 FROM sqlite_sequence WHERE name = ?", (table,))
+        if await cursor.fetchone() is None:
+            missing.append(f"sqlite_sequence row for {table}")
+    return missing
+
+
+async def _probe_v25(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "decoys", ("held_for_operator",))
+
+
+@_migration(version=14, name="name_probe_observations", probe=_probe_v14)
 async def _apply_v14(db: aiosqlite.Connection) -> None:
     """V14: name-probe observations and history.
 
@@ -2106,7 +2466,9 @@ async def _apply_v14(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+@_migration(
+    version=15, name="name_probe_recurring", probe=_probe_v15
+)
 async def _apply_v15(db: aiosqlite.Connection) -> None:
     """V15: the few earlier names the name-probe keeps asking for.
 
@@ -2133,7 +2495,9 @@ async def _apply_v15(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+@_migration(
+    version=16, name="name_probe_activity", probe=_probe_v16
+)
 async def _apply_v16(db: aiosqlite.Connection) -> None:
     """V16: how busy this LAN is at each local hour, for the name-probe.
 
@@ -2157,7 +2521,9 @@ async def _apply_v16(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+@_migration(
+    version=17, name="network_identity_pins", probe=_probe_v17
+)
 async def _apply_v17(db: aiosqlite.Connection) -> None:
     """V17: network_identity_pins.
 
@@ -2194,7 +2560,9 @@ async def _apply_v17(db: aiosqlite.Connection) -> None:
 
 
 
-@_migration()
+@_migration(
+    version=20, name="durable_alert_outbox", probe=_probe_v20
+)
 async def _apply_v20(db: aiosqlite.Connection) -> None:
     """V20: durable alert delivery (alert_deliveries, method health, watermark).
 
@@ -2274,7 +2642,9 @@ async def _apply_v20(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+@_migration(
+    version=21, name="tripwire_self_test", probe=_probe_v21
+)
 async def _apply_v21(db: aiosqlite.Connection) -> None:
     """V21: tripwire self-test results and self-test evidence marking.
 
@@ -2346,7 +2716,9 @@ _V26_EVENT_IDS: dict[str, list[str]] = {
 }
 
 
-@_migration(foreign_keys=False)
+@_migration(
+    foreign_keys=False, version=26, name="alert_ids_never_reused", probe=_probe_v26
+)
 async def _apply_v26(db: aiosqlite.Connection) -> None:
     """V26: alert, incident, and delivery ids are never reused.
 
@@ -2466,7 +2838,9 @@ async def _v26_seed_sequence(db: aiosqlite.Connection, table: str) -> None:
 # Ordered list of migration functions. Index 0 = migration to version 1.
 
 
-@_migration()
+@_migration(
+    version=18, name="known_device_drift", probe=_probe_v18
+)
 async def _apply_v18(db: aiosqlite.Connection) -> None:
     """V18: device_port_events and device_port_baselines (known-device drift).
 
@@ -2538,7 +2912,9 @@ async def _apply_v18(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+@_migration(
+    version=19, name="internet_exposure_audit", probe=_probe_v19
+)
 async def _apply_v19(db: aiosqlite.Connection) -> None:
     """V19: port_mappings and exposure_audit_state (internet exposure audit).
 
@@ -2614,7 +2990,9 @@ async def _apply_v19(db: aiosqlite.Connection) -> None:
     )
 
 
-@_migration()
+@_migration(
+    version=22, name="bait_file_modified_at", probe=_probe_v22
+)
 async def _apply_v22(db: aiosqlite.Connection) -> None:
     """V22: the modification time a served bait file reports.
 
@@ -2656,7 +3034,9 @@ _V23_DELIVERIES = """CREATE TABLE alert_deliveries (
 )"""
 
 
-@_migration()
+@_migration(
+    version=23, name="delivery_state_machine", probe=_probe_v23
+)
 async def _apply_v23(db: aiosqlite.Connection) -> None:
     """V23: delivery state machine for the durable alert outbox.
 
@@ -3060,7 +3440,9 @@ async def _v23_carry_problem_state(db: aiosqlite.Connection) -> None:
         )
 
 
-@_migration()
+@_migration(
+    version=24, name="port_mapping_wan_service", probe=_probe_v24
+)
 async def _apply_v24(db: aiosqlite.Connection) -> None:
     """V24: the WAN connection service each port mapping came from.
 
@@ -3100,7 +3482,9 @@ async def _apply_v24(db: aiosqlite.Connection) -> None:
 
 
 
-@_migration()
+@_migration(
+    version=25, name="decoy_operator_hold", probe=_probe_v25
+)
 async def _apply_v25(db: aiosqlite.Connection) -> None:
     """V25: the operator hold on a classic listener, kept in its row.
 
@@ -3159,44 +3543,146 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
 
 # Versions below this were applied by a runner that tracked only the highest
 # recorded version, so a missing row among them does not prove the migration
-# never ran. From this version on, every migration is applied unless its own
-# row is recorded.
-_GAP_FILL_FROM_VERSION = 14
+# never ran, and they have no names. From this version on, every migration
+# has a name and a probe (``MigrationIdentity``) and is applied unless its
+# own name is recorded at its version and its probe passes.
+_NAMED_FROM_VERSION = 14
 
-async def _recorded_versions(db: aiosqlite.Connection) -> set[int]:
-    """Every version recorded in schema_version, or none on a new database."""
-    cursor = await db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
-    )
-    if await cursor.fetchone() is None:
-        return set()
-    cursor = await db.execute("SELECT version FROM schema_version")
-    return {row[0] for row in await cursor.fetchall()}
+# Versions from here up are reserved for local and test builds: a released
+# migration never takes one, so a build made for testing cannot claim a
+# version a release will need. See "Schema migrations" in docs/DEVELOPMENT.md.
+LOCAL_BUILD_VERSIONS_FROM = 9000
+
+_NOT_RECORDED = object()
+
+
+async def _recorded_versions(db: aiosqlite.Connection) -> dict[int, str | None]:
+    """Every version recorded in schema_version with its name (None when the
+    row has none), or nothing on a new database."""
+    columns = await _schema_version_columns(db)
+    if not columns:
+        return {}
+    name = "name" if "name" in columns else "NULL"
+    cursor = await db.execute(f"SELECT version, {name} FROM schema_version")
+    return {row[0]: row[1] for row in await cursor.fetchall()}
+
+
+def _identity_of(version: int, migrate: Migration) -> MigrationIdentity | None:
+    identity = getattr(migrate, "identity", None)
+    if version < _NAMED_FROM_VERSION:
+        return None
+    if not isinstance(identity, MigrationIdentity):
+        raise RuntimeError(f"migration {version} has no name and probe")
+    if identity.version != version:
+        raise RuntimeError(
+            f"migration {identity.name} is listed as {version} but named {identity.version}"
+        )
+    return identity
+
+
+async def _pending(
+    db: aiosqlite.Connection, identity: MigrationIdentity, recorded: object
+) -> bool:
+    """Whether a named migration has to run.
+
+    - Not recorded: it runs.
+    - Recorded under its own name: applied, if its probe passes. If the
+      probe fails, something outside the runner changed the schema; the
+      migration runs again (every named migration is idempotent).
+    - Recorded without a name (an earlier 2.3.0 build, or another build
+      that took the number): applied if its probe passes, and the name is
+      recorded; otherwise it runs.
+    - Recorded under another name: another migration took the number. Ours
+      runs and its row replaces the other's; tables the other created stay.
+    """
+    if recorded is _NOT_RECORDED:
+        return True
+    version, name = identity.version, identity.name
+    if recorded is not None and recorded != name:
+        logger.warning(
+            "Schema version %d is recorded as %r, not this release's %r: another "
+            "build used the number. Applying %r and recording it in its place; "
+            "what the other migration created is left alone.",
+            version, recorded, name, name,
+        )
+        return True
+    missing = await identity.probe(db)
+    if not missing:
+        if recorded is None:
+            async with transaction(db, label=f"migration name {name}"):
+                await _ensure_identity_column(db)
+                await db.execute(
+                    "UPDATE schema_version SET name = ? WHERE version = ? AND name IS NULL",
+                    (name, version),
+                )
+            logger.info(
+                "Schema version %d was recorded without a name; its schema is "
+                "present, so it is recorded as %r",
+                version, name,
+            )
+        return False
+    if recorded is None:
+        logger.warning(
+            "Schema version %d is recorded without a name, but this release's %r "
+            "is not in the database (missing %s): another build used the number. "
+            "Applying %r; what the other migration created is left alone.",
+            version, name, _summarize(missing), name,
+        )
+    else:
+        logger.error(
+            "Schema version %d (%r) is recorded as applied, but %s is missing: "
+            "the schema was changed outside the sensor. Applying %r again.",
+            version, name, _summarize(missing), name,
+        )
+    return True
 
 
 async def apply_migrations(db: aiosqlite.Connection) -> None:
-    """Apply every pending migration, in ascending version order.
+    """Bring the schema to the current version, in ascending version order.
 
-    A migration at or above ``_GAP_FILL_FROM_VERSION`` is pending until its
-    own version is recorded, even when a higher version already is. Two
-    branches can claim adjacent versions and merge in either order, so a
-    database may reach 15 before 14 exists. Such a migration can therefore
-    run after higher-numbered ones and must not depend on their absence.
+    A named migration (from ``_NAMED_FROM_VERSION``) is applied unless its
+    own name is recorded at its version and its probe passes (``_pending``),
+    even when a higher version already is: two branches can claim adjacent
+    versions and merge in either order, so a database may reach 15 before
+    14 exists. Such a migration can therefore run after higher-numbered
+    ones and must not depend on their absence.
 
     A migration below that version keeps the original rule: it is pending
     only while it is above the highest recorded version.
 
-    Safe to call multiple times: applied migrations are skipped.
+    Raises ``MigrationError`` naming the step that failed. Safe to call
+    multiple times: applied migrations are skipped.
     """
-    recorded = await _recorded_versions(db)
+    try:
+        if "name" not in await _schema_version_columns(db) and await _table_exists(
+            db, "schema_version"
+        ):
+            async with transaction(db, label="schema_version name column"):
+                await _ensure_identity_column(db)
+        recorded = await _recorded_versions(db)
+    except Exception as exc:
+        raise MigrationError(None, "schema_version bookkeeping", _describe(exc)) from exc
     highest = max(recorded, default=0)
 
-    for target_version, migrate_fn in _MIGRATIONS:
-        if target_version in recorded:
-            continue
-        if target_version < _GAP_FILL_FROM_VERSION and target_version <= highest:
-            continue
-        # Each migration is its own write transaction (see ``_migration``).
-        await migrate_fn(db)
-        recorded.add(target_version)
-        highest = max(highest, target_version)
+    for version, migrate in _MIGRATIONS:
+        identity = None
+        label = getattr(migrate, "label", None) or getattr(migrate, "__name__", str(version))
+        try:
+            identity = _identity_of(version, migrate)
+            if identity is None:
+                if version in recorded or version <= highest:
+                    continue
+            else:
+                label = identity.name
+                if not await _pending(db, identity, recorded.get(version, _NOT_RECORDED)):
+                    continue
+            # Each migration is its own write transaction (see ``_migration``).
+            await migrate(db)
+        except Exception as exc:
+            raise MigrationError(version, label, _describe(exc)) from exc
+        recorded[version] = identity.name if identity is not None else None
+        highest = max(highest, version)
+
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
