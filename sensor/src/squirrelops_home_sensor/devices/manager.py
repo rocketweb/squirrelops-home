@@ -25,6 +25,10 @@ from squirrelops_home_sensor.devices.classifier import (
     DeviceClassifier,
 )
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER, is_decoy_device_ip
+from squirrelops_home_sensor.devices.sighting_filter import (
+    MonitoredNetwork,
+    device_sighting_rejection,
+)
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.composite import (
@@ -126,6 +130,9 @@ class DeviceManager:
         Event bus for publishing device events.
     classifier:
         Device classifier for new device identification.
+    monitored_network:
+        The known monitored LAN. Its network and directed broadcast
+        addresses are never inventoried. ``ScanLoop`` sets it.
     """
 
     def __init__(
@@ -134,11 +141,13 @@ class DeviceManager:
         event_bus: EventBus,
         classifier: DeviceClassifier,
         config: dict[str, Any] | None = None,
+        monitored_network: MonitoredNetwork | None = None,
     ) -> None:
         self._db = db
         self._bus = event_bus
         self._classifier = classifier
         self._config = config
+        self._monitored_network = monitored_network
         self._known_devices: list[TrackedDevice] = []
         self._classification_evidence: dict[int, DeviceClassificationEvidence] = {}
         self._pending_ai_classification_ids: set[int] = set()
@@ -433,6 +442,15 @@ class DeviceManager:
         if updates:
             logger.info("Reclassified %d devices with updated OUI database", len(updates))
 
+    @property
+    def monitored_network(self) -> MonitoredNetwork | None:
+        """The LAN whose network and broadcast addresses are not devices, if known."""
+        return self._monitored_network
+
+    def set_monitored_network(self, network: MonitoredNetwork | None) -> None:
+        """Set the known monitored LAN, or None when its prefix is only a guess."""
+        self._monitored_network = network
+
     async def is_system_decoy_ip(self, ip_address: str) -> bool:
         """Return whether an address is currently reserved for a virtual decoy."""
         return await is_decoy_device_ip(self._db, ip_address)
@@ -483,6 +501,21 @@ class DeviceManager:
         scan:
             Raw scan result from the network scanner.
         """
+        # Every scan result enters inventory here, from any platform's
+        # scanner, so this is where the sighting rule is applied. A rejected
+        # sighting neither creates a device nor moves a known one.
+        rejection = device_sighting_rejection(
+            scan.ip_address, scan.mac_address, self._monitored_network
+        )
+        if rejection is not None:
+            logger.debug(
+                "Ignoring sighting that cannot be a device (%s): ip=%s mac=%s",
+                rejection,
+                scan.ip_address,
+                scan.mac_address,
+            )
+            return None
+
         now = datetime.now(UTC)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 

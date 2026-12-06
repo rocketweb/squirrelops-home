@@ -366,6 +366,26 @@ def create_event_bus(db: Any) -> Any:
     return EventBus(event_log)
 
 
+async def remove_non_device_inventory(db: Any, event_bus: Any) -> None:
+    """Remove stored devices whose address cannot be a device.
+
+    Older sensors inventoried the LAN broadcast entry from ``arp -an`` and
+    raised a New Device alert for it. The rule that now keeps such sightings
+    out of inventory removes rows already stored, with their alerts and
+    replay events. It runs before the API serves: no event announces the
+    removal, and every client's next connection loads a fresh snapshot. A
+    failure rolls back and leaves the rows; the sensor still starts.
+    """
+    from squirrelops_home_sensor.devices.removal import (
+        remove_non_device_inventory as remove_rows,
+    )
+
+    try:
+        await remove_rows(db, event_bus._log)
+    except Exception:
+        logger.exception("Could not remove stored devices whose address cannot be a device")
+
+
 def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
     """Create the periodic scan loop.
 
@@ -594,6 +614,11 @@ class _ScanLoopWrapper:
     def subnet(self) -> str:
         """The resolved LAN CIDR the loop scans."""
         return self._loop.subnet
+
+    @property
+    def monitored_network(self) -> Any:
+        """The scanned LAN when its prefix is known, None when only guessed."""
+        return self._loop.monitored_network
 
     def latest_mac_for(self, ip: str) -> str | None:
         """The hardware address a recent ARP sweep saw at ``ip``."""
@@ -1674,6 +1699,11 @@ async def run_sensor(
             event_bus=event_bus,
         )
         runtime.scan_loop = scan_loop
+
+        # 5a. Remove stored devices the sighting rule rejects (the LAN
+        # broadcast entry older sensors inventoried), before any scan or
+        # client sees them.
+        await remove_non_device_inventory(db, event_bus)
 
         # 6. Init decoy orchestrator. The install's deployment secret seeds
         # what every decoy presents, so it is loaded before any decoy exists.

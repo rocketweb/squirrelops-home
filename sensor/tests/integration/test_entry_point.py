@@ -114,6 +114,7 @@ def mock_subsystems() -> dict[str, Any]:
     mock_create_scan_loop = MagicMock(return_value=mock_scan_loop)
     mocks["create_scan_loop"] = mock_create_scan_loop
     mocks["scan_loop"] = mock_scan_loop
+    mocks["remove_non_device_inventory"] = AsyncMock()
 
     # Decoy orchestrator
     mock_orchestrator = AsyncMock()
@@ -290,6 +291,12 @@ def patched(mock_subsystems: dict[str, Any]):
             patch(
                 "squirrelops_home_sensor.__main__.create_scan_loop",
                 mock_subsystems["create_scan_loop"],
+            )
+        )
+        stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.remove_non_device_inventory",
+                mock_subsystems["remove_non_device_inventory"],
             )
         )
         stack.enter_context(
@@ -650,6 +657,38 @@ class TestEntryPointStartup:
         )
         mock_subsystems["exposure_scheduler"].start.assert_awaited_once()
         mock_subsystems["exposure_scheduler"].stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_removes_stored_non_devices_before_scanning_or_serving(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        call_order: list[str] = []
+        mock_subsystems["remove_non_device_inventory"].side_effect = (
+            lambda *args: call_order.append("cleanup")
+        )
+        mock_subsystems["scan_loop"].start.side_effect = (
+            lambda *args: call_order.append("scan_loop.start")
+        )
+
+        async def serve(*args: Any, **kwargs: Any) -> None:
+            call_order.append("serve")
+            raise asyncio.CancelledError
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = serve
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        mock_subsystems["remove_non_device_inventory"].assert_awaited_once_with(
+            mock_subsystems["db"],
+            mock_subsystems["event_bus"],
+        )
+        assert call_order.index("cleanup") < call_order.index("scan_loop.start")
+        assert call_order.index("cleanup") < call_order.index("serve")
 
     @pytest.mark.asyncio
     async def test_starts_scan_loop(

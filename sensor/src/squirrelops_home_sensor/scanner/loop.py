@@ -188,6 +188,22 @@ def _resolve_subnet(subnet: str) -> str:
         return "192.168.1.0/24"
 
 
+def _known_network(configured: str, resolved: str) -> ipaddress.IPv4Network | None:
+    """The monitored LAN, or None when its prefix is a guess.
+
+    ``auto`` resolves to a /24 around the local address without knowing the
+    real prefix; on a wider LAN that /24's first and last addresses are
+    ordinary hosts. On macOS the helper-verified LAN replaces ``auto``
+    before the loop is built, so its prefix is known.
+    """
+    if configured.strip().lower() == "auto":
+        return None
+    try:
+        return ipaddress.IPv4Network(resolved, strict=False)
+    except ValueError:
+        return None
+
+
 class ScanLoop:
     """Periodic network scan loop with three-phase architecture.
 
@@ -258,6 +274,10 @@ class ScanLoop:
         self._bus = event_bus
         self._ops = privileged_ops
         self._subnet = _resolve_subnet(subnet)
+        self._monitored_network = _known_network(subnet, self._subnet)
+        # The device manager rejects the known LAN's network and broadcast
+        # addresses at the inventory boundary.
+        self._manager.set_monitored_network(self._monitored_network)
         self._scan_interval = scan_interval
         self._scan_ports = scan_ports or DEFAULT_SCAN_PORTS
         self._port_scanner = port_scanner or PortScanner()
@@ -287,6 +307,11 @@ class ScanLoop:
     def subnet(self) -> str:
         """The resolved LAN CIDR this loop scans."""
         return self._subnet
+
+    @property
+    def monitored_network(self) -> ipaddress.IPv4Network | None:
+        """The scanned LAN when its prefix is known, None when only guessed."""
+        return self._monitored_network
 
     @property
     def arp_sighting_max_age(self) -> float:
