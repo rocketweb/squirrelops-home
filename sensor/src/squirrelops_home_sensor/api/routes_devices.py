@@ -7,6 +7,7 @@ import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
+from squirrelops_home_sensor.alerts.device_handler import refresh_device_alert_titles
 from squirrelops_home_sensor.api.deps import get_db, get_event_bus, verify_client_cert
 from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER
@@ -273,6 +274,7 @@ async def update_device(
     device_id: int,
     body: DeviceUpdateRequest,
     db: aiosqlite.Connection = Depends(get_db),
+    event_bus=Depends(get_event_bus),
     _auth: dict = Depends(verify_client_cert),
 ):
     """Update device custom name and/or notes."""
@@ -298,6 +300,10 @@ async def update_device(
             await db.execute(
                 f"UPDATE devices SET {', '.join(updates)} WHERE id = ?", params
             )
+
+    if body.custom_name is not None:
+        # The device's alerts are titled with its name; they follow it.
+        await refresh_device_alert_titles(db, event_bus, device_id=device_id)
 
     return await get_device(device_id, db=db, _auth=None)
 

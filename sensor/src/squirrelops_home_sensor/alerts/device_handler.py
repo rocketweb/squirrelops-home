@@ -13,7 +13,15 @@ address is the spoofing signal, so it alerts regardless of trust and
 reactivates a dismissed alert on every further change.
 
 One alert per device per kind, keyed through ``issue_key``, so a flapping
-device cannot page repeatedly. Device alerts do not join incidents: an
+device cannot page repeatedly.
+
+A title names the device the way the Devices list does: the operator's name,
+then the hostname, then the hardware address. ARP usually sees a device before
+mDNS, DHCP, or the operator names it, so a title written then carries the
+hardware address. ``device.updated`` (and a rename through the API) brings
+every alert of the device up to its current name with an ``alert.updated``
+marked ``update_kind: renamed``, which the app shows and outbound delivery
+does not send. Device alerts do not join incidents: an
 incident is an attack session against decoys from one source, and a device
 joining the network is not that.
 
@@ -43,6 +51,14 @@ logger = logging.getLogger(__name__)
 
 _MAX_RECENT_CHANGES = 10
 _ALERTING_TRUST = frozenset({"unknown", "rejected"})
+_RENAME_BATCH = 200
+
+# Each device alert kind's title, around the device's name and address.
+_TITLE_PREFIX = {
+    AlertType.DEVICE_NEW.value: "New device: ",
+    AlertType.DEVICE_VERIFICATION_NEEDED.value: "Device needs verification: ",
+    AlertType.DEVICE_MAC_CHANGED.value: "MAC address changed for ",
+}
 
 
 class EventBusProtocol:
@@ -63,6 +79,28 @@ class DeviceAlertHandler:
             ["device.new", "device.mac_changed", "device.verification_needed"],
             self._on_device_event,
         )
+        event_bus.subscribe(["device.updated"], self._on_device_updated)
+
+    async def refresh_titles(self, device_id: int | None = None) -> int:
+        """Bring device alert titles up to their devices' current names.
+
+        With no ``device_id``, every device alert: run at startup, it fixes
+        titles written before the device was named. Returns how many changed.
+        """
+        async with self._event_lock:
+            return await refresh_device_alert_titles(
+                self._db, self._event_bus, device_id=device_id
+            )
+
+    async def _on_device_updated(self, event: dict[str, Any]) -> None:
+        payload = event.get("payload")
+        device_id = _coerce_id(payload.get("id")) if isinstance(payload, dict) else None
+        if device_id is None:
+            return
+        try:
+            await self.refresh_titles(device_id)
+        except Exception:
+            logger.exception("Failed to rename the alerts of device %d", device_id)
 
     # -- Event entry -----------------------------------------------------
 
@@ -107,7 +145,7 @@ class DeviceAlertHandler:
             return
         await self._insert(
             AlertType.DEVICE_NEW,
-            title=f"New device: {_display_name(payload)} ({payload.get('ip_address', '?')})",
+            title=_title(AlertType.DEVICE_NEW.value, _display_name(payload), payload.get("ip_address")),
             detail=_device_detail(payload),
             device_id=device_id,
             source_ip=_text(payload.get("ip_address")),
@@ -134,9 +172,10 @@ class DeviceAlertHandler:
             return
         await self._insert(
             AlertType.DEVICE_VERIFICATION_NEEDED,
-            title=(
-                f"Device needs verification: {_display_name(payload)} "
-                f"({payload.get('ip_address', '?')})"
+            title=_title(
+                AlertType.DEVICE_VERIFICATION_NEEDED.value,
+                _display_name(payload),
+                payload.get("ip_address"),
             ),
             detail=_device_detail(payload),
             device_id=device_id,
@@ -188,7 +227,7 @@ class DeviceAlertHandler:
         name = _display_name(device)
         await self._insert(
             AlertType.DEVICE_MAC_CHANGED,
-            title=f"MAC address changed for {name} ({device['ip_address']})",
+            title=_title(AlertType.DEVICE_MAC_CHANGED.value, name, device["ip_address"]),
             detail={
                 "device_name": name,
                 "ip_address": device["ip_address"],
@@ -333,6 +372,104 @@ class DeviceAlertHandler:
                 },
                 source_id=f"device:{existing['device_id']}",
             )
+
+
+# -- Names ---------------------------------------------------------------------
+
+_DEVICE_ALERTS = f"""
+    SELECT a.*, d.custom_name AS device_custom_name, d.hostname AS device_hostname,
+           d.mac_address AS device_mac_address
+    FROM home_alerts a JOIN devices d ON d.id = a.device_id
+    WHERE a.alert_type IN ({",".join("?" for _ in _TITLE_PREFIX)})
+"""
+
+
+async def refresh_device_alert_titles(
+    db: aiosqlite.Connection, event_bus: Any, *, device_id: int | None = None
+) -> int:
+    """Retitle device alerts whose device's name has changed.
+
+    A committed read finds the stale titles, so the common case (nothing
+    changed, which is every scan's ``device.updated``) takes no write lock.
+    Each batch then reads and writes in one write transaction, changing a
+    title only if it is still the one read, and announces each change.
+    """
+    stale = [row["id"] for row in await _device_alert_rows(db, device_id) if _renamed(row)]
+    renamed = 0
+    for start in range(0, len(stale), _RENAME_BATCH):
+        batch = stale[start:start + _RENAME_BATCH]
+        async with event_bus.transaction(db) as transaction:
+            for row in await _device_alert_rows(db, None, alert_ids=batch):
+                title = _renamed(row)
+                if title is None:
+                    continue
+                cursor = await db.execute(
+                    "UPDATE home_alerts SET title = ? WHERE id = ? AND title = ?",
+                    (title, row["id"], row["title"]),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                renamed += 1
+                await transaction.publish(
+                    "alert.updated",
+                    {
+                        "id": row["id"],
+                        "alert_type": row["alert_type"],
+                        "severity": row["severity"],
+                        "title": title,
+                        "source_ip": row["source_ip"],
+                        "source_mac": row["source_mac"],
+                        "device_id": row["device_id"],
+                        "created_at": row["created_at"],
+                        "incident_id": row["incident_id"],
+                        "read_at": row["read_at"],
+                        "actioned_at": row["actioned_at"],
+                        "summary": _summary(_load_detail(row["detail"])),
+                        "issue_key": row["issue_key"],
+                        "alert_count": None,
+                        "device_count": 1,
+                        "update_kind": "renamed",
+                    },
+                    source_id=f"device:{row['device_id']}",
+                )
+    if renamed:
+        logger.info("Renamed %d device alert(s) to their devices' current names", renamed)
+    return renamed
+
+
+async def _device_alert_rows(
+    db: aiosqlite.Connection,
+    device_id: int | None,
+    *,
+    alert_ids: list[int] | None = None,
+) -> list[aiosqlite.Row]:
+    sql = _DEVICE_ALERTS
+    params: list[Any] = list(_TITLE_PREFIX)
+    if device_id is not None:
+        sql += " AND a.device_id = ?"
+        params.append(device_id)
+    if alert_ids is not None:
+        sql += f" AND a.id IN ({','.join('?' for _ in alert_ids)})"
+        params.extend(alert_ids)
+    async with db.execute(sql + " ORDER BY a.id", params) as cursor:
+        return list(await cursor.fetchall())
+
+
+def _renamed(row: aiosqlite.Row) -> str | None:
+    """The title the alert should have, or ``None`` if it already has it."""
+    name = _display_name(
+        {
+            "custom_name": row["device_custom_name"],
+            "hostname": row["device_hostname"],
+            "mac_address": row["device_mac_address"] or row["source_mac"],
+        }
+    )
+    title = _title(row["alert_type"], name, row["source_ip"])
+    return None if title == row["title"] else title
+
+
+def _title(alert_type: str, name: str, ip_address: object) -> str:
+    return f"{_TITLE_PREFIX[alert_type]}{name} ({_text(ip_address) or '?'})"
 
 
 # -- Helpers -------------------------------------------------------------------

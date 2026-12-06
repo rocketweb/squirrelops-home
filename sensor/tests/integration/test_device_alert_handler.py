@@ -306,3 +306,115 @@ async def test_malformed_device_events_are_ignored(handler, bus, db):
 
     assert await _alerts(db) == []
     assert bus.published == []
+
+
+# --- names ------------------------------------------------------------------
+#
+# A device is usually first seen by ARP alone, before mDNS, DHCP, or the
+# operator has named it, so its alert is written with the hardware address.
+# The title follows the name the device is given afterwards, the same name the
+# Devices list shows, without paging anyone again.
+
+
+async def _set_device(db, device_id: int, **fields) -> None:
+    from squirrelops_home_sensor.db.coordinator import transaction
+
+    assignments = ", ".join(f"{key} = ?" for key in fields)
+    async with transaction(db):
+        await db.execute(
+            f"UPDATE devices SET {assignments} WHERE id = ?", (*fields.values(), device_id)
+        )
+
+
+async def _unnamed(db, device_id: int = 7) -> dict[str, Any]:
+    return await _device(
+        db, device_id, ip_address="192.0.2.77", mac_address="00:00:5e:00:53:01",
+        hostname=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_new_device_alert_takes_the_name_the_device_is_given_later(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    assert (await _alerts(db))[0]["title"] == "New device: 00:00:5e:00:53:01 (192.0.2.77)"
+
+    await _set_device(db, 7, hostname="den-printer")
+    await bus.deliver("device.updated", {**payload, "hostname": "den-printer"})
+
+    rows = await _alerts(db)
+    assert len(rows) == 1
+    assert rows[0]["title"] == "New device: den-printer (192.0.2.77)"
+    [updated] = bus.of_type("alert.updated")
+    assert updated["id"] == rows[0]["id"]
+    assert updated["title"] == "New device: den-printer (192.0.2.77)"
+    assert updated["update_kind"] == "renamed"
+    assert updated["read_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_operator_name_wins_and_a_dismissed_alert_stays_dismissed(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    from squirrelops_home_sensor.db.coordinator import transaction
+
+    async with transaction(db):
+        await db.execute("UPDATE home_alerts SET read_at = '2026-12-05T10:00:00.000000Z'")
+    await _set_device(db, 7, hostname="den-printer", custom_name="Office printer")
+
+    await bus.deliver("device.updated", payload)
+
+    [row] = await _alerts(db)
+    assert row["title"] == "New device: Office printer (192.0.2.77)"
+    assert row["read_at"] == "2026-12-05T10:00:00.000000Z"
+    [updated] = bus.of_type("alert.updated")
+    assert updated["read_at"] == "2026-12-05T10:00:00.000000Z"
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_name_announces_nothing(handler, bus, db):
+    payload = await _device(db, 7, ip_address="192.0.2.77", mac_address="00:00:5e:00:53:01")
+    await bus.deliver("device.new", payload)
+
+    await bus.deliver("device.updated", payload)
+
+    assert bus.of_type("alert.updated") == []
+
+
+@pytest.mark.asyncio
+async def test_every_device_alert_kind_follows_the_name(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    await bus.deliver("device.verification_needed", payload)
+    await bus.deliver(
+        "device.mac_changed",
+        {"device_id": 7, "old_mac": "00:00:5e:00:53:01", "new_mac": "00:00:5e:00:53:02",
+         "confidence": 0.8},
+    )
+
+    await _set_device(db, 7, custom_name="Hall tablet")
+    await bus.deliver("device.updated", payload)
+
+    titles = sorted(row["title"] for row in await _alerts(db))
+    assert titles == [
+        "Device needs verification: Hall tablet (192.0.2.77)",
+        "MAC address changed for Hall tablet (192.0.2.77)",
+        "New device: Hall tablet (192.0.2.77)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_titles_fixes_alerts_written_before_the_device_was_named(
+    handler, bus, db
+):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    await _set_device(db, 7, hostname="den-printer")
+
+    await handler.refresh_titles()
+
+    [row] = await _alerts(db)
+    assert row["title"] == "New device: den-printer (192.0.2.77)"
+    assert len(bus.of_type("alert.updated")) == 1
+    await handler.refresh_titles()
+    assert len(bus.of_type("alert.updated")) == 1

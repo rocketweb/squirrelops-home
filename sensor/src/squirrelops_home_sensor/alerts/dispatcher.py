@@ -140,6 +140,23 @@ def _is_lifecycle_update(payload: AlertPayload) -> bool:
     )
 
 
+def _is_rename(payload: AlertPayload) -> bool:
+    """A title that changed only because its device was named is not news.
+
+    A device is usually first seen by ARP alone, so its alert is written with
+    the hardware address; the title follows the name the device gets later.
+    The app shows the new title. A receiver that was paged keeps the page it
+    has: sending it again would page the operator for a label.
+    """
+    return payload.get("update_kind") == "renamed"
+
+
+def _is_notifiable(event_type: str, payload: AlertPayload) -> bool:
+    if event_type != "alert.updated":
+        return True
+    return not (_is_lifecycle_update(payload) or _is_rename(payload))
+
+
 # -- Alert Dispatcher ------------------------------------------------
 
 class AlertDispatcher:
@@ -408,7 +425,7 @@ class AlertDispatcher:
         payload = event.payload
         if payload is None or _severity_value(payload) is None:
             return
-        if event.event_type == "alert.updated" and _is_lifecycle_update(payload):
+        if not _is_notifiable(event.event_type, payload):
             return
         severity = Severity(str(payload["severity"]))
         for method in self._methods():
@@ -437,6 +454,10 @@ class AlertDispatcher:
             alert_id
         ):
             return []  # Cleared before it could be queued.
+        if event.event_type == "alert.updated" and _is_rename(payload):
+            # Neither delivered nor a lifecycle change: the episode, and any
+            # delivery it has pending, stand as they are.
+            return []
         if await self._outbox.has_held_before(alert_id, event.seq):
             # An alert's events apply in order: this one waits for the
             # earlier one that could not be queued.

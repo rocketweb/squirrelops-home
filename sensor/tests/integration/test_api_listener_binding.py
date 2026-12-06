@@ -61,10 +61,17 @@ def _bindable(address: str, port: int = 0) -> bool:
 
 
 def _another_local_ipv4(*, loopback_alias: bool) -> str | None:
-    """A local IPv4 address that is not 127.0.0.1, or None on this host."""
+    """A local IPv4 address that is not 127.0.0.1, or None on this host.
+
+    Other addresses on the loopback interface are skipped: on a Mac running
+    SquirrelOps they are its own decoy aliases, and its packet filter drops
+    connections to them, so a test using one times out.
+    """
     if loopback_alias and _bindable("127.0.0.2"):
         return "127.0.0.2"
     for addresses in psutil.net_if_addrs().values():
+        if any(address.address == "127.0.0.1" for address in addresses):
+            continue
         for address in addresses:
             if address.family != socket.AF_INET:
                 continue

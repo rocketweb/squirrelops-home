@@ -227,6 +227,38 @@ class TestUpdateDevice:
         assert response.status_code == 200
         assert response.json()["custom_name"] == "Living Room Hub"
 
+    def test_renaming_a_device_renames_its_alerts(self, client, db):
+        async def seed():
+            [device_id] = await seed_devices(db, count=1)
+            await db.execute(
+                "UPDATE devices SET hostname = NULL, ip_address = '192.0.2.40', "
+                "mac_address = '00:00:5e:00:53:40' WHERE id = ?",
+                (device_id,),
+            )
+            await db.execute(
+                "INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip, "
+                "source_mac, device_id, issue_key, device_count, created_at) "
+                "VALUES ('device.new', 'medium', 'New device: 00:00:5e:00:53:40 (192.0.2.40)', "
+                "'{}', '192.0.2.40', '00:00:5e:00:53:40', ?, ?, 1, '2026-12-05T10:00:00Z')",
+                (device_id, f"device:new:{device_id}"),
+            )
+            await db.commit()
+            return device_id
+
+        device_id = asyncio.get_event_loop().run_until_complete(seed())
+
+        response = client.put(f"/devices/{device_id}", json={"custom_name": "Garage camera"})
+
+        assert response.status_code == 200
+
+        async def title():
+            async with db.execute("SELECT title FROM home_alerts") as cursor:
+                return (await cursor.fetchone())["title"]
+
+        assert asyncio.get_event_loop().run_until_complete(title()) == (
+            "New device: Garage camera (192.0.2.40)"
+        )
+
     def test_update_notes(self, client, db):
         ids = asyncio.get_event_loop().run_until_complete(seed_devices(db, count=1))
         response = client.put(
