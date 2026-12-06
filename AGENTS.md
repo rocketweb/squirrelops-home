@@ -66,6 +66,12 @@ Sensor (Python):
   the helper.
 - The macOS ARP scanner returns unpadded MAC octets (`0:0:5e:0:53:a`), so `normalize_mac` pads
   each octet with `zfill(2)`.
+- Every write on the shared connection goes inside `transaction(db)` (or `EventBus.transaction`)
+  from `db/coordinator.py`. The connection refuses `commit()`, `rollback()`, raw `BEGIN` or
+  `SAVEPOINT`, and any write from code outside the open transaction; never hold one across a
+  network or helper call. See "Database Writes" in `docs/DEVELOPMENT.md`.
+- Alert, incident, and delivery ids are never reused (V26): an update by id that matches no row
+  means the row is gone. Treat it as gone, not as an error.
 - `DeviceManager` uses SQLite-assigned IDs (`cursor.lastrowid`), not a counter that resets on
   restart. `DeviceManager.load_known_devices()` must run at startup (`ScanLoop.run()` calls it), or
   every device is duplicated on each restart.

@@ -835,53 +835,57 @@ class DecoyAlertHandler:
             "%Y-%m-%dT%H:%M:%S.%fZ"
         )
 
+        # The connection row, the counters, and the counter event are one
+        # write transaction: a crash or a cancellation keeps all or none.
         if event_type == "decoy.trip":
             if decoy_id is None:
                 return
             source_ip = payload.get("source_ip", "unknown")
-            _, source_mac = await self._source_device(payload)
-            credential_id = None
-            if credential_used:
-                cred = await get_credential_by_value(self._db, credential_used)
-                if cred:
-                    credential_id = cred["id"]
-            await insert_decoy_connection(
-                self._db,
-                decoy_id=decoy_id,
-                source_ip=source_ip,
-                port=int(payload.get("dest_port") or 0),
-                timestamp=timestamp,
-                source_mac=source_mac,
-                protocol=payload.get("protocol"),
-                request_path=payload.get("request_path"),
-                credential_used=credential_used,
-                credential_id=credential_id,
-                intruder_intent=payload.get("intruder_intent"),
-                narrative_stage=payload.get("narrative_stage"),
-                interaction_type=payload.get("interaction_type"),
-            )
-            await increment_decoy_connection_count(self._db, decoy_id)
-            await self._publish_count_changed(decoy_id)
+            async with self._event_bus.transaction(self._db) as events:
+                _, source_mac = await self._source_device(payload)
+                credential_id = None
+                if credential_used:
+                    cred = await get_credential_by_value(self._db, credential_used)
+                    if cred:
+                        credential_id = cred["id"]
+                await insert_decoy_connection(
+                    self._db,
+                    decoy_id=decoy_id,
+                    source_ip=source_ip,
+                    port=int(payload.get("dest_port") or 0),
+                    timestamp=timestamp,
+                    source_mac=source_mac,
+                    protocol=payload.get("protocol"),
+                    request_path=payload.get("request_path"),
+                    credential_used=credential_used,
+                    credential_id=credential_id,
+                    intruder_intent=payload.get("intruder_intent"),
+                    narrative_stage=payload.get("narrative_stage"),
+                    interaction_type=payload.get("interaction_type"),
+                )
+                await increment_decoy_connection_count(self._db, decoy_id)
+                await self._publish_count_changed(events, decoy_id)
 
         elif event_type == "decoy.credential_trip":
-            if decoy_id is not None:
-                await increment_decoy_credential_trip_count(self._db, decoy_id)
-                await self._publish_count_changed(decoy_id)
-            if credential_used:
-                cred = await get_credential_by_value(self._db, credential_used)
-                if cred:
-                    await mark_credential_tripped(
-                        self._db, cred["id"], tripped_at=timestamp
-                    )
+            async with self._event_bus.transaction(self._db) as events:
+                if decoy_id is not None:
+                    await increment_decoy_credential_trip_count(self._db, decoy_id)
+                    await self._publish_count_changed(events, decoy_id)
+                if credential_used:
+                    cred = await get_credential_by_value(self._db, credential_used)
+                    if cred:
+                        await mark_credential_tripped(
+                            self._db, cred["id"], tripped_at=timestamp
+                        )
 
-    async def _publish_count_changed(self, decoy_id: int) -> None:
-        """Publish authoritative per-service counters after persistence."""
+    async def _publish_count_changed(self, events: Any, decoy_id: int) -> None:
+        """Announce authoritative per-service counters in the transaction
+        that changed them."""
         updated_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         await self._db.execute(
             "UPDATE decoys SET updated_at = ? WHERE id = ?",
             (updated_at, decoy_id),
         )
-        await self._db.commit()
         cursor = await self._db.execute(
             """SELECT id, host_id, bind_address, port,
                       connection_count, credential_trip_count
@@ -892,7 +896,7 @@ class DecoyAlertHandler:
         row = await cursor.fetchone()
         if row is None:
             return
-        await self._event_bus.publish(
+        await events.publish(
             "decoy.connection_count_changed",
             {
                 "id": int(row["id"]),

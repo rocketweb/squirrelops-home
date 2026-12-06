@@ -18,7 +18,9 @@ incident is an attack session against decoys from one source, and a device
 joining the network is not that.
 
 An alert row and its event are written in one transaction, so a stored alert
-is always delivered.
+is always delivered. The handler reads the alert it updates in that same
+transaction; an update that finds no row (the alert was cleared or purged)
+is treated as gone and announces nothing.
 """
 
 from __future__ import annotations
@@ -76,12 +78,16 @@ class DeviceAlertHandler:
             return
         async with self._event_lock:
             try:
-                if event_type == "device.new":
-                    await self._on_new_device(payload, seq)
-                elif event_type == "device.verification_needed":
-                    await self._on_verification_needed(payload, seq)
-                elif event_type == "device.mac_changed":
-                    await self._on_mac_changed(payload, seq)
+                # What the handler reads (the existing alert, the device) and
+                # what it writes are one write transaction, so a clear or
+                # another writer cannot fall between the read and the write.
+                async with self._event_bus.transaction(self._db):
+                    if event_type == "device.new":
+                        await self._on_new_device(payload, seq)
+                    elif event_type == "device.verification_needed":
+                        await self._on_verification_needed(payload, seq)
+                    elif event_type == "device.mac_changed":
+                        await self._on_mac_changed(payload, seq)
             except Exception:
                 logger.exception("Failed to create alert for %s event", event_type)
 
@@ -290,7 +296,7 @@ class DeviceAlertHandler:
     ) -> None:
         async with self._event_bus.transaction(self._db) as transaction:
             detail_json = json.dumps(detail, sort_keys=True)
-            await self._db.execute(
+            cursor = await self._db.execute(
                 """UPDATE home_alerts
                    SET detail = ?,
                        source_mac = COALESCE(?, source_mac),
@@ -299,6 +305,13 @@ class DeviceAlertHandler:
                    WHERE id = ?""",
                 (detail_json, source_mac, existing["id"]),
             )
+            if cursor.rowcount != 1:
+                # Gone: cleared or purged since it was read. Ids are never
+                # reused, so no other alert has it; there is nothing to say.
+                logger.info(
+                    "Device alert %d is gone; not reactivated", existing["id"]
+                )
+                return
             await transaction.publish(
                 "alert.updated",
                 {

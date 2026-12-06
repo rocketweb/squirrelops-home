@@ -3,6 +3,7 @@
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.db.schema import SCHEMA_VERSION
 from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
@@ -26,7 +27,7 @@ async def _insert_decoy(db: aiosqlite.Connection, decoy_id: int = 41) -> None:
 
 @pytest.mark.asyncio
 async def test_schema_v12_adds_campaign_table() -> None:
-    async with aiosqlite.connect(":memory:") as db:
+    async with connect_database(":memory:") as db:
         await apply_migrations(db)
         cursor = await db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'deception_campaigns'"
@@ -50,7 +51,7 @@ async def test_schema_v12_adds_campaign_table() -> None:
 @pytest.mark.asyncio
 async def test_campaign_survives_database_reopen(tmp_path) -> None:
     database_path = tmp_path / "campaigns.db"
-    async with aiosqlite.connect(database_path) as db:
+    async with connect_database(database_path) as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await _insert_decoy(db)
@@ -67,7 +68,7 @@ async def test_campaign_survives_database_reopen(tmp_path) -> None:
         )
         assert state.intent is IntruderIntent.CREDENTIAL_HUNTER
 
-    async with aiosqlite.connect(database_path) as db:
+    async with connect_database(database_path) as db:
         db.row_factory = aiosqlite.Row
         store = NarrativeStore(db)
         restored = await store.get(41, "192.0.2.44")
@@ -80,7 +81,7 @@ async def test_campaign_survives_database_reopen(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_campaign_advances_in_place_without_duplicate_rows(tmp_path) -> None:
-    async with aiosqlite.connect(tmp_path / "campaigns.db") as db:
+    async with connect_database(tmp_path / "campaigns.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await _insert_decoy(db)
@@ -112,7 +113,7 @@ async def test_campaign_advances_in_place_without_duplicate_rows(tmp_path) -> No
 
 @pytest.mark.asyncio
 async def test_campaign_persona_cannot_change_midstream(tmp_path) -> None:
-    async with aiosqlite.connect(tmp_path / "campaigns.db") as db:
+    async with connect_database(tmp_path / "campaigns.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await _insert_decoy(db)

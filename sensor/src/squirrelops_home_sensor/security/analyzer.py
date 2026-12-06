@@ -112,8 +112,8 @@ class SecurityInsightAnalyzer:
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         pending_event: tuple[str, dict[str, Any]] | None = None
 
-        # The alert row and its event commit together, under the ordering
-        # lock Clear History also takes.
+        # The alert row and its event are one write transaction, which Clear
+        # History cannot interleave with.
         async with self._bus.transaction(self._db) as transaction:
             cursor = await self._db.execute(
                 """SELECT *
@@ -260,7 +260,6 @@ class SecurityInsightAnalyzer:
                             "UPDATE home_alerts SET detail = ? WHERE id = ?",
                             (json.dumps(detail, sort_keys=True), existing["id"]),
                         )
-                        await self._db.commit()
                         return
                     await self._db.execute(
                         """UPDATE home_alerts
@@ -392,9 +391,9 @@ class SecurityInsightAnalyzer:
         new_count = 0
         pending_events: list[tuple[str, dict[str, Any], str]] = []
 
-        # Clear History owns this same lock. Keep the full analyzer mutation
-        # batch, and its events, inside it so a clear cannot split an alert
-        # update from its state bindings, pruning, or stale-state resolution.
+        # One write transaction, which Clear History cannot interleave with:
+        # a clear cannot split an alert update from its state bindings,
+        # pruning, or stale-state resolution.
         async with self._bus.transaction(self._db) as transaction:
             for issue_key, group in groups.items():
                 finding: PortRisk = group["finding"]

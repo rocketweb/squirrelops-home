@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 
 
@@ -17,7 +18,7 @@ def _now_iso() -> str:
 @pytest.fixture
 async def db():
     """In-memory SQLite DB with full schema (V1-V5 migrations applied)."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await apply_migrations(conn)
         yield conn

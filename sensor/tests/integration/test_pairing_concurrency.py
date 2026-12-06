@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from squirrelops_home_sensor.api import routes_pairing as pairing
+from squirrelops_home_sensor.db.coordinator import TransactionObserver
 
 
 def verified_request():
@@ -45,13 +46,13 @@ async def test_setup_key_cannot_complete_twice_during_database_await(db, second_
     release = asyncio.Event()
 
     class PausedDB:
+        def __getattr__(self, name):
+            return getattr(db, name)
+
         async def execute(self, sql, values):
             entered.set()
             await release.wait()
             return await db.execute(sql, values)
-
-        async def commit(self):
-            await db.commit()
 
     async def complete(session_id):
         return await pairing.complete_pairing(
@@ -76,22 +77,21 @@ async def test_setup_key_cannot_complete_twice_during_database_await(db, second_
 async def test_cancelled_completion_cannot_reuse_a_key_after_database_commit(db):
     request, ps, encrypted = verified_request()
     committed = asyncio.Event()
-
-    class CancelAfterCommit:
-        async def execute(self, sql, values):
-            return await db.execute(sql, values)
-
-        async def commit(self):
-            await db.commit()
-            committed.set()
-            await asyncio.Event().wait()
-
     body = pairing.CompleteRequest(challenge_id="first", encrypted_csr=encrypted)
-    task = asyncio.create_task(pairing.complete_pairing(body, request, CancelAfterCommit(), {}))
+    task: asyncio.Task | None = None
+
+    class CancelAfterCommit(TransactionObserver):
+        def exited(self, transaction, committed_now: bool) -> None:
+            # The pairing row is committed: the request is cancelled now.
+            if committed_now and task is not None:
+                committed.set()
+                task.cancel()
+
+    db.coordinator.observers.append(CancelAfterCommit())
+    task = asyncio.create_task(pairing.complete_pairing(body, request, db, {}))
     await asyncio.wait_for(committed.wait(), 2)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    await asyncio.gather(task, return_exceptions=True)
+    db.coordinator.observers.clear()
     with pytest.raises(HTTPException) as rejected:
         await pairing.complete_pairing(body, request, db, {})
     assert rejected.value.status_code == 400

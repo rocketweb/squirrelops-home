@@ -190,16 +190,16 @@ class TestIdentifierSettingDuringBacklog:
         dispatcher = ConfigurableAlertDispatcher(config, db=db, clock=Clock())
         dispatcher.subscribe_to(event_bus)
         for _ in range(3):
-            cursor = await db.execute(
-                """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip,
-                                            source_mac, created_at)
-                   VALUES ('decoy.trip', 'high', 't', '{}', '192.0.2.50',
-                           '00:00:5e:00:53:01', '2026-12-02T10:00:00Z')"""
-            )
-            await db.commit()
-            await event_bus.publish("alert.new", {
-                **ALERT, "id": cursor.lastrowid, "event_type": None,
-            })
+            async with event_bus.transaction(db) as events:
+                cursor = await db.execute(
+                    """INSERT INTO home_alerts (alert_type, severity, title, detail,
+                                                source_ip, source_mac, created_at)
+                       VALUES ('decoy.trip', 'high', 't', '{}', '192.0.2.50',
+                               '00:00:5e:00:53:01', '2026-12-02T10:00:00Z')"""
+                )
+                await events.publish("alert.new", {
+                    **ALERT, "id": cursor.lastrowid, "event_type": None,
+                })
         await settle()
 
         await dispatcher.drain_once()

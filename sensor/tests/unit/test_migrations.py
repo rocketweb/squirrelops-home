@@ -6,6 +6,7 @@ import json
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database, transaction
 from squirrelops_home_sensor.db.migrations import (
     _apply_v3,
     _apply_v7,
@@ -22,7 +23,7 @@ class TestMigrationV2:
     @pytest.mark.asyncio
     async def test_v2_adds_model_name_column(self, tmp_path) -> None:
         """Applying migrations adds model_name column to devices table."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -40,7 +41,7 @@ class TestMigrationV2:
     @pytest.mark.asyncio
     async def test_v2_migration_is_idempotent(self, tmp_path) -> None:
         """Applying migrations twice doesn't fail."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await apply_migrations(db)  # Should be a no-op
@@ -54,7 +55,7 @@ class TestMigrationV2:
     @pytest.mark.asyncio
     async def test_model_name_defaults_to_null(self, tmp_path) -> None:
         """Existing devices get NULL model_name after migration."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -75,7 +76,7 @@ class TestMigrationV3:
     @pytest.mark.asyncio
     async def test_v3_adds_area_column(self, tmp_path) -> None:
         """Applying migrations adds area column to devices table."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -93,7 +94,7 @@ class TestMigrationV3:
     @pytest.mark.asyncio
     async def test_v3_area_defaults_to_null(self, tmp_path) -> None:
         """Existing devices get NULL area after migration."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -110,7 +111,7 @@ class TestMigrationV3:
     @pytest.mark.asyncio
     async def test_v3_idempotent(self, tmp_path) -> None:
         """Running _apply_v3 twice does not raise an error."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -134,7 +135,7 @@ class TestMigrationV7:
 
     async def _setup_db_with_duplicates(self, tmp_path):
         """Create a DB at V6 and seed it with duplicate alerts."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         # Apply all migrations up to V6
         await apply_migrations(db)
@@ -341,7 +342,7 @@ class TestMigrationV7:
     @pytest.mark.asyncio
     async def test_v7_no_duplicates_is_noop(self, tmp_path) -> None:
         """V7 migration is a no-op when there are no duplicates."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -387,7 +388,7 @@ class TestMigrationV8:
 
     async def _setup_db_with_per_device_alerts(self, tmp_path):
         """Create a DB at V7 and seed it with per-device security alerts."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -491,7 +492,7 @@ class TestMigrationV8:
     async def test_v8_adds_grouped_alert_columns(self, tmp_path) -> None:
         """V8 migration adds issue_key, affected_devices, device_count,
         risk_description, remediation columns."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -697,7 +698,7 @@ class TestMigrationV8:
     @pytest.mark.asyncio
     async def test_v8_creates_issue_key_index(self, tmp_path) -> None:
         """V8 migration creates the idx_alerts_issue_key index."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -716,7 +717,7 @@ class TestMigrationV10:
 
     @staticmethod
     async def _setup_v9_collision(tmp_path):
-        db = await aiosqlite.connect(str(tmp_path / "v9-collision.db"))
+        db = await connect_database(str(tmp_path / "v9-collision.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await db.execute(
@@ -926,7 +927,7 @@ class TestMigrationV13:
 
     @pytest.mark.asyncio
     async def test_v13_adds_trusted_scanner_defaulting_to_false(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -940,7 +941,7 @@ class TestMigrationV13:
 
     @pytest.mark.asyncio
     async def test_v13_applies_to_a_v12_database_and_is_idempotent(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         # Roll back the version records and the later schema to simulate a
@@ -968,7 +969,7 @@ class TestMigrationV20:
 
     @pytest.mark.asyncio
     async def test_v20_creates_the_delivery_tables(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
         for table in ("alert_deliveries", "alert_delivery_methods", "alert_delivery_watermark"):
             cursor = await db.execute(
@@ -980,14 +981,19 @@ class TestMigrationV20:
     @pytest.mark.asyncio
     async def test_v20_starts_the_watermark_at_existing_events(self, tmp_path) -> None:
         """Upgrading must not resend every historical alert."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
         for _ in range(3):
             await db.execute(
                 "INSERT INTO events (event_type, payload) VALUES ('alert.new', '{}')"
             )
         await db.execute("DELETE FROM schema_version WHERE version >= 20")
-        for table in ("alert_deliveries", "alert_delivery_methods", "alert_delivery_watermark"):
+        # Every table V20 and later made, children first.
+        for table in (
+            "alert_delivery_levels", "alert_delivery_notified", "alert_delivery_episodes",
+            "alert_delivery_held", "alert_deliveries", "alert_delivery_methods",
+            "alert_delivery_watermark",
+        ):
             await db.execute(f"DROP TABLE {table}")
         await db.commit()
 
@@ -1002,7 +1008,7 @@ class TestMigrationV20:
 
     @pytest.mark.asyncio
     async def test_v20_allows_one_pending_row_per_alert_and_method(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
         await db.execute(
             "INSERT INTO home_alerts (id, alert_type, severity, title, detail) "
@@ -1029,7 +1035,7 @@ class TestMigrationV23:
 
         real = list(migrations._MIGRATIONS)
         monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] <= 22])
-        db = await aiosqlite.connect(str(path))
+        db = await connect_database(str(path))
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await apply_migrations(db)
@@ -1038,7 +1044,7 @@ class TestMigrationV23:
 
     @pytest.mark.asyncio
     async def test_v23_creates_the_state_machine_tables(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         for table in (
@@ -1066,7 +1072,7 @@ class TestMigrationV23:
     async def test_v23_allows_one_pending_and_one_sending_row_per_alert_and_method(
         self, tmp_path
     ) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
         await db.execute(
             "INSERT INTO home_alerts (id, alert_type, severity, title, detail) "
@@ -1449,7 +1455,7 @@ class TestMigrationV18:
 
     @pytest.mark.asyncio
     async def test_v18_creates_drift_tables(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -1470,7 +1476,7 @@ class TestMigrationV18:
     async def test_v18_applies_to_a_populated_earlier_database_and_is_idempotent(
         self, tmp_path
     ) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await db.execute(
@@ -1504,7 +1510,7 @@ class TestMigrationV18:
 
     @pytest.mark.asyncio
     async def test_v18_rejects_an_unknown_change_kind(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
         await db.execute(
             "INSERT INTO devices (id, ip_address, first_seen, last_seen) "
@@ -1523,7 +1529,7 @@ class TestMigrationV19:
 
     @pytest.mark.asyncio
     async def test_v19_creates_the_exposure_tables(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -1542,7 +1548,7 @@ class TestMigrationV19:
 
     @pytest.mark.asyncio
     async def test_v19_applies_to_an_earlier_database_and_is_idempotent(self, tmp_path) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         await db.execute("DELETE FROM schema_version WHERE version >= 19")
@@ -1563,7 +1569,7 @@ class TestMigrationV19:
     async def test_v19_rejects_an_unknown_protocol_and_unlinks_deleted_rows(
         self, tmp_path
     ) -> None:
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await db.execute("PRAGMA foreign_keys = ON")
         await apply_migrations(db)
         with pytest.raises(aiosqlite.IntegrityError):
@@ -1600,7 +1606,7 @@ class TestMigrationV24:
     async def _at_v22_with_rows(tmp_path) -> aiosqlite.Connection:
         from squirrelops_home_sensor.db import migrations
 
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         real = list(migrations._MIGRATIONS)
         migrations._MIGRATIONS[:] = [m for m in real if m[0] <= 22]
@@ -1722,11 +1728,12 @@ class TestMigrationRunnerGaps:
     def _recording(version: int, calls: list[int]):
         async def migrate(db: aiosqlite.Connection) -> None:
             calls.append(version)
-            await db.execute(
-                "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
-                (version, "2026-12-03T00:00:00Z"),
-            )
-            await db.commit()
+            # A migration is its own write transaction, as ``_migration`` makes it.
+            async with transaction(db):
+                await db.execute(
+                    "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+                    (version, "2026-12-03T00:00:00Z"),
+                )
 
         return migrate
 
@@ -1748,7 +1755,7 @@ class TestMigrationRunnerGaps:
         from squirrelops_home_sensor.db import migrations
 
         real = list(migrations._MIGRATIONS)
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 17])
         await apply_migrations(db)
         assert 17 not in await self._versions(db)
@@ -1771,7 +1778,7 @@ class TestMigrationRunnerGaps:
         from squirrelops_home_sensor.db import migrations
 
         real = list(migrations._MIGRATIONS)
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 25])
         await apply_migrations(db)
         await db.execute(
@@ -1797,7 +1804,7 @@ class TestMigrationRunnerGaps:
         from squirrelops_home_sensor.db import migrations
 
         real = list(migrations._MIGRATIONS)
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 14])
         await apply_migrations(db)
         assert 14 not in await self._versions(db)
@@ -1819,7 +1826,7 @@ class TestMigrationRunnerGaps:
         from squirrelops_home_sensor.db import migrations
 
         real = list(migrations._MIGRATIONS)
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] != 14])
         await apply_migrations(db)
 
@@ -1848,7 +1855,7 @@ class TestMigrationRunnerGaps:
         # the database.
         from squirrelops_home_sensor.db import migrations
 
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
         await db.execute("DELETE FROM schema_version WHERE version = 7")
         await db.commit()
@@ -1869,7 +1876,7 @@ class TestMigrationRunnerGaps:
     async def test_a_current_database_runs_nothing(self, tmp_path, monkeypatch) -> None:
         from squirrelops_home_sensor.db import migrations
 
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         await apply_migrations(db)
 
         calls: list[int] = []
@@ -2009,7 +2016,7 @@ class TestUpgradeFromV13:
         from squirrelops_home_sensor.db import migrations
 
         real = list(migrations._MIGRATIONS)
-        db = await aiosqlite.connect(str(tmp_path / "v13.db"))
+        db = await connect_database(str(tmp_path / "v13.db"))
         try:
             monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] <= 13])
             await apply_migrations(db)
@@ -2042,7 +2049,7 @@ class TestUpgradeFromV13:
 
             # The upgraded schema is the one a new install gets: every table,
             # column, and index that V14 to the current version add is present.
-            fresh = await aiosqlite.connect(str(tmp_path / "fresh.db"))
+            fresh = await connect_database(str(tmp_path / "fresh.db"))
             try:
                 await apply_migrations(fresh)
                 assert await self._shape(db) == await self._shape(fresh)
@@ -2085,5 +2092,318 @@ class TestUpgradeFromV13:
             assert await cursor.fetchall() == []
             cursor = await db.execute("PRAGMA integrity_check")
             assert (await cursor.fetchone())[0] == "ok"
+        finally:
+            await db.close()
+
+
+class TestMigrationV26:
+    """V26: alert, incident, and delivery ids are never reused.
+
+    Built on a populated V25 database: every table that references an alert,
+    an incident, or a delivery row has a row, and event payloads name ids
+    whose rows retention already removed.
+    """
+
+    _REBUILT = ("incidents", "home_alerts", "alert_deliveries")
+    _CHILDREN = (
+        "security_insight_state", "device_port_baselines", "port_mappings",
+        "exposure_audit_state", "alert_delivery_notified", "alert_delivery_episodes",
+        "alert_delivery_held", "alert_delivery_levels",
+    )
+    _AT = "2026-12-01T08:00:00.000000Z"
+
+    @classmethod
+    async def _v25(cls, tmp_path, monkeypatch) -> aiosqlite.Connection:
+        from squirrelops_home_sensor.db import migrations
+
+        real = list(migrations._MIGRATIONS)
+        db = await connect_database(str(tmp_path / "v25.db"))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", [m for m in real if m[0] <= 25])
+        await apply_migrations(db)
+        monkeypatch.setattr(migrations, "_MIGRATIONS", real)
+        cursor = await db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'home_alerts'"
+        )
+        assert "AUTOINCREMENT" not in (await cursor.fetchone())[0], "not a V25 database"
+        await cls._populate(db)
+        return db
+
+    @classmethod
+    async def _populate(cls, db: aiosqlite.Connection) -> None:
+        at = cls._AT
+        await db.execute(
+            "INSERT INTO devices (id, ip_address, mac_address, device_type, first_seen, "
+            "last_seen) VALUES (1, '192.0.2.20', '00:00:5e:00:53:20', 'nas', ?, ?)",
+            (at, at),
+        )
+        await db.executemany(
+            "INSERT INTO incidents (id, source_ip, status, severity, alert_count, "
+            "first_alert_at, last_alert_at, summary) VALUES (?, '192.0.2.66', ?, 'high', 1, ?, ?, 's')",
+            [(1, "active", at, at), (2, "closed", at, at)],
+        )
+        await db.executemany(
+            "INSERT INTO home_alerts (id, incident_id, alert_type, severity, title, detail, "
+            "source_ip, device_id, issue_key, created_at) "
+            "VALUES (?, ?, 'decoy.trip', ?, ?, ?, '192.0.2.66', 1, ?, ?)",
+            [
+                (1, 1, "critical", "Credential used", '{"a": 1}', None, at),
+                (2, None, "high", "Port scan", "plain text detail", "port_risk:ssh:22", at),
+                (3, 2, "medium", "Decoy tripped", "{}", None, at),
+            ],
+        )
+        await db.executemany(
+            "INSERT INTO events (seq, event_type, payload) VALUES (?, ?, ?)",
+            [
+                (40, "alert.new", json.dumps({"id": 1, "incident_id": 1})),
+                # Alerts 7 and 9 were purged; their events outlived them.
+                (41, "alert.updated", json.dumps({"id": 7})),
+                (42, "alert.new", json.dumps({"id": 9, "incident_id": 4})),
+                (43, "incident.new", json.dumps({"incident_id": 5})),
+                (44, "device.updated", "not json"),
+            ],
+        )
+        await db.executemany(
+            "INSERT INTO alert_deliveries (id, alert_id, method, event_type, event_seq, episode, "
+            "state, attempts, next_attempt_at, raised_at, enqueued_at) "
+            "VALUES (?, ?, 'webhook', 'alert.new', 40, 1, ?, 0, ?, ?, ?)",
+            [(1, 1, "delivered", at, at, at), (6, 1, "pending", at, at, at)],
+        )
+        await db.execute(
+            "INSERT INTO alert_delivery_levels (delivery_id, severity, event_seq, episode) "
+            "VALUES (6, 'critical', 40, 1)"
+        )
+        await db.execute(
+            "INSERT INTO alert_delivery_notified (alert_id, method, episode, event_seq, severity, "
+            "title, notified_at) VALUES (1, 'webhook', 1, 40, 'critical', 'Credential used', ?)",
+            (at,),
+        )
+        await db.execute(
+            "INSERT INTO alert_delivery_episodes (alert_id, episode, open) VALUES (1, 1, 1)"
+        )
+        await db.execute(
+            "INSERT INTO alert_delivery_held (seq, alert_id, severity, raised_at, held_since, "
+            "next_retry_at) VALUES (40, 1, 'critical', ?, ?, ?)",
+            (at, at, at),
+        )
+        await db.execute(
+            "INSERT INTO security_insight_state (device_id, insight_key, alert_id, created_at) "
+            "VALUES (1, 'risky_port:22', 2, ?)",
+            (at,),
+        )
+        await db.execute(
+            "INSERT INTO device_port_baselines (device_id, learning_started_at, alert_id, "
+            "updated_at) VALUES (1, ?, 3, ?)",
+            (at, at),
+        )
+        await db.execute(
+            "INSERT INTO port_mappings (protocol, external_port, internal_ip, internal_port, "
+            "first_seen, last_seen, alert_id) VALUES ('tcp', 8443, '192.0.2.20', 443, ?, ?, 2)",
+            (at, at),
+        )
+        await db.execute(
+            "INSERT INTO exposure_audit_state (id, upnp_alert_id, natpmp_alert_id, updated_at) "
+            "VALUES (1, 2, 3, ?)",
+            (at,),
+        )
+
+    @staticmethod
+    async def _snapshot(db: aiosqlite.Connection, tables) -> dict[str, object]:
+        snapshot: dict[str, object] = {}
+        for table in tables:
+            cursor = await db.execute(f"PRAGMA table_info({table})")
+            columns = [tuple(row) for row in await cursor.fetchall()]
+            cursor = await db.execute(f"SELECT * FROM {table} ORDER BY rowid")  # noqa: S608
+            snapshot[f"{table}:columns"] = columns
+            snapshot[f"{table}:rows"] = [tuple(row) for row in await cursor.fetchall()]
+            cursor = await db.execute(f"PRAGMA foreign_key_list({table})")
+            snapshot[f"{table}:keys"] = sorted(tuple(row) for row in await cursor.fetchall())
+            cursor = await db.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
+                "ORDER BY name",
+                (table,),
+            )
+            snapshot[f"{table}:indexes"] = [tuple(row) for row in await cursor.fetchall()]
+        return snapshot
+
+    @staticmethod
+    async def _sequence(db: aiosqlite.Connection, table: str) -> int:
+        cursor = await db.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,))
+        return int((await cursor.fetchone())[0])
+
+    @pytest.mark.asyncio
+    async def test_a_populated_v25_database_keeps_every_row_key_and_index(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        db = await self._v25(tmp_path, monkeypatch)
+        try:
+            tables = (*self._REBUILT, *self._CHILDREN, "events", "devices")
+            before = await self._snapshot(db, tables)
+
+            await apply_migrations(db)
+
+            assert await self._snapshot(db, tables) == before
+            for table in self._REBUILT:
+                cursor = await db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                )
+                assert "AUTOINCREMENT" in (await cursor.fetchone())[0], table
+            cursor = await db.execute("PRAGMA integrity_check")
+            assert (await cursor.fetchone())[0] == "ok"
+            cursor = await db.execute("PRAGMA foreign_key_check")
+            assert await cursor.fetchall() == []
+            cursor = await db.execute("PRAGMA foreign_keys")
+            assert (await cursor.fetchone())[0] == 1
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 26
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_the_next_ids_are_above_every_id_still_referenced(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        db = await self._v25(tmp_path, monkeypatch)
+        try:
+            await apply_migrations(db)
+            # Alert 9 and incident 5 are named only by surviving events.
+            assert await self._sequence(db, "home_alerts") == 9
+            assert await self._sequence(db, "incidents") == 5
+            assert await self._sequence(db, "alert_deliveries") == 6
+            async with transaction(db):
+                cursor = await db.execute(
+                    "INSERT INTO home_alerts (alert_type, severity, title, detail, created_at) "
+                    "VALUES ('decoy.trip', 'high', 'new', '{}', ?)",
+                    (self._AT,),
+                )
+                assert cursor.lastrowid == 10
+                cursor = await db.execute(
+                    "INSERT INTO incidents (source_ip, severity, first_alert_at, last_alert_at) "
+                    "VALUES ('192.0.2.66', 'high', ?, ?)",
+                    (self._AT, self._AT),
+                )
+                assert cursor.lastrowid == 6
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_foreign_keys_still_hold_against_the_rebuilt_tables(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        db = await self._v25(tmp_path, monkeypatch)
+        try:
+            await apply_migrations(db)
+            async with transaction(db):
+                await db.execute("DELETE FROM home_alerts WHERE id = 1")
+            for table, column in (
+                ("alert_deliveries", "alert_id"), ("alert_delivery_notified", "alert_id"),
+                ("alert_delivery_episodes", "alert_id"), ("alert_delivery_held", "alert_id"),
+            ):
+                cursor = await db.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = 1")
+                assert (await cursor.fetchone())[0] == 0, f"{table} did not cascade"
+            cursor = await db.execute("SELECT COUNT(*) FROM alert_delivery_levels")
+            assert (await cursor.fetchone())[0] == 0, "levels did not cascade from deliveries"
+            # A plain reference still blocks the delete, as retention expects.
+            with pytest.raises(Exception, match="FOREIGN KEY"):
+                async with transaction(db):
+                    await db.execute("DELETE FROM home_alerts WHERE id = 2")
+            async with transaction(db):
+                await db.execute("UPDATE security_insight_state SET alert_id = NULL")
+                await db.execute("DELETE FROM home_alerts WHERE id = 2")
+            cursor = await db.execute("SELECT alert_id FROM port_mappings")
+            assert (await cursor.fetchone())[0] is None, "ON DELETE SET NULL lost"
+            with pytest.raises(Exception, match="FOREIGN KEY"):
+                async with transaction(db):
+                    await db.execute(
+                        "INSERT INTO alert_delivery_episodes (alert_id, episode, open) "
+                        "VALUES (424242, 1, 1)"
+                    )
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_v26_is_idempotent(self, tmp_path, monkeypatch) -> None:
+        from squirrelops_home_sensor.db.migrations import _apply_v26
+
+        db = await self._v25(tmp_path, monkeypatch)
+        try:
+            await apply_migrations(db)
+            tables = (*self._REBUILT, *self._CHILDREN)
+            before = await self._snapshot(db, tables)
+            sequences = [await self._sequence(db, table) for table in self._REBUILT]
+            await _apply_v26(db)
+            assert await self._snapshot(db, tables) == before
+            assert [await self._sequence(db, table) for table in self._REBUILT] == sequences
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_an_interrupted_v26_leaves_v25_intact(self, tmp_path, monkeypatch) -> None:
+        from squirrelops_home_sensor.db import migrations
+
+        db = await self._v25(tmp_path, monkeypatch)
+        try:
+            before = await self._snapshot(db, (*self._REBUILT, *self._CHILDREN))
+            original = migrations._v26_seed_sequence
+
+            async def fail(db, table):
+                raise RuntimeError("power cut")
+
+            monkeypatch.setattr(migrations, "_v26_seed_sequence", fail)
+            with pytest.raises(RuntimeError):
+                await apply_migrations(db)
+            assert await self._snapshot(db, (*self._REBUILT, *self._CHILDREN)) == before
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == 25
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_v26'"
+            )
+            assert (await cursor.fetchone())[0] == 0
+            monkeypatch.setattr(migrations, "_v26_seed_sequence", original)
+            await apply_migrations(db)
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == 26
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_clear_history_then_a_new_alert_does_not_reuse_an_id(self, tmp_path) -> None:
+        from squirrelops_home_sensor.alerts.history import clear_alert_history
+
+        db = await connect_database(str(tmp_path / "sensor.db"))
+        try:
+            await apply_migrations(db)
+
+            async def alert() -> int:
+                async with transaction(db):
+                    cursor = await db.execute(
+                        "INSERT INTO home_alerts (alert_type, severity, title, detail, "
+                        "source_ip, created_at) VALUES ('decoy.trip', 'high', 't', '{}', "
+                        "'192.0.2.66', ?)",
+                        (self._AT,),
+                    )
+                    alert_id = int(cursor.lastrowid)
+                    cursor = await db.execute(
+                        "INSERT INTO incidents (source_ip, severity, first_alert_at, "
+                        "last_alert_at) VALUES ('192.0.2.66', 'high', ?, ?)",
+                        (self._AT, self._AT),
+                    )
+                    incident_id = int(cursor.lastrowid)
+                    cursor = await db.execute(
+                        "INSERT INTO alert_deliveries (alert_id, method, event_type, "
+                        "event_seq, state, next_attempt_at, raised_at, enqueued_at) "
+                        "VALUES (?, 'webhook', 'alert.new', 1, 'pending', ?, ?, ?)",
+                        (alert_id, self._AT, self._AT, self._AT),
+                    )
+                    return alert_id, incident_id, int(cursor.lastrowid)
+
+            first = [await alert() for _ in range(3)]
+            await clear_alert_history(db, backup_dir=tmp_path / "backups")
+            cursor = await db.execute("SELECT COUNT(*) FROM home_alerts")
+            assert (await cursor.fetchone())[0] == 0
+            after = await alert()
+            for index, name in enumerate(("alert", "incident", "delivery")):
+                used = {ids[index] for ids in first}
+                assert after[index] not in used, f"a cleared {name} id was reused"
+                assert after[index] > max(used)
         finally:
             await db.close()

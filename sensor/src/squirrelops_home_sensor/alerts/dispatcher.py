@@ -57,6 +57,7 @@ from squirrelops_home_sensor.alerts.outbox import (
     parse_iso,
 )
 from squirrelops_home_sensor.alerts.types import AlertType, Severity, severity_emoji
+from squirrelops_home_sensor.db.coordinator import coordinator_for, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -174,8 +175,8 @@ class AlertDispatcher:
     arrived meanwhile is in its own pending row. A failure returns the row to
     ``pending``, merged with any newer one, and backs off the method (30 s
     doubling to 900 s), not the row. Every outcome first checks that the
-    claim is still there as claimed: Clear History may have deleted it, and
-    a new alert may have its ids.
+    claim is still there as claimed: Clear History may have deleted it (ids
+    are never reused, so a gone claim matches no row and is left alone).
 
     Bounds. Rows whose first event is 24 hours old expire; overflow beyond
     ``max_pending_per_method`` drops the oldest of the lowest severity. Both,
@@ -237,7 +238,6 @@ class AlertDispatcher:
         self._problem_quiet_after = problem_quiet_after
         self._poll_interval = poll_interval
         self._bus: Any | None = None
-        self._fallback_lock = asyncio.Lock()
         self._consume_lock = asyncio.Lock()
         self._consume_requested = False
         self._drain_lock = asyncio.Lock()
@@ -290,32 +290,16 @@ class AlertDispatcher:
     def _unconfigured(self) -> list[str]:
         return list(self._unconfigured_provider()) if self._unconfigured_provider else []
 
-    @contextlib.asynccontextmanager
-    async def _serialized(self):
-        """Hold the event bus's ordering lock, as Clear History does.
+    def _transaction(self) -> contextlib.AbstractAsyncContextManager[Any]:
+        """One write transaction on the shared connection.
 
-        A clear cannot then delete an alert between the existence check and
-        the queue insert, and no producer's transaction interleaves with ours
-        on the shared connection. Never publish while holding it.
+        The write coordinator gives it the connection to itself: no other
+        writer commits into it or rolls it back, and Clear History cannot
+        delete an alert between the existence check and the queue insert.
+        Reads that decide a write are made inside it. Never send, sleep, or
+        wait on another task inside it (``_send`` refuses to).
         """
-        serialized = getattr(self._bus, "serialized", None)
-        if serialized is not None:
-            async with serialized():
-                yield
-        else:
-            async with self._fallback_lock:
-                yield
-
-    @contextlib.asynccontextmanager
-    async def _transaction(self):
-        """The ordering lock and one database transaction."""
-        async with self._serialized():
-            try:
-                yield
-                await self._db.commit()
-            except BaseException:
-                await self._db.rollback()
-                raise
+        return transaction(self._db)
 
     # -- Enqueue -----------------------------------------------------------
 
@@ -358,7 +342,7 @@ class AlertDispatcher:
     async def _consume_new(self) -> None:
         while True:
             now = self._clock()
-            async with self._serialized():
+            async with self._transaction():
                 watermark = await self._outbox.watermark()
                 batch = await self._outbox.events_after(watermark, EVENT_BATCH, now)
                 latest = await self._outbox.latest_event_seq()
@@ -435,8 +419,8 @@ class AlertDispatcher:
                     logger.error("Alert log method failed (error=%s)", type(exc).__name__)
 
     async def _apply(self, event: LoggedEvent, now: datetime) -> list[str]:
-        """Apply one alert event to the queue. The caller holds the lock and
-        commits. Returns the methods whose queue overflowed."""
+        """Apply one alert event to the queue, in the caller's write
+        transaction. Returns the methods whose queue overflowed."""
         payload = event.payload
         if payload is None:
             logger.warning("Alert event %d is unreadable; not delivered", event.seq)
@@ -502,8 +486,8 @@ class AlertDispatcher:
         summary: tuple[str, str],
         now: datetime,
     ) -> bool:
-        """Queue one event for one method. The caller holds the lock and
-        commits. Returns True if the queue overflowed and dropped a row."""
+        """Queue one event for one method, in the caller's write
+        transaction. Returns True if the queue overflowed and dropped a row."""
         now_iso = iso(now)
         pending = await self._outbox.open_row(alert_id, method, PENDING)
         sending = await self._outbox.open_row(alert_id, method, SENDING)
@@ -557,7 +541,7 @@ class AlertDispatcher:
         nothing per pass.
         """
         now = self._clock()
-        async with self._serialized():
+        async with self._transaction():
             heads = await self._outbox.held_heads()
         force, self._held_retried = not self._held_retried, True
         for head in heads:
@@ -566,7 +550,7 @@ class AlertDispatcher:
             while entry is not None and await self._retry_one(entry, now, due_now=due_now):
                 due_now = True
                 seq = entry.seq
-                async with self._serialized():
+                async with self._transaction():
                     entry = await self._outbox.held_head(entry.alert_id)
                 if entry is not None and entry.seq <= seq:
                     break
@@ -578,7 +562,7 @@ class AlertDispatcher:
             return await self._give_up(entry, now, EXPIRED, "NotQueued")
         if not due_now and parse_iso(entry.next_retry_at) > now:
             return False
-        async with self._serialized():
+        async with self._transaction():
             event = await self._outbox.event(entry.seq, now)
         if event is None:
             return await self._give_up(entry, now, DROPPED, "EventMissing")
@@ -799,7 +783,7 @@ class AlertDispatcher:
         latest event is now below the method's minimum, the row goes back to
         the latest event the method still takes: an alert the method accepted
         at a higher severity is still owed to it. With none left, the row is
-        cancelled. The caller holds the lock.
+        cancelled. Runs in the caller's write transaction.
         """
         current = self._current_method(name)
         if current is None:
@@ -912,8 +896,11 @@ class AlertDispatcher:
         """Send once and record the outcome for every row it carries.
 
         Nothing is awaited before ``send`` starts: the caller read the
-        configuration ``send`` belongs to just before calling this.
+        configuration ``send`` belongs to just before calling this. A send
+        is never made inside a write transaction: every writer would wait
+        for the network.
         """
+        coordinator_for(self._db).require_no_transaction("an alert delivery send")
         try:
             await send(argument)
         except Exception as exc:
@@ -1042,7 +1029,7 @@ class AlertDispatcher:
         not reported as failing.
         """
         names = self.method_names()
-        async with self._serialized():
+        async with self._transaction():
             healths = [await self._outbox.health(name) for name in names]
         return [
             {
@@ -1133,7 +1120,7 @@ class AlertDispatcher:
 
     async def _seconds_until_next_due(self) -> float:
         try:
-            async with self._serialized():
+            async with self._transaction():
                 next_due = await self._outbox.next_due_at()
             if next_due is None:
                 return self._poll_interval
@@ -1216,7 +1203,7 @@ class AlertDispatcher:
         self, method: str, title: str, summary: str, detail: dict[str, Any], now_iso: str
     ) -> None:
         """Insert a method's delivery problem alert and its event. The caller
-        holds the lock and owns the transaction."""
+        holds the write transaction."""
         cursor = await self._db.execute(
             """INSERT INTO home_alerts
                (alert_type, severity, title, detail, issue_key,
@@ -1245,12 +1232,13 @@ class AlertDispatcher:
     async def _publish_in_transaction(
         self, event_type: str, payload: AlertPayload, method: str
     ) -> None:
-        """Persist the event with the caller's transaction, then announce it.
-        The caller holds the ordering lock. A bus without that ability gets
-        the event after the transaction commits (``_publish_deferred``)."""
-        publish = getattr(self._bus, "publish_serialized", None)
-        if publish is not None:
-            await publish(event_type, payload, source_id=f"delivery:{method}")
+        """Write the event in the caller's transaction; it is announced when
+        that transaction commits. A bus without transactions (a test's
+        recording fake) gets the event after the commit (``_publish_deferred``)."""
+        open_transaction = getattr(self._bus, "transaction", None)
+        if open_transaction is not None:
+            async with open_transaction(self._db) as events:
+                await events.publish(event_type, payload, source_id=f"delivery:{method}")
         elif self._bus is not None:
             self._deferred.append((event_type, payload, f"delivery:{method}"))
 
@@ -1262,7 +1250,7 @@ class AlertDispatcher:
     async def _report_due_problems(self) -> None:
         """Report drops and expiries whose report a restart interrupted."""
         try:
-            async with self._serialized():
+            async with self._transaction():
                 due = await self._outbox.reports_due()
         except Exception as exc:
             logger.error("Could not read due delivery reports (error=%s)", type(exc).__name__)

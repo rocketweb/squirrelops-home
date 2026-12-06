@@ -25,8 +25,8 @@ At most one row per alert and method is ``pending`` and at most one is
 ``sending``. A newer event that arrives during a send queues beside the
 claimed row instead of moving it, so a send acknowledges exactly what it
 carried. Every outcome of a send first checks that its claim is still there
-as claimed (``still_claimed``): Clear History can delete it mid-send, and a
-new alert can take its alert id and row id.
+as claimed (``still_claimed``): Clear History can delete it mid-send. Alert
+and row ids are never reused (V26), so a gone claim matches no row.
 
 Other state the queue needs lives in tables that only the alert's own
 deletion removes, never housekeeping:
@@ -299,8 +299,8 @@ class DeliveryOutbox:
     async def event_exists(self, seq: int) -> bool:
         """Whether an event is still in the log. Clear History deletes every
         alert event, and retention keeps those not yet read, so an event read
-        earlier in a pass that is gone now belongs to a cleared alert, whose
-        id a new alert may already have reused."""
+        earlier in a pass that is gone now belongs to a cleared alert, and
+        is not applied."""
         cursor = await self._db.execute("SELECT 1 FROM events WHERE seq = ?", (seq,))
         return await cursor.fetchone() is not None
 
@@ -508,7 +508,8 @@ class DeliveryOutbox:
         delivery_id = cursor.lastrowid
         if delivery_id is None:
             raise RuntimeError("Delivery insert did not return an id")
-        # A row id can be reused after Clear History empties the table.
+        # Row ids are never reused (V26); a level left by a row a database
+        # from before V26 reused is cleared all the same.
         await self._db.execute(
             "DELETE FROM alert_delivery_levels WHERE delivery_id = ?", (delivery_id,)
         )
@@ -660,9 +661,9 @@ class DeliveryOutbox:
         same row id, alert, method, episode, and event, still ``sending``.
 
         Clear History or retention can delete the claimed row while its send
-        is in flight, and SQLite then reuses both the alert id and the row id
-        for a new alert. Every outcome of a send checks this first, so a send
-        from before the clear never changes the new alert's rows.
+        is in flight. Ids are never reused (V26), so the claim then matches no
+        row; every outcome of a send checks this first, and a send from before
+        the clear changes nothing.
         """
         cursor = await self._db.execute(
             f"SELECT 1 FROM alert_deliveries WHERE {_CLAIM_IDENTITY}", _claim_identity(row)
@@ -690,8 +691,8 @@ class DeliveryOutbox:
         count, and the older time the first event was raised.
 
         Returns False, and changes nothing, if the claim is gone
-        (``still_claimed``): the pending row found then would belong to
-        another alert that took the cleared alert's id.
+        (``still_claimed``): the send's alert was cleared, and nothing of it
+        is left to merge into.
         """
         if not await self.still_claimed(row):
             return False

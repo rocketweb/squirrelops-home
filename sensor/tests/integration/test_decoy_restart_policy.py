@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database, transaction
 from squirrelops_home_sensor.decoys import orchestrator as orchestrator_module
 from squirrelops_home_sensor.decoys.orchestrator import (
     DecoyHealth,
@@ -403,12 +404,12 @@ async def test_the_monitor_wakes_for_a_due_retry(db, event_bus, host):
     try:
         # The retry is due 0.5 seconds after the failed check; the budget is
         # generous only so a loaded machine does not flake. Wait for the saved
-        # recovery too, under the event-ordering lock: the save is one
+        # recovery too, inside a write transaction: the save is one
         # transaction on this connection, so a read in the middle of it sees
         # the uncommitted row, and stopping the monitor then rolls it back.
         for _ in range(1000):
             if listener.running:
-                async with event_bus.serialized():
+                async with transaction(db):
                     if (await _row(db))["status"] == "active":
                         break
             await asyncio.sleep(0.01)
@@ -433,7 +434,7 @@ async def _file_database(path):
 
     from squirrelops_home_sensor.db.schema import create_all_tables
 
-    conn = await aiosqlite.connect(str(path))
+    conn = await connect_database(str(path))
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await create_all_tables(conn)
@@ -474,7 +475,7 @@ async def test_a_crash_as_the_degrade_is_announced_keeps_the_operator_hold(
         await first.check_health()
     await conn.close()  # anything not committed is lost with the process
 
-    reopened = await aiosqlite.connect(str(path))
+    reopened = await connect_database(str(path))
     reopened.row_factory = aiosqlite.Row
     try:
         row = await _row(reopened)

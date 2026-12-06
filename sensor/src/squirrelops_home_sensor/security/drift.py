@@ -47,6 +47,7 @@ from typing import Any
 import aiosqlite
 
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import transaction as transaction_block
 from squirrelops_home_sensor.devices.decoy_filter import is_decoy_device_ip
 from squirrelops_home_sensor.security.port_risks import DriftPort, drift_port
 
@@ -55,6 +56,8 @@ logger = logging.getLogger(__name__)
 BASELINE_MIN_SCANS = 3
 BASELINE_MIN_SPAN = timedelta(hours=24)
 CONFIRM_SCANS = 2
+# The most devices one write transaction of ``observe`` covers.
+DRIFT_WRITE_BATCH = 50
 
 _RECENT_EVENTS = 10
 _NAME_LIMIT = 64
@@ -138,9 +141,9 @@ class PortDriftMonitor:
     db:
         Open aiosqlite connection with schema V18+ and ``aiosqlite.Row`` rows.
     event_bus:
-        Event bus for ``alert.new`` and ``alert.updated``. Its ordering lock
-        serializes the monitor with Clear History and with the API's
-        "Expected" action, which shares this class.
+        Event bus for ``alert.new`` and ``alert.updated``. Its write
+        transactions serialize the monitor with Clear History and with the
+        API's "Expected" action, which shares this class.
     clock:
         Returns the current UTC time. Injected by tests.
     """
@@ -159,28 +162,36 @@ class PortDriftMonitor:
     # -- Scan path -------------------------------------------------------
 
     async def observe(self, observations: Iterable[DevicePortObservation]) -> int:
-        """Apply one scan's observations. Returns the number of new alerts."""
-        pending: list[tuple[str, dict[str, Any], str]] = []
-        # The alert rows and their events commit together, under the ordering
-        # lock Clear History also takes.
-        async with self._bus.transaction(self._db) as transaction:
-            for observation in observations:
-                await self._db.execute("SAVEPOINT port_drift_device")
-                try:
-                    event = await self._observe_device(observation)
-                except Exception:
-                    await self._db.execute("ROLLBACK TO SAVEPOINT port_drift_device")
-                    await self._db.execute("RELEASE SAVEPOINT port_drift_device")
-                    logger.exception(
-                        "Drift analysis failed for device %d", observation.device_id
-                    )
-                    continue
-                await self._db.execute("RELEASE SAVEPOINT port_drift_device")
-                if event is not None:
-                    pending.append(event)
-            for event_type, payload, source_id in pending:
-                await transaction.publish(event_type, payload, source_id=source_id)
-        return sum(1 for event_type, _, _ in pending if event_type == "alert.new")
+        """Apply one scan's observations. Returns the number of new alerts.
+
+        Devices are applied in write transactions of at most
+        ``DRIFT_WRITE_BATCH``, so no transaction spans a whole scan. Each
+        device's rows and the events announcing them commit together, and a
+        device whose analysis fails is rolled back alone.
+        """
+        pending_all: list[tuple[str, dict[str, Any], str]] = []
+        remaining = list(observations)
+        while remaining:
+            batch, remaining = remaining[:DRIFT_WRITE_BATCH], remaining[DRIFT_WRITE_BATCH:]
+            pending: list[tuple[str, dict[str, Any], str]] = []
+            # The alert rows and their events are one write transaction,
+            # which Clear History cannot interleave with.
+            async with self._bus.transaction(self._db) as transaction:
+                for observation in batch:
+                    try:
+                        async with transaction_block(self._db):
+                            event = await self._observe_device(observation)
+                    except Exception:
+                        logger.exception(
+                            "Drift analysis failed for device %d", observation.device_id
+                        )
+                        continue
+                    if event is not None:
+                        pending.append(event)
+                for event_type, payload, source_id in pending:
+                    await transaction.publish(event_type, payload, source_id=source_id)
+            pending_all.extend(pending)
+        return sum(1 for event_type, _, _ in pending_all if event_type == "alert.new")
 
     async def _observe_device(
         self, observation: DevicePortObservation

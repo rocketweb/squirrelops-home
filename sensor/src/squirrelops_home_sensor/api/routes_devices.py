@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
 from squirrelops_home_sensor.api.deps import get_db, get_event_bus, verify_client_cert
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER
 from squirrelops_home_sensor.security.drift import PortDriftMonitor
 
@@ -275,8 +276,6 @@ async def update_device(
     _auth: dict = Depends(verify_client_cert),
 ):
     """Update device custom name and/or notes."""
-    await _get_device_or_404(db, device_id)
-
     updates = []
     params = []
     if body.custom_name is not None:
@@ -292,12 +291,13 @@ async def update_device(
         updates.append("trusted_scanner = ?")
         params.append(int(body.trusted_scanner))
 
-    if updates:
-        params.append(device_id)
-        await db.execute(
-            f"UPDATE devices SET {', '.join(updates)} WHERE id = ?", params
-        )
-        await db.commit()
+    async with transaction(db):
+        await _get_device_or_404(db, device_id)
+        if updates:
+            params.append(device_id)
+            await db.execute(
+                f"UPDATE devices SET {', '.join(updates)} WHERE id = ?", params
+            )
 
     return await get_device(device_id, db=db, _auth=None)
 
@@ -339,16 +339,15 @@ async def verify_device(
     _auth: dict = Depends(verify_client_cert),
 ):
     """Request re-verification of device identity."""
-    await _get_device_or_404(db, device_id)
-    trust_status, _ = await _get_trust(db, device_id)
     now = datetime.now(UTC).isoformat()
-
-    # Update the timestamp to signal re-verification was requested
-    await db.execute(
-        "UPDATE device_trust SET updated_at = ? WHERE device_id = ?",
-        (now, device_id),
-    )
-    await db.commit()
+    async with transaction(db):
+        await _get_device_or_404(db, device_id)
+        trust_status, _ = await _get_trust(db, device_id)
+        # Update the timestamp to signal re-verification was requested
+        await db.execute(
+            "UPDATE device_trust SET updated_at = ? WHERE device_id = ?",
+            (now, device_id),
+        )
 
     return TrustActionResponse(
         id=device_id,
@@ -361,15 +360,16 @@ async def verify_device(
 async def _set_trust(
     db: aiosqlite.Connection, device_id: int, new_status: str
 ) -> TrustActionResponse:
-    await _get_device_or_404(db, device_id)
     now = datetime.now(UTC).isoformat()
-    await db.execute(
-        """INSERT INTO device_trust (device_id, status, approved_by, updated_at)
-           VALUES (?, ?, 'user', ?)
-           ON CONFLICT(device_id) DO UPDATE SET status = ?, approved_by = 'user', updated_at = ?""",
-        (device_id, new_status, now, new_status, now),
-    )
-    await db.commit()
+    async with transaction(db):
+        await _get_device_or_404(db, device_id)
+        await db.execute(
+            """INSERT INTO device_trust (device_id, status, approved_by, updated_at)
+               VALUES (?, ?, 'user', ?)
+               ON CONFLICT(device_id)
+               DO UPDATE SET status = ?, approved_by = 'user', updated_at = ?""",
+            (device_id, new_status, now, new_status, now),
+        )
     return TrustActionResponse(
         id=device_id,
         trust_status=new_status,

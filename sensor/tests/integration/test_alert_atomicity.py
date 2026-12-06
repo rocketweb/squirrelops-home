@@ -20,6 +20,7 @@ import pytest
 from squirrelops_home_sensor.alerts.bait_followed import BaitFollowedRecorder
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.device_handler import DeviceAlertHandler
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
@@ -36,7 +37,7 @@ class Crash(BaseException):
 
 @pytest.fixture
 async def file_db(tmp_path):
-    conn = await aiosqlite.connect(str(tmp_path / "squirrelops.db"))
+    conn = await connect_database(str(tmp_path / "squirrelops.db"))
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await create_all_tables(conn)

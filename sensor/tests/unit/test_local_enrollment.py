@@ -25,6 +25,7 @@ from squirrelops_home_sensor.api.local_enrollment import (
     authorize_enrollment_peer,
 )
 from squirrelops_home_sensor.api.routes_pairing import _generate_ca
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.schema import create_all_tables
 
 
@@ -47,7 +48,7 @@ def _csr(common_name: str = "Matt's Mac") -> tuple[object, str]:
 
 @pytest.mark.asyncio
 async def test_enrollment_is_pending_until_mtls_key_possession_is_proven() -> None:
-    db = await aiosqlite.connect(":memory:")
+    db = await connect_database(":memory:")
     db.row_factory = aiosqlite.Row
     await create_all_tables(db)
     ca_key, ca_cert = _generate_ca("Local Sensor")
@@ -96,7 +97,7 @@ async def test_enrollment_is_pending_until_mtls_key_possession_is_proven() -> No
 
 @pytest.mark.asyncio
 async def test_expired_pending_enrollment_cannot_be_confirmed() -> None:
-    db = await aiosqlite.connect(":memory:")
+    db = await connect_database(":memory:")
     db.row_factory = aiosqlite.Row
     await create_all_tables(db)
     ca_key, ca_cert = _generate_ca("Local Sensor")
@@ -131,7 +132,7 @@ async def test_expired_pending_enrollment_cannot_be_confirmed() -> None:
 
 @pytest.mark.asyncio
 async def test_retry_returns_the_same_pending_certificate() -> None:
-    db = await aiosqlite.connect(":memory:")
+    db = await connect_database(":memory:")
     db.row_factory = aiosqlite.Row
     await create_all_tables(db)
     ca_key, ca_cert = _generate_ca("Local Sensor")
@@ -160,7 +161,7 @@ async def test_retry_returns_the_same_pending_certificate() -> None:
 
 @pytest.mark.asyncio
 async def test_replayed_request_id_cannot_change_the_key() -> None:
-    db = await aiosqlite.connect(":memory:")
+    db = await connect_database(":memory:")
     db.row_factory = aiosqlite.Row
     await create_all_tables(db)
     ca_key, ca_cert = _generate_ca("Local Sensor")
@@ -192,7 +193,7 @@ async def test_replayed_request_id_cannot_change_the_key() -> None:
 
 @pytest.mark.asyncio
 async def test_capacity_error_rolls_back_expired_enrollment_cleanup() -> None:
-    db = await aiosqlite.connect(":memory:")
+    db = await connect_database(":memory:")
     db.row_factory = aiosqlite.Row
     await create_all_tables(db)
     now = datetime(2026, 8, 22, tzinfo=UTC)

@@ -83,14 +83,16 @@ async def raise_alert(
     title: str = "Decoy tripped",
     alert_type: str = "decoy.trip",
 ) -> int:
-    cursor = await db.execute(
-        """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip, created_at)
-           VALUES (?, ?, ?, '{}', '192.0.2.50', '2026-12-02T10:00:00Z')""",
-        (alert_type, severity, title),
-    )
-    await db.commit()
-    alert_id = cursor.lastrowid
-    await event_bus.publish("alert.new", _payload(alert_id, severity, title, alert_type))
+    # As a recorder does: the row and its event in one write transaction.
+    async with event_bus.transaction(db) as events:
+        cursor = await db.execute(
+            """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip,
+                   created_at)
+               VALUES (?, ?, ?, '{}', '192.0.2.50', '2026-12-02T10:00:00Z')""",
+            (alert_type, severity, title),
+        )
+        alert_id = cursor.lastrowid
+        await events.publish("alert.new", _payload(alert_id, severity, title, alert_type))
     await settle()
     return alert_id
 
@@ -98,14 +100,14 @@ async def raise_alert(
 async def update_alert(
     db, event_bus, alert_id: int, *, severity: str = "high", title: str, **extra: Any
 ) -> None:
-    await db.execute(
-        "UPDATE home_alerts SET severity = ?, title = ? WHERE id = ?",
-        (severity, title, alert_id),
-    )
-    await db.commit()
-    await event_bus.publish(
-        "alert.updated", {**_payload(alert_id, severity, title, "decoy.trip"), **extra}
-    )
+    async with event_bus.transaction(db) as events:
+        await db.execute(
+            "UPDATE home_alerts SET severity = ?, title = ? WHERE id = ?",
+            (severity, title, alert_id),
+        )
+        await events.publish(
+            "alert.updated", {**_payload(alert_id, severity, title, "decoy.trip"), **extra}
+        )
     await settle()
 
 

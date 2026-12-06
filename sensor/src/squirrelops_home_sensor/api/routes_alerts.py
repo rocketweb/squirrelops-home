@@ -399,25 +399,14 @@ async def delete_alert_history(
 ):
     """Back up and permanently remove all alert and incident history."""
     data_dir = Path(config.get("sensor", {}).get("data_dir", "./data"))
-    # Serialize the clear marker against alert/incident publication. Producers
-    # that committed before the clear are then suppressed if their row no
-    # longer exists; producers committed after it receive a higher event seq.
-    async with event_bus.serialized():
-        result = await clear_alert_history(
-            db,
-            backup_dir=data_dir / "backups",
-        )
-        await event_bus.broadcast_persisted(
-            seq=result.event_seq,
-            event_type="alerts.history_cleared",
-            payload={
-                "alerts_deleted": result.alerts_deleted,
-                "incidents_deleted": result.incidents_deleted,
-                "replay_events_deleted": result.replay_events_deleted,
-                "backup_file": result.backup_file,
-                "cleared_at": result.cleared_at,
-            },
-        )
+    # One write transaction: producers that committed before the clear are
+    # then suppressed if their row no longer exists; producers that commit
+    # after it get a higher event seq and new ids.
+    result = await clear_alert_history(
+        db,
+        backup_dir=data_dir / "backups",
+        event_bus=event_bus,
+    )
     return ClearAlertHistoryResponse(
         alerts_deleted=result.alerts_deleted,
         incidents_deleted=result.incidents_deleted,
@@ -534,7 +523,7 @@ async def mark_alert_read(
     if read_at is not None:
         return AlertReadResponse(id=alert_id, read_at=read_at)
     async with event_bus.transaction(db) as transaction:
-        # Judged again under the ordering lock: a producer or a clear may
+        # Judged again inside the write transaction: a producer or a clear may
         # have changed the alert since.
         cursor = await transaction.db.execute(
             "SELECT read_at FROM home_alerts WHERE id = ?", (alert_id,)
@@ -650,7 +639,7 @@ async def mark_incident_read(
     if not await cursor.fetchone():
         return IncidentReadResponse(id=incident_id, read_at=now, alerts_marked=0)
     async with event_bus.transaction(db) as transaction:
-        # Judged again under the ordering lock.
+        # Judged again inside the write transaction.
         cursor = await transaction.db.execute(unread, (incident_id,))
         marked = [int(row["id"]) for row in await cursor.fetchall()]
         await transaction.db.executemany(

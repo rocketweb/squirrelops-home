@@ -64,16 +64,18 @@ def _recent() -> str:
 
 
 async def _raise_at(db, event_bus, created_at: str, title: str) -> int:
-    cursor = await db.execute(
-        """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip, created_at)
-           VALUES ('decoy.trip', 'high', ?, '{}', '192.0.2.50', ?)""",
-        (title, created_at),
-    )
-    await db.commit()
-    alert_id = cursor.lastrowid
-    await event_bus.publish(
-        "alert.new", {**_payload(alert_id, "high", title, "decoy.trip"), "created_at": created_at}
-    )
+    async with event_bus.transaction(db) as events:
+        cursor = await db.execute(
+            """INSERT INTO home_alerts (alert_type, severity, title, detail, source_ip,
+                   created_at)
+               VALUES ('decoy.trip', 'high', ?, '{}', '192.0.2.50', ?)""",
+            (title, created_at),
+        )
+        alert_id = cursor.lastrowid
+        await events.publish(
+            "alert.new",
+            {**_payload(alert_id, "high", title, "decoy.trip"), "created_at": created_at},
+        )
     await settle()
     return alert_id
 
@@ -739,9 +741,7 @@ class TestPrivacyAndHousekeeping:
             await dispatcher.drain_once()
             assert len(await deliveries(db)) == 4
 
-            scheduler = AlertRetentionScheduler(
-                db_path=tmp_path / "squirrelops.db", retention_days=30
-            )
+            scheduler = AlertRetentionScheduler(db=db, retention_days=30)
             await scheduler.start()
             await _until(lambda: _delivery_alert_ids(db), {recent})
             await scheduler.stop()
@@ -783,14 +783,16 @@ class TestDeliveryLoop:
         dispatcher = make_dispatcher(db, event_bus, clock, [("webhook", webhook)])
         await dispatcher.start()
         try:
-            cursor = await db.execute(
-                "INSERT INTO home_alerts (alert_type, severity, title, detail) "
-                "VALUES ('decoy.trip', 'high', 'Decoy tripped', '{}')"
-            )
-            await db.commit()
-            await event_bus.publish(
-                "alert.new", _payload(cursor.lastrowid, "high", "Decoy tripped", "decoy.trip")
-            )
+            # The delivery loop runs meanwhile: write as a producer does.
+            async with event_bus.transaction(db) as events:
+                cursor = await db.execute(
+                    "INSERT INTO home_alerts (alert_type, severity, title, detail) "
+                    "VALUES ('decoy.trip', 'high', 'Decoy tripped', '{}')"
+                )
+                await events.publish(
+                    "alert.new",
+                    _payload(cursor.lastrowid, "high", "Decoy tripped", "decoy.trip"),
+                )
             for _ in range(200):
                 if webhook.sent:
                     break

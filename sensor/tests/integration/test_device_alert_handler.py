@@ -16,6 +16,7 @@ import pytest_asyncio
 
 from squirrelops_home_sensor.alerts.device_handler import DeviceAlertHandler
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import connect_database
 from tests.fake_event_transactions import TransactionalFake
 
 
@@ -49,7 +50,7 @@ class FakeEventBus(TransactionalFake):
 
 @pytest_asyncio.fixture
 async def db():
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     from squirrelops_home_sensor.db.schema import create_all_tables

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.decoys import orchestrator as orchestrator_module
 from squirrelops_home_sensor.decoys.orchestrator import DecoyOrchestrator
@@ -16,7 +17,7 @@ from squirrelops_home_sensor.decoys.orchestrator import DecoyOrchestrator
 async def db(tmp_path):
     """Create an in-memory database with schema."""
     db_path = tmp_path / "test.db"
-    conn = await aiosqlite.connect(str(db_path))
+    conn = await connect_database(str(db_path))
     conn.row_factory = aiosqlite.Row
     await create_all_tables(conn)
     yield conn

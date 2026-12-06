@@ -15,6 +15,7 @@ import aiosqlite
 import pytest
 
 from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
+from squirrelops_home_sensor.db.coordinator import connect_database, transaction
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.db.schema import SCHEMA_VERSION
 from squirrelops_home_sensor.devices.classifier import DeviceClassifier
@@ -69,7 +70,7 @@ class FakeHostObserver:
 
 @pytest.fixture
 async def db():
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await apply_migrations(conn)
@@ -796,9 +797,11 @@ async def test_migration_to_v17_keeps_existing_data(tmp_path) -> None:
     previous_version = earlier[-1][0]
 
     path = tmp_path / "sensor.db"
-    async with aiosqlite.connect(path) as conn:
+    async with connect_database(path) as conn:
         for _, migrate in earlier:
-            await migrate(conn)
+            # As apply_migrations runs each one: in its own write transaction.
+            async with transaction(conn):
+                await migrate(conn)
         await conn.execute(
             """INSERT INTO devices (ip_address, mac_address, first_seen, last_seen)
                VALUES (?, ?, ?, ?)""",
@@ -812,7 +815,7 @@ async def test_migration_to_v17_keeps_existing_data(tmp_path) -> None:
         version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
         assert version[0] == previous_version
 
-    async with aiosqlite.connect(path) as conn:
+    async with connect_database(path) as conn:
         await apply_migrations(conn)
         version = await (await conn.execute("SELECT MAX(version) FROM schema_version")).fetchone()
         assert version[0] == SCHEMA_VERSION

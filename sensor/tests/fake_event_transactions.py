@@ -2,9 +2,8 @@
 
 Recorders write an alert row and its event in one transaction
 (``EventBus.transaction``). A recording fake has no event log, so here the
-event is recorded through the fake's own ``publish`` as it is staged, and the
-transaction commits or rolls back the recorder's connection as the real bus
-does.
+event is recorded through the fake's own ``publish`` as it is staged, inside
+a write transaction of the recorder's connection, as the real bus does.
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+
+from squirrelops_home_sensor.db.coordinator import transaction
 
 
 class FakeTransaction:
@@ -27,13 +28,8 @@ class FakeTransaction:
 
 @asynccontextmanager
 async def fake_transaction(bus: Any, db: Any) -> AsyncIterator[FakeTransaction]:
-    transaction = FakeTransaction(bus, db)
-    try:
-        yield transaction
-        await db.commit()
-    except BaseException:
-        await db.rollback()
-        raise
+    async with transaction(db):
+        yield FakeTransaction(bus, db)
 
 
 class TransactionalFake:
@@ -42,12 +38,8 @@ class TransactionalFake:
     def transaction(self, db: Any) -> Any:
         return fake_transaction(self, db)
 
-    def isolated_transaction(self, db: Any) -> Any:
-        return fake_transaction(self, db)
-
 
 def add_transactions(bus: Any) -> Any:
     """Give a mock bus the transaction API, recording through its ``publish``."""
     bus.transaction = lambda db: fake_transaction(bus, db)
-    bus.isolated_transaction = lambda db: fake_transaction(bus, db)
     return bus

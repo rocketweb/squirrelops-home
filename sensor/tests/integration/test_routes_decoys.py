@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from tests.integration.conftest import seed_decoys
 
 
@@ -18,21 +19,21 @@ class _FakeDecoyOrchestrator:
 
     async def enable_decoy(self, decoy_id):
         now = datetime.now(UTC).isoformat()
-        await self.db.execute(
-            """UPDATE decoys SET status = 'active', failure_count = 0,
-               last_failure_at = NULL, updated_at = ? WHERE id = ?""",
-            (now, decoy_id),
-        )
-        await self.db.commit()
+        async with transaction(self.db):
+            await self.db.execute(
+                """UPDATE decoys SET status = 'active', failure_count = 0,
+                   last_failure_at = NULL, updated_at = ? WHERE id = ?""",
+                (now, decoy_id),
+            )
         return True
 
     async def disable_decoy(self, decoy_id):
         now = datetime.now(UTC).isoformat()
-        await self.db.execute(
-            "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
-            (now, decoy_id),
-        )
-        await self.db.commit()
+        async with transaction(self.db):
+            await self.db.execute(
+                "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
+                (now, decoy_id),
+            )
         return True
 
 
@@ -53,18 +54,18 @@ class _FakeMimicOrchestrator:
 
     async def enable_mimic(self, decoy_id):
         self.calls.append(("enable", decoy_id))
-        await self.db.execute(
-            "UPDATE decoys SET status = 'active' WHERE id = ?", (decoy_id,)
-        )
-        await self.db.commit()
+        async with transaction(self.db):
+            await self.db.execute(
+                "UPDATE decoys SET status = 'active' WHERE id = ?", (decoy_id,)
+            )
         return True
 
     async def disable_mimic(self, decoy_id):
         self.calls.append(("disable", decoy_id))
-        await self.db.execute(
-            "UPDATE decoys SET status = 'stopped' WHERE id = ?", (decoy_id,)
-        )
-        await self.db.commit()
+        async with transaction(self.db):
+            await self.db.execute(
+                "UPDATE decoys SET status = 'stopped' WHERE id = ?", (decoy_id,)
+            )
         return True
 
 
@@ -92,10 +93,10 @@ class _FakeDeepOrchestrator:
     async def disable(self, decoy_id):
         self.calls.append(("disable", decoy_id))
         self.operational = False
-        await self.db.execute(
-            "UPDATE decoys SET status = 'stopped' WHERE id = ?", (decoy_id,)
-        )
-        await self.db.commit()
+        async with transaction(self.db):
+            await self.db.execute(
+                "UPDATE decoys SET status = 'stopped' WHERE id = ?", (decoy_id,)
+            )
         return True
 
 @pytest.fixture(autouse=True)

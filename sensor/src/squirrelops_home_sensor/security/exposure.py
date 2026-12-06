@@ -66,6 +66,7 @@ from typing import Any, Protocol
 import aiosqlite
 
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import transaction as write_transaction
 from squirrelops_home_sensor.devices.decoy_filter import is_decoy_device_ip
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.network.upnp_igd import (
@@ -261,9 +262,9 @@ class ExposureLedger:
         Open aiosqlite connection with schema V24+ (``port_mappings.wan_service``)
         and ``aiosqlite.Row`` rows.
     event_bus:
-        Event bus for ``alert.new`` and ``alert.updated``. Its ordering lock
-        serializes the ledger with Clear History and with the API's
-        "Expected" action, which shares this class.
+        Event bus for ``alert.new`` and ``alert.updated``. Its write
+        transactions serialize the ledger with Clear History and with the
+        API's "Expected" action, which shares this class.
     clock:
         Returns the current UTC time. Injected by tests.
     sensor_ip:
@@ -295,8 +296,8 @@ class ExposureLedger:
         if report.table is not None and any(not e.wan_service for e in report.table.entries):
             raise ValueError("Every port mapping entry must name its WAN service")
         pending = _Pending()
-        # The alert rows and their events commit together, under the ordering
-        # lock Clear History also takes. A cancelled audit rolls back whole.
+        # The alert rows and their events are one write transaction, which
+        # Clear History cannot interleave with. A cancelled audit rolls back whole.
         async with self._bus.transaction(self._db) as transaction:
             now_iso = _iso(self._clock())
             state = await self._load_state()
@@ -332,19 +333,14 @@ class ExposureLedger:
 
     async def record_status(self, status: str) -> None:
         """Record an audit that stopped before it read the router."""
-        async with self._bus.serialized():
-            try:
-                now_iso = _iso(self._clock())
-                state = await self._load_state()
-                state.last_run_at = now_iso
-                state.last_status = status
-                await self._save_state(state, now_iso)
-                await self._db.commit()
-            except BaseException:
-                # BaseException: a scheduler stop cancels the audit mid-write,
-                # and the open transaction must not survive the cancellation.
-                await self._db.rollback()
-                raise
+        # One write transaction: a scheduler stop that cancels the audit
+        # mid-write rolls it back whole.
+        async with write_transaction(self._db):
+            now_iso = _iso(self._clock())
+            state = await self._load_state()
+            state.last_run_at = now_iso
+            state.last_status = status
+            await self._save_state(state, now_iso)
 
     async def _apply_table(
         self, table: PortMappingTable, now_iso: str

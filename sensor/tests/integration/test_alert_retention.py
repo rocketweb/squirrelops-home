@@ -18,6 +18,8 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
+from squirrelops_home_sensor.db.coordinator import connect_database
+
 # -- Schema ----------------------------------------------------------
 
 SCHEMA_SQL = """
@@ -186,7 +188,7 @@ def _iso_at(dt: datetime) -> str:
 @pytest_asyncio.fixture
 async def db():
     """In-memory SQLite database with full schema."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON")
         await conn.executescript(SCHEMA_SQL)
@@ -773,14 +775,14 @@ class TestRetentionFailureSafety:
 
         db_path = tmp_path / "retention.db"
         old_event_seq: int
-        async with aiosqlite.connect(db_path) as conn:
+        async with connect_database(db_path) as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA foreign_keys = ON")
             await conn.executescript(SCHEMA_SQL)
             old_event_seq = await _insert_event(conn, created_at=OLD)
             await AlertRetentionService(db=conn, retention_days=90).purge()
 
-        async with aiosqlite.connect(db_path) as reopened:
+        async with connect_database(db_path) as reopened:
             row = await (
                 await reopened.execute(
                     "SELECT COUNT(*) FROM events WHERE seq = ?",

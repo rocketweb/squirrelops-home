@@ -29,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
 from clownpeanuts.services.http.nextjs import released_at
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.file_times import first_file_time, later_file_time
 from squirrelops_home_sensor.decoys.honey_names import (
     database_host,
@@ -157,13 +158,16 @@ class EventBusProtocol(Protocol):
 
 @runtime_checkable
 class DBProtocol(Protocol):
-    """Minimal DB interface for the orchestrator."""
+    """Minimal DB interface for the orchestrator.
+
+    The connection is the sensor's shared one: writes go inside its write
+    coordinator's ``transaction()``, which commits them, so the orchestrator
+    never commits or rolls back itself.
+    """
 
     async def execute(self, sql: str, parameters: Any = ...) -> Any: ...
 
     async def executemany(self, sql: str, parameters: Any) -> Any: ...
-
-    async def commit(self) -> None: ...
 
 
 # ---------------------------------------------------------------------------
@@ -540,13 +544,13 @@ class DecoyOrchestrator:
     async def _defer_bind(self, decoy_id: int, persisted_bind: str) -> None:
         """Keep active intent retryable without claiming an unreachable listener."""
         now = datetime.now(UTC).isoformat()
-        await self._db.execute(
-            """UPDATE decoys
-               SET status = 'degraded', bind_address = ?, updated_at = ?
-               WHERE id = ?""",
-            (_deferred_bind_marker(persisted_bind), now, decoy_id),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = 'degraded', bind_address = ?, updated_at = ?
+                   WHERE id = ?""",
+                (_deferred_bind_marker(persisted_bind), now, decoy_id),
+            )
 
     @property
     def max_decoys(self) -> int:
@@ -594,12 +598,15 @@ class DecoyOrchestrator:
                             )
                         await self._stop_listener(record.decoy)
                         record.health = DecoyHealth.STOPPED
-                await self._db.execute(
-                    "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
-                    (now, decoy_id),
-                )
+                    # Each stop is persisted as soon as its listener is down,
+                    # in a write transaction of its own: none spans a
+                    # listener stop or a withdrawal.
+                    async with transaction(self._db):
+                        await self._db.execute(
+                            "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
+                            (now, decoy_id),
+                        )
                 stopped.append(decoy_id)
-            await self._db.commit()
             return stopped
         except Exception:
             self._max_decoys = old_max
@@ -687,11 +694,11 @@ class DecoyOrchestrator:
         excess_rows = rows[self._max_decoys :]
         if excess_rows:
             now = datetime.now(UTC).isoformat()
-            await self._db.executemany(
-                "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
-                [(now, row["id"]) for row in excess_rows],
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.executemany(
+                    "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
+                    [(now, row["id"]) for row in excess_rows],
+                )
             logger.warning(
                 "Stopped %d persisted classic decoys above the current profile limit of %d",
                 len(excess_rows),
@@ -725,14 +732,14 @@ class DecoyOrchestrator:
                 )
                 await self.deploy_decoy(decoy)
                 now = datetime.now(UTC).isoformat()
-                await self._db.execute(
-                    """UPDATE decoys
-                       SET status = 'active', bind_address = ?, port = ?,
-                           failure_count = 0, last_failure_at = NULL, updated_at = ?
-                       WHERE id = ?""",
-                    (bind_address, decoy.port, now, row["id"]),
-                )
-                await self._db.commit()
+                async with transaction(self._db):
+                    await self._db.execute(
+                        """UPDATE decoys
+                           SET status = 'active', bind_address = ?, port = ?,
+                               failure_count = 0, last_failure_at = NULL, updated_at = ?
+                           WHERE id = ?""",
+                        (bind_address, decoy.port, now, row["id"]),
+                    )
                 resumed += 1
             except _BindAddressUnavailableError as exc:
                 await self._defer_bind(row["id"], row["bind_address"])
@@ -747,11 +754,11 @@ class DecoyOrchestrator:
                     "Failed to resume decoy '%s' (id=%d)", row["name"], row["id"],
                 )
                 now = datetime.now(UTC).isoformat()
-                await self._db.execute(
-                    "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
-                    (now, row["id"]),
-                )
-                await self._db.commit()
+                async with transaction(self._db):
+                    await self._db.execute(
+                        "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
 
         logger.info("Resumed %d active decoys from database", resumed)
         return resumed
@@ -813,11 +820,11 @@ class DecoyOrchestrator:
                 await self.deploy_decoy(decoy)
 
                 # Update port in DB (may have been OS-assigned from port=0)
-                await self._db.execute(
-                    "UPDATE decoys SET port = ?, updated_at = ? WHERE id = ?",
-                    (decoy.port, now, decoy.decoy_id),
-                )
-                await self._db.commit()
+                async with transaction(self._db):
+                    await self._db.execute(
+                        "UPDATE decoys SET port = ?, updated_at = ? WHERE id = ?",
+                        (decoy.port, now, decoy.decoy_id),
+                    )
 
                 # Publish full status for the app to pick up via WebSocket
                 await self._event_bus.publish(
@@ -842,11 +849,11 @@ class DecoyOrchestrator:
                 logger.exception("Failed to auto-deploy %s decoy", decoy_type)
                 if decoy is not None:
                     now = datetime.now(UTC).isoformat()
-                    await self._db.execute(
-                        "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
-                        (now, decoy.decoy_id),
-                    )
-                    await self._db.commit()
+                    async with transaction(self._db):
+                        await self._db.execute(
+                            "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
+                            (now, decoy.decoy_id),
+                        )
 
         logger.info(
             "Activated %d classic decoys (%d recovered, %d newly deployed)",
@@ -872,13 +879,13 @@ class DecoyOrchestrator:
             config["password_filename"] = self._credential_filename
 
         # Insert decoy row to get the ID
-        cursor = await self._db.execute(
-            """INSERT INTO decoys
-               (name, decoy_type, bind_address, port, status, config, created_at, updated_at)
-               VALUES (?, ?, ?, 0, 'active', ?, ?, ?)""",
-            (name, decoy_type, bind_address, json_mod.dumps(config), now, now),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                """INSERT INTO decoys
+                   (name, decoy_type, bind_address, port, status, config, created_at, updated_at)
+                   VALUES (?, ?, ?, 0, 'active', ?, ?, ?)""",
+                (name, decoy_type, bind_address, json_mod.dumps(config), now, now),
+            )
         decoy_id = cursor.lastrowid
 
         # The honey name is keyed on the decoy's ID, so bait is generated
@@ -913,18 +920,19 @@ class DecoyOrchestrator:
                 for cred in creds
             ]
 
-        # Persist planted credentials
-        for cred in creds:
-            await self._db.execute(
-                """INSERT INTO planted_credentials
-                   (credential_type, credential_value, planted_location,
-                    decoy_id, canary_hostname, created_at, file_modified_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (cred.credential_type, cred.credential_value,
-                 cred.planted_location, decoy_id, cred.canary_hostname, now,
-                 _stored_time(cred.modified_at)),
-            )
-        await self._db.commit()
+        # Persist planted credentials. Generation (key material included)
+        # is done above, outside the write transaction.
+        async with transaction(self._db):
+            for cred in creds:
+                await self._db.execute(
+                    """INSERT INTO planted_credentials
+                       (credential_type, credential_value, planted_location,
+                        decoy_id, canary_hostname, created_at, file_modified_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (cred.credential_type, cred.credential_value,
+                     cred.planted_location, decoy_id, cred.canary_hostname, now,
+                     _stored_time(cred.modified_at)),
+                )
 
         decoy = _create_decoy_instance(
             decoy_type=decoy_type,
@@ -950,12 +958,15 @@ class DecoyOrchestrator:
             is_parseable_ssh_key,
         )
 
-        cursor = await self._db.execute(
-            "SELECT * FROM planted_credentials WHERE decoy_id = ? ORDER BY id",
-            (decoy_id,),
-        )
-        rows = list(await cursor.fetchall())
-        rows = await self._serve_honey_env(decoy_id, rows)
+        # The rows read and any .env rewrite they decide are one write
+        # transaction.
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                "SELECT * FROM planted_credentials WHERE decoy_id = ? ORDER BY id",
+                (decoy_id,),
+            )
+            rows = list(await cursor.fetchall())
+            rows = await self._serve_honey_env(decoy_id, rows)
         credentials = [
             GeneratedCredential(
                 credential_type=row["credential_type"],
@@ -979,21 +990,34 @@ class DecoyOrchestrator:
             credential.planted_location for credential in served
             if credential.credential_type == "ssh_key"
         }
+        # Replacement keys are generated before the write transaction opens,
+        # then stored together.
+        replacements = []
         for location in sorted(invalid_locations - valid_locations):
             replacement = await asyncio.to_thread(CredentialGenerator().generate_ssh_key)
-            credential = GeneratedCredential(
-                credential_type="ssh_key", credential_value=replacement.credential_value,
-                planted_location=location,
+            replacements.append(
+                GeneratedCredential(
+                    credential_type="ssh_key",
+                    credential_value=replacement.credential_value,
+                    planted_location=location,
+                )
             )
-            await self._db.execute(
-                """INSERT INTO planted_credentials
-                   (credential_type, credential_value, planted_location, decoy_id, created_at)
-                   VALUES ('ssh_key', ?, ?, ?, ?)""",
-                (credential.credential_value, location, decoy_id, datetime.now(UTC).isoformat()),
-            )
-            served.append(credential)
-        if invalid_locations - valid_locations:
-            await self._db.commit()
+        if replacements:
+            async with transaction(self._db):
+                for credential in replacements:
+                    await self._db.execute(
+                        """INSERT INTO planted_credentials
+                           (credential_type, credential_value, planted_location,
+                            decoy_id, created_at)
+                           VALUES ('ssh_key', ?, ?, ?, ?)""",
+                        (
+                            credential.credential_value,
+                            credential.planted_location,
+                            decoy_id,
+                            datetime.now(UTC).isoformat(),
+                        ),
+                    )
+            served.extend(replacements)
             logger.info("Replaced invalid SSH bait for decoy %d; historical rows retained", decoy_id)
         return served
 
@@ -1073,14 +1097,14 @@ class DecoyOrchestrator:
         after = last_served if previous is None else max(previous, last_served)
         modified = _stored_time(later_file_time(after, datetime.now(UTC)))
         now = datetime.now(UTC).isoformat()
-        insert = await self._db.execute(
-            """INSERT INTO planted_credentials
-               (credential_type, credential_value, planted_location,
-                decoy_id, canary_hostname, created_at, file_modified_at)
-               VALUES ('env_file', ?, ?, ?, ?, ?, ?)""",
-            (value, current["planted_location"], decoy_id, host, now, modified),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            insert = await self._db.execute(
+                """INSERT INTO planted_credentials
+                   (credential_type, credential_value, planted_location,
+                    decoy_id, canary_hostname, created_at, file_modified_at)
+                   VALUES ('env_file', ?, ?, ?, ?, ?, ?)""",
+                (value, current["planted_location"], decoy_id, host, now, modified),
+            )
         logger.info(
             "Rewrote decoy %d's .env because %s; original row retained",
             decoy_id,
@@ -1116,11 +1140,11 @@ class DecoyOrchestrator:
         written = _loaded_time(current["created_at"]) or now
         latest = written if released < written < now else now
         modified = _stored_time(first_file_time(released, latest))
-        await self._db.execute(
-            "UPDATE planted_credentials SET file_modified_at = ? WHERE id = ?",
-            (modified, current["id"]),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                "UPDATE planted_credentials SET file_modified_at = ? WHERE id = ?",
+                (modified, current["id"]),
+            )
         dated = {key: current[key] for key in current.keys()}
         dated["file_modified_at"] = modified
         return [dated if row["id"] == current["id"] else row for row in rows]
@@ -1588,11 +1612,11 @@ class DecoyOrchestrator:
             return await self._enable_decoy(decoy_id)
 
     async def _release_hold(self, decoy_id: int) -> None:
-        cursor = await self._db.execute(
-            "UPDATE decoys SET held_for_operator = 0 WHERE id = ? AND held_for_operator = 1",
-            (decoy_id,),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                "UPDATE decoys SET held_for_operator = 0 WHERE id = ? AND held_for_operator = 1",
+                (decoy_id,),
+            )
         if cursor.rowcount:
             logger.info("Operator released the restart hold on decoy %d", decoy_id)
 
@@ -1681,23 +1705,23 @@ class DecoyOrchestrator:
                 return False
             logger.exception("Failed to enable classic decoy %d", decoy_id)
             now = datetime.now(UTC).isoformat()
-            await self._db.execute(
-                "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
-                (now, decoy_id),
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE id = ?",
+                    (now, decoy_id),
+                )
             return False
 
         now = datetime.now(UTC).isoformat()
-        await self._db.execute(
-            """UPDATE decoys
-               SET status = 'active', bind_address = ?, port = ?,
-                   failure_count = 0, last_failure_at = NULL,
-                   held_for_operator = 0, updated_at = ?
-               WHERE id = ?""",
-            (bind_address, decoy.port, now, decoy_id),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = 'active', bind_address = ?, port = ?,
+                       failure_count = 0, last_failure_at = NULL,
+                       held_for_operator = 0, updated_at = ?
+                   WHERE id = ?""",
+                (bind_address, decoy.port, now, decoy_id),
+            )
         if after_scan:
             # No operator request is waiting on this result, so tell clients.
             await self._publish_status(decoy_id)
@@ -1731,13 +1755,13 @@ class DecoyOrchestrator:
             record.health = DecoyHealth.STOPPED
 
         now = datetime.now(UTC).isoformat()
-        await self._db.execute(
-            """UPDATE decoys
-               SET status = 'stopped', held_for_operator = 0, updated_at = ?
-               WHERE id = ?""",
-            (now, decoy_id),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = 'stopped', held_for_operator = 0, updated_at = ?
+                   WHERE id = ?""",
+                (now, decoy_id),
+            )
         return True
 
     # -----------------------------------------------------------------
