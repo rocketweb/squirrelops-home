@@ -487,3 +487,60 @@ async def test_replay_pages_through_committed_events_up_to_where_it_began(
         assert [frame["type"] for frame in await _replayed(db, 5)] == ["event", "replay_complete"]
     finally:
         await db.close()
+
+
+async def test_a_cancelled_clear_history_never_closes_the_backup_under_the_copy(
+    tmp_path, monkeypatch
+) -> None:
+    """Found by the write stress test with fresh seeds (a segfault in
+    ``sqlite3_backup_step`` and ``sqlite3_backup_finish``, also seen before
+    WAL). Clear History copies the database on the shared connection's
+    thread. A cancellation of the clear arrived on the event loop while the
+    copy ran, and the loop closed the backup's target connection under it.
+    Fails at the parent commit: the target is closed while the copy is still
+    running."""
+    import threading
+    import time
+
+    from squirrelops_home_sensor.alerts import history
+
+    db, bus, _ = await _open(tmp_path)
+    started = threading.Event()
+    finished = threading.Event()
+    closed_during_copy: list[bool] = []
+    real_connect = sqlite3.connect
+
+    class Target(sqlite3.Connection):
+        def close(self) -> None:
+            closed_during_copy.append(started.is_set() and not finished.is_set())
+            super().close()
+
+    def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        return real_connect(*args, factory=Target, **kwargs)
+
+    def slow_copy(target: sqlite3.Connection) -> None:
+        started.set()
+        try:
+            time.sleep(0.3)
+            db._conn.backup(target)
+        finally:
+            finished.set()
+
+    async def backup(target: sqlite3.Connection, **_: Any) -> None:
+        await db._execute(slow_copy, target)
+
+    monkeypatch.setattr(history.sqlite3, "connect", connect)
+    monkeypatch.setattr(db, "backup", backup)
+    try:
+        clear = asyncio.create_task(
+            history.clear_alert_history(db, backup_dir=tmp_path / "backups", event_bus=bus)
+        )
+        assert await asyncio.to_thread(started.wait, 5)
+        clear.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await clear
+        assert closed_during_copy and not any(closed_during_copy)
+        assert not list((tmp_path / "backups").iterdir())
+    finally:
+        monkeypatch.undo()
+        await db.close()

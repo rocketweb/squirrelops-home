@@ -193,19 +193,48 @@ def _check_backup(backup_path: Path) -> None:
 
 async def _backup(db: aiosqlite.Connection, backup_path: Path) -> None:
     """Copy the database to a private file. Run with the write coordinator
-    held and no transaction open (``before_begin``)."""
+    held and no transaction open (``before_begin``).
+
+    The copy runs on the shared connection's thread and uses ``target``
+    until it finishes, so ``target`` is closed only after it has, whatever
+    arrives meanwhile: closing it under a running copy crashes the process
+    inside SQLite. A cancellation is delivered once the copy has stopped
+    and its file is removed.
+    """
     target = sqlite3.connect(str(backup_path), check_same_thread=False)
+    copy: asyncio.Future[None] | None = None
+    cancelled = False
     try:
         os.chmod(backup_path, 0o600)
-        await db.backup(target)
+        copy = asyncio.ensure_future(db.backup(target))
+        while not copy.done():
+            try:
+                await asyncio.shield(copy)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        if not cancelled:
+            copy.result()
     except BaseException:
+        if copy is not None and not copy.done():
+            # Only an error before the copy was scheduled gets here with it
+            # still running; wait for it all the same.
+            await asyncio.wait([copy])
         target.close()
-        backup_path.unlink(missing_ok=True)
-        for sidecar in _sidecars(backup_path):
-            sidecar.unlink(missing_ok=True)
+        _remove_backup(backup_path)
         raise
     target.close()
+    if cancelled:
+        _remove_backup(backup_path)
+        raise asyncio.CancelledError
     await asyncio.to_thread(_check_backup, backup_path)
+
+
+def _remove_backup(backup_path: Path) -> None:
+    backup_path.unlink(missing_ok=True)
+    for sidecar in _sidecars(backup_path):
+        sidecar.unlink(missing_ok=True)
 
 
 async def clear_alert_history(
