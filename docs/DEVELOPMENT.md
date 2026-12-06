@@ -122,6 +122,15 @@ Useful flags:
 | `--config path/to/config.yaml` | Custom config file |
 | `--no-tls` | Disable TLS and force a loopback-only bind (for quick testing) |
 
+With TLS the API listens on the helper-verified LAN address and `127.0.0.1`
+on macOS, and on `127.0.0.1` alone where no LAN is verified (a Linux source
+run without the network helper). Set `sensor.bind_addresses` (or
+`SQUIRRELOPS_SENSOR__BIND_ADDRESSES=198.51.100.7,127.0.0.1`) to choose the
+addresses yourself; see "Where the Sensor API Listens" in the
+[User Guide](USER_GUIDE.md). A source run on a Mac that also runs the packaged
+sensor needs another `--port`: port 8443 on `127.0.0.1` is already taken, and
+the sensor exits with code 78 after saying so.
+
 ### macOS App
 
 ```bash
