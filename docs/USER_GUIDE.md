@@ -1158,10 +1158,12 @@ Connection-count changes alone are not redelivered.
 
 New Device, Device Needs Verification, and MAC Address Changed alerts name the
 device the way the Devices list does: your name for it, then its hostname, then
-its hardware address. The sensor usually sees a device before it learns the
-device's name, so the first title can show only the hardware address. When the
-device is named later, by its hostname or by you, the alert's title changes to
-match. That change is not news: it is not sent to any alert method and posts no
+its model, then its vendor with the kind of device (for example "TP-Link
+Router"), then its vendor alone. Only a device the list has no name for shows
+its hardware address. The sensor usually sees a device before it learns much
+about it, so the first title can show less than the device is later known by.
+When the device is named later, by its hostname, by what the sensor learns of
+it, or by you, the alert's title changes to match. That change is not news: it is not sent to any alert method and posts no
 notification.
 
 **Delivery to Slack, the Automation Webhook, Home Assistant Events, and push is

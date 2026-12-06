@@ -16,9 +16,11 @@ One alert per device per kind, keyed through ``issue_key``, so a flapping
 device cannot page repeatedly.
 
 A title names the device the way the Devices list does: the operator's name,
-then the hostname, then the hardware address. ARP usually sees a device before
-mDNS, DHCP, or the operator names it, so a title written then carries the
-hardware address. ``device.updated`` (and a rename through the API) brings
+then the hostname, then the model, then the vendor with the kind of device
+("TP-Link Router"), then the vendor alone, and the hardware address only where
+the list has no name at all. ARP usually sees a device before mDNS, DHCP, or
+the operator names it, so a title written then can carry less than the device
+is later known by. ``device.updated`` (and a rename through the API) brings
 every alert of the device up to its current name with an ``alert.updated``
 marked ``update_kind: renamed``, which the app shows and outbound delivery
 does not send. Device alerts do not join incidents: an
@@ -259,8 +261,8 @@ class DeviceAlertHandler:
 
     async def _device_row(self, device_id: int) -> aiosqlite.Row | None:
         async with self._db.execute(
-            "SELECT id, ip_address, mac_address, hostname, vendor, custom_name "
-            "FROM devices WHERE id = ?",
+            "SELECT id, ip_address, mac_address, hostname, vendor, custom_name, "
+            "model_name, device_type FROM devices WHERE id = ?",
             (device_id,),
         ) as cursor:
             return await cursor.fetchone()
@@ -378,7 +380,8 @@ class DeviceAlertHandler:
 
 _DEVICE_ALERTS = f"""
     SELECT a.*, d.custom_name AS device_custom_name, d.hostname AS device_hostname,
-           d.mac_address AS device_mac_address
+           d.model_name AS device_model_name, d.vendor AS device_vendor,
+           d.device_type AS device_device_type, d.mac_address AS device_mac_address
     FROM home_alerts a JOIN devices d ON d.id = a.device_id
     WHERE a.alert_type IN ({",".join("?" for _ in _TITLE_PREFIX)})
 """
@@ -461,6 +464,9 @@ def _renamed(row: aiosqlite.Row) -> str | None:
         {
             "custom_name": row["device_custom_name"],
             "hostname": row["device_hostname"],
+            "model_name": row["device_model_name"],
+            "vendor": row["device_vendor"],
+            "device_type": row["device_device_type"],
             "mac_address": row["device_mac_address"] or row["source_mac"],
         }
     )
@@ -491,13 +497,46 @@ def _text(value: object) -> str | None:
     return None
 
 
+# The kind-of-device words the app's Devices list puts after a vendor
+# (DeviceSummary+ViewHelpers.swift, deviceTypeDisplayNames). A test reads the
+# app's table and fails if the two differ.
+DEVICE_KIND_LABELS: dict[str, str] = {
+    "computer": "Computer",
+    "smartphone": "Phone",
+    "smart_tv": "TV",
+    "speaker": "Speaker",
+    "smart_speaker": "Speaker",
+    "network_equipment": "Router",
+    "nas": "NAS",
+    "sbc": "SBC",
+    "camera": "Camera",
+    "streaming": "Streaming",
+    "thermostat": "Thermostat",
+    "smart_home": "Smart Home",
+    "smart_lighting": "Light",
+    "iot_device": "IoT Device",
+    "gaming_console": "Console",
+    "game_console": "Console",
+}
+
+
 def _display_name(fields: Any) -> str:
-    """Operator name, then hostname, then the hardware address."""
-    for key in ("custom_name", "hostname", "mac_address"):
-        value = _text(fields[key] if not isinstance(fields, dict) else fields.get(key))
+    """The name the Devices list shows, else the hardware address."""
+
+    def field(key: str) -> str | None:
+        if isinstance(fields, dict):
+            return _text(fields.get(key))
+        return _text(fields[key]) if key in fields.keys() else None
+
+    for key in ("custom_name", "hostname", "model_name"):
+        value = field(key)
         if value:
             return value
-    return "unknown device"
+    vendor = field("vendor")
+    if vendor and vendor != "Unknown":
+        kind = DEVICE_KIND_LABELS.get(field("device_type") or "")
+        return _text(f"{vendor} {kind}" if kind else vendor) or vendor
+    return field("mac_address") or "unknown device"
 
 
 def _device_detail(payload: dict[str, Any]) -> dict[str, Any]:
