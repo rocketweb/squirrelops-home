@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import os
@@ -385,6 +386,81 @@ class DeepDecoyOrchestrator:
             freshly_allocated=True,
         )
 
+    def _on_current_network(self, address: str) -> bool:
+        try:
+            return ipaddress.IPv4Address(address) in ipaddress.IPv4Network(
+                self._ip_manager.subnet, strict=False
+            )
+        except ValueError:
+            return True  # Not an address to judge; the helper decides as before.
+
+    async def _retire_off_network(self, host_id: int, virtual_ip: str) -> bool:
+        """Retire a Studio host saved on another network, records kept.
+
+        Its address is withdrawn first (absent is success). Returns False,
+        retiring nothing, if it could not be.
+        """
+        if not await self._ip_manager.remove_alias(virtual_ip):
+            logger.error(
+                "Studio Build Mac address %s from a previous network could not "
+                "be withdrawn",
+                virtual_ip,
+            )
+            return False
+        now = datetime.now(UTC).isoformat()
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                """SELECT id, name, port FROM decoys
+                   WHERE host_id = ? AND decoy_type = 'deep' AND retired_at IS NULL
+                   ORDER BY port, id""",
+                (host_id,),
+            )
+            services = list(await cursor.fetchall())
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = 'stopped', retired_at = ?,
+                       retirement_reason = 'network_changed', updated_at = ?
+                   WHERE host_id = ? AND retired_at IS NULL""",
+                (now, now, host_id),
+            )
+            await self._db.execute(
+                """UPDATE decoy_hosts
+                   SET retired_at = ?, retirement_reason = 'network_changed',
+                       updated_at = ?
+                   WHERE id = ?""",
+                (now, now, host_id),
+            )
+            await self._db.execute(
+                "DELETE FROM virtual_ips WHERE ip_address = ?", (virtual_ip,)
+            )
+        logger.warning(
+            "Retired the saved Studio Build Mac at %s: it is outside the current "
+            "network %s. Its records are kept for history; a new one is set up "
+            "on this network.",
+            virtual_ip,
+            self._ip_manager.subnet,
+        )
+        for service in services:
+            try:
+                await self._event_bus.publish(
+                    "decoy.status_changed",
+                    {
+                        "id": service["id"],
+                        "name": service["name"],
+                        "decoy_type": "deep",
+                        "bind_address": virtual_ip,
+                        "port": service["port"],
+                        "status": "removed",
+                    },
+                )
+            except Exception:
+                logger.exception(
+                    "Studio service %d was retired but its removal event could "
+                    "not be published",
+                    service["id"],
+                )
+        return True
+
     async def _service_ids(self, host_id: int) -> dict[int, int]:
         cursor = await self._db.execute(
             """SELECT id, port FROM decoys
@@ -403,6 +479,16 @@ class DeepDecoyOrchestrator:
         primary_id = int(row["id"])
         host_id = int(row["deep_host_id"])
         virtual_ip = str(row["bind_address"])
+        if not freshly_allocated and not self._on_current_network(virtual_ip):
+            # Saved on a network the sensor has left: the helper would refuse
+            # to quarantine or publish it. A new host on this network takes
+            # its place.
+            if not await self._retire_off_network(host_id, virtual_ip):
+                return self._failed(
+                    "The Studio address from the previous network could not be "
+                    "withdrawn. Check the privileged helper."
+                )
+            return await self._provision()
         service_ids = await self._service_ids(host_id)
         if set(service_ids) != {service[0] for service in _SERVICES}:
             logger.error("Deep-decoy service set is incomplete")

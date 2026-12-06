@@ -328,6 +328,12 @@ def patched(mock_subsystems: dict[str, Any]):
                 mock_subsystems["bind_listen_sockets"],
             )
         )
+        mock_subsystems["withdraw_leftover_aliases"] = stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.withdraw_leftover_aliases",
+                new_callable=AsyncMock,
+            )
+        )
         stack.enter_context(
             patch(
                 "squirrelops_home_sensor.__main__.create_mdns_advertiser",
@@ -520,6 +526,9 @@ class TestEntryPointStartup:
         await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
 
         mock_subsystems["open_db"].assert_called_once()
+        # This run reconciled its own saved virtual IPs; shutdown removes its
+        # aliases through the IP manager, not the leftover withdrawal.
+        mock_subsystems["withdraw_leftover_aliases"].assert_not_awaited()
         # The migrations get the config the sensor starts with: V23 reads
         # each delivery method's minimum severity from it.
         mock_subsystems["run_migrations"].assert_called_once_with(
@@ -566,6 +575,11 @@ class TestEntryPointStartup:
         mock_subsystems["create_scan_loop"].assert_not_called()
         mock_subsystems["create_orchestrator"].assert_not_called()
         mock_subsystems["db"].close.assert_awaited()
+        # The exit came before the saved virtual IPs were reconciled, so any
+        # alias a crashed earlier run left is withdrawn on the way out.
+        mock_subsystems["withdraw_leftover_aliases"].assert_awaited_once_with(
+            mock_subsystems["db"], mock_subsystems["load_config"].return_value
+        )
 
     @pytest.mark.asyncio
     async def test_a_current_schema_clears_an_earlier_failure_report(
@@ -595,6 +609,9 @@ class TestEntryPointStartup:
         with pytest.raises(RuntimeError, match="LAN unavailable"):
             await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
         mock_subsystems["open_db"].assert_not_called()
+        # Before the database opens (and the API port is held) no network
+        # state is touched.
+        mock_subsystems["withdraw_leftover_aliases"].assert_not_awaited()
         mock_subsystems["create_scan_loop"].assert_not_called()
         mock_subsystems["create_scouts_subsystem"].assert_not_called()
 
@@ -1445,3 +1462,48 @@ class TestCLIParsing:
         assert args.config == "my.yaml"
         assert args.port == 7777
         assert args.no_tls is True
+
+
+class TestLeftoverAliasWithdrawal:
+    """A run that exits before reconciling its saved virtual IPs withdraws
+    the aliases a crashed earlier run left (fifth release review)."""
+
+    @pytest.mark.asyncio
+    async def test_withdraws_every_live_saved_alias_and_changes_no_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from squirrelops_home_sensor import __main__ as main_module
+        from squirrelops_home_sensor.db.coordinator import transaction
+        from squirrelops_home_sensor.privileged import helper
+
+        db = await main_module.open_db(tmp_path / "squirrelops.db")
+        try:
+            await main_module.run_migrations(db)
+            async with transaction(db):
+                await db.execute(
+                    """INSERT INTO virtual_ips (ip_address, interface, created_at, released_at)
+                       VALUES ('192.0.2.200', 'en0', 'x', NULL),
+                              ('10.0.0.200', 'en7', 'x', NULL),
+                              ('192.0.2.201', 'en0', 'x', '2026-12-05T00:00:00Z')"""
+                )
+            removed: list[tuple[str, str]] = []
+
+            class Ops:
+                async def remove_ip_alias(self, ip: str, interface: str = "en0") -> bool:
+                    removed.append((ip, interface))
+                    return ip != "10.0.0.200"
+
+            monkeypatch.setattr(helper, "create_privileged_ops", lambda: Ops())
+
+            assert await main_module.withdraw_leftover_aliases(db, {}) == 0
+            assert removed == []
+
+            config = {"_lan_context": {"interface": "en0"}}
+            assert await main_module.withdraw_leftover_aliases(db, config) == 1
+            assert sorted(removed) == [("10.0.0.200", "en7"), ("192.0.2.200", "en0")]
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM virtual_ips WHERE released_at IS NULL"
+            )
+            assert (await cursor.fetchone())[0] == 2
+        finally:
+            await db.close()

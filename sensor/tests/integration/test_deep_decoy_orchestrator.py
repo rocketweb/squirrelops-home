@@ -34,6 +34,8 @@ class _SecretStore:
 
 
 class _IPManager:
+    subnet = "192.0.2.0/24"
+
     def __init__(self, calls: list[str]) -> None:
         self.calls = calls
         self.free = True
@@ -943,3 +945,79 @@ async def test_deep_trips_keep_the_hardware_seen_when_their_telemetry_arrived(tm
         assert len(trips) == 4
         assert {trip["source_hardware"]["mac"] for trip in trips} == {peer_mac}
         await orchestrator.stop_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intentionally_stopped", [False, True], ids=["active", "user-stopped"])
+async def test_a_studio_saved_on_another_network_is_retired_and_set_up_anew(
+    tmp_path, caplog, intentionally_stopped,
+) -> None:
+    """Fifth release review, High 4, for the Studio Build Mac. Its saved
+    address from the previous network can never be quarantined or published
+    again (the helper refuses an unowned address outside the current
+    subnet), so the host stayed degraded on every launch. It is now retired,
+    records kept, and a new one is set up on this network when the host is
+    meant to run; an operator stop is kept until the operator enables it."""
+    import logging
+
+    calls: list[str] = []
+    async with connect_database(tmp_path / "moved.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        first, _ = await _orchestrator(db, calls)
+        assert await first.start()
+        old_host = first._active
+        assert old_host is not None
+        if intentionally_stopped:
+            assert await first.disable(old_host.primary_id)
+        await first.stop_all()
+
+        second, events = await _orchestrator(db, calls)
+        moved = cast(_IPManager, second._ip_manager)
+        moved.subnet = "198.51.100.0/24"
+
+        async def allocate_on_new_network(count: int) -> list[str]:
+            calls.append("allocate")
+            return ["198.51.100.240"]
+
+        moved.allocate_verified = allocate_on_new_network  # type: ignore[method-assign]
+        calls.clear()
+        with caplog.at_level(logging.WARNING):
+            if intentionally_stopped:
+                assert await second.start() is False
+                assert calls == []
+                assert await second.enable(old_host.primary_id)
+            else:
+                assert await second.start()
+        try:
+            assert second._active is not None
+            assert second._active.virtual_ip == "198.51.100.240"
+            assert not any("quarantine:192.0.2.240" in call for call in calls)
+            assert calls[0] == "alias:remove:192.0.2.240"
+            retired = await (
+                await db.execute(
+                    """SELECT COUNT(*) AS n FROM decoys
+                       WHERE host_id = ? AND retirement_reason = 'network_changed'
+                         AND retired_at IS NOT NULL""",
+                    (old_host.host_id,),
+                )
+            ).fetchone()
+            assert retired["n"] == 5
+            host = await (
+                await db.execute(
+                    "SELECT retirement_reason FROM decoy_hosts WHERE id = ?",
+                    (old_host.host_id,),
+                )
+            ).fetchone()
+            assert host["retirement_reason"] == "network_changed"
+            assert sorted(
+                payload["id"] for kind, payload in events.items
+                if kind == "decoy.status_changed" and payload["status"] == "removed"
+            ) == sorted(old_host.service_ids.values())
+            warnings = [
+                r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING and "192.0.2.240" in r.getMessage()
+            ]
+            assert len(warnings) == 1 and "outside the current network" in warnings[0]
+        finally:
+            await second.stop_all()
