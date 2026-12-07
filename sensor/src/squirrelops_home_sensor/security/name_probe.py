@@ -116,8 +116,8 @@ def name_probe_enabled(config: dict[str, Any]) -> bool:
 
 
 class NameProbeTransport(Protocol):
-    # Whether one lookup uses a single protocol, as on Linux, or every
-    # protocol the host sends at once, as on macOS.
+    # Whether one lookup uses a single protocol, as a real lookup does, or
+    # every protocol the transport offers at once.
     one_protocol_per_lookup: bool
 
     async def protocols(self) -> frozenset[str]: ...
@@ -128,7 +128,10 @@ class NameProbeTransport(Protocol):
 
 
 class MacOSNameProbeTransport:
-    """macOS resolves short names over mDNS and NetBIOS, never LLMNR."""
+    """macOS looks names up over NetBIOS, as its SMB clients do (``MACOS_WIRE``).
+
+    Without a subnet to broadcast on it offers no protocol, and rounds skip.
+    """
 
     one_protocol_per_lookup = MACOS_WIRE.one_protocol_per_lookup
 
@@ -140,9 +143,7 @@ class MacOSNameProbeTransport:
             interface_ip=interface_ip,
             lan=subnet,
         )
-        self._protocols = frozenset(
-            {PROTOCOL_MDNS} | ({PROTOCOL_NBNS} if broadcast else set())
-        )
+        self._protocols = frozenset({PROTOCOL_NBNS} if broadcast else ())
 
     async def protocols(self) -> frozenset[str]:
         return self._protocols

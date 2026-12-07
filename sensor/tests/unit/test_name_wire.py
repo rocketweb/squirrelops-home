@@ -210,9 +210,18 @@ def test_subnet_broadcast() -> None:
 
 
 def test_platform_profiles_follow_the_platform_table() -> None:
-    # macOS: mDNS and NetBIOS, never LLMNR. Linux: no NetBIOS.
-    assert MACOS_WIRE.llmnr_qtypes == () and MACOS_WIRE.nbns_retransmit
+    # macOS: NetBIOS only. Linux: no NetBIOS.
+    assert MACOS_WIRE.mdns_qtypes == () and MACOS_WIRE.llmnr_qtypes == ()
+    assert MACOS_WIRE.nbns_retransmit
     assert not LINUX_WIRE.nbns_retransmit and LINUX_WIRE.llmnr_qtypes
+
+
+def test_macos_netbios_follows_its_smb_clients() -> None:
+    # smbutil, mount_smbfs and Finder each send two broadcasts, 0.5 s apart
+    # (macOS lab capture, 2026-12-07). A real lookup uses one protocol.
+    assert MACOS_WIRE.nbns_retransmit.choices == ((1, (0.0, 0.5)),)
+    assert MACOS_WIRE.nbns_suffix == 0x20 and MACOS_WIRE.nbns_flags == 0x0110
+    assert MACOS_WIRE.one_protocol_per_lookup is True
 
 
 def test_linux_llmnr_follows_systemd_resolved() -> None:

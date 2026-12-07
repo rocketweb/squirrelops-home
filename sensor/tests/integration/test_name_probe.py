@@ -213,7 +213,7 @@ async def test_a_source_answering_two_invented_names_raises_one_critical_alert(d
 
 
 @pytest.mark.asyncio
-async def test_macos_style_lookups_send_every_protocol_together(db, event_bus) -> None:
+async def test_a_transport_that_groups_protocols_sends_them_together(db, event_bus) -> None:
     network = StubNetwork(poison_all=POISONER_IP)
     await _probe(db, event_bus, network).run_round(follow_up=True)
     assert network.sent == [PROTOCOLS, PROTOCOLS]
@@ -255,8 +255,18 @@ def test_lookup_protocols() -> None:
     assert len(lookup_protocols(both, one_per_lookup=True)) == 1
 
 
+@pytest.mark.asyncio
+async def test_macos_looks_names_up_over_netbios_only() -> None:
+    # On macOS an mDNS answer sent to the responder port reaches mDNSResponder,
+    # not the sensor, so the sensor looks names up the way its SMB clients do.
+    on_lan = MacOSNameProbeTransport(subnet="192.0.2.0/24", interface_ip=SENSOR_IP)
+    assert await on_lan.protocols() == frozenset({"nbns"})
+    no_subnet = MacOSNameProbeTransport(subnet=None, interface_ip=SENSOR_IP)
+    assert await no_subnet.protocols() == frozenset()
+
+
 def test_platform_transports_say_how_a_lookup_groups_protocols() -> None:
-    assert MacOSNameProbeTransport.one_protocol_per_lookup is False
+    assert MacOSNameProbeTransport.one_protocol_per_lookup is True
     assert LinuxLocalNameProbeTransport.one_protocol_per_lookup is True
     assert SidecarNameProbeTransport.one_protocol_per_lookup is True
 
@@ -1176,7 +1186,7 @@ async def test_every_transport_carries_the_plan_and_the_lan(monkeypatch) -> None
     assert mac._local.lan == "192.0.2.0/24"
     probe = AsyncMock(return_value=[])
     monkeypatch.setattr(mac._local, "probe", probe)
-    await mac.probe("old-nas", {"mdns"}, plan)
+    await mac.probe("old-nas", {"nbns"}, plan)
     assert probe.await_args.args[2] is plan
 
     built = AsyncMock(return_value=AsyncMock(probe=AsyncMock(return_value=[])))

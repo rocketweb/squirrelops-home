@@ -1,21 +1,9 @@
 {
-  "mdns_qtypes": [
-    1,
-    28
-  ],
+  "mdns_qtypes": [],
   "mdns_qtypes_v6": [],
-  "mdns_from_responder_port": true,
+  "mdns_from_responder_port": false,
   "mdns_retransmit": {
-    "choices": [
-      [
-        1,
-        [
-          0.0,
-          1.0,
-          3.0
-        ]
-      ]
-    ]
+    "choices": []
   },
   "llmnr_qtypes": [],
   "llmnr_qtypes_v6": [],
@@ -34,14 +22,13 @@
         1,
         [
           0.0,
-          0.75,
-          1.5
+          0.5
         ]
       ]
     ]
   },
   "window_seconds": 4.0,
-  "one_protocol_per_lookup": false,
+  "one_protocol_per_lookup": true,
   "connect_back": {
     "smb": {
       "port": 445,

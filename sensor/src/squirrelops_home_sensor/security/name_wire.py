@@ -192,8 +192,8 @@ class WireProfile:
     nbns_flags: int
     nbns_retransmit: RetransmitSchedule
     window_seconds: float
-    # True where a real lookup uses one protocol: a name is either looked up
-    # bare (LLMNR) or as NAME.local (mDNS), never both at once.
+    # True where a real lookup uses one protocol: a name is looked up bare
+    # (LLMNR, NetBIOS) or as NAME.local (mDNS), never several at once.
     one_protocol_per_lookup: bool
     connect_back: ConnectBackProfile
 
@@ -213,12 +213,18 @@ class WireProfile:
 # Values below follow the platform resolvers as documented and observed; the
 # differential capture review (spec checklist item 5) is the authority and
 # may change any of them. They are protocol behaviour, not identity.
-# macOS over IPv6 is not measured yet, so it sends IPv4 only for now.
+# macOS looks names up the way its SMB clients do (smbutil, mount_smbfs and
+# Finder's Connect to Server): NetBIOS alone, two broadcasts 0.5 s apart, as
+# the 2026-12-07 capture measured. It sends no mDNS: an answer to an mDNS
+# query sent from the responder port comes back unicast to that port, and on
+# macOS mDNSResponder, not this socket, receives it, so an mDNS lookup could
+# never be answered here; and one sent from any other port is not what
+# mDNSResponder sends.
 MACOS_WIRE = WireProfile(
-    mdns_qtypes=(QTYPE_A, QTYPE_AAAA),
+    mdns_qtypes=(),
     mdns_qtypes_v6=(),
-    mdns_from_responder_port=True,
-    mdns_retransmit=fixed_schedule(0.0, 1.0, 3.0),
+    mdns_from_responder_port=False,
+    mdns_retransmit=fixed_schedule(),
     llmnr_qtypes=(),
     llmnr_qtypes_v6=(),
     llmnr_multicast_ttl=1,
@@ -228,9 +234,9 @@ MACOS_WIRE = WireProfile(
     llmnr_loop=None,
     nbns_suffix=0x20,
     nbns_flags=0x0110,
-    nbns_retransmit=fixed_schedule(0.0, 0.75, 1.5),
+    nbns_retransmit=fixed_schedule(0.0, 0.5),
     window_seconds=4.0,
-    one_protocol_per_lookup=False,
+    one_protocol_per_lookup=True,
     connect_back=MACOS_CLIENTS,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's

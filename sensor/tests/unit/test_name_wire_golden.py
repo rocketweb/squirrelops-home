@@ -215,7 +215,6 @@ def _macos() -> MacOSNameProbeTransport:
 
 
 CASES: dict[str, tuple[str, Any]] = {
-    "macos-mdns": (PROTOCOL_MDNS, _macos),
     "macos-nbns": (PROTOCOL_NBNS, _macos),
     "linux-mdns": (PROTOCOL_MDNS, lambda: _linux(answer_ends_both=False)),
     "linux-llmnr": (PROTOCOL_LLMNR, lambda: _linux(answer_ends_both=False)),
