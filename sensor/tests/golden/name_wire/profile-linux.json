@@ -46,6 +46,7 @@
   },
   "nbns_suffix": 32,
   "nbns_flags": 272,
+  "nbns_zero_txid": false,
   "nbns_retransmit": {
     "choices": []
   },

@@ -1836,12 +1836,14 @@ at the next scheduled time, which can be hours later. The sensor also confirms
 a finding before it alerts, so an alert can take a day or more to appear after
 a device starts answering.
 
-On the macOS sensor the lookups use multicast DNS and, when the sensor knows
-its subnet, NetBIOS. A Linux sensor uses only the protocols its host's resolver
+On the macOS sensor the lookups use NetBIOS, the protocol the Mac's own
+file-sharing clients use, and only when the sensor knows its subnet; without
+one it sends nothing. A Linux sensor uses only the protocols its host's resolver
 uses, which can be none. It cannot catch a device that only listens, a device
 that answers only particular names or particular devices, answers over a
-protocol the sensor does not use, devices on another subnet or VLAN, or a DNS
-server that gives false answers.
+protocol the sensor does not use (on macOS, a device that answers only
+multicast DNS), devices on another subnet or VLAN, or a DNS server that gives
+false answers.
 
 ### Credential Decoys
 

@@ -355,8 +355,8 @@ would otherwise be pinned as absent and later reported as new.
 
 When the operator turns on **Detect name poisoning**, the sensor looks up names
 that no device on the network owns, over the name protocols its host uses:
-mDNS and NetBIOS on macOS, and on Linux whichever of mDNS and LLMNR the host's
-resolver uses. A device that answers is the evidence. The setting is off by
+NetBIOS on macOS, as its file-sharing clients use it, and on Linux whichever of
+mDNS and LLMNR the host's resolver uses. A device that answers is the evidence. The setting is off by
 default, and changing it is a paired-client action behind mutual TLS
 (`PUT /config`).
 

@@ -10,6 +10,7 @@ import asyncio
 import socket
 import struct
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -222,6 +223,8 @@ def test_macos_netbios_follows_its_smb_clients() -> None:
     assert MACOS_WIRE.nbns_retransmit.choices == ((1, (0.0, 0.5)),)
     assert MACOS_WIRE.nbns_suffix == 0x20 and MACOS_WIRE.nbns_flags == 0x0110
     assert MACOS_WIRE.one_protocol_per_lookup is True
+    # smbutil and mount_smbfs send transaction ID 0 on every query.
+    assert MACOS_WIRE.nbns_zero_txid is True
 
 
 def test_linux_llmnr_follows_systemd_resolved() -> None:
@@ -425,6 +428,54 @@ async def test_silent_network_sees_full_retransmission_and_no_answers() -> None:
     assert len(nbns_stub.received) == len(FAST_WIRE.nbns_retransmit.draw())
     # Every retransmission repeats the same transaction.
     assert len({packet for packet in nbns_stub.received}) == 1
+
+
+@pytest.mark.asyncio
+async def test_netbios_sends_transaction_id_zero_where_the_platform_does() -> None:
+    nbns_t, nbns_stub, nbns_port = await _stub(
+        lambda q: nbns_answer(struct.unpack("!H", q[:2])[0], _decode_nbns_query_name(q), POISON)
+    )
+    try:
+        transport = LocalNameProbeTransport(
+            wire=replace(FAST_WIRE, nbns_zero_txid=True),
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        answers = await transport.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    assert [struct.unpack("!H", q[:2])[0] for q in nbns_stub.received] == [0]
+    # The answer echoes ID 0 and still counts.
+    assert [a.address for a in answers] == [POISON]
+
+
+@pytest.mark.asyncio
+async def test_resends_are_timed_from_when_the_first_send_went_out(monkeypatch) -> None:
+    # A first send that leaves late (on macOS a new socket's first packet does)
+    # must not pull the resends earlier: a resolver starts its timer once it
+    # has sent.
+    real_send = name_wire._send
+    sent_at: list[float] = []
+
+    def slow_first_send(sock, packet, destination) -> None:
+        if not sent_at:
+            time.sleep(0.03)
+        real_send(sock, packet, destination)
+        sent_at.append(time.monotonic())
+
+    monkeypatch.setattr(name_wire, "_send", slow_first_send)
+    nbns_t, _stub_proto, nbns_port = await _stub(lambda q: None)
+    try:
+        transport = LocalNameProbeTransport(
+            wire=FAST_WIRE,
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        await transport.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    assert len(sent_at) == 3
+    gaps = [later - sent_at[0] for later in sent_at[1:]]
+    assert gaps[0] == pytest.approx(0.1, abs=0.01)
+    assert gaps[1] == pytest.approx(0.2, abs=0.01)
 
 
 @pytest.mark.asyncio

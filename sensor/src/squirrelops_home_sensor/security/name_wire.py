@@ -190,6 +190,9 @@ class WireProfile:
     llmnr_loop: LlmnrLoopTiming | None
     nbns_suffix: int
     nbns_flags: int
+    # True: every NetBIOS query carries transaction ID 0, as macOS's smbutil
+    # and mount_smbfs send it. False: a random ID per lookup.
+    nbns_zero_txid: bool
     nbns_retransmit: RetransmitSchedule
     window_seconds: float
     # True where a real lookup uses one protocol: a name is looked up bare
@@ -214,8 +217,8 @@ class WireProfile:
 # differential capture review (spec checklist item 5) is the authority and
 # may change any of them. They are protocol behaviour, not identity.
 # macOS looks names up the way its SMB clients do (smbutil, mount_smbfs and
-# Finder's Connect to Server): NetBIOS alone, two broadcasts 0.5 s apart, as
-# the 2026-12-07 capture measured. It sends no mDNS: an answer to an mDNS
+# Finder's Connect to Server): NetBIOS alone, two broadcasts 0.5 s apart,
+# transaction ID 0, as the 2026-12-07 capture measured. It sends no mDNS: an answer to an mDNS
 # query sent from the responder port comes back unicast to that port, and on
 # macOS mDNSResponder, not this socket, receives it, so an mDNS lookup could
 # never be answered here; and one sent from any other port is not what
@@ -234,6 +237,7 @@ MACOS_WIRE = WireProfile(
     llmnr_loop=None,
     nbns_suffix=0x20,
     nbns_flags=0x0110,
+    nbns_zero_txid=True,
     nbns_retransmit=fixed_schedule(0.0, 0.5),
     window_seconds=4.0,
     one_protocol_per_lookup=True,
@@ -260,6 +264,7 @@ LINUX_WIRE = WireProfile(
     llmnr_loop=SYSTEMD_V255_LLMNR,
     nbns_suffix=0x20,
     nbns_flags=0x0110,
+    nbns_zero_txid=False,
     nbns_retransmit=fixed_schedule(),
     window_seconds=4.0,
     one_protocol_per_lookup=True,
@@ -1019,9 +1024,18 @@ class LocalNameProbeTransport:
 
     @staticmethod
     async def _run_leg(leg: _Leg, socks: list[socket.socket], started: float) -> None:
+        """Send the leg at its offsets until it is answered.
+
+        The first send goes out at ``started``; later offsets count from the
+        moment it has gone out, as a resolver starts its resend timer once it
+        has sent. A first send that leaves late (on macOS a new socket's first
+        packet does) then delays the resends with it instead of closing the
+        gap to them.
+        """
         loop = asyncio.get_running_loop()
-        for offset in leg.offsets:
-            delay = started + offset - loop.time()
+        base = started
+        for position, offset in enumerate(leg.offsets):
+            delay = base + offset - loop.time()
             if delay > 0:
                 try:
                     await asyncio.wait_for(leg.answered.wait(), timeout=delay)
@@ -1032,6 +1046,8 @@ class LocalNameProbeTransport:
             for index, packets, destination in leg.sends:
                 for packet in packets:
                     _send(socks[index], packet, destination)
+            if position == 0:
+                base = loop.time() - offset
 
     def _multicast_socket(self, *, port: int, reuse_port: bool, ttl: int) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -1300,7 +1316,7 @@ class LocalNameProbeTransport:
         except OSError:
             sock.close()
             raise
-        txid = secrets.randbelow(0x10000)
+        txid = 0 if self.wire.nbns_zero_txid else secrets.randbelow(0x10000)
         packet = build_nbns_query(
             name, txid, suffix=self.wire.nbns_suffix, flags=self.wire.nbns_flags
         )

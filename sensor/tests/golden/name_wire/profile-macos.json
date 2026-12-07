@@ -16,6 +16,7 @@
   "llmnr_loop": null,
   "nbns_suffix": 32,
   "nbns_flags": 272,
+  "nbns_zero_txid": true,
   "nbns_retransmit": {
     "choices": [
       [

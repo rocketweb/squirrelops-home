@@ -39,8 +39,8 @@ _CONSONANT_RUN = re.compile(r"[bcdfghjklmnpqrstvwxz]{6,}", re.IGNORECASE)
 _REPEATED_SEPARATOR = re.compile(r"[-_]{2,}")
 
 MIN_LENGTH = 3
-# NetBIOS names are at most fifteen characters; a host that sends NetBIOS
-# lookups is held to that for every protocol so one name fits all of them.
+# NetBIOS names are at most fifteen characters; a round whose lookups go over
+# NetBIOS draws names that fit.
 NETBIOS_MAX_LENGTH = 15
 DEFAULT_MAX_LENGTH = 24
 _MAX_ATTEMPTS = 400
