@@ -86,7 +86,12 @@ class _RecordingSocket:
         pass
 
     def sendto(self, data: bytes, address: tuple[Any, ...]) -> int:
-        raise AssertionError("a lookup must send through its legs, not straight from a socket")
+        # Only a datagram to this host's own address may skip the legs: it
+        # never leaves the host. It is recorded with the socket.
+        if address[0] != INTERFACE_IP:
+            raise AssertionError("a lookup must send through its legs, not straight from a socket")
+        self.description.setdefault("to_this_host", []).append([data.hex(), list(address)])
+        return len(data)
 
 
 class _SocketModule:

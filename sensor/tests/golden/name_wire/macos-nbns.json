@@ -6,6 +6,22 @@
       "family": "AF_INET",
       "type": "SOCK_DGRAM",
       "proto": "IPPROTO_UDP",
+      "options": [],
+      "bind": null,
+      "to_this_host": [
+        [
+          "00",
+          [
+            "192.0.2.10",
+            9
+          ]
+        ]
+      ]
+    },
+    {
+      "family": "AF_INET",
+      "type": "SOCK_DGRAM",
+      "proto": "IPPROTO_UDP",
       "options": [
         [
           "SOL_SOCKET",
@@ -23,7 +39,7 @@
     {
       "channels": [
         {
-          "socket": 0,
+          "socket": 1,
           "stops": 0
         }
       ],

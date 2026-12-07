@@ -225,6 +225,10 @@ def test_macos_netbios_follows_its_smb_clients() -> None:
     assert MACOS_WIRE.one_protocol_per_lookup is True
     # smbutil and mount_smbfs send transaction ID 0 on every query.
     assert MACOS_WIRE.nbns_zero_txid is True
+    # macOS holds a non-system program's first local-network packet for its
+    # privacy check; the sensor takes that check before it sends.
+    assert MACOS_WIRE.prime_local_network is True
+    assert LINUX_WIRE.prime_local_network is False
 
 
 def test_linux_llmnr_follows_systemd_resolved() -> None:
@@ -476,6 +480,40 @@ async def test_resends_are_timed_from_when_the_first_send_went_out(monkeypatch) 
     gaps = [later - sent_at[0] for later in sent_at[1:]]
     assert gaps[0] == pytest.approx(0.1, abs=0.01)
     assert gaps[1] == pytest.approx(0.2, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_priming_goes_to_this_host_first_and_never_off_it(monkeypatch) -> None:
+    real_send = name_wire._send
+    sent_to: list[tuple] = []
+
+    def record(sock, packet, destination) -> None:
+        sent_to.append(tuple(destination))
+        real_send(sock, packet, destination)
+
+    monkeypatch.setattr(name_wire, "_send", record)
+    nbns_t, nbns_stub, nbns_port = await _stub(lambda q: None)
+    try:
+        primed = LocalNameProbeTransport(
+            wire=replace(FAST_WIRE, prime_local_network=True),
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+            interface_ip="127.0.0.1",
+        )
+        await primed.probe("files", {PROTOCOL_NBNS})
+        first, rest = sent_to[0], sent_to[1:]
+        sent_to.clear()
+        unaddressed = LocalNameProbeTransport(
+            wire=replace(FAST_WIRE, prime_local_network=True),
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        await unaddressed.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    # One datagram to this host's own address, before any query.
+    assert first == ("127.0.0.1", name_wire.PRIME_PORT)
+    assert rest and all(destination[1] == nbns_port for destination in rest)
+    # Without an interface address there is nothing safe to prime: no prime.
+    assert all(destination[1] == nbns_port for destination in sent_to)
 
 
 @pytest.mark.asyncio
