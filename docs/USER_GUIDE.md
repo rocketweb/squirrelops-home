@@ -25,10 +25,7 @@ update checks contact GitHub when requested.
 This guide describes the Home 2.3 feature set. Home, app, and sensor versions
 are independent. Use the attested release document from the selected
 [Home release](https://github.com/rocketweb/squirrelops-home/releases) for exact
-component versions, package verification, and installation. The
-[publication-readiness record](testing/2026-10-01-publication-readiness.md) and
-[documentation claim audit](testing/2026-10-02-documentation-claims.md) retain
-their dated evidence and test limits; they are not current publication status.
+component versions, package verification, and installation.
 
 ---
 
@@ -2246,9 +2243,7 @@ through the authenticated helper. A `decoy_hosts.bind_address` uniqueness error
 is separate: stopped Studio Build Mac hosts still reserve their addresses, and new mimics
 must skip those reservations. Do not delete the database or history to work
 around either issue. Classic listeners also need to bind to the selected LAN,
-not a VPN's default-route address. See the
-[September 25 recovery report](testing/2026-09-25-macos27-decoy-recovery.md)
-for the candidate's exact verification status and remaining acceptance steps.
+not a VPN's default-route address.
 
 ### Settings Won't Save
 

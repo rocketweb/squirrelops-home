@@ -127,8 +127,7 @@ attaches the full third-party source companion, which adds the base-image
 supplement and the installer's Python runtime and dependencies (see
 [third-party distribution notes](THIRD_PARTY.md)). The archive release does not
 change the latest Home installer or authorize a Linux sensor publication.
-See the [guest input report](testing/2026-10-03-reproducible-guest-build.md) and
-[archive publication evidence](testing/2026-10-03-guest-input-publication.md).
+The archive is published as [guest-inputs-20261003-v1](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 
 1. Enable **release immutability**. The workflow checks the repository setting
    before building and again immediately before publication. A published

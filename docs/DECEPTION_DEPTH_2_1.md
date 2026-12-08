@@ -28,8 +28,7 @@ The 2.1 release requires all three artifacts to be present and verified together
    memory-only root filesystem with OpenSSH, Samba, and the guest relay.
 
 Artifact presence is one requirement. Independent review, CI, live PF failure
-cases, signed-installer acceptance, and publication are separate gates described
-in [publication readiness](testing/2026-10-01-publication-readiness.md).
+cases, signed-installer acceptance, and publication are separate gates.
 
 If the runtime or guest bundle is missing, malformed, writable by an
 untrusted user, symlinked, or fails its digest check, the deep decoy is unavailable

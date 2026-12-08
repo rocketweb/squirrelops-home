@@ -518,7 +518,7 @@ changes therefore require state cleanup; a guarded rule is not proof that all
 old states are gone. Rule-generation tests, injected recovery failures, and the
 macOS syntax parser cover the source change. Live listener replacement, state
 reuse, upgrade from older rules, and second-machine LAN acceptance remain
-release gates. See the [PF safety development record](testing/2026-09-26-pf-safety-development.md).
+release gates.
 
 ### Disposable guest
 

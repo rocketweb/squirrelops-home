@@ -33,7 +33,7 @@ and the attested `RELEASE-VERIFICATION.md` attached to the selected release.
 
 Passive DHCP fingerprinting of devices and automatic connection-baseline
 learning are not active in this runtime. APNs sender and relay code exists, but app token registration and an
-iPhone client are not implemented. See the [claim verification record](docs/testing/2026-10-02-documentation-claims.md).
+iPhone client are not implemented.
 
 ## How It Works
 

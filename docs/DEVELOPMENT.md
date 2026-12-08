@@ -596,8 +596,7 @@ PF development tests use injected command runners and `pfctl -n` for syntax
 validation. They do not load rules. `PFListenerGuardTests` covers translation
 tags, socket-owner UID checks, failed quarantine writes, state-cleanup retries,
 and UID changes. The native CLT test runner needs an absolute test-bundle path
-for app resource lookup. Current commands, results, and the separate live-PF
-acceptance gate are in the [PF safety record](testing/2026-09-26-pf-safety-development.md).
+for app resource lookup. Live PF acceptance is a separate release gate.
 
 **On Linux/Docker**, the source Compose configuration runs the sensor as an
 unprivileged UID on a private bridge with all capabilities dropped. Only the
@@ -702,10 +701,8 @@ running it: `build-pkg.sh` cleans `build/pkg`.
 
 The local release app bundle was built successfully with these options. That
 does not establish signed-installer or upgrade acceptance. Do not substitute a
-stale app from another directory or disable package checks. See the
-[2.1 publication readiness](testing/2026-10-01-publication-readiness.md) for the
-2.1 test evidence and acceptance gates. Xcode license acceptance is a
-separate operator action; these tests did not accept it.
+stale app from another directory or disable package checks. Xcode license
+acceptance is a separate operator action; these tests did not accept it.
 
 ### Studio Mini guest
 
@@ -785,8 +782,8 @@ subject to the same checks. The current lock, used from Home 2.1.1 through 2.3.0
 [guest-inputs-20261003-v1 prerelease](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 That separate build-input publication includes both APK archives, a source
 companion, notices, an inventory, and a checksum manifest bound by its signed
-tag. It is not an installer release. See the
-[publication evidence](testing/2026-10-03-guest-input-publication.md).
+tag. It is not an installer release. It is published as
+[guest-inputs-20261003-v1](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 
 See the [guest build instructions](../guest/studio-mini/README.md) for the
 maintainer-only online capture workflow and review requirements. Refreshing
@@ -849,8 +846,6 @@ repeated authenticated SSH and SMB close-and-reconnect cycles beyond the
 listeners in a disposable VM, not the installed sensor or its virtual IPs.
 `SocketRelayTests` separately exercises deterministic delayed workers,
 exact-once descriptor/lease release, cancellation, and concurrent byte parity.
-See the [relay/control fix report](testing/2026-09-26-relay-control-fixes.md)
-for the current candidate's results and limitations.
 
 The follow-up availability test adds unauthenticated banner grabs, failed
 passwords followed by a valid login, and a full 16-slot pool. It leaves one
@@ -858,8 +853,7 @@ client silent after the guest closes, then checks that the real 30-second
 half-close deadline restores that slot and records capacity rejection exactly
 once. Guest connection setup is bounded at 10 seconds. Unit tests cover late
 callbacks, blocked writers, deadline cancellation, and responses that continue
-past the idle interval while making progress. See the
-[availability follow-up report](testing/2026-09-26-availability-review-fixes.md).
+past the idle interval while making progress.
 
 Cross-device Finder and `smbutil` acceptance through the production virtual IP
 and packet-filter rules, Time Machine discovery, Bonjour discovery from another
