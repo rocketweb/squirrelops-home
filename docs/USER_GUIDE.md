@@ -11,7 +11,7 @@ for unexpected activity, recognized credential use, and scan-derived security fi
 1. A lightweight **sensor** scans your network and builds a device inventory
 2. The sensor selects **classic HTTP decoys** from discovered ports: file-directory, dev-server, and Home Assistant-style presentations
 3. **Squirrel Scouts** probe real devices to build fake hosts with one service decoy per observed port, a shared virtual IP, and an editable hostname. Their HTTP samples and banners provide partial service emulation.
-4. Unexpected decoy activity raises a High alert and is retained as forensic evidence. Write activity or ransomware intent on the Studio Build Mac raises a Critical alert. Protocol-defined automatic printer discovery is logged without an intrusion alert. Operator tests can also trip a decoy; activity from a device you mark as a trusted scanner is kept as evidence without an alert.
+4. Unexpected decoy activity raises a High alert and is retained as forensic evidence. A write request (PUT, PATCH, or DELETE) to the Studio Build Mac's model or MCP endpoints is graded as write activity and raises a Critical alert. Protocol-defined automatic printer discovery is logged without an intrusion alert. Operator tests can also trip a decoy; activity from a device you mark as a trusted scanner is kept as evidence without an alert.
 5. Scans refresh the device inventory and flag risky services and ARP identity conflicts. New, unverified, and re-addressed devices raise device alerts, and an approved device that starts offering a new service raises a New Service alert. Passive DHCP fingerprinting of devices and automatic connection-baseline learning are not active in this runtime.
 6. **Router Guard** watches the network's router, DHCP server, DNS resolvers, and IPv6 routers, and the sensor reads which ports your router forwards from the internet. Neither blocks anything.
 
@@ -847,7 +847,9 @@ Expected results:
    even when the active alert is folded.
 5. Touching two or more decoy services sets the alert's badge to Port Scan
    Detected. The title names what was seen: Credential hunting, AI agent
-   probing, or Write activity. Write activity is Critical.
+   probing, or Write activity. Write activity is Critical. It means a PUT,
+   PATCH, or DELETE request to a model or MCP endpoint; file changes made over
+   SSH or SMB are not observed.
 6. Submitting the synthetic API key produces a separate Critical Credential
    Trip and increments the credential trip counter. The authenticated SSH and
    SMB logins in steps 2 and 4 each produce a Critical Credential Trip naming
@@ -1151,7 +1153,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | Type | Severity | Meaning |
 |------|----------|---------|
 | Credential Trip | Critical | A supported HTTP decoy recognized submitted planted credentials, or the Studio Build Mac guest's `sshd`/`smbd` accepted a login with the planted password |
-| Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity or ransomware intent is reached and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
+| Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity is reached (a PUT, PATCH, or DELETE request to a model or MCP endpoint; file changes made over SSH or SMB are not observed) and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
 | Bait Followed | High | A device looked up a host name that exists only in a decoy's bait (see [Honey names](#honey-names)), so whoever took the bait is now acting on it. One alert per device and bait; later lookups update it and bring it back if you had read it. Opening the alert shows the name, the planted file and decoy it came from, how many lookups were seen, and, when the same address fetched that file from the decoy earlier, how long after the fetch the lookup came. Lookups from devices marked as trusted scanners are recorded on the sensor without an alert |
 | Security Insight | Medium or High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
 | ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing. A conflict that involves the default gateway's address is raised as Router Impersonation instead |
@@ -2365,9 +2367,13 @@ key; nothing about the lock is sent to the sensor or anywhere else.
 
 ### Certificate Pinning
 
-After pairing, the macOS app checks the sensor's TLS certificate against its
-saved SHA-256 fingerprint and rejects a substituted certificate. Mutual TLS
-also requires each peer to prove possession of its corresponding private key.
+After pairing, the macOS app trusts only the certificate authority that the
+sensor created for this install, saved during pairing, and rejects a sensor
+certificate that authority did not sign. It does not check the host name in
+the certificate, because the app reaches the sensor by mDNS name, LAN address,
+or localhost. The app does not pin the sensor's individual certificate. Mutual
+TLS also requires each peer to prove possession of its corresponding private
+key.
 
 ### What the Sensor Does NOT Do
 

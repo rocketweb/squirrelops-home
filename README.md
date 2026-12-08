@@ -9,15 +9,15 @@ and the attested `RELEASE-VERIFICATION.md` attached to the selected release.
 
 - **Network-aware honeypots:** automatically selects HTTP file-directory, development-server, and Home Assistant-style decoys from discovered service ports, with a file-directory fallback
 - **Squirrel Scouts:** probes discovered services and builds fake hosts with one service decoy per observed port, sharing a virtual IP and hostname. HTTP samples and protocol banners provide partial service emulation.
-- **Studio Build Mac:** a macOS-shaped target with real OpenSSH and Samba in a disposable Linux guest with no network adapter or host file access, plus synthetic Ollama, OpenAI-compatible, and MCP endpoints. An SSH or SMB login with its planted password is a credential trip, attributed to the exact LAN peer.
-- **Decoy alerts:** unexpected decoy activity produces High alerts, titled and graded by what the visitor did; write activity or ransomware intent on the Studio Build Mac is Critical. Recognized planted-credential use, by HTTP submission or Studio login, produces Critical alerts. Automatic printer discovery is retained as evidence without an intrusion alert.
-- **Device alerts:** a new or unverified device raises a Medium alert until you approve it, and a MAC address change on a known device raises a High alert
+- **Studio Build Mac:** a macOS-shaped target with real OpenSSH and Samba in a disposable Linux guest with no network adapter or host file access, plus synthetic Ollama, OpenAI-compatible, and MCP endpoints. An SSH or SMB login with its planted password is a credential trip, attributed to the LAN peer that made it. If the runtime cannot resolve the peer, the alert still fires with the source shown as unknown.
+- **Decoy alerts:** unexpected decoy activity produces High alerts, titled and graded by what the visitor did; a write request (PUT, PATCH, or DELETE) to the Studio Build Mac's model or MCP endpoints is graded as write activity and is Critical. File changes made over SSH or SMB are not observed. Recognized planted-credential use, by HTTP submission or Studio login, produces Critical alerts. Automatic printer discovery is retained as evidence without an intrusion alert.
+- **Device alerts:** a device you have not approved raises a Medium alert the first time it appears, once per device, and another when the fingerprint matcher is unsure it is the device it matched. Approving a device stops both for it and leaves any alert already raised in place. A MAC address change on a known device raises a High alert
 - **New services on known devices:** the sensor learns what each approved device normally offers and alerts when it starts offering something new, for example a camera that starts accepting SSH (High for remote access, file, and database services). Closed ports and changed banners are recorded in the device's port history without an alert.
 - **Trusted scanners:** mark your own scanning device so its decoy connections are kept as evidence without raising Decoy Trip alerts. Credential trips stay Critical for every device.
 - **Per-install decoy presentation:** classic decoy server versions, directory listings, and login page details, and the Studio Build Mac's project story, are drawn per install from the encrypted deployment secret, so the public source does not reveal what any install presents
 - **Device fingerprinting:** discovers reachable devices on the selected IPv4 LAN using ARP, MAC OUI, TCP port probes, and mDNS/SSDP or optional Home Assistant enrichment, with optional AI classification for unresolved devices
 - **Believable decoy naming:** fake hosts use ordinary home and business names by default, with optional AI suggestions informed by observed hostname patterns
-- **Security insights:** flags risky exposed services and ARP identity conflicts (an IP answering from several MAC addresses, or a MAC answering at several IPs), naming the known device behind each address, with affected devices grouped by issue. The port scan covers every port an insight refers to, including FTP, Telnet, MySQL, and PostgreSQL.
+- **Security insights:** flags risky exposed services, with affected devices grouped by issue, and ARP identity conflicts (an IP answering from several MAC addresses, or a MAC answering at several IPs), collected in one alert that names the known device behind each address. The port scan covers every port an insight refers to, including FTP, Telnet, MySQL, and PostgreSQL.
 - **Router Guard:** pins the network's own router, DHCP server, DNS resolvers, and IPv6 routers, and raises an alert when any of them changes from what you accepted (Critical for a router impersonation). Values pinned on first use wait on the dashboard until you confirm them. An intended change, such as a replaced router, is one **This was me** click. It observes only and never blocks.
 - **Internet exposure audit:** every 30 minutes the macOS sensor asks your router which ports it forwards from the internet and names the device behind each one. It only reads, and only from a router Router Guard vouches for. A forward you set up on purpose is one **Expected** click.
 - **Name-poisoning tripwire:** optional and off by default. When turned on in Settings, the sensor makes a few name lookups of its own each day, and a device that answers lookups for names no device owns raises a Critical Name Poisoning alert. Answering such lookups is a common first step in capturing credentials on a home network.
@@ -90,8 +90,9 @@ SMB services implement those real protocols. Its Time Machine share advertises
 Samba's Apple extensions; a complete Time Machine backup/restore is unverified.
 Studio's model and MCP APIs return synthetic data and do not run inference or execute tools.
 Studio's guest reports SSH and SMB logins to the host over a fixed log channel,
-so a login maps to one LAN peer; shell commands and file operations inside the
-guest are not observed.
+so a login maps to one LAN peer, or is reported with an unknown source when the
+runtime cannot resolve it; shell commands and file operations inside the guest
+are not observed.
 
 Each install draws its classic decoys' server versions, directory listings, and
 login page details, and the Studio Build Mac's project, repository, model, and
