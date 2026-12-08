@@ -1,6 +1,6 @@
 """Internet exposure audit: what the router says it forwards from the internet.
 
-Each rule from docs/specs/2026-12-02-internet-exposure-audit.md has a test
+Each rule from squirrelops/docs/home-specs/2026-12-02-internet-exposure-audit.md has a test
 here: the first read is one review alert, later mappings alert individually,
 "Expected" is keyed on device, protocol and internal port, a mapping to the
 sensor or a decoy is its own High issue, and nothing identifying or written by

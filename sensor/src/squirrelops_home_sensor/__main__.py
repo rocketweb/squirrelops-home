@@ -1107,7 +1107,7 @@ def create_exposure_audit(
     event_bus: Any,
     network_identity_monitor: Any | None,
 ) -> Any:
-    """Build the internet exposure audit (docs/specs/2026-12-02-internet-exposure-audit.md).
+    """Build the internet exposure audit (squirrelops/docs/home-specs/2026-12-02-internet-exposure-audit.md).
 
     The audit trusts only the gateway the privileged helper verified
     (``_lan_context``). Without one, as on the Linux deployment today, it

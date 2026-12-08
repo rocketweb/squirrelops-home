@@ -782,8 +782,7 @@ subject to the same checks. The current lock, used from Home 2.1.1 through 2.3.0
 [guest-inputs-20261003-v1 prerelease](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 That separate build-input publication includes both APK archives, a source
 companion, notices, an inventory, and a checksum manifest bound by its signed
-tag. It is not an installer release. It is published as
-[guest-inputs-20261003-v1](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
+tag. It is not an installer release.
 
 See the [guest build instructions](../guest/studio-mini/README.md) for the
 maintainer-only online capture workflow and review requirements. Refreshing

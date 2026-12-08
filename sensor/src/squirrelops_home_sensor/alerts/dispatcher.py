@@ -162,7 +162,7 @@ def _is_notifiable(event_type: str, payload: AlertPayload) -> bool:
 class AlertDispatcher:
     """Queues alerts per delivery method and delivers them at least once.
 
-    Delivery invariants (docs/specs/2026-12-02-durable-alert-outbox.md, "As
+    Delivery invariants (squirrelops/docs/home-specs/2026-12-02-durable-alert-outbox.md, "As
     built"): an event a method takes is delivered or the operator is told
     (I1); a receiver hears ``alert.new`` before any ``alert.updated`` of an
     episode (I2) and ends on the alert's latest state (I3); a send uses the

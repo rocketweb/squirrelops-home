@@ -6,7 +6,7 @@ that a device was taken over or reflashed. The scan already collects each
 device's open ports every cycle; this monitor compares them with what the
 device offered while the sensor learned it.
 
-Rules (docs/specs/2026-12-02-known-device-drift.md):
+Rules (squirrelops/docs/home-specs/2026-12-02-known-device-drift.md):
 
 1. Only devices whose trust status is ``approved``. A device that leaves
    approved trust loses its baseline and starts learning again when it is

@@ -1,4 +1,4 @@
-"""Durable alert delivery (docs/specs/2026-12-02-durable-alert-outbox.md).
+"""Durable alert delivery (squirrelops/docs/home-specs/2026-12-02-durable-alert-outbox.md).
 
 Every alert that passes a method's minimum severity is delivered to that
 method at least once, or the operator is told it was not. These tests drive

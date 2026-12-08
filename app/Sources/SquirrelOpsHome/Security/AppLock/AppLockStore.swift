@@ -52,7 +52,7 @@ import Security
 // this app created, so earlier versions of either record are never readable
 // outside this app in the first place.
 //
-// LIMITS (see docs/specs/2026-12-05-app-lock.md)
+// LIMITS (see squirrelops/docs/home-specs/2026-12-05-app-lock.md)
 // This rests on the login keychain's access control. Someone with the macOS
 // login password or an administrator account is outside what it protects.
 

@@ -2,7 +2,7 @@
 
 These tests drive real listeners over real sockets, through the real event
 bus and event log, into the real decoy alert handler. The cases follow the
-spec's test list (docs/specs/2026-12-02-tripwire-self-test.md).
+spec's test list (squirrelops/docs/home-specs/2026-12-02-tripwire-self-test.md).
 """
 
 from __future__ import annotations

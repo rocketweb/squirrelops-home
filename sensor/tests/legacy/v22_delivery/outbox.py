@@ -1,4 +1,4 @@
-"""Durable alert delivery queue (docs/specs/2026-12-02-durable-alert-outbox.md).
+"""Durable alert delivery queue (squirrelops/docs/home-specs/2026-12-02-durable-alert-outbox.md).
 
 Every alert that passes a delivery method's minimum severity gets a row in
 ``alert_deliveries`` for that method. The row stores no payload, URL, or

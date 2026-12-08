@@ -585,8 +585,7 @@ model, tool, repository, command, or external service.
 ## App lock
 
 The optional app lock (2.3.0) is a privacy screen for the macOS app against
-someone using the Mac while it is unlocked and unattended. Design detail is in
-`docs/specs/2026-12-05-app-lock.md`.
+someone using the Mac while it is unlocked and unattended.
 
 ### Threat model
 

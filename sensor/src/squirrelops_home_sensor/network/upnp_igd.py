@@ -6,7 +6,7 @@ internet. A UPnP Internet Gateway Device (IGD) lists its mappings through the
 ``WANPPPConnection`` service, one index at a time, until it answers with the
 "array index invalid" fault.
 
-This module is control surface (docs/specs/2026-12-02-internet-exposure-audit.md):
+This module is control surface (squirrelops/docs/home-specs/2026-12-02-internet-exposure-audit.md):
 
 - It only reads. ``GetGenericPortMappingEntry`` is the one SOAP action it can
   build. It never sends ``AddPortMapping`` or ``DeletePortMapping``, and it

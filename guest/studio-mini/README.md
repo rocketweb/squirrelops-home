@@ -51,8 +51,7 @@ source inventory, notices, and corresponding source companion. The lock points
 directly to the two architecture-specific downloads; binary archives are not
 tracked in Git. This is a build-input publication, not a Home installer release
 or a Linux sensor release. The source companion covers the retained APKs only,
-not the base image or the complete Home installer. It is published as
-[guest-inputs-20261003-v1](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
+not the base image or the complete Home installer.
 
 ## Refreshing a package snapshot
 

@@ -1,6 +1,6 @@
 """Known-device drift: an approved device starts offering a new service.
 
-Each rule from docs/specs/2026-12-02-known-device-drift.md has a test here:
+Each rule from squirrelops/docs/home-specs/2026-12-02-known-device-drift.md has a test here:
 trust gate, decoy exclusion, a 3-scan/24-hour baseline, a two-scan debounce
 that inconclusive probes neither reset nor satisfy, one open alert per device,
 and the operator's "Expected" action. Fixtures use documentation addresses.

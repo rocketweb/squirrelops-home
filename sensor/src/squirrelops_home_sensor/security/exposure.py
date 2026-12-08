@@ -7,7 +7,7 @@ mapping table on its own schedule (``ExposureAuditScheduler``, every 30
 minutes by default), names the device behind each mapping, and alerts when a
 new one appears.
 
-Rules (docs/specs/2026-12-02-internet-exposure-audit.md):
+Rules (squirrelops/docs/home-specs/2026-12-02-internet-exposure-audit.md):
 
 1. Read only, and only the verified gateway (``network.upnp_igd``). The
    product never changes a mapping and never asks for the public address.
