@@ -7,7 +7,10 @@
       "type": "SOCK_DGRAM",
       "proto": "IPPROTO_UDP",
       "options": [],
-      "bind": null,
+      "bind": [
+        "192.0.2.10",
+        0
+      ],
       "to_this_host": [
         [
           "00",

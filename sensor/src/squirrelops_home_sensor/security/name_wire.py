@@ -84,10 +84,9 @@ _RECV_BYTES = 65535
 # Datagrams read per wake of the event loop, so a flood cannot hold it.
 _MAX_READS_PER_WAKE = 64
 # Priming (``WireProfile.prime_local_network``): one byte to this host's own
-# LAN address on the discard port, where nothing listens, then a pause long
-# enough for macOS's check to finish (it took about 5 ms in the lab).
+# LAN address on the discard port, where nothing listens, then the profile's
+# ``prime_settle_seconds``.
 PRIME_PORT = 9
-_PRIME_SETTLE_SECONDS = 0.05
 
 # Linux values for options Python's socket module does not name. Only the
 # Linux profile sends LLMNR from the responder port, so only Linux sets them.
@@ -199,13 +198,17 @@ class WireProfile:
     # and mount_smbfs send it. False: a random ID per lookup.
     nbns_zero_txid: bool
     nbns_retransmit: RetransmitSchedule
-    # macOS holds the first packet a program that is not part of the system
-    # sends to the local network, for a few milliseconds, while it checks the
-    # program's local network access; later packets go at once. Apple's own
-    # clients are not held. True: before each lookup, send one byte to this
-    # host's own address, which takes that check and never leaves the host,
-    # so the lookup's first packet is not the one held.
+    # macOS can hold the first packet of a lookup for a few milliseconds while
+    # it checks the program's local network access; later packets go at once.
+    # In the lab it held lookups run as a user process, smbutil's in about a
+    # third of them. True: before each lookup, send one byte to this host's
+    # own address, which takes that check and never leaves the host, so the
+    # lookup's first packet is not the one held.
     prime_local_network: bool
+    # The pause after the prime, long enough for the check to finish before
+    # the lookup's first packet (it took about 5 ms in the lab). 0 without a
+    # prime.
+    prime_settle_seconds: float
     window_seconds: float
     # True where a real lookup uses one protocol: a name is looked up bare
     # (LLMNR, NetBIOS) or as NAME.local (mDNS), never several at once.
@@ -252,6 +255,7 @@ MACOS_WIRE = WireProfile(
     nbns_zero_txid=True,
     nbns_retransmit=fixed_schedule(0.0, 0.5),
     prime_local_network=True,
+    prime_settle_seconds=0.05,
     window_seconds=4.0,
     one_protocol_per_lookup=True,
     connect_back=MACOS_CLIENTS,
@@ -280,6 +284,7 @@ LINUX_WIRE = WireProfile(
     nbns_zero_txid=False,
     nbns_retransmit=fixed_schedule(),
     prime_local_network=False,
+    prime_settle_seconds=0.0,
     window_seconds=4.0,
     one_protocol_per_lookup=True,
     connect_back=LINUX_CLIENTS,
@@ -939,6 +944,14 @@ class LocalNameProbeTransport:
         inside ``lan`` is connected to as the plan says, while the lookup
         runs; the lookup returns once that connection has ended too.
         """
+        if self.wire.prime_local_network and self.interface_ip:
+            try:
+                await self._prime_local_network()
+            except OSError as exc:
+                # Not this host's address: the prime would leave the host,
+                # and so would the lookup. Send neither.
+                logger.warning("Name lookup failed: %s", type(exc).__name__)
+                return []
         follow: ConnectBack | None = None
         if connect is not None and self.interface_ip:
             connect = replace(connect, own=connect.own | {self.interface_ip})
@@ -952,8 +965,6 @@ class LocalNameProbeTransport:
             if follow is not None
             else None
         )
-        if self.wire.prime_local_network and self.interface_ip:
-            await self._prime_local_network()
         tasks = []
         for protocol in sorted(set(protocols) & ALL_PROTOCOLS):
             if protocol == PROTOCOL_MDNS and self.wire.mdns_qtypes:
@@ -980,15 +991,18 @@ class LocalNameProbeTransport:
     async def _prime_local_network(self) -> None:
         """Take macOS's local network check before the lookup's first packet.
 
-        The datagram goes to this host's own address, so it is delivered
-        inside the host and never reaches the network.
+        The socket is bound to the interface address first, which succeeds
+        only while that address is this host's, so the datagram is delivered
+        inside the host and never reaches the network. A stale address raises
+        OSError and nothing is sent.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         try:
+            sock.bind((self.interface_ip, 0))
             _send(sock, b"\0", (self.interface_ip, PRIME_PORT))
         finally:
             sock.close()
-        await asyncio.sleep(_PRIME_SETTLE_SECONDS)
+        await asyncio.sleep(self.wire.prime_settle_seconds)
 
     def _sends_ipv6(self, protocol: str) -> bool:
         return self.ipv6_scope_id is not None and protocol in self.ipv6_protocols

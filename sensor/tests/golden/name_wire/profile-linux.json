@@ -51,6 +51,7 @@
     "choices": []
   },
   "prime_local_network": false,
+  "prime_settle_seconds": 0.0,
   "window_seconds": 4.0,
   "one_protocol_per_lookup": true,
   "connect_back": {

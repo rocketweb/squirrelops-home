@@ -229,6 +229,10 @@ def test_macos_netbios_follows_its_smb_clients() -> None:
     # privacy check; the sensor takes that check before it sends.
     assert MACOS_WIRE.prime_local_network is True
     assert LINUX_WIRE.prime_local_network is False
+    # The pause after the prime, long enough for the check (about 5 ms in the
+    # lab) to finish before the first query.
+    assert MACOS_WIRE.prime_settle_seconds == 0.05
+    assert LINUX_WIRE.prime_settle_seconds == 0.0
 
 
 def test_linux_llmnr_follows_systemd_resolved() -> None:
@@ -486,24 +490,27 @@ async def test_resends_are_timed_from_when_the_first_send_went_out(monkeypatch) 
 async def test_priming_goes_to_this_host_first_and_never_off_it(monkeypatch) -> None:
     real_send = name_wire._send
     sent_to: list[tuple] = []
+    sent_at: list[float] = []
 
     def record(sock, packet, destination) -> None:
         sent_to.append(tuple(destination))
+        sent_at.append(time.monotonic())
         real_send(sock, packet, destination)
 
     monkeypatch.setattr(name_wire, "_send", record)
     nbns_t, nbns_stub, nbns_port = await _stub(lambda q: None)
     try:
         primed = LocalNameProbeTransport(
-            wire=replace(FAST_WIRE, prime_local_network=True),
+            wire=replace(FAST_WIRE, prime_local_network=True, prime_settle_seconds=0.2),
             destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
             interface_ip="127.0.0.1",
         )
         await primed.probe("files", {PROTOCOL_NBNS})
         first, rest = sent_to[0], sent_to[1:]
+        settled = sent_at[1] - sent_at[0]
         sent_to.clear()
         unaddressed = LocalNameProbeTransport(
-            wire=replace(FAST_WIRE, prime_local_network=True),
+            wire=replace(FAST_WIRE, prime_local_network=True, prime_settle_seconds=0.2),
             destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
         )
         await unaddressed.probe("files", {PROTOCOL_NBNS})
@@ -512,8 +519,42 @@ async def test_priming_goes_to_this_host_first_and_never_off_it(monkeypatch) -> 
     # One datagram to this host's own address, before any query.
     assert first == ("127.0.0.1", name_wire.PRIME_PORT)
     assert rest and all(destination[1] == nbns_port for destination in rest)
+    # The first query waits out the profile's settle time after the prime.
+    assert settled >= 0.2
     # Without an interface address there is nothing safe to prime: no prime.
     assert all(destination[1] == nbns_port for destination in sent_to)
+
+
+@pytest.mark.asyncio
+async def test_priming_never_leaves_this_host_for_an_address_it_no_longer_has(
+    monkeypatch, caplog
+) -> None:
+    # A stale interface address (the LAN moved and the sensor has not caught
+    # up) is not this host's. A byte sent to it would go out on the network,
+    # and nothing a Mac sends looks like it. The prime and the lookup are
+    # skipped instead. 192.0.2.10 is a documentation address no host has.
+    sent_to: list[tuple] = []
+    exchanges: list[object] = []
+
+    def record(sock, packet, destination) -> None:
+        sent_to.append(tuple(destination))  # Recorded, never sent.
+
+    async def exchange(self, channels, legs, on_answer=None):
+        exchanges.append(legs)
+        return []
+
+    monkeypatch.setattr(name_wire, "_send", record)
+    monkeypatch.setattr(LocalNameProbeTransport, "_exchange", exchange)
+    stale = LocalNameProbeTransport(
+        wire=replace(FAST_WIRE, prime_local_network=True, prime_settle_seconds=0.01),
+        destinations=Destinations(nbns=("192.0.2.255", 137), join_groups=False),
+        interface_ip="192.0.2.10",
+    )
+    assert await stale.probe("files", {PROTOCOL_NBNS}) == []
+    assert sent_to == []
+    assert exchanges == []
+    # Logged the way any lookup that could not send is.
+    assert "Name lookup failed" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -29,6 +29,7 @@
     ]
   },
   "prime_local_network": true,
+  "prime_settle_seconds": 0.05,
   "window_seconds": 4.0,
   "one_protocol_per_lookup": true,
   "connect_back": {
