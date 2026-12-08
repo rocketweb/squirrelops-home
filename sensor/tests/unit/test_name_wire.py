@@ -218,8 +218,8 @@ def test_platform_profiles_follow_the_platform_table() -> None:
 
 
 def test_macos_netbios_follows_its_smb_clients() -> None:
-    # smbutil, mount_smbfs and Finder each send two broadcasts, 0.5 s apart
-    # (macOS lab capture, 2026-12-07). A real lookup uses one protocol.
+    # smbutil, mount_smbfs and Finder each send two broadcasts, 0.5 s apart.
+    # A real lookup uses one protocol.
     assert MACOS_WIRE.nbns_retransmit.choices == ((1, (0.0, 0.5)),)
     assert MACOS_WIRE.nbns_suffix == 0x20 and MACOS_WIRE.nbns_flags == 0x0110
     assert MACOS_WIRE.one_protocol_per_lookup is True
@@ -229,8 +229,8 @@ def test_macos_netbios_follows_its_smb_clients() -> None:
     # privacy check; the sensor takes that check before it sends.
     assert MACOS_WIRE.prime_local_network is True
     assert LINUX_WIRE.prime_local_network is False
-    # The pause after the prime, long enough for the check (about 5 ms in the
-    # lab) to finish before the first query.
+    # The pause after the prime, long enough for the check to finish before
+    # the first query.
     assert MACOS_WIRE.prime_settle_seconds == 0.05
     assert LINUX_WIRE.prime_settle_seconds == 0.0
 
@@ -891,8 +891,7 @@ async def test_grid_timed_lookups_fall_back_to_a_thread(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_an_ipv4_answer_leaves_the_ipv6_resends_on_the_grid() -> None:
-    # The lab host's victim lookup: answered over IPv4 at once, while its
-    # AAAA query went on resending over IPv6.
+    # A lookup answered over IPv4 at once while its AAAA query went on resending over IPv6.
     t, stub, port = await _dual_stub(
         lambda family, q: llmnr_answer(q, POISON) if family == 4 else None
     )

@@ -200,14 +200,12 @@ class WireProfile:
     nbns_retransmit: RetransmitSchedule
     # macOS can hold the first packet of a lookup for a few milliseconds while
     # it checks the program's local network access; later packets go at once.
-    # In the lab it held lookups run as a user process, smbutil's in about a
-    # third of them. True: before each lookup, send one byte to this host's
-    # own address, which takes that check and never leaves the host, so the
-    # lookup's first packet is not the one held.
+    # True: before each lookup, send one byte to this host's own address,
+    # which takes that check and never leaves the host, so the lookup's first
+    # packet is not the one held.
     prime_local_network: bool
     # The pause after the prime, long enough for the check to finish before
-    # the lookup's first packet (it took about 5 ms in the lab). 0 without a
-    # prime.
+    # the lookup's first packet. 0 without a prime.
     prime_settle_seconds: float
     window_seconds: float
     # True where a real lookup uses one protocol: a name is looked up bare

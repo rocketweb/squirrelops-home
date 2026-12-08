@@ -127,9 +127,9 @@ def test_a_lone_transaction_resends_every_grid_step_and_a_quarter() -> None:
 
 
 def test_transactions_fall_into_step_after_the_first_send() -> None:
-    # The lab host ran 25 LLMNR transactions per lookup, and 7 of the 8 late
-    # starters captured resent in the early group's wake. Only the latencies
-    # were fitted to that capture, not this rate.
+    # A host running 25 LLMNR transactions per lookup resent 7 of 8 late
+    # starters in the early group's wake. Only the latencies were fitted to
+    # that capture, not this rate.
     joined = late = 0
     for seed in range(300):
         _, sends = _replay(25, seed)

@@ -3,8 +3,8 @@
 resolved sends its LLMNR packets within about a millisecond of a grid point,
 and the sensor's must land the same way. A thread in the sensor can sleep and
 spin to the microsecond, but it needs Python's GIL to send, and a sensor busy
-in Python code holds it: on the lab host a busy event loop held a waiting
-thread off for whole seconds. A small process that does nothing else has its
+in Python code holds it: a busy event loop can hold a waiting thread off for
+whole seconds. A small process that does nothing else has its
 own GIL, so the rest of the sensor cannot delay it.
 
 The sensor starts one per lookup and waits until it says it is ready; only
