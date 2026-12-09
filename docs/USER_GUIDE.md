@@ -48,6 +48,9 @@ component versions, package verification, and installation.
 - macOS 14 (Sonoma) or later
 - No Local Network permission to grant: the sensor runs as a system service,
   and macOS does not ask about those
+- Runs as an interactive system service: macOS applies no background resource
+  limits to it, as for an app. The name-poisoning tripwire relies on this for
+  the timing of its lookups
 
 ### macOS App (control plane)
 
