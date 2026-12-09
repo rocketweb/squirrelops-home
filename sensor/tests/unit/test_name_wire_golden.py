@@ -16,6 +16,7 @@ commit the golden diff together with the code change.
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import json
 import os
 import random
@@ -35,6 +36,7 @@ from squirrelops_home_sensor.security.name_wire import (
     PROTOCOL_MDNS,
     PROTOCOL_NBNS,
     LocalNameProbeTransport,
+    NbnsWalkEntry,
     ResolvedLlmnrHost,
     WireProfile,
 )
@@ -45,6 +47,7 @@ UPDATE_ENV = "SQUIRRELOPS_UPDATE_WIRE_GOLDEN"
 NAME = "old-nas"
 SUBNET = "192.0.2.0/24"
 INTERFACE_IP = "192.0.2.10"
+WIFI_IP = "192.0.2.11"
 IPV6_SCOPE_ID = 2
 SEED = 20261203
 # The lookup's start on CLOCK_BOOTTIME, in microseconds, and the host's timer
@@ -130,7 +133,9 @@ class _Recording:
     exchanges: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _describe(recording: _Recording, channels: list[Any], legs: list[Any]) -> dict[str, Any]:
+def _describe(
+    recording: _Recording, channels: list[Any], legs: list[Any], window_seconds: float | None
+) -> dict[str, Any]:
     stops: list[Any] = []
 
     def stop_group(event: Any) -> int:
@@ -143,7 +148,7 @@ def _describe(recording: _Recording, channels: list[Any], legs: list[Any]) -> di
     def socket_index(sock: Any) -> int:
         return next(i for i, known in enumerate(recording.opened) if known is sock)
 
-    return {
+    described: dict[str, Any] = {
         "channels": [
             {"socket": socket_index(channel.sock), "stops": stop_group(channel.answered)}
             for channel in channels
@@ -159,13 +164,17 @@ def _describe(recording: _Recording, channels: list[Any], legs: list[Any]) -> di
                         "to": list(destination),
                         "packets": [packet.hex() for packet in packets],
                     }
-                    for offset in leg.offsets
-                    for channel_index, packets, destination in leg.sends
+                    for position, offset in enumerate(leg.offsets)
+                    for channel_index, packets, destination in leg.sends_at(position)
                 ],
             }
             for leg in legs
         ],
     }
+    # Only a lookup that listens longer than its profile's window says so.
+    if window_seconds is not None:
+        described["window_usec"] = round(window_seconds * 1_000_000)
+    return described
 
 
 @pytest.fixture
@@ -185,11 +194,15 @@ def record(monkeypatch: pytest.MonkeyPatch) -> _Recording:
     monkeypatch.setattr(resolved_timing, "secrets", seeded)
 
     async def exchange(
-        self: Any, channels: list[Any], legs: Any, on_answer: Any = None
+        self: Any,
+        channels: list[Any],
+        legs: Any,
+        on_answer: Any = None,
+        window_seconds: float | None = None,
     ) -> list[Any]:
         if callable(legs):
             legs = legs(START_USEC)
-        recording.exchanges.append(_describe(recording, channels, legs))
+        recording.exchanges.append(_describe(recording, channels, legs, window_seconds))
         return []
 
     monkeypatch.setattr(LocalNameProbeTransport, "_exchange", exchange)
@@ -215,12 +228,41 @@ def _linux(*, answer_ends_both: bool) -> LocalNameProbeTransport:
     )
 
 
+def _walk_entry(interface: str, address: str) -> NbnsWalkEntry:
+    network = ipaddress.IPv4Network(f"{address}/24", strict=False)
+    return NbnsWalkEntry(interface, address, "255.255.255.0", str(network.broadcast_address))
+
+
 def _macos() -> MacOSNameProbeTransport:
-    return MacOSNameProbeTransport(subnet=SUBNET, interface_ip=INTERFACE_IP)
+    # One address on the LAN (another network's ahead of it in the walk is
+    # never seen there): the lookup goes from it alone.
+    return MacOSNameProbeTransport(
+        subnet=SUBNET,
+        interface_ip=INTERFACE_IP,
+        nbns_walk_source=lambda: [
+            _walk_entry("en7", "198.51.100.1"),
+            _walk_entry("en0", INTERFACE_IP),
+        ],
+    )
+
+
+def _macos_two_addresses() -> MacOSNameProbeTransport:
+    # Ethernet and Wi-Fi on one LAN, a VM bridge listed between them: a pair
+    # from the Wi-Fi address, a silent turn, a pair from the Ethernet address.
+    return MacOSNameProbeTransport(
+        subnet=SUBNET,
+        interface_ip=INTERFACE_IP,
+        nbns_walk_source=lambda: [
+            _walk_entry("en1", WIFI_IP),
+            _walk_entry("bridge100", "203.0.113.1"),
+            _walk_entry("en0", INTERFACE_IP),
+        ],
+    )
 
 
 CASES: dict[str, tuple[str, Any]] = {
     "macos-nbns": (PROTOCOL_NBNS, _macos),
+    "macos-nbns-two-addresses": (PROTOCOL_NBNS, _macos_two_addresses),
     "linux-mdns": (PROTOCOL_MDNS, lambda: _linux(answer_ends_both=False)),
     "linux-llmnr": (PROTOCOL_LLMNR, lambda: _linux(answer_ends_both=False)),
     "linux-llmnr-one-query": (PROTOCOL_LLMNR, lambda: _linux(answer_ends_both=True)),

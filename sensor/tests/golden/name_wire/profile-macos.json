@@ -126,5 +126,6 @@
     "deadline_seconds": 20.0,
     "max_reply_bytes": 65536
   },
-  "resend_wait": "select"
+  "resend_wait": "select",
+  "nbns_walk": true
 }

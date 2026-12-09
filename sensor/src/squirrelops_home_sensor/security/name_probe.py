@@ -73,10 +73,12 @@ from squirrelops_home_sensor.security.name_wire import (
     Destinations,
     LocalNameProbeTransport,
     NameAnswer,
+    NbnsWalkEntry,
     linux_local_transport,
     linux_probe_protocols,
     subnet_broadcast,
 )
+from squirrelops_home_sensor.security.nbns_walk import macos_nbns_walk
 from squirrelops_home_sensor.security.probe_names import (
     DEFAULT_MAX_LENGTH,
     NAME_SHAPE_LEGACY,
@@ -131,17 +133,26 @@ class MacOSNameProbeTransport:
     """macOS looks names up over NetBIOS, as its SMB clients do (``MACOS_WIRE``).
 
     Without a subnet to broadcast on it offers no protocol, and rounds skip.
+    ``nbns_walk_source`` reads which of the host's addresses each lookup is
+    sent from, as the SMB clients' own list would be; tests fix it.
     """
 
     one_protocol_per_lookup = MACOS_WIRE.one_protocol_per_lookup
 
-    def __init__(self, *, subnet: str | None, interface_ip: str | None) -> None:
+    def __init__(
+        self,
+        *,
+        subnet: str | None,
+        interface_ip: str | None,
+        nbns_walk_source: Callable[[], list[NbnsWalkEntry] | None] | None = macos_nbns_walk,
+    ) -> None:
         broadcast = subnet_broadcast(subnet) if subnet else None
         self._local = LocalNameProbeTransport(
             wire=MACOS_WIRE,
             destinations=Destinations(nbns=(broadcast, NBNS_PORT) if broadcast else None),
             interface_ip=interface_ip,
             lan=subnet,
+            nbns_walk_source=nbns_walk_source,
         )
         self._protocols = frozenset({PROTOCOL_NBNS} if broadcast else ())
 

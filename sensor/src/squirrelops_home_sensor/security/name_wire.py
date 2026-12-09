@@ -114,6 +114,19 @@ class NameAnswer:
 
 
 @dataclass(frozen=True)
+class NbnsWalkEntry:
+    """One address a macOS NetBIOS lookup is sent from (``nbns_walk``).
+
+    ``destination`` is that address's directed broadcast, from its own netmask.
+    """
+
+    interface: str
+    address: str
+    netmask: str
+    destination: str
+
+
+@dataclass(frozen=True)
 class RetransmitSchedule:
     """When a lookup's packets go out, in seconds from the start of the lookup.
 
@@ -192,6 +205,16 @@ class WireProfile:
     does: after each send, in ``select()`` with the gap to the next send as
     its timeout, so the wait gets the same timer slack from the kernel that
     the platform's own client gets. Precise legs ignore it.
+
+    ``nbns_walk`` True sends a NetBIOS lookup the way ``nbns_rq_run`` does on
+    a host with more than one address: from each of the host's addresses in
+    turn, in the order the kernel lists them (``nbns_walk.py``), each address
+    on a new socket with the whole ``nbns_retransmit`` schedule, the next one
+    a schedule's last gap after the previous one's last send. Only addresses
+    on the monitored LAN send; an address elsewhere between two of them takes
+    its turn without sending, so the gap between them stays what it is. Any
+    answer ends the walk. With one address on the LAN, the lookup is exactly
+    the single schedule.
     """
 
     mdns_qtypes: tuple[int, ...]
@@ -226,10 +249,13 @@ class WireProfile:
     one_protocol_per_lookup: bool
     connect_back: ConnectBackProfile
     resend_wait: str = "event_loop"
+    nbns_walk: bool = False
 
     def __post_init__(self) -> None:
         if self.resend_wait not in (RESEND_WAIT_EVENT_LOOP, RESEND_WAIT_SELECT):
             raise ValueError(f"unknown resend wait {self.resend_wait!r}")
+        if self.nbns_walk and any(len(offsets) < 2 for _, offsets in self.nbns_retransmit.choices):
+            raise ValueError("a NetBIOS walk needs at least two sends per address, to set its gap")
         if self.llmnr_qtypes and bool(self.llmnr_retransmit) == (self.llmnr_loop is not None):
             raise ValueError("LLMNR needs exactly one of a schedule or an event-loop timing")
         for schedule in (self.mdns_retransmit, self.llmnr_retransmit, self.nbns_retransmit):
@@ -278,6 +304,10 @@ MACOS_WIRE = WireProfile(
     # a default daemon's select() timers get far more slack than a user's
     # tool gets, and the job's process type is what sets it.
     resend_wait=RESEND_WAIT_SELECT,
+    # nbns_rq_run sends from each of the host's addresses in turn
+    # (nb_enum_if's list), so a Mac with two addresses on the LAN, Ethernet
+    # and Wi-Fi, sends each lookup from both.
+    nbns_walk=True,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's
 # mdns4_minimal, which asks one question per packet, A only. On a link with
@@ -808,6 +838,20 @@ class _Leg:
     sends: list[tuple[int, list[bytes], tuple[Any, ...]]]
     answered: asyncio.Event
     precise: bool = False
+    # When set, what goes out at each offset instead of ``sends`` (empty: a
+    # moment that passes with nothing sent). A NetBIOS walk changes socket
+    # and destination from one address to the next.
+    per_offset: list[list[tuple[int, list[bytes], tuple[Any, ...]]]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.per_offset is not None:
+            if self.precise:
+                raise ValueError("a precise leg sends the same at every offset")
+            if len(self.per_offset) != len(self.offsets):
+                raise ValueError("one entry of per_offset for each offset")
+
+    def sends_at(self, position: int) -> list[tuple[int, list[bytes], tuple[Any, ...]]]:
+        return self.sends if self.per_offset is None else self.per_offset[position]
 
 
 # How long before a precise send its thread stops sleeping and spins on the
@@ -947,11 +991,11 @@ async def _run_leg_select(leg: _Leg, socks: list[socket.socket], started: float)
         error: BaseException | None = None
         try:
             previous: float | None = None
-            for offset in leg.offsets:
+            for position, offset in enumerate(leg.offsets):
                 gap = started + offset - loop.time() if previous is None else offset - previous
                 if wait(gap) or leg.answered.is_set():
                     return
-                for index, packets, destination in leg.sends:
+                for index, packets, destination in leg.sends_at(position):
                     for packet in packets:
                         _send(socks[index], packet, destination)
                 previous = offset
@@ -1024,6 +1068,10 @@ class LocalNameProbeTransport:
     llmnr_host: ResolvedLlmnrHost | None = None
     llmnr_answer_ends_both: bool = False
     lan: str | None = None
+    # The host's NetBIOS walk (nbns_walk.macos_nbns_walk), for profiles with
+    # ``nbns_walk``; None, or a source that returns None, sends from
+    # ``interface_ip`` alone.
+    nbns_walk_source: Callable[[], list[NbnsWalkEntry] | None] | None = None
     # Builds a lookup's connection; tests replace it to keep it off the network.
     connect_factory: Callable[[ConnectPlan, ConnectBackProfile, str | None], ConnectBack] | None = (
         None
@@ -1046,9 +1094,12 @@ class LocalNameProbeTransport:
                 # and so would the lookup. Send neither.
                 logger.warning("Name lookup failed: %s", type(exc).__name__)
                 return []
+        protocols = set(protocols)
+        walk = self._nbns_walk() if PROTOCOL_NBNS in protocols else None
         follow: ConnectBack | None = None
         if connect is not None and self.interface_ip:
-            connect = replace(connect, own=connect.own | {self.interface_ip})
+            own = {self.interface_ip} | {step.address for step in walk or () if step is not None}
+            connect = replace(connect, own=connect.own | own)
         if connect is not None:
             if self.connect_factory is not None:
                 follow = self.connect_factory(connect, self.wire.connect_back, self.lan)
@@ -1066,7 +1117,7 @@ class LocalNameProbeTransport:
             elif protocol == PROTOCOL_LLMNR and self.wire.llmnr_qtypes:
                 tasks.append(self._probe_llmnr(name, on_answer))
             elif protocol == PROTOCOL_NBNS and self.destinations.nbns is not None:
-                tasks.append(self._probe_nbns(name, on_answer))
+                tasks.append(self._probe_nbns(name, on_answer, walk))
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             if follow is not None:
@@ -1098,6 +1149,19 @@ class LocalNameProbeTransport:
             sock.close()
         await asyncio.sleep(self.wire.prime_settle_seconds)
 
+    def _nbns_walk(self) -> list[NbnsWalkEntry | None] | None:
+        """This lookup's walk, or None to send from ``interface_ip`` alone."""
+        if not (self.wire.nbns_walk and self.nbns_walk_source and self.interface_ip and self.lan):
+            return None
+        entries = self.nbns_walk_source()
+        if entries is None:
+            return None
+        steps = plan_nbns_walk(entries, self.lan, self.interface_ip)
+        if steps is None:
+            logger.debug("NetBIOS walk lacks the sensor's address; sending from it alone")
+            return None
+        return steps if len(steps) > 1 else None
+
     def _sends_ipv6(self, protocol: str) -> bool:
         return self.ipv6_scope_id is not None and protocol in self.ipv6_protocols
 
@@ -1112,10 +1176,12 @@ class LocalNameProbeTransport:
         channels: list[_Channel],
         legs: list[_Leg] | Callable[[int], list[_Leg]],
         on_answer: AnswerCallback | None = None,
+        window_seconds: float | None = None,
     ) -> list[NameAnswer]:
         """Open the channels, run the legs, and collect answers for the window.
 
-        ``legs`` may be a function of the moment the exchange starts, in
+        ``window_seconds`` replaces the profile's window, for a lookup that
+        runs longer than one schedule (a NetBIOS walk). ``legs`` may be a function of the moment the exchange starts, in
         microseconds on CLOCK_BOOTTIME, for legs that must land on the host's
         timer grid; their offsets then count from that same moment.
         """
@@ -1149,7 +1215,8 @@ class LocalNameProbeTransport:
                 else:
                     runs.append(_PreciseSender(precise, socks, start_ns).run())
             await asyncio.gather(*runs)
-            remaining = started + self.wire.window_seconds - loop.time()
+            window = self.wire.window_seconds if window_seconds is None else window_seconds
+            remaining = started + window - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
             return [answer for collector in collectors for answer in collector.answers]
@@ -1183,7 +1250,7 @@ class LocalNameProbeTransport:
                     pass
             if leg.answered.is_set():
                 return
-            for index, packets, destination in leg.sends:
+            for index, packets, destination in leg.sends_at(position):
                 for packet in packets:
                     _send(socks[index], packet, destination)
             if position == 0:
@@ -1444,11 +1511,16 @@ class LocalNameProbeTransport:
         return await self._exchange(channels, legs, on_answer)
 
     async def _probe_nbns(
-        self, name: str, on_answer: AnswerCallback | None = None
+        self,
+        name: str,
+        on_answer: AnswerCallback | None = None,
+        walk: list[NbnsWalkEntry | None] | None = None,
     ) -> list[NameAnswer]:
         destination = self.destinations.nbns
         if destination is None:
             return []
+        if walk is not None:
+            return await self._probe_nbns_walk(name, on_answer, walk, destination[1])
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -1467,6 +1539,93 @@ class LocalNameProbeTransport:
         answered = asyncio.Event()
         leg = _Leg(self.wire.nbns_retransmit.draw(), [(0, [packet], destination)], answered)
         return await self._exchange([_Channel(sock, parse, answered)], [leg], on_answer)
+
+    async def _probe_nbns_walk(
+        self,
+        name: str,
+        on_answer: AnswerCallback | None,
+        walk: list[NbnsWalkEntry | None],
+        port: int,
+    ) -> list[NameAnswer]:
+        """The lookup from each address of the walk in turn (``WireProfile.nbns_walk``).
+
+        Each address sends from a socket of its own, bound to it. An address
+        that cannot be bound ends the walk there, as a failed bind ends
+        ``nbns_rq_run``; if it is the first, the lookup fails as a single one
+        would. One answer, on any socket, ends every resend.
+        """
+        txid = 0 if self.wire.nbns_zero_txid else secrets.randbelow(0x10000)
+        packet = build_nbns_query(
+            name, txid, suffix=self.wire.nbns_suffix, flags=self.wire.nbns_flags
+        )
+
+        def parse(data: bytes, source: str) -> list[NameAnswer]:
+            return parse_nbns_answers(data, source, name, txid, self.wire.nbns_suffix)
+
+        answered = asyncio.Event()
+        channels: list[_Channel] = []
+        turns: list[tuple[int, str] | None] = []
+        try:
+            for step in walk:
+                if step is None:
+                    turns.append(None)
+                    continue
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    sock.bind((step.address, 0))
+                except OSError as exc:
+                    sock.close()
+                    if not channels:
+                        raise
+                    logger.warning("Name lookup sent from fewer addresses: %s", type(exc).__name__)
+                    break
+                channels.append(_Channel(sock, parse, answered))
+                turns.append((len(channels) - 1, step.destination))
+        except BaseException:
+            for channel in channels:
+                channel.sock.close()
+            raise
+        while turns and turns[-1] is None:
+            turns.pop()
+
+        schedule = self.wire.nbns_retransmit.draw()
+        turn_seconds = schedule[-1] + (schedule[-1] - schedule[-2])
+        offsets: list[float] = []
+        per_offset: list[list[tuple[int, list[bytes], tuple[Any, ...]]]] = []
+        for number, turn in enumerate(turns):
+            for offset in schedule:
+                offsets.append(number * turn_seconds + offset)
+                per_offset.append([] if turn is None else [(turn[0], [packet], (turn[1], port))])
+        leg = _Leg(tuple(offsets), [], answered, per_offset=per_offset)
+        window = offsets[-1] + self.wire.window_seconds - schedule[-1]
+        return await self._exchange(channels, [leg], on_answer, window_seconds=window)
+
+
+def plan_nbns_walk(
+    entries: list[NbnsWalkEntry], lan: str, interface_ip: str
+) -> list[NbnsWalkEntry | None] | None:
+    """The turns of a NetBIOS walk on the monitored LAN.
+
+    Each entry on ``lan`` sends; an entry elsewhere becomes None, a turn taken
+    without sending, kept only between two that send. None when the walk does
+    not include ``interface_ip``, the address the sensor is meant to send from.
+    """
+    try:
+        network = ipaddress.IPv4Network(lan, strict=False)
+    except (ValueError, TypeError):
+        return None
+    steps: list[NbnsWalkEntry | None] = []
+    for entry in entries:
+        try:
+            on_lan = ipaddress.IPv4Address(entry.address) in network
+        except ValueError:
+            on_lan = False
+        steps.append(entry if on_lan else None)
+    if not any(step is not None and step.address == interface_ip for step in steps):
+        return None
+    sending = [index for index, step in enumerate(steps) if step is not None]
+    return steps[sending[0] : sending[-1] + 1]
 
 
 def subnet_broadcast(subnet: str) -> str | None:
