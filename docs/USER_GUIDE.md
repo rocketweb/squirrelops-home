@@ -46,7 +46,8 @@ component versions, package verification, and installation.
 
 - Apple Silicon (ARM64) Mac
 - macOS 14 (Sonoma) or later
-- Local network access permission
+- No Local Network permission to grant: the sensor runs as a system service,
+  and macOS does not ask about those
 
 ### macOS App (control plane)
 
