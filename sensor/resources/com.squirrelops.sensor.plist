@@ -43,5 +43,13 @@
     <string>__LOG_DIR__/squirrelops-bootstrap.log</string>
     <key>ThrottleInterval</key>
     <integer>10</integer>
+    <!-- Interactive: the same timer behaviour a user's own tools get. A
+         default launchd daemon's select() timers end far later than a user
+         process's, and the name-poisoning tripwire's NetBIOS lookups wait in
+         select() between sends, as macOS's SMB clients do. Without this their
+         resend timing would set the sensor apart from those clients. It also
+         lifts launchd's resource throttling for the whole sensor. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
 </dict>
 </plist>

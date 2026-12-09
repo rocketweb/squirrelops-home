@@ -89,5 +89,6 @@
     "reply_timeout_seconds": 4.0,
     "deadline_seconds": 20.0,
     "max_reply_bytes": 65536
-  }
+  },
+  "resend_wait": "event_loop"
 }

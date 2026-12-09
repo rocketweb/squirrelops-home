@@ -17,10 +17,12 @@ can compare and adjust it without touching the codec.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import os
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -155,6 +157,10 @@ def fixed_schedule(*offsets: float) -> RetransmitSchedule:
     return RetransmitSchedule(((1, tuple(offsets)),) if offsets else ())
 
 
+RESEND_WAIT_EVENT_LOOP = "event_loop"
+RESEND_WAIT_SELECT = "select"
+
+
 @dataclass(frozen=True)
 class WireProfile:
     """What one platform's resolver puts on the wire for a short-name lookup.
@@ -179,6 +185,13 @@ class WireProfile:
 
     ``connect_back`` is what the platform's clients send once a lookup is
     answered and the lookup's plan says to connect (``name_connect``).
+
+    ``resend_wait`` is how a scheduled leg waits between its sends.
+    ``RESEND_WAIT_EVENT_LOOP`` waits on the event loop. ``RESEND_WAIT_SELECT``
+    waits the way SMBClient's ``nbns_rq_run`` (``smbutil``, ``mount_smbfs``)
+    does: after each send, in ``select()`` with the gap to the next send as
+    its timeout, so the wait gets the same timer slack from the kernel that
+    the platform's own client gets. Precise legs ignore it.
     """
 
     mdns_qtypes: tuple[int, ...]
@@ -212,8 +225,11 @@ class WireProfile:
     # (LLMNR, NetBIOS) or as NAME.local (mDNS), never several at once.
     one_protocol_per_lookup: bool
     connect_back: ConnectBackProfile
+    resend_wait: str = "event_loop"
 
     def __post_init__(self) -> None:
+        if self.resend_wait not in (RESEND_WAIT_EVENT_LOOP, RESEND_WAIT_SELECT):
+            raise ValueError(f"unknown resend wait {self.resend_wait!r}")
         if self.llmnr_qtypes and bool(self.llmnr_retransmit) == (self.llmnr_loop is not None):
             raise ValueError("LLMNR needs exactly one of a schedule or an event-loop timing")
         for schedule in (self.mdns_retransmit, self.llmnr_retransmit, self.nbns_retransmit):
@@ -257,6 +273,11 @@ MACOS_WIRE = WireProfile(
     window_seconds=4.0,
     one_protocol_per_lookup=True,
     connect_back=MACOS_CLIENTS,
+    # nbns_rq_run waits in select(). The installed sensor runs as an
+    # Interactive launchd job (sensor/resources/com.squirrelops.sensor.plist):
+    # a default daemon's select() timers get far more slack than a user's
+    # tool gets, and the job's process type is what sets it.
+    resend_wait=RESEND_WAIT_SELECT,
 )
 # Programs that resolve through glibc reach Avahi through nss-mdns's
 # mdns4_minimal, which asks one question per packet, A only. On a link with
@@ -879,6 +900,81 @@ class _PreciseSender:
                     _send(self._socks[index], packet, destination)
 
 
+async def _run_leg_select(leg: _Leg, socks: list[socket.socket], started: float) -> None:
+    """Send the leg at its offsets until it is answered, waiting in select().
+
+    As SMBClient's ``nbns_rq_run`` does: send, then ``select()`` with the gap
+    to the next offset as the timeout, counted from when the send returned,
+    then send again. The first send keeps its moment (``started`` plus its
+    offset, on the event loop's clock). The waits run on a thread of their
+    own, so the event loop is never blocked; an answer, or the lookup ending,
+    wakes the wait through a pipe, as an answer on the socket wakes the
+    client's.
+    """
+    loop = asyncio.get_running_loop()
+    read_fd, write_fd = os.pipe()
+    stop = threading.Event()
+    # Guards the pipe: wake() never writes once the thread has closed it.
+    pipe_lock = threading.Lock()
+    pipe_open = True
+    done: asyncio.Future[None] = loop.create_future()
+
+    def wake() -> None:
+        stop.set()
+        with pipe_lock:
+            if pipe_open:
+                with contextlib.suppress(OSError):
+                    os.write(write_fd, b"\0")
+
+    def settle(error: BaseException | None) -> None:
+        if done.done():
+            return
+        if error is None:
+            done.set_result(None)
+        else:
+            done.set_exception(error)
+
+    def wait(seconds: float) -> bool:
+        """Wait up to SECONDS in select(); True if woken to stop."""
+        if seconds > 0:
+            ready, _, _ = select.select([read_fd], [], [], seconds)
+            if ready:
+                return True
+        return stop.is_set()
+
+    def work() -> None:
+        nonlocal pipe_open
+        error: BaseException | None = None
+        try:
+            previous: float | None = None
+            for offset in leg.offsets:
+                gap = started + offset - loop.time() if previous is None else offset - previous
+                if wait(gap) or leg.answered.is_set():
+                    return
+                for index, packets, destination in leg.sends:
+                    for packet in packets:
+                        _send(socks[index], packet, destination)
+                previous = offset
+        except BaseException as exc:  # noqa: BLE001 - handed to the awaiting task
+            error = exc
+        finally:
+            with pipe_lock:
+                pipe_open = False
+                os.close(read_fd)
+                os.close(write_fd)
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(settle, error)
+
+    watcher = asyncio.ensure_future(leg.answered.wait())
+    watcher.add_done_callback(lambda _future: wake())
+    threading.Thread(target=work, name="name-probe-resend", daemon=True).start()
+    try:
+        await done
+    finally:
+        wake()
+        watcher.cancel()
+
+
 async def _run_precise_process(
     process: PreciseSendProcess,
     legs: list[_Leg],
@@ -1041,7 +1137,10 @@ class LocalNameProbeTransport:
             start_usec = boottime_usec()
             if callable(legs):
                 legs = legs(start_usec)
-            runs = [self._run_leg(leg, socks, started) for leg in legs if not leg.precise]
+            run_leg = (
+                _run_leg_select if self.wire.resend_wait == RESEND_WAIT_SELECT else self._run_leg
+            )
+            runs = [run_leg(leg, socks, started) for leg in legs if not leg.precise]
             precise = [leg for leg in legs if leg.precise]
             if precise:
                 start_ns = start_usec * 1_000

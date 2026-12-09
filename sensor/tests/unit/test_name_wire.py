@@ -7,6 +7,7 @@ are documentation values only.
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import struct
 import sys
@@ -25,6 +26,8 @@ from squirrelops_home_sensor.security.name_wire import (
     PROTOCOL_NBNS,
     QTYPE_A,
     QTYPE_AAAA,
+    RESEND_WAIT_EVENT_LOOP,
+    RESEND_WAIT_SELECT,
     Destinations,
     LocalNameProbeTransport,
     ResolvedLlmnrHost,
@@ -233,6 +236,15 @@ def test_macos_netbios_follows_its_smb_clients() -> None:
     # the first query.
     assert MACOS_WIRE.prime_settle_seconds == 0.05
     assert LINUX_WIRE.prime_settle_seconds == 0.0
+    # smbutil and mount_smbfs wait for an answer in select() between sends;
+    # Linux resolvers' waits are not select() timers.
+    assert MACOS_WIRE.resend_wait == RESEND_WAIT_SELECT
+    assert LINUX_WIRE.resend_wait == RESEND_WAIT_EVENT_LOOP
+
+
+def test_an_unknown_resend_wait_is_refused() -> None:
+    with pytest.raises(ValueError, match="resend wait"):
+        replace(MACOS_WIRE, resend_wait="poll")
 
 
 def test_linux_llmnr_follows_systemd_resolved() -> None:
@@ -484,6 +496,121 @@ async def test_resends_are_timed_from_when_the_first_send_went_out(monkeypatch) 
     gaps = [later - sent_at[0] for later in sent_at[1:]]
     assert gaps[0] == pytest.approx(0.1, abs=0.01)
     assert gaps[1] == pytest.approx(0.2, abs=0.01)
+
+
+SELECT_WIRE = replace(FAST_WIRE, resend_wait=RESEND_WAIT_SELECT)
+
+
+def _slow_sends(monkeypatch, seconds: float) -> list[float]:
+    """Make every send take SECONDS; returns when each send began."""
+    real_send = name_wire._send
+    began: list[float] = []
+
+    def slow(sock, packet, destination) -> None:
+        began.append(time.monotonic())
+        real_send(sock, packet, destination)
+        time.sleep(seconds)
+
+    monkeypatch.setattr(name_wire, "_send", slow)
+    return began
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wire", "third_after_first", "late"),
+    [
+        # The event loop counts every resend from when the first send returned.
+        (FAST_WIRE, 0.03 + 0.2, 0.025),
+        # select() counts each wait from when the previous send returned, as
+        # nbns_rq_run does: a slow second send delays the third.
+        (SELECT_WIRE, 0.03 + 0.1 + 0.03 + 0.1, 0.08),
+    ],
+)
+async def test_where_each_resend_is_counted_from(
+    monkeypatch, wire, third_after_first, late
+) -> None:
+    # A wait may end late, never early: select() by its kernel timer slack,
+    # which grows on a busy host, so it gets the wider margin. The lower
+    # bounds are what tell the two apart: the select() third send can never
+    # come before the event loop's latest.
+    began = _slow_sends(monkeypatch, 0.03)
+    nbns_t, _stub_proto, nbns_port = await _stub(lambda q: None)
+    try:
+        transport = LocalNameProbeTransport(
+            wire=wire, destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False)
+        )
+        await transport.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    assert len(began) == 3
+    assert 0.13 - 0.002 <= began[1] - began[0] < 0.13 + late
+    assert third_after_first - 0.002 <= began[2] - began[0] < third_after_first + late
+
+
+@pytest.mark.asyncio
+async def test_a_select_resend_waits_in_select_for_the_gap(monkeypatch) -> None:
+    real_select = name_wire.select.select
+    timeouts: list[float] = []
+
+    def recording_select(rlist, wlist, xlist, timeout=None):
+        timeouts.append(timeout)
+        return real_select(rlist, wlist, xlist, timeout)
+
+    monkeypatch.setattr(name_wire.select, "select", recording_select)
+    nbns_t, nbns_stub, nbns_port = await _stub(lambda q: None)
+    try:
+        transport = LocalNameProbeTransport(
+            wire=SELECT_WIRE,
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        await transport.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    assert len(nbns_stub.received) == 3
+    # The first send is due at once; each wait after a send is the gap to the
+    # next offset.
+    assert [t for t in timeouts if t > 0.001] == [pytest.approx(0.1), pytest.approx(0.1)]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_ends_a_select_resend_at_once() -> None:
+    nbns_t, nbns_stub, nbns_port = await _stub(
+        lambda q: nbns_answer(struct.unpack("!H", q[:2])[0], _decode_nbns_query_name(q), POISON)
+    )
+    try:
+        transport = LocalNameProbeTransport(
+            wire=replace(SELECT_WIRE, nbns_retransmit=fixed_schedule(0.0, 0.3), window_seconds=0.5),
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        answers = await transport.probe("files", {PROTOCOL_NBNS})
+    finally:
+        nbns_t.close()
+    assert [a.address for a in answers] == [POISON]
+    assert len(nbns_stub.received) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_select_resend_sends_nothing_more_and_closes_its_pipe() -> None:
+    def open_fds() -> int:
+        return len(os.listdir("/dev/fd"))
+
+    nbns_t, nbns_stub, nbns_port = await _stub(lambda q: None)
+    try:
+        transport = LocalNameProbeTransport(
+            wire=replace(SELECT_WIRE, nbns_retransmit=fixed_schedule(0.0, 0.3), window_seconds=0.5),
+            destinations=Destinations(nbns=("127.0.0.1", nbns_port), join_groups=False),
+        )
+        before = open_fds()
+        task = asyncio.create_task(transport.probe("files", {PROTOCOL_NBNS}))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.4)
+    finally:
+        nbns_t.close()
+    assert len(nbns_stub.received) == 1
+    assert open_fds() <= before
 
 
 @pytest.mark.asyncio
