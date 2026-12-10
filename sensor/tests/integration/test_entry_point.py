@@ -8,13 +8,17 @@ database, or a running uvicorn server.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
+
+from squirrelops_home_sensor.security.network_identity import NetworkIdentityMonitor
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -104,9 +108,13 @@ def mock_subsystems() -> dict[str, Any]:
     mock_scan_loop.set_ip_conflict_handler = MagicMock()
     mock_scan_loop.privileged_ops = MagicMock()
     mock_scan_loop.privileged_ops.is_available = AsyncMock(return_value=True)
+    # Specced from the real class so its synchronous methods stay synchronous;
+    # an attribute of the AsyncMock above would make every method a coroutine.
+    mock_scan_loop.network_identity_monitor = MagicMock(spec=NetworkIdentityMonitor)
     mock_create_scan_loop = MagicMock(return_value=mock_scan_loop)
     mocks["create_scan_loop"] = mock_create_scan_loop
     mocks["scan_loop"] = mock_scan_loop
+    mocks["remove_non_device_inventory"] = AsyncMock()
 
     # Decoy orchestrator
     mock_orchestrator = AsyncMock()
@@ -166,11 +174,24 @@ def mock_subsystems() -> dict[str, Any]:
     mock_create_scouts = MagicMock(return_value=mock_scouts)
     mocks["create_scouts_subsystem"] = mock_create_scouts
 
+    # Internet exposure audit, on its own schedule.
+    mock_exposure_scheduler = MagicMock()
+    mock_exposure_scheduler.start = AsyncMock()
+    mock_exposure_scheduler.stop = AsyncMock()
+    mocks["exposure_scheduler"] = mock_exposure_scheduler
+    mocks["create_exposure_audit_scheduler"] = MagicMock(
+        return_value=mock_exposure_scheduler
+    )
+
     # FastAPI app factory
     mock_app = MagicMock()
     mock_create_app = MagicMock(return_value=mock_app)
     mocks["create_app"] = mock_create_app
     mocks["app"] = mock_app
+
+    # API listen sockets: the real bind is exercised in
+    # test_api_listener_binding.py; here nothing touches a real port.
+    mocks["bind_listen_sockets"] = MagicMock(return_value=[])
 
     # Uvicorn server
     mock_server = MagicMock()
@@ -186,6 +207,13 @@ def mock_subsystems() -> dict[str, Any]:
     mock_create_mdns = MagicMock(return_value=mock_mdns)
     mocks["create_mdns_advertiser"] = mock_create_mdns
     mocks["mdns"] = mock_mdns
+
+    # Honey-name listener: never open a real mDNS socket in these tests.
+    mock_honey_names = MagicMock()
+    mock_honey_names.start = AsyncMock()
+    mock_honey_names.stop = AsyncMock()
+    mocks["honey_names"] = mock_honey_names
+    mocks["create_honey_name_monitor"] = MagicMock(return_value=mock_honey_names)
 
     # Peer-verified local pairing socket
     mock_local_pairing = AsyncMock()
@@ -267,6 +295,12 @@ def patched(mock_subsystems: dict[str, Any]):
         )
         stack.enter_context(
             patch(
+                "squirrelops_home_sensor.__main__.remove_non_device_inventory",
+                mock_subsystems["remove_non_device_inventory"],
+            )
+        )
+        stack.enter_context(
+            patch(
                 "squirrelops_home_sensor.__main__.create_orchestrator",
                 mock_subsystems["create_orchestrator"],
             )
@@ -275,6 +309,12 @@ def patched(mock_subsystems: dict[str, Any]):
             patch(
                 "squirrelops_home_sensor.__main__.create_scouts_subsystem",
                 mock_subsystems["create_scouts_subsystem"],
+            )
+        )
+        stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.create_exposure_audit_scheduler",
+                mock_subsystems["create_exposure_audit_scheduler"],
             )
         )
         stack.enter_context(
@@ -291,8 +331,26 @@ def patched(mock_subsystems: dict[str, Any]):
         )
         stack.enter_context(
             patch(
+                "squirrelops_home_sensor.__main__.bind_listen_sockets",
+                mock_subsystems["bind_listen_sockets"],
+            )
+        )
+        mock_subsystems["withdraw_leftover_aliases"] = stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.withdraw_leftover_aliases",
+                new_callable=AsyncMock,
+            )
+        )
+        stack.enter_context(
+            patch(
                 "squirrelops_home_sensor.__main__.create_mdns_advertiser",
                 mock_subsystems["create_mdns_advertiser"],
+            )
+        )
+        stack.enter_context(
+            patch(
+                "squirrelops_home_sensor.__main__.create_honey_name_monitor",
+                mock_subsystems["create_honey_name_monitor"],
             )
         )
         stack.enter_context(
@@ -475,8 +533,78 @@ class TestEntryPointStartup:
         await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
 
         mock_subsystems["open_db"].assert_called_once()
-        mock_subsystems["run_migrations"].assert_called_once_with(mock_subsystems["db"])
+        # This run reconciled its own saved virtual IPs; shutdown removes its
+        # aliases through the IP manager, not the leftover withdrawal.
+        mock_subsystems["withdraw_leftover_aliases"].assert_not_awaited()
+        # The migrations get the config the sensor starts with: V23 reads
+        # each delivery method's minimum severity from it.
+        mock_subsystems["run_migrations"].assert_called_once_with(
+            mock_subsystems["db"], mock_subsystems["load_config"].return_value
+        )
         mock_subsystems["resolve_runtime_network"].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_schema_that_cannot_be_brought_current_stops_startup_first(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+        tmp_path: Path,
+        caplog,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import (
+            SCHEMA_FAILURE_FILE,
+            SchemaMigrationFailedError,
+            run_sensor,
+        )
+        from squirrelops_home_sensor.db.migrations import MigrationError
+
+        mock_subsystems["load_config"].return_value["sensor"]["data_dir"] = str(tmp_path)
+        mock_subsystems["run_migrations"].side_effect = MigrationError(
+            14, "name_probe_observations", "OperationalError: disk I/O error"
+        )
+
+        with (
+            caplog.at_level(logging.CRITICAL, logger="squirrelops_home_sensor"),
+            pytest.raises(SchemaMigrationFailedError),
+        ):
+            await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        critical = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+        assert len(critical) == 1
+        assert "V14 (name_probe_observations)" in critical[0].getMessage()
+        report = (tmp_path / SCHEMA_FAILURE_FILE).read_text(encoding="utf-8")
+        assert report.count("\n") == 1
+        assert "V14 (name_probe_observations)" in report
+        # Nothing past the schema started, and the database was closed.
+        mock_subsystems["create_retention_scheduler"].assert_not_called()
+        mock_subsystems["create_event_bus"].assert_not_called()
+        mock_subsystems["create_scan_loop"].assert_not_called()
+        mock_subsystems["create_orchestrator"].assert_not_called()
+        mock_subsystems["db"].close.assert_awaited()
+        # The exit came before the saved virtual IPs were reconciled, so any
+        # alias a crashed earlier run left is withdrawn on the way out.
+        mock_subsystems["withdraw_leftover_aliases"].assert_awaited_once_with(
+            mock_subsystems["db"], mock_subsystems["load_config"].return_value
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_current_schema_clears_an_earlier_failure_report(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+        tmp_path: Path,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import SCHEMA_FAILURE_FILE, run_sensor
+
+        mock_subsystems["load_config"].return_value["sensor"]["data_dir"] = str(tmp_path)
+        (tmp_path / SCHEMA_FAILURE_FILE).write_text("earlier failure\n", encoding="utf-8")
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        assert not (tmp_path / SCHEMA_FAILURE_FILE).exists()
 
     @pytest.mark.asyncio
     async def test_lan_resolution_failure_precedes_database_and_network_start(
@@ -488,6 +616,9 @@ class TestEntryPointStartup:
         with pytest.raises(RuntimeError, match="LAN unavailable"):
             await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
         mock_subsystems["open_db"].assert_not_called()
+        # Before the database opens (and the API port is held) no network
+        # state is touched.
+        mock_subsystems["withdraw_leftover_aliases"].assert_not_awaited()
         mock_subsystems["create_scan_loop"].assert_not_called()
         mock_subsystems["create_scouts_subsystem"].assert_not_called()
 
@@ -523,6 +654,64 @@ class TestEntryPointStartup:
         mock_subsystems["retention_scheduler"].start.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("scouts_enabled", [True, False], ids=["scouts", "no-scouts"])
+    async def test_starts_and_stops_the_exposure_audit_on_its_own_schedule(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+        scouts_enabled: bool,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        if not scouts_enabled:
+            mock_subsystems["create_scouts_subsystem"].return_value = None
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        create = mock_subsystems["create_exposure_audit_scheduler"]
+        create.assert_called_once()
+        # Router Guard's monitor gates the audit on the gateway pin.
+        assert create.call_args.args[3] is (
+            mock_subsystems["scan_loop"].network_identity_monitor
+        )
+        mock_subsystems["exposure_scheduler"].start.assert_awaited_once()
+        mock_subsystems["exposure_scheduler"].stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_removes_stored_non_devices_before_scanning_or_serving(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        call_order: list[str] = []
+        mock_subsystems["remove_non_device_inventory"].side_effect = (
+            lambda *args: call_order.append("cleanup")
+        )
+        mock_subsystems["scan_loop"].start.side_effect = (
+            lambda *args: call_order.append("scan_loop.start")
+        )
+
+        async def serve(*args: Any, **kwargs: Any) -> None:
+            call_order.append("serve")
+            raise asyncio.CancelledError
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = serve
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        mock_subsystems["remove_non_device_inventory"].assert_awaited_once_with(
+            mock_subsystems["db"],
+            mock_subsystems["event_bus"],
+        )
+        assert call_order.index("cleanup") < call_order.index("scan_loop.start")
+        assert call_order.index("cleanup") < call_order.index("serve")
+
+    @pytest.mark.asyncio
     async def test_starts_scan_loop(
         self,
         config_file: Path,
@@ -536,6 +725,78 @@ class TestEntryPointStartup:
         await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
 
         mock_subsystems["scan_loop"].start.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_router_guard_shares_the_alert_incident_grouper(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        """Router Guard alerts join the same incidents as decoy alerts.
+
+        ``set_incident_grouper`` is synchronous, so startup calls it without
+        awaiting and must leave no coroutine behind.
+        """
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+        grouper = MagicMock(name="incident_grouper")
+
+        with (
+            patch(
+                "squirrelops_home_sensor.alerts.incidents.IncidentGrouper",
+                return_value=grouper,
+            ),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+            gc.collect()
+
+        monitor = mock_subsystems["scan_loop"].network_identity_monitor
+        monitor.set_incident_grouper.assert_called_once_with(grouper)
+        unawaited = [
+            f"__main__.py:{warning.lineno}: {warning.message}"
+            for warning in caught
+            if issubclass(warning.category, RuntimeWarning)
+            and "never awaited" in str(warning.message)
+            and Path(warning.filename).name == "__main__.py"
+        ]
+        assert unawaited == []
+
+    @pytest.mark.asyncio
+    async def test_starts_without_router_guard(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+        mock_subsystems["scan_loop"].network_identity_monitor = None
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        mock_subsystems["scan_loop"].start.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_starts_and_stops_honey_name_monitor(
+        self,
+        config_file: Path,
+        mock_subsystems: dict[str, Any],
+        patched: None,
+    ) -> None:
+        from squirrelops_home_sensor.__main__ import run_sensor
+
+        mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
+
+        await run_sensor(config_path=str(config_file), port=9443, no_tls=True)
+
+        mock_subsystems["create_honey_name_monitor"].assert_called_once()
+        mock_subsystems["honey_names"].start.assert_awaited_once()
+        mock_subsystems["honey_names"].stop.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_starts_decoy_orchestrator(
@@ -795,8 +1056,8 @@ class TestEntryPointStartup:
         mock_subsystems["uvicorn_server"].serve.side_effect = asyncio.CancelledError
         await run_sensor(config_path=str(config_file), port=9443, no_tls=False)
 
-        uvicorn_config = mock_subsystems["uvicorn_server_cls"].call_args.args[0]
-        assert uvicorn_config.host == "127.0.0.1"
+        mock_subsystems["bind_listen_sockets"].assert_called_once_with(("127.0.0.1",), 9443)
+        mock_subsystems["uvicorn_server"].serve.assert_awaited_once_with(sockets=[])
 
     @pytest.mark.asyncio
     async def test_helper_capability_failure_aborts_before_mimic_start(
@@ -1184,6 +1445,26 @@ class TestEntryPointShutdown:
 # ---------------------------------------------------------------------------
 
 
+def test_main_paces_and_exits_with_the_schema_failure_status() -> None:
+    from squirrelops_home_sensor import __main__ as entry
+
+    async def failing(**_: Any) -> None:
+        raise entry.SchemaMigrationFailedError("schema migration V14 (x) failed: y")
+
+    with (
+        patch.object(entry, "configure_logging"),
+        patch.object(entry, "raise_open_file_limit"),
+        patch.object(entry, "parse_args", return_value=entry.parse_args([])),
+        patch.object(entry, "run_sensor", failing),
+        patch.object(entry.time, "sleep") as sleep,
+        pytest.raises(SystemExit) as exited,
+    ):
+        entry.main()
+
+    sleep.assert_called_once_with(entry.SCHEMA_FAILURE_RETRY_SECONDS)
+    assert exited.value.code == entry.EXIT_SCHEMA_MIGRATION_FAILED == 65
+
+
 class TestCLIParsing:
     """The CLI argument parser handles all expected flags."""
 
@@ -1220,3 +1501,48 @@ class TestCLIParsing:
         assert args.config == "my.yaml"
         assert args.port == 7777
         assert args.no_tls is True
+
+
+class TestLeftoverAliasWithdrawal:
+    """A run that exits before reconciling its saved virtual IPs withdraws
+    the aliases a crashed earlier run left (fifth release review)."""
+
+    @pytest.mark.asyncio
+    async def test_withdraws_every_live_saved_alias_and_changes_no_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from squirrelops_home_sensor import __main__ as main_module
+        from squirrelops_home_sensor.db.coordinator import transaction
+        from squirrelops_home_sensor.privileged import helper
+
+        db = await main_module.open_db(tmp_path / "squirrelops.db")
+        try:
+            await main_module.run_migrations(db)
+            async with transaction(db):
+                await db.execute(
+                    """INSERT INTO virtual_ips (ip_address, interface, created_at, released_at)
+                       VALUES ('192.0.2.200', 'en0', 'x', NULL),
+                              ('10.0.0.200', 'en7', 'x', NULL),
+                              ('192.0.2.201', 'en0', 'x', '2026-12-05T00:00:00Z')"""
+                )
+            removed: list[tuple[str, str]] = []
+
+            class Ops:
+                async def remove_ip_alias(self, ip: str, interface: str = "en0") -> bool:
+                    removed.append((ip, interface))
+                    return ip != "10.0.0.200"
+
+            monkeypatch.setattr(helper, "create_privileged_ops", lambda: Ops())
+
+            assert await main_module.withdraw_leftover_aliases(db, {}) == 0
+            assert removed == []
+
+            config = {"_lan_context": {"interface": "en0"}}
+            assert await main_module.withdraw_leftover_aliases(db, config) == 1
+            assert sorted(removed) == [("10.0.0.200", "en7"), ("192.0.2.200", "en0")]
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM virtual_ips WHERE released_at IS NULL"
+            )
+            assert (await cursor.fetchone())[0] == 2
+        finally:
+            await db.close()

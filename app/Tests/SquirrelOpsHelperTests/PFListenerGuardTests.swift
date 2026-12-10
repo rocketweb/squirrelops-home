@@ -25,7 +25,7 @@ struct PFListenerGuardTests {
             "pass in quick on en0 inet proto tcp from any to 192.168.1.200 "
                 + "port 49122 user 550 flags any tagged squirrelops_192_168_1_200_22_49122 keep state"
         ))
-        #expect(rules.last == "block drop in quick inet from any to 192.168.1.200")
+        #expect(rules.last == "block drop in quick on ! lo0 inet from any to 192.168.1.200")
         // Without a translation tag, a direct scan of the private high port
         // must not match any TCP pass rule, even for the trusted socket owner.
         #expect(rules.filter { $0.hasPrefix("pass ") && $0.contains("proto tcp") }

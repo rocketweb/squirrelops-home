@@ -1,0 +1,43 @@
+{
+  "header": [
+    {"value": "", "weight": 6},
+    {"value": "# Environment variables", "weight": 1},
+    {"value": "# Do not commit this file", "weight": 1},
+    {"value": "# Local config - do not commit", "weight": 1},
+    {"value": "# Server", "weight": 1}
+  ],
+  "db_user": [
+    {"value": "postgres", "weight": 5},
+    {"value": "app", "weight": 2},
+    {"value": "api", "weight": 1},
+    {"value": "web", "weight": 1},
+    {"value": "backend", "weight": 1},
+    {"value": "admin", "weight": 1},
+    {"value": "service", "weight": 1}
+  ],
+  "db_name": [
+    {"value": "app", "weight": 2},
+    {"value": "app_production", "weight": 2},
+    {"value": "production", "weight": 2},
+    {"value": "api_production", "weight": 1},
+    {"value": "prod", "weight": 1},
+    {"value": "main", "weight": 1},
+    {"value": "core", "weight": 1},
+    {"value": "backend", "weight": 1}
+  ],
+  "redis_url": [
+    {"value": "redis://localhost:6379", "weight": 4},
+    {"value": "redis://localhost:6379/0", "weight": 2},
+    {"value": "redis://127.0.0.1:6379", "weight": 2},
+    {"value": "redis://127.0.0.1:6379/0", "weight": 1},
+    {"value": "redis://localhost:6379/1", "weight": 1}
+  ],
+  "sentry": [
+    {"value": "sentry.io/{project}", "weight": 2,
+     "project": [1000000, 5999999]},
+    {"value": "o{org}.ingest.sentry.io/{project}", "weight": 4,
+     "org": [100000, 1399999], "project": [4000000, 6999999]},
+    {"value": "o{org}.ingest.us.sentry.io/{project}", "weight": 3,
+     "org": [4504000000000000, 4509999999999999], "project_after_org": [1000000, 9999999999]}
+  ]
+}

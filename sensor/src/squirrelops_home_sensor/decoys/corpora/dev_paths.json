@@ -1,0 +1,37 @@
+{
+  "users": [
+    "alex", "amy", "andrew", "anna", "ben", "brian", "chris", "dan", "david", "emily",
+    "emma", "eric", "greg", "jake", "james", "jason", "jen", "jess", "joe", "john",
+    "jon", "josh", "julia", "justin", "kate", "kevin", "kim", "laura", "lisa", "mark",
+    "max", "megan", "mike", "nate", "nick", "noah", "paul", "rachel", "ryan", "sam",
+    "sara", "sarah", "scott", "sean", "steve", "tom", "tony", "will", "zach"
+  ],
+  "parents": {
+    "macos": [
+      {"value": "code", "weight": 24},
+      {"value": "projects", "weight": 20},
+      {"value": "dev", "weight": 14},
+      {"value": "Developer", "weight": 10},
+      {"value": "src", "weight": 8},
+      {"value": "repos", "weight": 8},
+      {"value": "work", "weight": 6},
+      {"value": "git", "weight": 5},
+      {"value": "Documents/GitHub", "weight": 5}
+    ],
+    "linux": [
+      {"value": "code", "weight": 24},
+      {"value": "projects", "weight": 20},
+      {"value": "dev", "weight": 14},
+      {"value": "src", "weight": 10},
+      {"value": "repos", "weight": 10},
+      {"value": "workspace", "weight": 8},
+      {"value": "work", "weight": 7},
+      {"value": "git", "weight": 7}
+    ]
+  },
+  "apps": [
+    "web", "app", "frontend", "dashboard", "admin", "portal", "site", "webapp",
+    "web-app", "client", "console", "storefront", "my-app", "next-app", "landing",
+    "marketing-site", "internal-tools", "customer-portal", "admin-dashboard", "app-web"
+  ]
+}

@@ -11,6 +11,11 @@ import pytest
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.history import clear_alert_history
 from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
+from squirrelops_home_sensor.db.coordinator import (
+    TransactionObserver,
+    connect_database,
+    transaction,
+)
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
@@ -21,6 +26,20 @@ from tests.integration.conftest import (
     seed_grouped_alerts,
     seed_incidents,
 )
+
+
+async def _clear(db, bus, tmp_path, entered: asyncio.Event | None = None):
+    """Clear History as ``DELETE /alerts`` does it. ``entered`` is set once
+    the clear holds the write coordinator."""
+    if entered is not None:
+
+        class _Entered(TransactionObserver):
+            async def acquired(self, label: str) -> None:
+                if label == "clear_alert_history":
+                    entered.set()
+
+        db.coordinator.observers.append(_Entered())
+    return await clear_alert_history(db, backup_dir=tmp_path / "backups", event_bus=bus)
 
 
 class TestListAlerts:
@@ -284,7 +303,7 @@ class TestDeleteAlertHistory:
         tmp_path: Path,
     ):
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await create_all_tables(db)
         try:
@@ -298,13 +317,14 @@ class TestDeleteAlertHistory:
             writer_started = asyncio.Event()
 
             async def pending_writer() -> None:
-                await db.execute(
-                    "INSERT INTO events (event_type, payload) "
-                    "VALUES ('device.updated', '{}')"
-                )
-                writer_started.set()
-                await asyncio.sleep(0.05)
-                await db.commit()
+                # Hold an open write transaction so the clear has to wait for it.
+                async with transaction(db):
+                    await db.execute(
+                        "INSERT INTO events (event_type, payload) "
+                        "VALUES ('device.updated', '{}')"
+                    )
+                    writer_started.set()
+                    await asyncio.sleep(0.05)
 
             writer = asyncio.create_task(pending_writer())
             await writer_started.wait()
@@ -325,7 +345,7 @@ class TestDeleteAlertHistory:
         tmp_path: Path,
     ):
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await create_all_tables(db)
         bus = EventBus(EventLog(db))
@@ -345,29 +365,23 @@ class TestDeleteAlertHistory:
             alert_id = cursor.lastrowid
             assert alert_id is not None
 
-            async with bus.serialized():
-                delayed_publish = asyncio.create_task(
-                    bus.publish(
-                        "alert.new",
-                        {
-                            "id": alert_id,
-                            "alert_type": "test",
-                            "severity": "low",
-                            "title": "Old",
-                            "created_at": "2026-01-01T00:00:00Z",
-                        },
-                    )
+            entered = asyncio.Event()
+            clear_task = asyncio.create_task(_clear(db, bus, tmp_path, entered))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            # The publish starts while the clear holds the write coordinator.
+            delayed_publish = asyncio.create_task(
+                bus.publish(
+                    "alert.new",
+                    {
+                        "id": alert_id,
+                        "alert_type": "test",
+                        "severity": "low",
+                        "title": "Old",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
                 )
-                await asyncio.sleep(0)
-                result = await clear_alert_history(
-                    db,
-                    backup_dir=tmp_path / "backups",
-                )
-                await bus.broadcast_persisted(
-                    seq=result.event_seq,
-                    event_type="alerts.history_cleared",
-                    payload={"alerts_deleted": result.alerts_deleted},
-                )
+            )
+            await clear_task
 
             assert await delayed_publish == 0
             await asyncio.sleep(0)
@@ -382,7 +396,7 @@ class TestDeleteAlertHistory:
     ):
         """A clear cannot land between a grouped alert commit and state binding."""
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await create_all_tables(db)
@@ -429,18 +443,7 @@ class TestDeleteAlertHistory:
             await asyncio.wait_for(alert_committed.wait(), timeout=1)
 
             async def clear_during_creation():
-                async with bus.serialized():
-                    clear_entered.set()
-                    result = await clear_alert_history(
-                        db,
-                        backup_dir=tmp_path / "backups",
-                    )
-                    await bus.broadcast_persisted(
-                        seq=result.event_seq,
-                        event_type="alerts.history_cleared",
-                        payload={"alerts_deleted": result.alerts_deleted},
-                    )
-                    return result
+                return await _clear(db, bus, tmp_path, clear_entered)
 
             clear_task = asyncio.create_task(clear_during_creation())
             for _ in range(10):
@@ -480,7 +483,7 @@ class TestDeleteAlertHistory:
     ):
         """Clear cannot split an existing alert update from its state bindings."""
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await create_all_tables(db)
@@ -549,18 +552,7 @@ class TestDeleteAlertHistory:
             await asyncio.wait_for(mutation_written.wait(), timeout=1)
 
             async def clear_during_update():
-                async with bus.serialized():
-                    clear_entered.set()
-                    result = await clear_alert_history(
-                        db,
-                        backup_dir=tmp_path / "backups",
-                    )
-                    await bus.broadcast_persisted(
-                        seq=result.event_seq,
-                        event_type="alerts.history_cleared",
-                        payload={"alerts_deleted": result.alerts_deleted},
-                    )
-                    return result
+                return await _clear(db, bus, tmp_path, clear_entered)
 
             clear_task = asyncio.create_task(clear_during_update())
             for _ in range(10):
@@ -608,7 +600,7 @@ class TestDeleteAlertHistory:
     ):
         """Pruning an alert and resolving its state are atomic against clear."""
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await create_all_tables(db)
@@ -666,18 +658,7 @@ class TestDeleteAlertHistory:
             await asyncio.wait_for(prune_written.wait(), timeout=1)
 
             async def clear_during_prune():
-                async with bus.serialized():
-                    clear_entered.set()
-                    result = await clear_alert_history(
-                        db,
-                        backup_dir=tmp_path / "backups",
-                    )
-                    await bus.broadcast_persisted(
-                        seq=result.event_seq,
-                        event_type="alerts.history_cleared",
-                        payload={"alerts_deleted": result.alerts_deleted},
-                    )
-                    return result
+                return await _clear(db, bus, tmp_path, clear_entered)
 
             clear_task = asyncio.create_task(clear_during_prune())
             for _ in range(10):
@@ -718,7 +699,7 @@ class TestDeleteAlertHistory:
         database_target: str | Path = (
             tmp_path / "sensor.sqlite3" if file_backed else ":memory:"
         )
-        db = await aiosqlite.connect(database_target)
+        db = await connect_database(database_target)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await create_all_tables(db)
@@ -848,7 +829,7 @@ class TestDeleteAlertHistory:
         database_target: str | Path = (
             tmp_path / "sensor.sqlite3" if file_backed else ":memory:"
         )
-        db = await aiosqlite.connect(database_target)
+        db = await connect_database(database_target)
         db.row_factory = aiosqlite.Row
         await create_all_tables(db)
         oversized_json_integer = "9" * 5000
@@ -887,7 +868,7 @@ class TestDeleteAlertHistory:
     ):
         """A queued pre-clear trip cannot recreate an alert after the purge."""
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await create_all_tables(db)
         bus = EventBus(EventLog(db))
@@ -939,16 +920,7 @@ class TestDeleteAlertHistory:
             )
             await asyncio.wait_for(first_started.wait(), timeout=1)
 
-            async with bus.serialized():
-                result = await clear_alert_history(
-                    db,
-                    backup_dir=tmp_path / "backups",
-                )
-                await bus.broadcast_persisted(
-                    seq=result.event_seq,
-                    event_type="alerts.history_cleared",
-                    payload={"alerts_deleted": result.alerts_deleted},
-                )
+            result = await _clear(db, bus, tmp_path)
 
             release_first.set()
             await asyncio.wait_for(first_finished.wait(), timeout=1)
@@ -996,9 +968,12 @@ class TestDeleteAlertHistory:
         self,
         tmp_path: Path,
     ):
-        """A grouper holding a deleted alert cannot recreate its incident."""
+        """A grouper holding a deleted alert cannot recreate its incident.
+
+        The clear waits for the grouping, then removes the alert, the
+        incident, and the incident event together."""
         database_path = tmp_path / "sensor.sqlite3"
-        db = await aiosqlite.connect(database_path)
+        db = await connect_database(database_path)
         db.row_factory = aiosqlite.Row
         await create_all_tables(db)
         bus = EventBus(EventLog(db))
@@ -1057,19 +1032,15 @@ class TestDeleteAlertHistory:
             )
             await asyncio.wait_for(first_fetched.wait(), timeout=1)
 
-            async with bus.serialized():
-                result = await clear_alert_history(
-                    db,
-                    backup_dir=tmp_path / "backups",
-                )
-                await bus.broadcast_persisted(
-                    seq=result.event_seq,
-                    event_type="alerts.history_cleared",
-                    payload={"alerts_deleted": result.alerts_deleted},
-                )
-
+            # The grouping reads and writes in one transaction, so the clear
+            # waits for it instead of slipping in between.
+            clear_task = asyncio.create_task(_clear(db, bus, tmp_path))
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not clear_task.done()
             release_first.set()
             await asyncio.wait_for(first_finished.wait(), timeout=1)
+            result = await asyncio.wait_for(clear_task, timeout=5)
 
             cursor = await db.execute("SELECT COUNT(*) FROM home_alerts")
             alert_count = await cursor.fetchone()
@@ -1199,6 +1170,90 @@ class TestMarkRead:
     def test_mark_incident_read_nonexistent_returns_404(self, client, db):
         response = client.put("/incidents/9999/read")
         assert response.status_code == 404
+
+
+def _alert_events(db, alert_id=None):
+    """Alert events in the log, oldest first, optionally for one alert."""
+
+    async def read():
+        cursor = await db.execute(
+            "SELECT event_type, payload FROM events "
+            "WHERE event_type IN ('alert.new', 'alert.updated') ORDER BY seq"
+        )
+        events = [(row[0], json.loads(row[1])) for row in await cursor.fetchall()]
+        return [e for e in events if alert_id is None or e[1].get("id") == alert_id]
+
+    return asyncio.get_event_loop().run_until_complete(read())
+
+
+# The fields the app decodes from an alert event (AlertSummary): the required
+# ones must be present, the rest may be null.
+_SUMMARY_REQUIRED = {"id", "alert_type", "severity", "title", "created_at"}
+_SUMMARY_FIELDS = _SUMMARY_REQUIRED | {
+    "incident_id", "source_ip", "read_at", "actioned_at", "alert_count",
+    "connection_count", "ports", "service_counts", "device_count", "issue_key",
+}
+
+
+class TestLifecycleEvents:
+    """A dismissal, an action, and an incident read end the alert's episode.
+
+    Outbound delivery learns that only from the event log: each route
+    announces the change as ``alert.updated`` in the transaction that makes
+    it, so a later reconfirmation is a new episode and is sent as
+    ``alert.new``.
+    """
+
+    def test_mark_alert_read_announces_the_dismissal(self, client, db):
+        alert_ids = asyncio.get_event_loop().run_until_complete(seed_alerts(db, count=1))
+        response = client.put(f"/alerts/{alert_ids[0]}/read")
+        events = _alert_events(db, alert_ids[0])
+        assert [event_type for event_type, _ in events] == ["alert.updated"]
+        payload = events[0][1]
+        assert payload["read_at"] == response.json()["read_at"]
+        assert payload["actioned_at"] is None
+        assert payload["title"] == "Test Alert 1"
+        assert _SUMMARY_REQUIRED <= payload.keys() <= _SUMMARY_FIELDS | {"source_mac"}
+
+        client.put(f"/alerts/{alert_ids[0]}/read")
+        assert len(_alert_events(db, alert_ids[0])) == 1, "nothing changed, nothing announced"
+
+    def test_mark_actioned_announces_the_action(self, client, db):
+        alert_ids = asyncio.get_event_loop().run_until_complete(seed_alerts(db, count=1))
+        response = client.put(f"/alerts/{alert_ids[0]}/action", json={"note": "fixed"})
+        events = _alert_events(db, alert_ids[0])
+        assert [event_type for event_type, _ in events] == ["alert.updated"]
+        assert events[0][1]["actioned_at"] == response.json()["actioned_at"]
+        assert events[0][1]["read_at"] is None
+
+    def test_mark_incident_read_announces_each_alert_it_marks(self, client, db):
+        incident_id, alert_ids = asyncio.get_event_loop().run_until_complete(
+            seed_incidents(db)
+        )
+        client.put(f"/alerts/{alert_ids[0]}/read")
+        response = client.put(f"/incidents/{incident_id}/read")
+        assert response.json()["alerts_marked"] == 2
+        events = _alert_events(db)
+        assert [payload["id"] for _, payload in events] == [alert_ids[0], *alert_ids[1:]]
+        for _, payload in events[1:]:
+            assert payload["read_at"] == response.json()["read_at"]
+            assert payload["incident_id"] == incident_id
+        # The incident's representative in the list carries its count.
+        by_id = {payload["id"]: payload for _, payload in events}
+        assert by_id[max(alert_ids)]["alert_count"] == 3
+        assert by_id[alert_ids[1]]["alert_count"] is None
+
+    def test_lifecycle_payload_matches_the_list_entry(self, client, db):
+        incident_id, alert_ids = asyncio.get_event_loop().run_until_complete(
+            seed_incidents(db)
+        )
+        client.put(f"/alerts/{max(alert_ids)}/read")
+        listed = next(
+            item for item in client.get("/alerts").json()["items"]
+            if item["id"] == max(alert_ids)
+        )
+        _, payload = _alert_events(db, max(alert_ids))[0]
+        assert {key: payload.get(key) for key in listed} == listed
 
 
 class TestMarkActioned:

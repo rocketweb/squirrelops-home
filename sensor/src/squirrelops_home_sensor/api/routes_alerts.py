@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
 from squirrelops_home_sensor.alerts.history import clear_alert_history
+from squirrelops_home_sensor.alerts.outbox import alert_delivery_state
 from squirrelops_home_sensor.api.deps import (
     get_config,
     get_db,
@@ -48,6 +49,23 @@ class PaginatedAlerts(BaseModel):
     offset: int
 
 
+class AlertDeliveryEntry(BaseModel):
+    """One delivery method's latest state for an alert.
+
+    ``last_error`` is an exception class name, never message text, so no
+    endpoint URL or token can appear here.
+    """
+
+    method: str
+    label: str
+    state: str
+    attempts: int
+    last_error: str | None = None
+    enqueued_at: str
+    delivered_at: str | None = None
+    finished_at: str | None = None
+
+
 class AlertDetail(BaseModel):
     id: int
     incident_id: int | None = None
@@ -68,6 +86,8 @@ class AlertDetail(BaseModel):
     device_count: int | None = None
     risk_description: str | None = None
     remediation: str | None = None
+    # Each delivery method's latest state. Only on GET /alerts/{id}.
+    deliveries: list[AlertDeliveryEntry] | None = None
 
 
 class IncidentDetail(BaseModel):
@@ -218,6 +238,62 @@ def _decoy_activity_summary(
     return connection_count, ports, service_counts
 
 
+def _alert_summary(row: aiosqlite.Row, alert_count: int | None) -> AlertSummary:
+    """One alert as ``GET /alerts`` lists it."""
+    keys = row.keys()
+    connection_count, ports, service_counts = _decoy_activity_summary(row)
+    return AlertSummary(
+        id=row["id"],
+        incident_id=row["incident_id"],
+        alert_type=row["alert_type"],
+        severity=row["severity"],
+        title=row["title"],
+        source_ip=row["source_ip"],
+        read_at=row["read_at"],
+        actioned_at=row["actioned_at"],
+        created_at=row["created_at"],
+        alert_count=alert_count,
+        connection_count=connection_count,
+        ports=ports,
+        service_counts=service_counts,
+        device_count=row["device_count"] if "device_count" in keys else None,
+        issue_key=row["issue_key"] if "issue_key" in keys else None,
+    )
+
+
+async def _announce_lifecycle(transaction: Any, alert_ids: list[int]) -> None:
+    """Announce the operator's dismissal or action of each alert.
+
+    Reading, dismissing, or actioning an alert ends its episode. Outbound
+    delivery learns that only from the event log, so the change is published
+    as ``alert.updated`` in the transaction that makes it; a later
+    reconfirmation is then a new episode, sent as ``alert.new``. The payload
+    is the alert as ``GET /alerts`` lists it, which is what the app decodes.
+    Lifecycle events are never delivered outbound.
+    """
+    db = transaction.db
+    for alert_id in alert_ids:
+        cursor = await db.execute("SELECT * FROM home_alerts WHERE id = ?", (alert_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            continue
+        alert_count = None
+        if row["incident_id"] is not None:
+            # The list shows an incident as its latest alert, with the count.
+            cursor = await db.execute(
+                """SELECT i.alert_count,
+                          (SELECT MAX(a.id) FROM home_alerts a WHERE a.incident_id = i.id)
+                   FROM incidents i WHERE i.id = ?""",
+                (row["incident_id"],),
+            )
+            incident = await cursor.fetchone()
+            if incident is not None and incident[1] == alert_id:
+                alert_count = incident[0]
+        await transaction.publish(
+            "alert.updated", _alert_summary(row, alert_count).model_dump()
+        )
+
+
 # ---------- Alert routes ----------
 
 
@@ -309,30 +385,7 @@ async def list_alerts(
     cursor = await db.execute(combined_sql, params + params + [limit, offset])
     rows = await cursor.fetchall()
 
-    items = []
-    for row in rows:
-        keys = row.keys()
-        connection_count, ports, service_counts = _decoy_activity_summary(row)
-        items.append(
-            AlertSummary(
-                id=row["id"],
-                incident_id=row["incident_id"],
-                alert_type=row["alert_type"],
-                severity=row["severity"],
-                title=row["title"],
-                source_ip=row["source_ip"],
-                read_at=row["read_at"],
-                actioned_at=row["actioned_at"],
-                created_at=row["created_at"],
-                alert_count=row["alert_count"],
-                connection_count=connection_count,
-                ports=ports,
-                service_counts=service_counts,
-                device_count=row["device_count"] if "device_count" in keys else None,
-                issue_key=row["issue_key"] if "issue_key" in keys else None,
-            )
-        )
-
+    items = [_alert_summary(row, row["alert_count"]) for row in rows]
     return PaginatedAlerts(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -346,25 +399,14 @@ async def delete_alert_history(
 ):
     """Back up and permanently remove all alert and incident history."""
     data_dir = Path(config.get("sensor", {}).get("data_dir", "./data"))
-    # Serialize the clear marker against alert/incident publication. Producers
-    # that committed before the clear are then suppressed if their row no
-    # longer exists; producers committed after it receive a higher event seq.
-    async with event_bus.serialized():
-        result = await clear_alert_history(
-            db,
-            backup_dir=data_dir / "backups",
-        )
-        await event_bus.broadcast_persisted(
-            seq=result.event_seq,
-            event_type="alerts.history_cleared",
-            payload={
-                "alerts_deleted": result.alerts_deleted,
-                "incidents_deleted": result.incidents_deleted,
-                "replay_events_deleted": result.replay_events_deleted,
-                "backup_file": result.backup_file,
-                "cleared_at": result.cleared_at,
-            },
-        )
+    # One write transaction: producers that committed before the clear are
+    # then suppressed if their row no longer exists; producers that commit
+    # after it get a higher event seq and new ids.
+    result = await clear_alert_history(
+        db,
+        backup_dir=data_dir / "backups",
+        event_bus=event_bus,
+    )
     return ClearAlertHistoryResponse(
         alerts_deleted=result.alerts_deleted,
         incidents_deleted=result.incidents_deleted,
@@ -457,31 +499,56 @@ async def get_alert(
     row = await cursor.fetchone()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
-    return _parse_alert_row(row)
+    alert = _parse_alert_row(row)
+    alert.deliveries = [
+        AlertDeliveryEntry(**entry) for entry in await alert_delivery_state(db, alert_id)
+    ]
+    return alert
 
 
 @router.put("/alerts/{alert_id}/read", response_model=AlertReadResponse)
 async def mark_alert_read(
     alert_id: int,
     db: aiosqlite.Connection = Depends(get_db),
+    event_bus=Depends(get_event_bus),
     _auth: dict = Depends(verify_client_cert),
 ):
-    """Mark a single alert as read."""
-    cursor = await db.execute("SELECT id, read_at FROM home_alerts WHERE id = ?", (alert_id,))
+    """Mark a single alert as read: the app's Dismiss.
+
+    The write and its ``alert.updated`` commit together (see
+    ``_announce_lifecycle``). Marking an alert that is already read writes
+    nothing and announces nothing.
+    """
+    read_at = await _read_at(db, alert_id)
+    if read_at is not None:
+        return AlertReadResponse(id=alert_id, read_at=read_at)
+    async with event_bus.transaction(db) as transaction:
+        # Judged again inside the write transaction: a producer or a clear may
+        # have changed the alert since.
+        cursor = await transaction.db.execute(
+            "SELECT read_at FROM home_alerts WHERE id = ?", (alert_id,)
+        )
+        row = await cursor.fetchone()
+        if row is not None and row["read_at"] is None:
+            read_at = datetime.now(UTC).isoformat()
+            await transaction.db.execute(
+                "UPDATE home_alerts SET read_at = ? WHERE id = ?", (read_at, alert_id)
+            )
+            await _announce_lifecycle(transaction, [alert_id])
+        elif row is not None:
+            read_at = row["read_at"]
+    if read_at is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+    return AlertReadResponse(id=alert_id, read_at=read_at)
+
+
+async def _read_at(db: aiosqlite.Connection, alert_id: int) -> str | None:
+    """The alert's ``read_at``; 404 if there is no such alert."""
+    cursor = await db.execute("SELECT read_at FROM home_alerts WHERE id = ?", (alert_id,))
     row = await cursor.fetchone()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
-
-    now = datetime.now(UTC).isoformat()
-    if row["read_at"] is None:
-        await db.execute(
-            "UPDATE home_alerts SET read_at = ? WHERE id = ?", (now, alert_id)
-        )
-        await db.commit()
-    else:
-        now = row["read_at"]
-
-    return AlertReadResponse(id=alert_id, read_at=now)
+    return row["read_at"]
 
 
 @router.put("/alerts/{alert_id}/action", response_model=AlertDetail)
@@ -489,25 +556,28 @@ async def mark_alert_actioned(
     alert_id: int,
     body: ActionRequest,
     db: aiosqlite.Connection = Depends(get_db),
+    event_bus=Depends(get_event_bus),
     _auth: dict = Depends(verify_client_cert),
 ):
-    """Mark an alert as actioned with an optional note."""
-    cursor = await db.execute("SELECT * FROM home_alerts WHERE id = ?", (alert_id,))
-    row = await cursor.fetchone()
+    """Mark an alert as actioned with an optional note.
+
+    The write and its ``alert.updated`` commit together (see
+    ``_announce_lifecycle``).
+    """
+    await _read_at(db, alert_id)
+    async with event_bus.transaction(db) as transaction:
+        cursor = await transaction.db.execute(
+            "UPDATE home_alerts SET actioned_at = ?, action_note = ? WHERE id = ?",
+            (datetime.now(UTC).isoformat(), body.note, alert_id),
+        )
+        if cursor.rowcount == 1:
+            await _announce_lifecycle(transaction, [alert_id])
+        cursor = await transaction.db.execute(
+            "SELECT * FROM home_alerts WHERE id = ?", (alert_id,)
+        )
+        row = await cursor.fetchone()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
-
-    now = datetime.now(UTC).isoformat()
-
-    await db.execute(
-        "UPDATE home_alerts SET actioned_at = ?, action_note = ? WHERE id = ?",
-        (now, body.note, alert_id),
-    )
-    await db.commit()
-
-    # Re-fetch and return
-    cursor = await db.execute("SELECT * FROM home_alerts WHERE id = ?", (alert_id,))
-    row = await cursor.fetchone()
     return _parse_alert_row(row)
 
 
@@ -552,19 +622,29 @@ async def get_incident(
 async def mark_incident_read(
     incident_id: int,
     db: aiosqlite.Connection = Depends(get_db),
+    event_bus=Depends(get_event_bus),
     _auth: dict = Depends(verify_client_cert),
 ):
-    """Mark an incident and all its child alerts as read."""
+    """Mark an incident and all its child alerts as read.
+
+    Each alert it marks is announced with ``alert.updated`` in the same
+    transaction (see ``_announce_lifecycle``).
+    """
     cursor = await db.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,))
     if not await cursor.fetchone():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
-
     now = datetime.now(UTC).isoformat()
-    cursor = await db.execute(
-        "UPDATE home_alerts SET read_at = ? WHERE incident_id = ? AND read_at IS NULL",
-        (now, incident_id),
-    )
-    alerts_marked = cursor.rowcount
-    await db.commit()
-
-    return IncidentReadResponse(id=incident_id, read_at=now, alerts_marked=alerts_marked)
+    unread = "SELECT id FROM home_alerts WHERE incident_id = ? AND read_at IS NULL ORDER BY id"
+    cursor = await db.execute(unread, (incident_id,))
+    if not await cursor.fetchone():
+        return IncidentReadResponse(id=incident_id, read_at=now, alerts_marked=0)
+    async with event_bus.transaction(db) as transaction:
+        # Judged again inside the write transaction.
+        cursor = await transaction.db.execute(unread, (incident_id,))
+        marked = [int(row["id"]) for row in await cursor.fetchall()]
+        await transaction.db.executemany(
+            "UPDATE home_alerts SET read_at = ? WHERE id = ?",
+            [(now, alert_id) for alert_id in marked],
+        )
+        await _announce_lifecycle(transaction, marked)
+    return IncidentReadResponse(id=incident_id, read_at=now, alerts_marked=len(marked))

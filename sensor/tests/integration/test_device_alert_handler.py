@@ -16,9 +16,11 @@ import pytest_asyncio
 
 from squirrelops_home_sensor.alerts.device_handler import DeviceAlertHandler
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import connect_database
+from tests.fake_event_transactions import TransactionalFake
 
 
-class FakeEventBus:
+class FakeEventBus(TransactionalFake):
     def __init__(self) -> None:
         self.published: list[tuple[str, dict[str, Any]]] = []
         self._subscribers: dict[str, list[Any]] = {}
@@ -48,7 +50,7 @@ class FakeEventBus:
 
 @pytest_asyncio.fixture
 async def db():
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     from squirrelops_home_sensor.db.schema import create_all_tables
@@ -74,15 +76,15 @@ async def _device(db, device_id: int, *, trust: str | None = "unknown", **fields
     row = {
         "ip_address": "192.168.1.77", "mac_address": "aa:bb:cc:dd:ee:01",
         "hostname": "pixel-9", "vendor": "Google", "device_type": "smartphone",
-        "custom_name": None,
+        "custom_name": None, "model_name": None,
     }
     row.update(fields)
     await db.execute(
         "INSERT INTO devices (id, ip_address, mac_address, hostname, vendor, device_type, "
-        "custom_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "custom_name, model_name, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (device_id, row["ip_address"], row["mac_address"], row["hostname"], row["vendor"],
-         row["device_type"], row["custom_name"], "2026-10-18T01:00:00.000000Z",
-         "2026-10-18T01:00:00.000000Z"),
+         row["device_type"], row["custom_name"], row["model_name"],
+         "2026-10-18T01:00:00.000000Z", "2026-10-18T01:00:00.000000Z"),
     )
     if trust is not None:
         await db.execute(
@@ -93,7 +95,7 @@ async def _device(db, device_id: int, *, trust: str | None = "unknown", **fields
     await db.commit()
     return {
         "id": device_id, "trust_status": trust or "unknown", "is_online": True,
-        "model_name": None, "area": None,
+        "area": None,
         "first_seen": "2026-10-18T01:00:00.000000Z", "last_seen": "2026-10-18T01:00:05.000000Z",
         **row,
     }
@@ -138,7 +140,8 @@ async def test_new_untrusted_device_raises_a_medium_alert(handler, bus, db):
     assert announced[0]["issue_key"] == "device:new:7"
     # Outbound handlers render a string; a dict here would reach Slack as a repr.
     assert "detail" not in announced[0]
-    assert announced[0]["summary"] == "Google smartphone, MAC aa:bb:cc:dd:ee:01, trust unknown"
+    # The MAC is source_mac, sent only where device identifiers are on (#113).
+    assert announced[0]["summary"] == "Google smartphone, trust unknown"
 
 
 @pytest.mark.asyncio
@@ -154,6 +157,62 @@ async def test_new_device_title_prefers_the_operator_name_then_hostname_then_mac
         "New device: Kitchen tablet (192.168.1.10)",
         "New device: aa:bb:cc:dd:ee:02 (192.168.1.11)",
     ]
+
+
+@pytest.mark.asyncio
+async def test_new_device_title_uses_the_name_the_devices_list_shows(handler, bus, db):
+    # The Devices list falls back from the hostname to the model, then the
+    # vendor with the kind of device, then the vendor alone. The title does
+    # the same, and keeps the hardware address only where the list has no
+    # name at all.
+    cases = [
+        dict(hostname=None, model_name="Archer AX55", vendor="TP-Link",
+             device_type="network_equipment"),
+        dict(hostname=None, vendor="TP-Link", device_type="network_equipment"),
+        dict(hostname=None, vendor="Espressif", device_type="iot_device"),
+        dict(hostname=None, vendor="Nabu Casa", device_type="unknown"),
+        dict(hostname=None, vendor="Unknown", device_type="network_equipment"),
+    ]
+    for index, fields in enumerate(cases, start=1):
+        payload = await _device(
+            db, index, ip_address=f"192.0.2.{index}", mac_address=f"00:00:5e:00:53:0{index}",
+            **fields,
+        )
+        await bus.deliver("device.new", payload)
+
+    titles = [row["title"] for row in await _alerts(db)]
+    assert titles == [
+        "New device: Archer AX55 (192.0.2.1)",
+        "New device: TP-Link Router (192.0.2.2)",
+        "New device: Espressif IoT Device (192.0.2.3)",
+        "New device: Nabu Casa (192.0.2.4)",
+        "New device: 00:00:5e:00:53:05 (192.0.2.5)",
+    ]
+
+
+def test_device_kind_labels_match_the_app():
+    # The app's Devices list and the sensor's alert titles name a device from
+    # the same vendor-and-kind table. Two copies drift, so read the app's.
+    import ast
+    import re
+    from pathlib import Path
+
+    from squirrelops_home_sensor.alerts.device_handler import DEVICE_KIND_LABELS
+
+    swift = (
+        Path(__file__).resolve().parents[3]
+        / "app/Sources/SquirrelOpsHome/Views/Components/DeviceSummary+ViewHelpers.swift"
+    ).read_text()
+    table = re.search(
+        r"deviceTypeDisplayNames: \[String: String\] = \[(.*?)\]", swift, re.DOTALL
+    )
+    assert table is not None
+    app_labels = dict(
+        (ast.literal_eval(key), ast.literal_eval(value))
+        for key, value in re.findall(r'("[^"]*")\s*:\s*("[^"]*")', table.group(1))
+    )
+    assert app_labels
+    assert app_labels == DEVICE_KIND_LABELS
 
 
 @pytest.mark.asyncio
@@ -303,3 +362,129 @@ async def test_malformed_device_events_are_ignored(handler, bus, db):
 
     assert await _alerts(db) == []
     assert bus.published == []
+
+
+# --- names ------------------------------------------------------------------
+#
+# A device is usually first seen by ARP alone, before mDNS, DHCP, or the
+# operator has named it, so its alert is written with the hardware address.
+# The title follows the name the device is given afterwards, the same name the
+# Devices list shows, without paging anyone again.
+
+
+async def _set_device(db, device_id: int, **fields) -> None:
+    from squirrelops_home_sensor.db.coordinator import transaction
+
+    assignments = ", ".join(f"{key} = ?" for key in fields)
+    async with transaction(db):
+        await db.execute(
+            f"UPDATE devices SET {assignments} WHERE id = ?", (*fields.values(), device_id)
+        )
+
+
+async def _unnamed(db, device_id: int = 7) -> dict[str, Any]:
+    return await _device(
+        db, device_id, ip_address="192.0.2.77", mac_address="00:00:5e:00:53:01",
+        hostname=None, vendor=None, device_type="unknown",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_new_device_alert_takes_the_name_the_device_is_given_later(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    assert (await _alerts(db))[0]["title"] == "New device: 00:00:5e:00:53:01 (192.0.2.77)"
+
+    await _set_device(db, 7, hostname="den-printer")
+    await bus.deliver("device.updated", {**payload, "hostname": "den-printer"})
+
+    rows = await _alerts(db)
+    assert len(rows) == 1
+    assert rows[0]["title"] == "New device: den-printer (192.0.2.77)"
+    [updated] = bus.of_type("alert.updated")
+    assert updated["id"] == rows[0]["id"]
+    assert updated["title"] == "New device: den-printer (192.0.2.77)"
+    assert updated["update_kind"] == "renamed"
+    assert updated["read_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_title_follows_the_vendor_and_kind_learned_later(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+
+    await _set_device(db, 7, vendor="TP-Link", device_type="network_equipment")
+    await bus.deliver("device.updated", payload)
+
+    [row] = await _alerts(db)
+    assert row["title"] == "New device: TP-Link Router (192.0.2.77)"
+    [updated] = bus.of_type("alert.updated")
+    assert updated["update_kind"] == "renamed"
+
+
+@pytest.mark.asyncio
+async def test_the_operator_name_wins_and_a_dismissed_alert_stays_dismissed(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    from squirrelops_home_sensor.db.coordinator import transaction
+
+    async with transaction(db):
+        await db.execute("UPDATE home_alerts SET read_at = '2026-12-05T10:00:00.000000Z'")
+    await _set_device(db, 7, hostname="den-printer", custom_name="Office printer")
+
+    await bus.deliver("device.updated", payload)
+
+    [row] = await _alerts(db)
+    assert row["title"] == "New device: Office printer (192.0.2.77)"
+    assert row["read_at"] == "2026-12-05T10:00:00.000000Z"
+    [updated] = bus.of_type("alert.updated")
+    assert updated["read_at"] == "2026-12-05T10:00:00.000000Z"
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_name_announces_nothing(handler, bus, db):
+    payload = await _device(db, 7, ip_address="192.0.2.77", mac_address="00:00:5e:00:53:01")
+    await bus.deliver("device.new", payload)
+
+    await bus.deliver("device.updated", payload)
+
+    assert bus.of_type("alert.updated") == []
+
+
+@pytest.mark.asyncio
+async def test_every_device_alert_kind_follows_the_name(handler, bus, db):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    await bus.deliver("device.verification_needed", payload)
+    await bus.deliver(
+        "device.mac_changed",
+        {"device_id": 7, "old_mac": "00:00:5e:00:53:01", "new_mac": "00:00:5e:00:53:02",
+         "confidence": 0.8},
+    )
+
+    await _set_device(db, 7, custom_name="Hall tablet")
+    await bus.deliver("device.updated", payload)
+
+    titles = sorted(row["title"] for row in await _alerts(db))
+    assert titles == [
+        "Device needs verification: Hall tablet (192.0.2.77)",
+        "MAC address changed for Hall tablet (192.0.2.77)",
+        "New device: Hall tablet (192.0.2.77)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_titles_fixes_alerts_written_before_the_device_was_named(
+    handler, bus, db
+):
+    payload = await _unnamed(db)
+    await bus.deliver("device.new", payload)
+    await _set_device(db, 7, hostname="den-printer")
+
+    await handler.refresh_titles()
+
+    [row] = await _alerts(db)
+    assert row["title"] == "New device: den-printer (192.0.2.77)"
+    assert len(bus.of_type("alert.updated")) == 1
+    await handler.refresh_titles()
+    assert len(bus.of_type("alert.updated")) == 1

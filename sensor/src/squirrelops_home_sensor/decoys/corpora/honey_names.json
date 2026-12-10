@@ -1,0 +1,14 @@
+{
+  "stems": [
+    "db", "pg", "pgsql", "postgres", "psql", "sql", "data",
+    "appdb", "coredb", "maindb", "dbhost", "dbserver", "datastore", "warehouse", "reports",
+    "analytics", "ledger", "inventory", "orders", "billing", "metrics", "accounts"
+  ],
+  "qualifiers": [
+    "01", "02", "03", "1", "2", "primary", "main", "prod", "master", "old", "new", "dev",
+    "staging", "home", "box", "srv", "server", "vm", "host", "backup"
+  ],
+  "prefixes": [
+    "dev", "prod", "home", "lab", "app", "api", "core", "old", "new", "test", "build"
+  ]
+}

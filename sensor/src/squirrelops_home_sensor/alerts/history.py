@@ -8,15 +8,18 @@ import logging
 import os
 import sqlite3
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
+from squirrelops_home_sensor.events.bus import EventTransaction
+
 logger = logging.getLogger(__name__)
 
-_clear_lock = asyncio.Lock()
 _ALERT_EVENT_TYPES = (
     "alert.new",
     "alert.updated",
@@ -51,6 +54,16 @@ class AlertHistoryClearResult:
     backup_file: str
     cleared_at: str
     event_seq: int
+
+    def marker_payload(self) -> dict[str, Any]:
+        """The ``alerts.history_cleared`` event's payload."""
+        return {
+            "alerts_deleted": self.alerts_deleted,
+            "incidents_deleted": self.incidents_deleted,
+            "replay_events_deleted": self.replay_events_deleted,
+            "backup_file": self.backup_file,
+            "cleared_at": self.cleared_at,
+        }
 
 
 def _positive_int(value: object, *, maximum: int | None = None) -> int | None:
@@ -130,21 +143,8 @@ def _port_risk_tombstones(
     return tombstones
 
 
-def _backfill_port_risk_tombstones(writer: sqlite3.Connection) -> None:
+async def _backfill_port_risk_tombstones(db: aiosqlite.Connection) -> None:
     """Persist clear tombstones for legacy alerts missing analyzer state."""
-    rows = writer.execute(_PORT_RISK_ALERT_ROWS).fetchall()
-    created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    for device_id, insight_key in _port_risk_tombstones(rows):
-        writer.execute(
-            _UPSERT_CLEARED_PORT_RISK,
-            (insight_key, created_at, device_id),
-        )
-
-
-async def _backfill_port_risk_tombstones_async(
-    db: aiosqlite.Connection,
-) -> None:
-    """Async equivalent for shared in-memory test databases."""
     cursor = await db.execute(_PORT_RISK_ALERT_ROWS)
     rows = await cursor.fetchall()
     created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -164,238 +164,84 @@ def _prepare_backup_path(backup_dir: Path) -> Path:
     return backup_dir / f"alerts-before-clear-{timestamp}.sqlite3"
 
 
-def _backup_connection(
-    source: sqlite3.Connection,
-    backup_path: Path,
-) -> None:
-    """Create and integrity-check a private SQLite backup."""
-    target: sqlite3.Connection | None = None
-
-    try:
-        target = sqlite3.connect(str(backup_path))
-        os.chmod(backup_path, 0o600)
-        source.backup(target)
-        target.commit()
-        check = target.execute("PRAGMA quick_check").fetchone()
-        if check is None or check[0] != "ok":
-            raise RuntimeError("Alert history backup failed SQLite integrity check")
-    except Exception:
-        if target is not None:
-            target.close()
-            target = None
-        backup_path.unlink(missing_ok=True)
-        raise
-    finally:
-        if target is not None:
-            target.close()
+def _sidecars(path: Path) -> list[Path]:
+    return [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
 
 
-def _clear_file_database(
-    database_path: Path,
-    backup_dir: Path,
-) -> AlertHistoryClearResult:
-    """Back up and clear a file database under one write-exclusion window."""
-    backup_path = _prepare_backup_path(backup_dir)
-    writer = sqlite3.connect(
-        str(database_path),
-        timeout=30,
-        isolation_level=None,
-    )
-    writer.execute("PRAGMA busy_timeout = 30000")
-    writer.execute("PRAGMA foreign_keys = ON")
+def _check_backup(backup_path: Path) -> None:
+    """Make a finished backup standalone and integrity-check it; remove it if
+    it is unusable.
 
-    source: sqlite3.Connection | None = None
-    try:
-        # Wait for any producer's pending commit, then prevent new writers.
-        writer.execute("BEGIN IMMEDIATE")
-        counts = writer.execute(
-            f"""
-            SELECT
-                (SELECT COUNT(*) FROM home_alerts),
-                (SELECT COUNT(*) FROM incidents),
-                (SELECT COUNT(*) FROM events
-                 WHERE event_type IN ({", ".join("?" for _ in _ALERT_EVENT_TYPES)}))
-            """,
-            _ALERT_EVENT_TYPES,
-        ).fetchone()
-        if counts is None:
-            raise RuntimeError("Could not count alert history")
-
-        # A second read connection can take a stable backup while the writer's
-        # reserved lock prevents the snapshot from changing.
-        source = sqlite3.connect(str(database_path), timeout=30)
-        source.execute("PRAGMA busy_timeout = 30000")
-        _backup_connection(source, backup_path)
-        source.close()
-        source = None
-
-        placeholders = ", ".join("?" for _ in _ALERT_EVENT_TYPES)
-        event_ids = (
-            f"SELECT seq FROM events WHERE event_type IN ({placeholders})"
-        )
-        writer.execute(
-            f"UPDATE decoy_connections SET event_seq = NULL "
-            f"WHERE event_seq IN ({event_ids})",
-            _ALERT_EVENT_TYPES,
-        )
-        writer.execute(
-            f"UPDATE canary_observations SET event_seq = NULL "
-            f"WHERE event_seq IN ({event_ids})",
-            _ALERT_EVENT_TYPES,
-        )
-        _backfill_port_risk_tombstones(writer)
-        writer.execute(
-            "UPDATE security_insight_state SET alert_id = NULL "
-            "WHERE alert_id IS NOT NULL"
-        )
-        writer.execute("DELETE FROM home_alerts")
-        writer.execute("DELETE FROM incidents")
-        writer.execute(
-            f"DELETE FROM events WHERE event_type IN ({placeholders})",
-            _ALERT_EVENT_TYPES,
-        )
-
-        cleared_at = datetime.now(UTC).isoformat()
-        marker_payload = {
-            "alerts_deleted": int(counts[0]),
-            "incidents_deleted": int(counts[1]),
-            "replay_events_deleted": int(counts[2]),
-            "backup_file": backup_path.name,
-            "cleared_at": cleared_at,
-        }
-        marker = writer.execute(
-            """INSERT INTO events (event_type, payload, created_at)
-               VALUES ('alerts.history_cleared', ?, ?)""",
-            (json.dumps(marker_payload), cleared_at),
-        )
-        if marker.lastrowid is None:
-            raise RuntimeError("Alert clear marker was not persisted")
-        writer.commit()
-
-        return AlertHistoryClearResult(
-            alerts_deleted=int(counts[0]),
-            incidents_deleted=int(counts[1]),
-            replay_events_deleted=int(counts[2]),
-            backup_file=backup_path.name,
-            cleared_at=cleared_at,
-            event_seq=int(marker.lastrowid),
-        )
-    except Exception:
-        try:
-            writer.rollback()
-        except sqlite3.Error:
-            pass
-        logger.exception(
-            "Alert history clear failed; recovery backup remains at %s",
-            backup_path,
-        )
-        raise
-    finally:
-        if source is not None:
-            source.close()
-        writer.close()
-
-
-async def _database_file(db: aiosqlite.Connection) -> Path | None:
-    """Return the main database path, or None for an in-memory test database."""
-    cursor = await db.execute("PRAGMA database_list")
-    for row in await cursor.fetchall():
-        if row[1] == "main" and row[2]:
-            return Path(row[2])
-    return None
-
-
-async def _clear_shared_test_database(
-    db: aiosqlite.Connection,
-    backup_dir: Path,
-) -> AlertHistoryClearResult:
-    """In-memory fallback used by isolated route tests."""
-    backup_path = _prepare_backup_path(backup_dir)
+    The live database is in WAL mode and a backup keeps that mode. The copy
+    is switched to rollback journal mode, so restoring it is copying one
+    file: nothing it holds can be left behind in a ``-wal`` file.
+    """
     target = sqlite3.connect(str(backup_path))
     try:
-        os.chmod(backup_path, 0o600)
-        await db.commit()
-        await db.backup(target)
-        target.commit()
-        if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-            raise RuntimeError("Alert history backup failed SQLite integrity check")
+        mode = target.execute("PRAGMA journal_mode = DELETE").fetchone()
+        check = target.execute("PRAGMA quick_check").fetchone()
     finally:
         target.close()
+    if mode is None or str(mode[0]).lower() != "delete" or check is None or check[0] != "ok":
+        backup_path.unlink(missing_ok=True)
+        for sidecar in _sidecars(backup_path):
+            sidecar.unlink(missing_ok=True)
+        raise RuntimeError("Alert history backup failed SQLite integrity check")
+    for sidecar in _sidecars(backup_path):
+        sidecar.unlink(missing_ok=True)
 
-    placeholders = ", ".join("?" for _ in _ALERT_EVENT_TYPES)
+
+async def _backup(db: aiosqlite.Connection, backup_path: Path) -> None:
+    """Copy the database to a private file. Run with the write coordinator
+    held and no transaction open (``before_begin``).
+
+    The copy runs on the shared connection's thread and uses ``target``
+    until it finishes, so ``target`` is closed only after it has, whatever
+    arrives meanwhile: closing it under a running copy crashes the process
+    inside SQLite. A cancellation is delivered once the copy has stopped
+    and its file is removed.
+    """
+    target = sqlite3.connect(str(backup_path), check_same_thread=False)
+    copy: asyncio.Future[None] | None = None
+    cancelled = False
     try:
-        await db.execute("BEGIN IMMEDIATE")
-        counts_cursor = await db.execute(
-            f"""
-            SELECT
-                (SELECT COUNT(*) FROM home_alerts),
-                (SELECT COUNT(*) FROM incidents),
-                (SELECT COUNT(*) FROM events
-                 WHERE event_type IN ({placeholders}))
-            """,
-            _ALERT_EVENT_TYPES,
-        )
-        counts = await counts_cursor.fetchone()
-        if counts is None:
-            raise RuntimeError("Could not count alert history")
-
-        event_ids = (
-            f"SELECT seq FROM events WHERE event_type IN ({placeholders})"
-        )
-        await db.execute(
-            f"UPDATE decoy_connections SET event_seq = NULL "
-            f"WHERE event_seq IN ({event_ids})",
-            _ALERT_EVENT_TYPES,
-        )
-        await db.execute(
-            f"UPDATE canary_observations SET event_seq = NULL "
-            f"WHERE event_seq IN ({event_ids})",
-            _ALERT_EVENT_TYPES,
-        )
-        await _backfill_port_risk_tombstones_async(db)
-        await db.execute(
-            "UPDATE security_insight_state SET alert_id = NULL "
-            "WHERE alert_id IS NOT NULL"
-        )
-        await db.execute("DELETE FROM home_alerts")
-        await db.execute("DELETE FROM incidents")
-        await db.execute(
-            f"DELETE FROM events WHERE event_type IN ({placeholders})",
-            _ALERT_EVENT_TYPES,
-        )
-        cleared_at = datetime.now(UTC).isoformat()
-        payload = {
-            "alerts_deleted": int(counts[0]),
-            "incidents_deleted": int(counts[1]),
-            "replay_events_deleted": int(counts[2]),
-            "backup_file": backup_path.name,
-            "cleared_at": cleared_at,
-        }
-        marker = await db.execute(
-            """INSERT INTO events (event_type, payload, created_at)
-               VALUES ('alerts.history_cleared', ?, ?)""",
-            (json.dumps(payload), cleared_at),
-        )
-        await db.commit()
-        if marker.lastrowid is None:
-            raise RuntimeError("Alert clear marker was not persisted")
-        return AlertHistoryClearResult(
-            alerts_deleted=int(counts[0]),
-            incidents_deleted=int(counts[1]),
-            replay_events_deleted=int(counts[2]),
-            backup_file=backup_path.name,
-            cleared_at=cleared_at,
-            event_seq=int(marker.lastrowid),
-        )
-    except Exception:
-        await db.rollback()
+        os.chmod(backup_path, 0o600)
+        copy = asyncio.ensure_future(db.backup(target))
+        while not copy.done():
+            try:
+                await asyncio.shield(copy)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        if not cancelled:
+            copy.result()
+    except BaseException:
+        if copy is not None and not copy.done():
+            # Only an error before the copy was scheduled gets here with it
+            # still running; wait for it all the same.
+            await asyncio.wait([copy])
+        target.close()
+        _remove_backup(backup_path)
         raise
+    target.close()
+    if cancelled:
+        _remove_backup(backup_path)
+        raise asyncio.CancelledError
+    await asyncio.to_thread(_check_backup, backup_path)
+
+
+def _remove_backup(backup_path: Path) -> None:
+    backup_path.unlink(missing_ok=True)
+    for sidecar in _sidecars(backup_path):
+        sidecar.unlink(missing_ok=True)
 
 
 async def clear_alert_history(
     db: aiosqlite.Connection,
     *,
     backup_dir: Path,
+    event_bus: Any | None = None,
 ) -> AlertHistoryClearResult:
     """Back up the live database, then atomically clear alert history.
 
@@ -403,23 +249,96 @@ async def clear_alert_history(
     connection records are deliberately preserved. Alert and incident replay
     events are removed so a reconnect cannot repopulate the app with deleted
     history.
+
+    The backup is taken with the write coordinator held, just before the
+    write transaction that clears begins: no producer writes between the
+    snapshot and the deletes, and a
+    producer that read an alert before it finds the alert gone afterwards
+    (ids are never reused, see migration V26). The ``alerts.history_cleared``
+    marker is written in the same transaction and, given ``event_bus``,
+    announced after it commits.
+
+    This is the one long write transaction the sensor makes: an explicit
+    operator action whose backup must match what it deletes.
     """
-    async with _clear_lock:
-        database_file = await _database_file(db)
-        if database_file is None:
-            result = await _clear_shared_test_database(db, backup_dir)
-        else:
-            result = await asyncio.to_thread(
-                _clear_file_database,
-                database_file,
-                backup_dir,
-            )
-        logger.warning(
-            "Cleared alert history: %d alerts, %d incidents, %d replay events; "
-            "backup=%s",
-            result.alerts_deleted,
-            result.incidents_deleted,
-            result.replay_events_deleted,
-            backup_dir / result.backup_file,
+    backup_path = _prepare_backup_path(backup_dir)
+    try:
+        async with transaction(
+            db,
+            label="clear_alert_history",
+            before_begin=lambda: _backup(db, backup_path),
+        ) as tx:
+            result = await _clear(db, backup_path)
+            if event_bus is not None:
+                EventTransaction(event_bus, tx, db).announce(
+                    result.event_seq, "alerts.history_cleared", result.marker_payload()
+                )
+    except Exception:
+        logger.exception(
+            "Alert history clear failed; recovery backup, if taken, is at %s",
+            backup_path,
         )
-        return result
+        raise
+    logger.warning(
+        "Cleared alert history: %d alerts, %d incidents, %d replay events; "
+        "backup=%s",
+        result.alerts_deleted,
+        result.incidents_deleted,
+        result.replay_events_deleted,
+        backup_dir / result.backup_file,
+    )
+    return result
+
+
+async def _clear(db: aiosqlite.Connection, backup_path: Path) -> AlertHistoryClearResult:
+    placeholders = ", ".join("?" for _ in _ALERT_EVENT_TYPES)
+    counts_cursor = await db.execute(
+        f"""
+        SELECT
+            (SELECT COUNT(*) FROM home_alerts),
+            (SELECT COUNT(*) FROM incidents),
+            (SELECT COUNT(*) FROM events
+             WHERE event_type IN ({placeholders}))
+        """,
+        _ALERT_EVENT_TYPES,
+    )
+    counts = await counts_cursor.fetchone()
+    if counts is None:
+        raise RuntimeError("Could not count alert history")
+
+    event_ids = f"SELECT seq FROM events WHERE event_type IN ({placeholders})"
+    await db.execute(
+        f"UPDATE decoy_connections SET event_seq = NULL WHERE event_seq IN ({event_ids})",
+        _ALERT_EVENT_TYPES,
+    )
+    await db.execute(
+        f"UPDATE canary_observations SET event_seq = NULL WHERE event_seq IN ({event_ids})",
+        _ALERT_EVENT_TYPES,
+    )
+    await _backfill_port_risk_tombstones(db)
+    await db.execute(
+        "UPDATE security_insight_state SET alert_id = NULL WHERE alert_id IS NOT NULL"
+    )
+    await db.execute("DELETE FROM home_alerts")
+    await db.execute("DELETE FROM incidents")
+    await db.execute(
+        f"DELETE FROM events WHERE event_type IN ({placeholders})",
+        _ALERT_EVENT_TYPES,
+    )
+    cleared_at = datetime.now(UTC).isoformat()
+    result = AlertHistoryClearResult(
+        alerts_deleted=int(counts[0]),
+        incidents_deleted=int(counts[1]),
+        replay_events_deleted=int(counts[2]),
+        backup_file=backup_path.name,
+        cleared_at=cleared_at,
+        event_seq=0,
+    )
+    marker = await db.execute(
+        """INSERT INTO events (event_type, payload, created_at)
+           VALUES ('alerts.history_cleared', ?, ?)""",
+        (json.dumps(result.marker_payload()), cleared_at),
+    )
+    if marker.lastrowid is None:
+        raise RuntimeError("Alert clear marker was not persisted")
+    return replace(result, event_seq=int(marker.lastrowid))

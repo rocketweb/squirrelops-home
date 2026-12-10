@@ -37,11 +37,29 @@ final class MockSensorClient: SensorClientProtocol, @unchecked Sendable {
         lock.withLock { _endpointErrors[path] = error }
     }
 
+    /// Fail this many health checks, then answer normally: a sensor that
+    /// starts listening between two requests.
+    private var _healthFailuresRemaining = 0
+    var healthFailuresRemaining: Int {
+        get { lock.withLock { _healthFailuresRemaining } }
+        set { lock.withLock { _healthFailuresRemaining = newValue } }
+    }
+
     func request<T: Decodable>(_ endpoint: Endpoint) async throws -> T {
         lock.withLock { _requestedEndpoints.append(endpoint.path) }
 
         if let error = lock.withLock({ _endpointErrors[endpoint.path] }) {
             throw error
+        }
+        if T.self == HealthResponse.self {
+            let fail = lock.withLock { () -> Bool in
+                guard _healthFailuresRemaining > 0 else { return false }
+                _healthFailuresRemaining -= 1
+                return true
+            }
+            if fail {
+                throw SensorClientError.connectionFailed("Could not connect to the server.")
+            }
         }
         if lock.withLock({ _shouldFail }) {
             throw SensorClientError.connectionFailed("Mock connection failure")
@@ -305,6 +323,60 @@ struct ConnectionServiceTests {
         #expect(service.state == .authFailed)
         #expect(appState.connectionState == .authFailed)
         #expect(service.lastError == "Stored pairing does not match the local sensor")
+    }
+
+    @Test("A sensor that starts listening during the local probe is not a pairing mismatch")
+    @MainActor
+    func sensorStartingDuringProbeConnects() async {
+        let client = MockSensorClient()
+        client.healthFailuresRemaining = 1
+        let wsManager = MockWSManager()
+        wsManager.framesToDeliver = [.replayComplete(lastSeq: 0)]
+        let appState = AppState()
+        let service = SensorConnectionService(
+            sensorClient: client,
+            webSocketManager: wsManager,
+            appState: appState,
+            localSensorProbe: { true },
+            onEvent: { _ in }
+        )
+        defer { service.disconnect() }
+
+        await service.connect(
+            baseURL: URL(string: "https://127.0.0.1:8443")!,
+            certFingerprint: "sha256:test"
+        )
+
+        #expect(service.state == .live, "state \(service.state), error \(service.lastError ?? "none")")
+        #expect(client.requestedEndpoints.filter { $0 == "/system/health" }.count == 2)
+    }
+
+    @Test("A reachable local sensor that still refuses the pairing requires re-pair")
+    @MainActor
+    func persistentMismatchStillRequiresRepair() async {
+        let client = MockSensorClient()
+        client.healthFailuresRemaining = 2
+        let service = SensorConnectionService(
+            sensorClient: client,
+            webSocketManager: MockWSManager(),
+            localSensorProbe: { true },
+            onEvent: { _ in }
+        )
+
+        await service.connect(
+            baseURL: URL(string: "https://127.0.0.1:8443")!,
+            certFingerprint: "sha256:stale"
+        )
+
+        #expect(service.state == .authFailed)
+    }
+
+    @Test("A sensor on this Mac is retried every 3 seconds, a remote one every 30")
+    func reconnectDelayFollowsLocation() {
+        #expect(SensorConnectionService.reconnectDelaySeconds(for: URL(string: "https://127.0.0.1:8443")!) == 3)
+        #expect(SensorConnectionService.reconnectDelaySeconds(for: URL(string: "https://localhost:8443")!) == 3)
+        #expect(SensorConnectionService.reconnectDelaySeconds(for: URL(string: "https://[::1]:8443")!) == 3)
+        #expect(SensorConnectionService.reconnectDelaySeconds(for: URL(string: "https://192.0.2.10:8443")!) == 30)
     }
 
     @Test("enqueueAction adds to queue when disconnected")

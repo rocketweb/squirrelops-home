@@ -8,9 +8,13 @@ reads from this log to catch clients up after reconnection.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 import aiosqlite
+
+from squirrelops_home_sensor.db.coordinator import transaction
 
 
 class EventLog:
@@ -20,10 +24,22 @@ class EventLog:
     ----------
     db:
         An open ``aiosqlite.Connection`` with the schema already applied.
+    clock:
+        Returns the current UTC time for ``created_at``. By default SQLite
+        stamps the row. Injected by tests whose clock is not the wall clock:
+        the alert outbox measures delivery age from ``created_at``.
     """
 
-    def __init__(self, db: aiosqlite.Connection) -> None:
+    def __init__(
+        self, db: aiosqlite.Connection, *, clock: Callable[[], datetime] | None = None
+    ) -> None:
         self._db = db
+        self._clock = clock
+
+    @property
+    def db(self) -> aiosqlite.Connection:
+        """The connection events are appended on."""
+        return self._db
 
     async def append(
         self,
@@ -31,13 +47,40 @@ class EventLog:
         payload: dict[str, Any],
         source_id: str | None = None,
     ) -> int:
-        """Append an event and return its sequence number."""
+        """Write an event in its own write transaction (or the caller's) and
+        return its sequence number. Announces nothing: ``EventBus.publish``
+        writes and announces."""
+        async with transaction(self._db):
+            return await self.insert(event_type, payload, source_id)
+
+    async def insert(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        source_id: str | None = None,
+        *,
+        db: aiosqlite.Connection | None = None,
+    ) -> int:
+        """Write an event in the caller's write transaction.
+
+        ``db`` is the connection holding that transaction; by default the
+        log's own. The event is stored if and only if the transaction commits.
+        """
+        connection = db or self._db
         payload_json = json.dumps(payload)
-        cursor = await self._db.execute(
-            "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
-            (event_type, payload_json, source_id),
-        )
-        await self._db.commit()
+        if self._clock is None:
+            cursor = await connection.execute(
+                "INSERT INTO events (event_type, payload, source_id) VALUES (?, ?, ?)",
+                (event_type, payload_json, source_id),
+            )
+        else:
+            # The same text SQLite's default writes: milliseconds and a Z.
+            stamp = self._clock().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            cursor = await connection.execute(
+                "INSERT INTO events (event_type, payload, source_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (event_type, payload_json, source_id, stamp),
+            )
         sequence = cursor.lastrowid
         if sequence is None:
             raise RuntimeError("Event append did not return a sequence number")
@@ -47,13 +90,17 @@ class EventLog:
         self,
         event_type: str,
         payload: dict[str, Any],
+        *,
+        db: aiosqlite.Connection | None = None,
     ) -> bool:
         """Return false for an alert/incident event whose row was cleared.
 
-        Alert producers persist their row before publishing. A history clear
-        may validly delete that row in between those awaits; suppressing the
-        now-orphaned event prevents phantom alerts from reaching clients.
+        A producer that publishes after its own commit can lose its row to a
+        history clear in between; suppressing the now-orphaned event prevents
+        phantom alerts from reaching clients. ``db`` is the connection whose
+        view to check, so an event staged in a transaction sees its own row.
         """
+        db = db or self._db
         if event_type in {"alert.new", "alert.updated"}:
             table = "home_alerts"
             entity_id = payload.get("id")
@@ -73,7 +120,7 @@ class EventLog:
             and not isinstance(source_event_seq, bool)
             and source_event_seq > 0
         ):
-            cursor = await self._db.execute(
+            cursor = await db.execute(
                 """SELECT 1
                    FROM events
                    WHERE event_type = 'alerts.history_cleared'
@@ -87,7 +134,7 @@ class EventLog:
         if not isinstance(entity_id, int):
             return True
 
-        cursor = await self._db.execute(
+        cursor = await db.execute(
             f"SELECT 1 FROM {table} WHERE id = ? LIMIT 1",
             (entity_id,),
         )
@@ -129,32 +176,50 @@ class EventLog:
         """Remove events that reference entities no longer in the database.
 
         This prevents WebSocket replay from delivering phantom events for
-        alerts or decoys that have been deleted. Returns the number of
-        events pruned.
+        alerts, decoys, or devices that have been deleted. Returns the number
+        of events pruned.
+
+        Device events carry the device id as their ``source_id``. Device ids
+        are not AUTOINCREMENT, so SQLite can give a removed device's id to
+        the next device, and a kept event would then describe the wrong one.
+        An event another row still references is kept.
         """
         import logging
 
         logger = logging.getLogger(__name__)
 
-        # Stale alert events (alert.new / alert.updated for deleted alerts)
-        cursor = await self._db.execute(
-            "DELETE FROM events WHERE event_type IN ('alert.new', 'alert.updated') "
-            "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM home_alerts)"
-        )
-        alert_pruned = cursor.rowcount
+        async with transaction(self._db):
+            # Stale alert events (alert.new / alert.updated for deleted alerts)
+            cursor = await self._db.execute(
+                "DELETE FROM events WHERE event_type IN ('alert.new', 'alert.updated') "
+                "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM home_alerts)"
+            )
+            alert_pruned = cursor.rowcount
 
-        # Stale decoy events (decoy.status_changed for deleted decoys)
-        cursor = await self._db.execute(
-            "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
-            "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM decoys)"
-        )
-        decoy_pruned = cursor.rowcount
+            # Stale decoy events (decoy.status_changed for deleted decoys)
+            cursor = await self._db.execute(
+                "DELETE FROM events WHERE event_type = 'decoy.status_changed' "
+                "AND json_extract(payload, '$.id') NOT IN (SELECT id FROM decoys)"
+            )
+            decoy_pruned = cursor.rowcount
 
-        total = alert_pruned + decoy_pruned
+            # Stale device events (device.* for deleted devices)
+            cursor = await self._db.execute(
+                "DELETE FROM events WHERE event_type LIKE 'device.%' "
+                "AND source_id NOT IN (SELECT CAST(id AS TEXT) FROM devices) "
+                "AND seq NOT IN (SELECT event_seq FROM home_alerts "
+                "WHERE event_seq IS NOT NULL) "
+                "AND seq NOT IN (SELECT event_seq FROM decoy_connections "
+                "WHERE event_seq IS NOT NULL) "
+                "AND seq NOT IN (SELECT event_seq FROM canary_observations "
+                "WHERE event_seq IS NOT NULL)"
+            )
+            device_pruned = cursor.rowcount
+
+        total = alert_pruned + decoy_pruned + device_pruned
         if total > 0:
-            await self._db.commit()
             logger.info(
-                "Pruned %d orphaned events (%d alert, %d decoy)",
-                total, alert_pruned, decoy_pruned,
+                "Pruned %d orphaned events (%d alert, %d decoy, %d device)",
+                total, alert_pruned, decoy_pruned, device_pruned,
             )
         return total

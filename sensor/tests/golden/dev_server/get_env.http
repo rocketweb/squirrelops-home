@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+X-Powered-By: Express
+Accept-Ranges: bytes
+Cache-Control: public, max-age=0
+Last-Modified: Mon, 17 Aug 2026 16:34:59 GMT
+ETag: W/"88-1a0109389b4"
+Content-Type: application/octet-stream
+Content-Length: 136
+Date: <masked>
+Connection: close
+
+API_KEY=sk-example-only
+DATABASE_URL=postgresql://postgres:example-only@pg-01.local:5432/app_production
+REDIS_URL=redis://localhost:6379

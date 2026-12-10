@@ -7,25 +7,33 @@ Usage::
 Startup sequence:
     1. Parse CLI arguments
     2. Load configuration from YAML (or defaults)
-    3. Open SQLite database and run migrations
-    4. Initialise the internal event bus
-    5. Initialise the scan loop
-    6. Initialise the decoy orchestrator
-    7. Create the FastAPI application with dependency injection
-    8. Start the uvicorn server
-    9. On shutdown signal: stop scan loop, stop decoys, close database
+    3. Resolve the physical LAN and bind the API's listen addresses
+    4. Open SQLite database and run migrations
+    5. Initialise the internal event bus
+    6. Initialise the scan loop
+    7. Initialise the decoy orchestrator
+    8. Create the FastAPI application with dependency injection
+    9. Start the uvicorn server on the bound sockets
+    10. On shutdown signal: stop scan loop, stop decoys, close database
+
+Exit codes: 0 after a normal stop, 78 when the API port cannot be bound on an
+address the sensor needs, 75 when the verified LAN address changed and the
+sensor must start again on the new one. See squirrelops_home_sensor.api.listener.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import inspect
 import logging
 import os
+import resource
 import socket
 import ssl
 import sys
+import time
 import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -33,10 +41,42 @@ from typing import Any
 
 import uvicorn
 
+from squirrelops_home_sensor.api.listener import (
+    ApiListenerExitError,
+    ApiListenerUnavailableError,
+    LanAddressChangedError,
+    LanAddressWatcher,
+    bind_listen_sockets,
+    clear_listener_failures,
+    close_sockets,
+    listen_on,
+    plan_listen_addresses,
+    record_listener_failure,
+)
 from squirrelops_home_sensor.app import create_app  # noqa: F401 -- patched in tests
 
 logger = logging.getLogger("squirrelops_home_sensor")
 SCAN_STOP_TIMEOUT_SECONDS = 10.0
+# Open files the sensor wants. launchd starts daemons with a soft limit of 256,
+# which every decoy, mimic, and database shares; the dev server decoy alone may
+# hold 256 connections (NODE_MAX_CONNECTIONS) under Node's timeouts.
+OPEN_FILE_LIMIT = 4096
+
+# When the database schema cannot be brought to this release's version the
+# sensor starts nothing, logs one critical line naming the migration, writes
+# SCHEMA_FAILURE_FILE in its data directory, waits
+# SCHEMA_FAILURE_RETRY_SECONDS, and exits with EXIT_SCHEMA_MIGRATION_FAILED
+# (sysexits EX_DATAERR). launchd's KeepAlive then starts it again, so the
+# migration is retried every few minutes instead of every ThrottleInterval.
+# The package's postinstall reports the file; see docs/USER_GUIDE.md.
+EXIT_SCHEMA_MIGRATION_FAILED = 65
+SCHEMA_FAILURE_RETRY_SECONDS = 300
+SCHEMA_FAILURE_FILE = "schema-migration-failed"
+
+
+class SchemaMigrationFailedError(RuntimeError):
+    """The schema could not be brought current; startup stopped before any
+    subsystem started. Already logged."""
 
 
 class _PrivateRotatingFileHandler(RotatingFileHandler):
@@ -111,11 +151,13 @@ def _canonicalize_profile_runtime(config: dict[str, Any]) -> None:
     scouts["max_virtual_ips"] = settings.max_virtual_ips
 
 
-def load_config(config_path: str | None) -> dict[str, Any]:
-    """Load configuration from a YAML file or return defaults.
+def read_config(config_path: str | None) -> dict[str, Any]:
+    """Read configuration without creating or changing anything on disk.
 
     Wraps the real config loader, converting the pydantic Settings model
-    into a plain dict for downstream consumption.
+    into a plain dict, and resolves the data directory. ``load_config`` adds
+    the install's identity on top; tools that must leave an install untouched
+    use this directly.
     """
     from squirrelops_home_sensor.config import load_settings
 
@@ -132,6 +174,13 @@ def load_config(config_path: str | None) -> dict[str, Any]:
     else:
         data_dir = data_dir.resolve()
     config["sensor"]["data_dir"] = str(data_dir)
+    return config
+
+
+def load_config(config_path: str | None) -> dict[str, Any]:
+    """Load configuration from a YAML file or return defaults."""
+    config = read_config(config_path)
+    data_dir = Path(config["sensor"]["data_dir"])
 
     # Sensor identity is generated once per installation and kept in a private
     # runtime file. A stable ID is required for pairing key derivation and app
@@ -176,6 +225,16 @@ async def resolve_runtime_network(config: dict[str, Any]) -> None:
         "Verified physical LAN: interface=%s address=%s subnet=%s gateway=%s",
         context["interface"], context["sensor_ip"], context["subnet"], context["gateway_ip"],
     )
+
+
+def _lan_sensor_ip(config: dict[str, Any]) -> str | None:
+    """The helper-verified LAN address, or None when the LAN is unverified.
+
+    SSDP sends its multicast from this address. Without it the search follows
+    the multicast route, which a VPN points into its tunnel.
+    """
+    context = config.get("_lan_context")
+    return context.get("sensor_ip") if context else None
 
 
 def _sensor_ip_for_config(config: dict[str, Any], fallback: str) -> str:
@@ -225,31 +284,88 @@ def _resolve_network_interface(configured: str, sensor_ip: str) -> str:
 
 
 async def open_db(db_path: Path) -> Any:
-    """Open the SQLite database."""
-    import aiosqlite
+    """Open the sensor's shared SQLite connection.
+
+    Every write on it goes through its write coordinator
+    (``db.coordinator.transaction()``); see ``db/coordinator.py``.
+    """
+    from squirrelops_home_sensor.db.coordinator import connect_database
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    db = await aiosqlite.connect(str(db_path))
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA foreign_keys = ON")
-    return db
+    return await connect_database(db_path)
 
 
-async def run_migrations(db: Any) -> None:
-    """Apply pending database migrations."""
+async def run_migrations(db: Any, config: dict[str, Any] | None = None) -> None:
+    """Apply pending database migrations.
+
+    ``config`` is the config the sensor starts with: a migration that
+    carries delivery state over reads each method's minimum severity from
+    it (see ``apply_migrations``).
+    """
+    from squirrelops_home_sensor.alerts.dispatcher import configured_min_severities
     from squirrelops_home_sensor.db.migrations import apply_migrations
 
-    await apply_migrations(db)
+    await apply_migrations(
+        db,
+        delivery_min_severity=(
+            configured_min_severities(config) if config is not None else None
+        ),
+    )
 
 
-def create_retention_scheduler(config: dict[str, Any]) -> Any:
-    """Create the daily retention scheduler on its own SQLite connection."""
+async def bring_schema_current(
+    db: Any, data_dir: Path, config: dict[str, Any] | None = None
+) -> None:
+    """Run the migrations, or stop startup with one clear error.
+
+    A database whose schema is not this release's would half-work: the
+    tables it lacks fail later, far from the cause (retention, the
+    name-probe, honey-name draws). So a migration failure stops startup
+    here, before any subsystem starts: one critical line naming the version
+    and migration, and ``SCHEMA_FAILURE_FILE`` in the data directory for
+    the installer. The file is removed once the schema is current.
+    """
+    from squirrelops_home_sensor.db.migrations import MigrationError
+
+    failure_file = data_dir / SCHEMA_FAILURE_FILE
+    try:
+        await run_migrations(db, config)
+    except MigrationError as error:
+        logger.critical(
+            "Sensor cannot start: %s. Each migration is all or nothing, so the "
+            "database is as the last completed migration left it. The sensor "
+            "retries in %d seconds; see 'The sensor will not start after an "
+            "upgrade' in the user guide.",
+            error,
+            SCHEMA_FAILURE_RETRY_SECONDS,
+        )
+        _write_schema_failure(failure_file, str(error))
+        raise SchemaMigrationFailedError(str(error)) from error
+    try:
+        failure_file.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not remove %s", failure_file, exc_info=True)
+
+
+def _write_schema_failure(path: Path, message: str) -> None:
+    """Write the one-line failure report atomically, readable by its owner."""
+    partial = path.with_name(f".{path.name}.partial")
+    try:
+        descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(message.replace("\n", " ") + "\n")
+        os.replace(partial, path)
+    except OSError:
+        logger.warning("Could not write %s", path, exc_info=True)
+
+
+def create_retention_scheduler(config: dict[str, Any], db: Any) -> Any:
+    """Create the daily retention scheduler on the shared connection."""
     from squirrelops_home_sensor.alerts.retention import AlertRetentionScheduler
 
-    data_dir = Path(config.get("sensor", {}).get("data_dir", "./data"))
     retention_days = int(config.get("alerts", {}).get("retention_days", 90))
     return AlertRetentionScheduler(
-        db_path=data_dir / "squirrelops.db",
+        db=db,
         retention_days=retention_days,
     )
 
@@ -263,6 +379,26 @@ def create_event_bus(db: Any) -> Any:
     return EventBus(event_log)
 
 
+async def remove_non_device_inventory(db: Any, event_bus: Any) -> None:
+    """Remove stored devices whose address cannot be a device.
+
+    Older sensors inventoried the LAN broadcast entry from ``arp -an`` and
+    raised a New Device alert for it. The rule that now keeps such sightings
+    out of inventory removes rows already stored, with their alerts and
+    replay events. It runs before the API serves: no event announces the
+    removal, and every client's next connection loads a fresh snapshot. A
+    failure rolls back and leaves the rows; the sensor still starts.
+    """
+    from squirrelops_home_sensor.devices.removal import (
+        remove_non_device_inventory as remove_rows,
+    )
+
+    try:
+        await remove_rows(db, event_bus._log)
+    except Exception:
+        logger.exception("Could not remove stored devices whose address cannot be a device")
+
+
 def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
     """Create the periodic scan loop.
 
@@ -274,6 +410,7 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
     from squirrelops_home_sensor.privileged.helper import create_privileged_ops
     from squirrelops_home_sensor.scanner.loop import ScanLoop
     from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+    from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
 
     # Build signature DB. Runtime overrides in the data dir win, then the
     # packaged signatures bundled into Docker/wheels are used.
@@ -329,6 +466,19 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
 
     security_analyzer = SecurityInsightAnalyzer(db=db, event_bus=event_bus)
 
+    # Router Guard: pins the gateway, DHCP servers, resolvers and IPv6 routers.
+    network_identity_monitor = _create_network_identity_monitor(
+        db=db,
+        event_bus=event_bus,
+        privileged_ops=priv_ops,
+        config=config,
+        subnet=subnet,
+    )
+
+    from squirrelops_home_sensor.security.drift import PortDriftMonitor
+
+    drift_monitor = PortDriftMonitor(db=db, event_bus=event_bus)
+
     # Orchestrator is attached later via set_orchestrator()
     wrapper = _ScanLoopWrapper(
         ScanLoop(
@@ -342,11 +492,63 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
             ha_config=ha_config,
             config=config,
             security_analyzer=security_analyzer,
+            network_identity_monitor=network_identity_monitor,
+            drift_monitor=drift_monitor,
+            ssdp_scanner=SSDPScanner(
+                multicast_interface_ip=_lan_sensor_ip(config),
+            ),
         ),
         llm=llm,
     )
     wrapper.privileged_ops = priv_ops
+    wrapper.network_identity_monitor = network_identity_monitor
     return wrapper
+
+
+def _create_network_identity_monitor(
+    *,
+    db: Any,
+    event_bus: Any,
+    privileged_ops: Any,
+    config: dict[str, Any],
+    subnet: str,
+) -> Any:
+    """Build Router Guard with the host observer for this platform.
+
+    macOS reads the sensor host's own lease, resolvers and router list in the
+    sensor process. Linux asks the network helper, which alone sees the host
+    network namespace. Without a usable source the monitor still pins and
+    watches the gateway from ARP, and reports the rest as unknown.
+    """
+    from squirrelops_home_sensor.scanner.loop import _resolve_subnet
+    from squirrelops_home_sensor.security.network_identity import (
+        MacOSHostObserver,
+        NetworkIdentityMonitor,
+        SidecarHostObserver,
+    )
+
+    observer: Any = None
+    if sys.platform == "darwin":
+        context = config.get("_lan_context") or {}
+        interface = context.get("interface")
+        if interface:
+            try:
+                observer = MacOSHostObserver(
+                    interface=interface,
+                    subnet=context.get("subnet") or _resolve_subnet(subnet),
+                    fallback_gateway_ip=context.get("gateway_ip"),
+                )
+            except ValueError:
+                logger.warning(
+                    "Router Guard host observation disabled: unusable interface name"
+                )
+        else:
+            logger.warning(
+                "Router Guard host observation disabled: no helper-verified LAN interface"
+            )
+    else:
+        observer = SidecarHostObserver(privileged_ops)
+    return NetworkIdentityMonitor(db, event_bus, observer)
 
 
 def _create_llm_classifier(config: dict[str, Any]) -> Any:
@@ -420,6 +622,24 @@ class _ScanLoopWrapper:
     def set_scan_interval(self, scan_interval: int) -> None:
         """Apply a profile scan interval to the running loop."""
         self._loop.set_scan_interval(scan_interval)
+
+    @property
+    def subnet(self) -> str:
+        """The resolved LAN CIDR the loop scans."""
+        return self._loop.subnet
+
+    @property
+    def monitored_network(self) -> Any:
+        """The scanned LAN when its prefix is known, None when only guessed."""
+        return self._loop.monitored_network
+
+    def latest_mac_for(self, ip: str) -> str | None:
+        """The hardware address a recent ARP sweep saw at ``ip``."""
+        return self._loop.latest_mac_for(ip)
+
+    def arp_sighting(self, ip: str, at: float | None = None) -> Any:
+        """The hardware address a recent ARP sweep saw at ``ip`` as of ``at``, and when."""
+        return self._loop.arp_sighting(ip, at)
 
     def set_classifier_mode(self, mode: str, config: dict[str, Any]) -> None:
         """Rebuild the optional LLM fallback for a live profile change."""
@@ -518,6 +738,103 @@ class _ScanLoopWrapper:
             await self._close_classifier_clients()
 
 
+def create_name_probe(
+    *,
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    scan_loop: Any,
+    ip_manager: Any | None,
+    deployment_secret: bytes,
+) -> Any:
+    """Build the name-poisoning tripwire and its alert recorder."""
+    from squirrelops_home_sensor.alerts.name_poisoning import NamePoisoningAlertRecorder
+    from squirrelops_home_sensor.security.name_probe import (
+        NameProbe,
+        create_name_probe_transport,
+    )
+
+    subnet = scan_loop.subnet
+    sensor_ip = _sensor_ip_for_config(config, "")
+
+    def self_addresses() -> set[str]:
+        addresses = {sensor_ip} if sensor_ip else set()
+        if ip_manager is not None:
+            addresses |= set(getattr(ip_manager, "active_ips", ()) or ())
+        return addresses
+
+    return NameProbe(
+        db=db,
+        config=config,
+        seed=deployment_secret,
+        transport=create_name_probe_transport(subnet=subnet, sensor_ip=sensor_ip or None),
+        recorder=NamePoisoningAlertRecorder(db=db, event_bus=event_bus),
+        self_addresses=self_addresses,
+        arp_mac=scan_loop.latest_mac_for,
+    )
+
+
+def create_honey_name_monitor(
+    *,
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    scan_loop: Any,
+    ip_manager: Any | None,
+) -> Any | None:
+    """Build the passive listener for lookups of planted honey names.
+
+    Needs the sensor's LAN address: the mDNS group is joined on it, because
+    a membership on the wildcard address receives nothing on macOS and the
+    default route can belong to a VPN.
+    """
+    from squirrelops_home_sensor.decoys.name_listener import (
+        HoneyNameMonitor,
+        create_name_query_listener,
+    )
+
+    sensor_ip = _sensor_ip_for_config(config, "")
+    if not sensor_ip:
+        logger.warning("No LAN address for the sensor; honey-name lookups will not be seen")
+        return None
+
+    def self_addresses() -> set[str]:
+        addresses = {sensor_ip}
+        if ip_manager is not None:
+            addresses |= set(getattr(ip_manager, "active_ips", ()) or ())
+        return addresses
+
+    return HoneyNameMonitor(
+        db=db,
+        event_bus=event_bus,
+        listener=create_name_query_listener(sensor_ip=sensor_ip),
+        self_addresses=self_addresses,
+        hardware_sighting=scan_loop.arp_sighting,
+    )
+
+
+def existing_secret_passphrase(config: dict[str, Any]) -> str | None:
+    """The secret store passphrase this install already has, if any.
+
+    Checks, in order: the ``SQUIRRELOPS_SECRET_PASSPHRASE`` environment
+    variable (injected at service start and never persisted), an explicit
+    ``sensor.secret_passphrase`` that is not the legacy default, and the
+    auto-generated ``data_dir/.secret_passphrase`` file. Reads only.
+    """
+    import os as _os
+
+    env_passphrase = _os.environ.get("SQUIRRELOPS_SECRET_PASSPHRASE")
+    if env_passphrase:
+        return env_passphrase
+    explicit = config.get("sensor", {}).get("secret_passphrase")
+    if explicit and explicit != "squirrelops-default":
+        return str(explicit)
+    passphrase_file = Path(config.get("sensor", {}).get("data_dir", "./data")) / ".secret_passphrase"
+    if passphrase_file.exists():
+        return passphrase_file.read_text().strip()
+    return None
+
+
 def create_secret_store(config: dict[str, Any]) -> Any:
     """Create the platform-appropriate secret store.
 
@@ -534,7 +851,6 @@ def create_secret_store(config: dict[str, Any]) -> Any:
        random passphrase. If it cannot be decrypted with the legacy default, we
        fail closed rather than silently using a constant key.
     """
-    import os as _os
     import secrets as _secrets
 
     from cryptography.fernet import InvalidToken
@@ -549,21 +865,12 @@ def create_secret_store(config: dict[str, Any]) -> Any:
     secrets_file = data_dir / "secrets.enc"
     passphrase_file = data_dir / ".secret_passphrase"
 
-    env_passphrase = _os.environ.get("SQUIRRELOPS_SECRET_PASSPHRASE")
-    explicit = config.get("sensor", {}).get("secret_passphrase")
-
     def _persist_passphrase(value: str) -> None:
         write_text_atomic(passphrase_file, value, mode=0o600)
 
-    if env_passphrase:
-        # Injected at runtime; do not persist it next to the ciphertext.
-        passphrase = env_passphrase
-    elif explicit and explicit != "squirrelops-default":
-        # User provided an explicit passphrase — use it directly
-        passphrase = explicit
-    elif passphrase_file.exists():
-        # Auto-generated passphrase from a previous run
-        passphrase = passphrase_file.read_text().strip()
+    existing = existing_secret_passphrase(config)
+    if existing is not None:
+        passphrase = existing
     elif not secrets_file.exists():
         # Fresh install — generate a strong passphrase and persist it
         passphrase = _secrets.token_urlsafe(32)
@@ -599,17 +906,28 @@ def create_secret_store(config: dict[str, Any]) -> Any:
     )
 
 
-def create_mdns_advertiser(config: dict[str, Any], port: int) -> Any:
-    """Create the mDNS service advertiser."""
-    from squirrelops_home_sensor.mdns import ServiceAdvertiser
+def create_mdns_advertiser(config: dict[str, Any], port: int, plan: Any) -> Any:
+    """Create the mDNS service advertiser for the address the API listens on.
+
+    ``plan`` is the API's ``ListenPlan``. Its LAN address is advertised
+    exactly. An operator's wildcard bind keeps the interface heuristics, and
+    an API on loopback only is not advertised at all. The constrained Linux
+    helper always advertises the host's LAN address, where Docker publishes
+    the port.
+    """
+    from squirrelops_home_sensor.mdns import NoAdvertisement, ServiceAdvertiser
 
     sensor_name = config.get("sensor", {}).get("name", "SquirrelOps")
-    route_selected_ip = _sensor_ip_for_config(config, "")
-    return ServiceAdvertiser(
-        name=sensor_name,
-        port=port,
-        preferred_ip=route_selected_ip or None,
-    )
+    if plan.wildcard:
+        route_selected_ip = _sensor_ip_for_config(config, "")
+        return ServiceAdvertiser(
+            name=sensor_name,
+            port=port,
+            preferred_ip=route_selected_ip or None,
+        )
+    if plan.lan_address is None:
+        return NoAdvertisement("the API listens on loopback only")
+    return ServiceAdvertiser(name=sensor_name, port=port, address=plan.lan_address)
 
 
 def create_orchestrator(
@@ -617,6 +935,7 @@ def create_orchestrator(
     db: Any,
     event_bus: Any,
     deployment_secret: bytes | None = None,
+    hardware_sighting: Any | None = None,
 ) -> Any:
     """Create the decoy orchestrator.
 
@@ -649,7 +968,11 @@ def create_orchestrator(
             virtual_ip_range_end=scouts_cfg.get("virtual_ip_range_end", 250),
             network_publisher=network_publisher,
             deployment_secret=deployment_secret,
-        )
+            restart_max_attempts=int(decoy_cfg.get("restart_max_attempts", 3)),
+            restart_window_seconds=int(decoy_cfg.get("restart_window_seconds", 300)),
+            hardware_sighting=hardware_sighting,
+        ),
+        health_check_interval=int(decoy_cfg.get("health_check_interval", 1800)),
     )
 
 
@@ -658,6 +981,7 @@ def create_scouts_subsystem(
     db: Any,
     event_bus: Any,
     priv_ops: Any,
+    hardware_sighting: Any | None = None,
 ) -> dict[str, Any] | None:
     """Create the Squirrel Scouts subsystem (scout engine, scheduler, IP manager, mimic orchestrator).
 
@@ -755,6 +1079,7 @@ def create_scouts_subsystem(
         port_forward_manager=port_fwd,
         sensor_hostnames=sensor_hostnames,
         backend_bind_address_for=priv_ops.listener_bind_address,
+        hardware_sighting=hardware_sighting,
     )
     # Every scheduled or manual scout cycle also fills available mimic capacity.
     scheduler.set_post_scout_hook(mimic_orchestrator.evaluate_and_deploy)
@@ -776,11 +1101,101 @@ def create_scouts_subsystem(
     }
 
 
-class _OrchestratorWrapper:
-    """Wraps DecoyOrchestrator to provide simple start()/stop()."""
+def create_exposure_audit(
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    network_identity_monitor: Any | None,
+) -> Any:
+    """Build the internet exposure audit (squirrelops/docs/home-specs/2026-12-02-internet-exposure-audit.md).
 
-    def __init__(self, orchestrator: Any) -> None:
+    The audit trusts only the gateway the privileged helper verified
+    (``_lan_context``). Without one, as on the Linux deployment today, it
+    records ``no_gateway`` and sends nothing. With one, Router Guard must also
+    vouch for it (``RouterGuardGatewayCheck``): while the gateway pin is
+    missing, contested, or changed, the audit records ``gateway_unverified``
+    and sends nothing.
+    """
+    from squirrelops_home_sensor.network.nat_pmp import probe_nat_pmp
+    from squirrelops_home_sensor.network.upnp_igd import IGDClient
+    from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+    from squirrelops_home_sensor.security.exposure import (
+        ExposureLedger,
+        GatewayContext,
+        InternetExposureAudit,
+        RouterGuardGatewayCheck,
+    )
+
+    def gateway() -> GatewayContext | None:
+        context = config.get("_lan_context")
+        if not context or not context.get("gateway_ip") or not context.get("sensor_ip"):
+            return None
+        return GatewayContext(
+            gateway_ip=context["gateway_ip"], sensor_ip=context["sensor_ip"]
+        )
+
+    if network_identity_monitor is None:
+        # Production always builds Router Guard with the scan loop. Without it
+        # nothing could vouch for the gateway, so the audit must not run.
+        raise RuntimeError("The internet exposure audit requires Router Guard")
+
+    verified = gateway()
+    ledger = ExposureLedger(
+        db=db,
+        event_bus=event_bus,
+        sensor_ip=verified.sensor_ip if verified else None,
+    )
+    return InternetExposureAudit(
+        ledger=ledger,
+        gateway=gateway,
+        discover=SSDPScanner(
+            multicast_interface_ip=verified.sensor_ip if verified else None,
+        ).gateway_services,
+        client_factory=IGDClient,
+        nat_pmp_probe=probe_nat_pmp,
+        gateway_pin_intact=RouterGuardGatewayCheck(network_identity_monitor, db),
+    )
+
+
+def create_exposure_audit_scheduler(
+    config: dict[str, Any],
+    db: Any,
+    event_bus: Any,
+    network_identity_monitor: Any | None,
+) -> Any:
+    """Run the internet exposure audit on its own timer.
+
+    It used to ride on the Squirrel Scouts cycle, so turning Scouts off (the
+    Lite profile, or ``scouts.enabled: false``) silently stopped it. Its
+    interval is ``exposure_audit.interval_minutes``, 30 by default, the
+    Scouts default it ran on before.
+    """
+    from squirrelops_home_sensor.security.exposure import (
+        DEFAULT_AUDIT_INTERVAL_MINUTES,
+        ExposureAuditScheduler,
+    )
+
+    audit = create_exposure_audit(config, db, event_bus, network_identity_monitor)
+    interval_minutes = int(
+        (config.get("exposure_audit") or {}).get(
+            "interval_minutes", DEFAULT_AUDIT_INTERVAL_MINUTES
+        )
+    )
+    return ExposureAuditScheduler(
+        audit.run, event_bus, interval_seconds=interval_minutes * 60.0
+    )
+
+
+class _OrchestratorWrapper:
+    """Wraps DecoyOrchestrator: resume at start, then health checks on a schedule."""
+
+    def __init__(self, orchestrator: Any, *, health_check_interval: int = 1800) -> None:
+        from squirrelops_home_sensor.decoys.orchestrator import DecoyHealthMonitor
+
         self._orchestrator = orchestrator
+        self.health_monitor = DecoyHealthMonitor(
+            orchestrator, interval=health_check_interval
+        )
 
     @property
     def inner(self) -> Any:
@@ -794,8 +1209,11 @@ class _OrchestratorWrapper:
                 logger.info("Resumed %d decoys at startup", resumed)
         except Exception:
             logger.exception("Failed to resume decoys at startup")
+        await self.health_monitor.start()
 
     async def stop(self) -> None:
+        # Stop checking first, or shutdown looks like every listener died.
+        await self.health_monitor.stop()
         await self._orchestrator.stop_all()
 
 
@@ -931,10 +1349,21 @@ class _RuntimeResources:
         self.db: Any | None = None
         self.retention_scheduler: Any | None = None
         self.retention_start_attempted = False
+        self.alert_dispatcher: Any | None = None
+        self.alert_dispatcher_start_attempted = False
+        self.self_test: Any | None = None
+        self.self_test_start_attempted = False
         self.orchestrator: Any | None = None
         self.orchestrator_start_attempted = False
         self.scan_loop: Any | None = None
         self.scan_start_attempted = False
+        self.name_probe: Any | None = None
+        self.name_probe_start_attempted = False
+        self.honey_names: Any | None = None
+        self.honey_names_start_attempted = False
+        self.decoy_alert_handler: Any | None = None
+        self.exposure_scheduler: Any | None = None
+        self.exposure_scheduler_start_attempted = False
         self.scout_scheduler: Any | None = None
         self.scout_scheduler_start_attempted = False
         self.mimic_orchestrator: Any | None = None
@@ -953,7 +1382,77 @@ class _RuntimeResources:
         self.local_pairing_start_attempted = False
         self.local_enrollment: Any | None = None
         self.local_enrollment_start_attempted = False
+        self.api_sockets: list[socket.socket] = []
+        # Set when the sensor must exit with a documented code after an
+        # otherwise orderly shutdown (for example, the verified LAN moved).
+        self.exit_reason: ApiListenerExitError | None = None
         self.cleaned = False
+
+
+async def withdraw_leftover_aliases(db: Any, config: dict[str, Any]) -> int:
+    """Withdraw OS aliases an earlier run left, for a run that never
+    reconciled its own persisted network.
+
+    A run that crashed leaves its fake hosts' aliases published. The next run
+    withdraws them in its startup reconciliation, under the packet-filter
+    quarantine. A run that exits before that point (a schema migration that
+    fails, or any other startup error after the database opens) would leave
+    them published until a later run gets further, so its shutdown withdraws
+    every alias still recorded as live. The rows stay unreleased, so the next
+    run's reconciliation still quarantines and settles each one, and the
+    packet filter is left as it is (it can only deny more).
+
+    Only after the database opened: by then this process holds the API port,
+    so no other sensor is serving from this data directory. Only with a
+    helper-verified LAN (``_lan_context``); without one there is no helper to
+    ask. A port-in-use exit happens before the database opens and changes no
+    network state: the port's holder may be another sensor whose aliases
+    these are. Returns the number withdrawn.
+    """
+    context = config.get("_lan_context")
+    if not context:
+        return 0
+    try:
+        cursor = await db.execute(
+            "SELECT ip_address, interface FROM virtual_ips WHERE released_at IS NULL"
+        )
+        rows = [(str(row[0]), row[1]) for row in await cursor.fetchall()]
+    except Exception:
+        logger.warning(
+            "Could not read the saved virtual IPs; leaving any aliases from an "
+            "earlier run for the next startup",
+            exc_info=True,
+        )
+        return 0
+    if not rows:
+        return 0
+    from squirrelops_home_sensor.privileged.helper import create_privileged_ops
+
+    ops = create_privileged_ops()
+    withdrawn = 0
+    for ip, interface in rows:
+        try:
+            removed = await ops.remove_ip_alias(
+                ip, interface=str(interface or context["interface"])
+            )
+        except Exception:
+            logger.exception("Could not withdraw virtual IP alias %s", ip)
+            removed = False
+        if removed:
+            withdrawn += 1
+        else:
+            logger.error(
+                "Virtual IP alias %s from an earlier run could not be withdrawn; "
+                "its packet-filter isolation is retained",
+                ip,
+            )
+    logger.warning(
+        "Startup ended before reconciling saved virtual IPs: withdrew %d of %d "
+        "alias(es) left by an earlier run",
+        withdrawn,
+        len(rows),
+    )
+    return withdrawn
 
 
 async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
@@ -975,6 +1474,12 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
             logger.exception("%s failed during sensor shutdown", label)
             return None
 
+    if runtime.api_sockets:
+        # Uvicorn closes its servers on a normal stop; these may never have
+        # been served if startup failed after the bind.
+        close_sockets(runtime.api_sockets)
+        runtime.api_sockets = []
+
     if (
         runtime.retention_scheduler is not None
         and runtime.retention_start_attempted
@@ -982,6 +1487,16 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
         await stop_step(
             "Stopping alert retention scheduler",
             runtime.retention_scheduler.stop,
+        )
+
+    # Stop probing before any decoy is torn down, so shutdown is never
+    # reported as a detection failure.
+    if runtime.self_test is not None and runtime.self_test_start_attempted:
+        await stop_step("Stopping tripwire self-test", runtime.self_test.stop)
+    if runtime.alert_dispatcher is not None and runtime.alert_dispatcher_start_attempted:
+        await stop_step(
+            "Stopping alert delivery",
+            runtime.alert_dispatcher.stop,
         )
 
     if runtime.local_pairing is not None and runtime.local_pairing_start_attempted:
@@ -998,6 +1513,23 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
 
     if runtime.mdns is not None and runtime.mdns_start_attempted:
         await stop_step("Stopping mDNS advertisement", runtime.mdns.stop)
+
+    if runtime.name_probe is not None and runtime.name_probe_start_attempted:
+        await stop_step("Stopping name-poisoning tripwire", runtime.name_probe.stop)
+
+    if runtime.honey_names is not None and runtime.honey_names_start_attempted:
+        await stop_step("Stopping honey-name listener", runtime.honey_names.stop)
+
+    # After the honey-name listener, so the lookups it published on the way
+    # out are recorded too.
+    if runtime.decoy_alert_handler is not None:
+        await stop_step("Stopping honey-name alert recording", runtime.decoy_alert_handler.stop)
+
+    if runtime.exposure_scheduler is not None and runtime.exposure_scheduler_start_attempted:
+        await stop_step(
+            "Stopping internet exposure audit",
+            runtime.exposure_scheduler.stop,
+        )
 
     if runtime.scan_loop is not None and runtime.scan_start_attempted:
         await stop_step("Stopping scan loop", runtime.scan_loop.stop)
@@ -1080,6 +1612,14 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
         await stop_step(
             "Stopping decoy orchestrator",
             runtime.orchestrator.stop,
+        )
+
+    if runtime.db is not None and not runtime.mimic_network_attempted:
+        # This run never reconciled the saved virtual IPs; withdraw any alias
+        # a crashed earlier run left published.
+        await stop_step(
+            "Withdrawing virtual IP aliases left by an earlier run",
+            lambda: withdraw_leftover_aliases(runtime.db, runtime.config),
         )
 
     if runtime.db is not None:
@@ -1172,18 +1712,39 @@ async def run_sensor(
         # tasks. The helper remains the authority at every later mutation.
         await resolve_runtime_network(config)
 
+        # Claim the API's addresses before anything is published on the
+        # network or opened on disk: a taken port is then one error with
+        # nothing to unwind. The sockets listen only once the API can answer.
+        listen_plan = plan_listen_addresses(config, no_tls=no_tls)
+        listener_data_dir = config["sensor"].get("data_dir", "./data")
+        try:
+            runtime.api_sockets = bind_listen_sockets(listen_plan.addresses, port)
+        except ApiListenerUnavailableError as error:
+            error.retry_after = record_listener_failure(listener_data_dir)
+            raise
+        clear_listener_failures(listener_data_dir)
+        logger.info(
+            "API will listen on %s (%s)",
+            ", ".join(
+                f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+                for address in listen_plan.addresses
+            ),
+            listen_plan.source,
+        )
+
         # 2. Open database
         data_dir = config.get("sensor", {}).get("data_dir", "./data")
         db = await open_db(Path(data_dir) / "squirrelops.db")
         runtime.db = db
 
-        # 3. Run migrations
-        await run_migrations(db)
+        # 3. Run migrations. A schema that cannot be brought current stops
+        # startup here, before anything else starts (see main()).
+        await bring_schema_current(db, Path(data_dir), config)
 
         # 3a. Start daily history retention only after the schema is current.
-        # The scheduler uses a separate SQLite connection and runs once
-        # immediately, then every 24 hours.
-        retention_scheduler = create_retention_scheduler(config)
+        # Each purge is one write transaction on the shared connection; it
+        # runs once immediately, then every 24 hours.
+        retention_scheduler = create_retention_scheduler(config, db)
         runtime.retention_scheduler = retention_scheduler
         runtime.retention_start_attempted = True
         await retention_scheduler.start()
@@ -1226,6 +1787,11 @@ async def run_sensor(
         )
         runtime.scan_loop = scan_loop
 
+        # 5a. Remove stored devices the sighting rule rejects (the LAN
+        # broadcast entry older sensors inventoried), before any scan or
+        # client sees them.
+        await remove_non_device_inventory(db, event_bus)
+
         # 6. Init decoy orchestrator. The install's deployment secret seeds
         # what every decoy presents, so it is loaded before any decoy exists.
         from squirrelops_home_sensor.decoys.deep.orchestrator import (
@@ -1238,6 +1804,7 @@ async def run_sensor(
             db=db,
             event_bus=event_bus,
             deployment_secret=deployment_secret,
+            hardware_sighting=scan_loop.arp_sighting,
         )
         runtime.orchestrator = orchestrator
 
@@ -1249,6 +1816,7 @@ async def run_sensor(
             db=db,
             event_bus=event_bus,
             priv_ops=priv_ops,
+            hardware_sighting=scan_loop.arp_sighting,
         )
         scout_scheduler = scouts["scheduler"] if scouts else None
         mimic_orchestrator = scouts["mimic_orchestrator"] if scouts else None
@@ -1260,6 +1828,13 @@ async def run_sensor(
         runtime.ip_manager = ip_manager
         runtime.mimic_mdns = mimic_mdns
         runtime.port_fwd = port_fwd
+        # The tripwire self-test registers its probes here before connecting.
+        # The alert handler reads it after a decoy answered, and the Studio
+        # Build Mac's campaign grading asks it, through an injected callable,
+        # to leave a probe's observation unsaved. No decoy imports it.
+        from squirrelops_home_sensor.selftest.registry import ProbeRegistry
+
+        probe_registry = ProbeRegistry()
         deep_orchestrator = None
         if (
             scouts is not None
@@ -1280,6 +1855,8 @@ async def run_sensor(
                 deployment_secret=deployment_secret,
                 state_dir=Path(config["sensor"]["data_dir"]).parent
                 / "run/deception-guest",
+                grading_exclusion=probe_registry.expects,
+                hardware_sighting=scan_loop.arp_sighting,
             )
         runtime.deep_orchestrator = deep_orchestrator
         if mimic_orchestrator is not None:
@@ -1352,6 +1929,15 @@ async def run_sensor(
         async def _prod_get_scan_loop():
             return scan_loop
 
+        from squirrelops_home_sensor.api.routes_network import (
+            get_network_identity_monitor as _get_netid_dep,
+        )
+
+        async def _prod_get_network_identity_monitor():
+            return getattr(scan_loop, "network_identity_monitor", None)
+
+        app.dependency_overrides[_get_netid_dep] = _prod_get_network_identity_monitor
+
         app.dependency_overrides[_get_db_dep] = _prod_get_db
         app.dependency_overrides[_get_config_dep] = _prod_get_config
         app.dependency_overrides[_get_event_bus_dep] = _prod_get_event_bus
@@ -1418,6 +2004,11 @@ async def run_sensor(
         from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
 
         incident_grouper = IncidentGrouper(db=db, event_bus=event_bus)
+        network_identity_monitor = getattr(scan_loop, "network_identity_monitor", None)
+        if network_identity_monitor is not None:
+            # A resolver change and a rogue router or DHCP server from one MAC
+            # land in one incident, which escalates to Critical.
+            network_identity_monitor.set_incident_grouper(incident_grouper)
 
         from squirrelops_home_sensor import __version__ as sensor_version
 
@@ -1425,17 +2016,52 @@ async def run_sensor(
         # receiver with several sensors can tell them apart.
         alert_dispatcher = ConfigurableAlertDispatcher(
             config,
+            db=db,
             sensor_id=str(config.get("sensor", {}).get("id") or "") or None,
             sensor_version=sensor_version,
         )
         alert_dispatcher.subscribe_to(event_bus)
+        runtime.alert_dispatcher = alert_dispatcher
+        # Delivery is durable: re-queue alert events the last run published
+        # but never queued, then start the per-method delivery loop.
+        runtime.alert_dispatcher_start_attempted = True
+        await alert_dispatcher.start()
 
         decoy_alert_handler = DecoyAlertHandler(
             db=db,
             event_bus=event_bus,
             incident_grouper=incident_grouper,
+            probe_registry=probe_registry,
         )
         decoy_alert_handler.subscribe_to(event_bus)
+        runtime.decoy_alert_handler = decoy_alert_handler
+
+        from squirrelops_home_sensor.api.routes_self_test import (
+            get_self_test_service as _get_self_test_dep,
+        )
+        from squirrelops_home_sensor.decoys.profile import derive_key
+        from squirrelops_home_sensor.selftest.service import SelfTestService
+        from squirrelops_home_sensor.selftest.targets import OrchestratorTargetSource
+
+        self_test = SelfTestService(
+            db=db,
+            event_bus=event_bus,
+            registry=probe_registry,
+            targets=OrchestratorTargetSource(
+                classic=orchestrator.inner,
+                mimic=mimic_orchestrator,
+                deep=deep_orchestrator,
+            ),
+            dispatcher=alert_dispatcher,
+            sensor_id=str(config.get("sensor", {}).get("id") or "squirrelops"),
+            schedule_key=derive_key(deployment_secret, "selftest", "schedule"),
+        )
+        runtime.self_test = self_test
+
+        async def _prod_get_self_test_service():
+            return self_test
+
+        app.dependency_overrides[_get_self_test_dep] = _prod_get_self_test_service
 
         # Device lifecycle events already existed; this is the subscriber that
         # turns an unknown device joining, a device needing verification, or a
@@ -1444,6 +2070,47 @@ async def run_sensor(
 
         device_alert_handler = DeviceAlertHandler(db=db, event_bus=event_bus)
         device_alert_handler.subscribe_to(event_bus)
+        # Alerts written before their device was named (by an earlier version,
+        # or while the sensor was down) take the device's current name.
+        try:
+            await device_alert_handler.refresh_titles()
+        except Exception:
+            logger.exception("Could not bring device alert titles up to date")
+
+        # 7c3. Name-poisoning tripwire. It always runs its own schedule and
+        # reads the live configuration before every probe, so turning it on
+        # or off in the app takes effect without a restart. Off by default.
+        name_probe = create_name_probe(
+            config=config,
+            db=db,
+            event_bus=event_bus,
+            scan_loop=scan_loop,
+            ip_manager=ip_manager,
+            deployment_secret=deployment_secret,
+        )
+        runtime.name_probe = name_probe
+
+        # 7c4. Honey-name listener. Passive: it joins the mDNS group and
+        # watches for lookups of names that exist only in planted bait.
+        honey_names = create_honey_name_monitor(
+            config=config,
+            db=db,
+            event_bus=event_bus,
+            scan_loop=scan_loop,
+            ip_manager=ip_manager,
+        )
+        runtime.honey_names = honey_names
+
+        # 7c5. Internet exposure audit, on its own schedule so it runs whether
+        # or not Squirrel Scouts does. Router Guard gates every run on the
+        # gateway pin.
+        exposure_scheduler = create_exposure_audit_scheduler(
+            config,
+            db,
+            event_bus,
+            getattr(scan_loop, "network_identity_monitor", None),
+        )
+        runtime.exposure_scheduler = exposure_scheduler
 
         # 7d. Wire orchestrator into scan loop for auto-deploy
         scan_loop.set_orchestrator(orchestrator.inner)
@@ -1505,8 +2172,26 @@ async def run_sensor(
             runtime.scout_scheduler_start_attempted = True
             await scout_scheduler.start()
 
+        # Subscribe before the scan loop starts, so the first scan-complete
+        # event that starts the audit's clock is never missed.
+        runtime.exposure_scheduler_start_attempted = True
+        await exposure_scheduler.start()
+
         runtime.scan_start_attempted = True
         await scan_loop.start()
+
+        runtime.name_probe_start_attempted = True
+        await name_probe.start()
+
+        # After decoys resumed, so bait moved to its honey name on upgrade is
+        # in the first watch list.
+        if honey_names is not None:
+            runtime.honey_names_start_attempted = True
+            await honey_names.start()
+        # First run waits for resumed decoys to settle, then daily at a
+        # per-install minute, with a staleness check between runs.
+        runtime.self_test_start_attempted = True
+        await self_test.start()
 
         # 9. Configure and start uvicorn
         uvicorn_kwargs: dict[str, Any] = {}
@@ -1521,16 +2206,17 @@ async def run_sensor(
             ClientCertWebSocketProtocol,
         )
 
-        bind_host = "127.0.0.1" if no_tls else "0.0.0.0"
         if no_tls:
             logger.warning(
                 "TLS disabled for development; API restricted to %s",
-                bind_host,
+                ", ".join(listen_plan.addresses),
             )
 
+        # The sockets bound at startup are served; host and port here only
+        # label uvicorn's configuration.
         uvicorn_config = uvicorn.Config(
             app=app,
-            host=bind_host,
+            host=listen_plan.addresses[0],
             port=port,
             log_level="info",
             log_config=None,
@@ -1541,8 +2227,8 @@ async def run_sensor(
         )
         server = _RuntimeManagedServer(uvicorn_config, runtime=runtime)
 
-        # 10. Start mDNS advertisement
-        mdns = create_mdns_advertiser(config, port)
+        # 10. Start mDNS advertisement of the address the API listens on
+        mdns = create_mdns_advertiser(config, port, listen_plan)
         runtime.mdns = mdns
         runtime.mdns_start_attempted = True
         await mdns.start()
@@ -1642,10 +2328,28 @@ async def run_sensor(
                 "with --show-pairing-code"
             )
 
+        lan_watch: asyncio.Task[None] | None = None
+        if listen_plan.follows_verified_lan and listen_plan.lan_address:
+            lan_watch = asyncio.create_task(
+                _watch_verified_lan(listen_plan.lan_address, runtime, server),
+                name="api-lan-watch",
+            )
         try:
-            await server.serve()
+            try:
+                listen_on(runtime.api_sockets, port)
+            except ApiListenerUnavailableError as error:
+                error.retry_after = record_listener_failure(listener_data_dir)
+                raise
+            await server.serve(sockets=runtime.api_sockets)
         except asyncio.CancelledError:
             logger.info("Shutdown signal received -- stopping sensor")
+        finally:
+            if lan_watch is not None:
+                lan_watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await lan_watch
+        if runtime.exit_reason is not None:
+            raise runtime.exit_reason
     finally:
         startup_or_run_failed = sys.exc_info()[0] is not None
         cleanup_errors = await _cleanup_runtime(runtime)
@@ -1653,14 +2357,66 @@ async def run_sensor(
             raise RuntimeError("Sensor shutdown did not complete cleanly") from cleanup_errors[0]
 
 
+async def _watch_verified_lan(
+    bound_address: str,
+    runtime: _RuntimeResources,
+    server: Any,
+) -> None:
+    """Stop the sensor, for a restart, once the verified LAN address moved."""
+    from squirrelops_home_sensor.privileged.helper import create_privileged_ops
+
+    def restart(new_address: str) -> None:
+        runtime.exit_reason = LanAddressChangedError(bound_address, new_address)
+        logger.warning(
+            "Verified LAN address moved from %s to %s; stopping the sensor",
+            bound_address,
+            new_address,
+        )
+        server.should_exit = True
+
+    await LanAddressWatcher(
+        bound_address,
+        verify=create_privileged_ops().lan_context,
+        on_change=restart,
+    ).run()
+
+
+def exit_for_listener(error: ApiListenerExitError) -> None:
+    """Log one line, hold for the back-off, and exit with the documented code."""
+    logger.log(error.log_level, "%s", error.operator_message())
+    if error.retry_after > 0:
+        # Nothing is bound, published or open: SIGTERM may end this at once.
+        time.sleep(error.retry_after)
+    sys.exit(error.exit_code)
+
+
 # ---------------------------------------------------------------------------
 # Script entry point
 # ---------------------------------------------------------------------------
 
 
+def raise_open_file_limit(target: int = OPEN_FILE_LIMIT) -> int:
+    """Raise the soft open-file limit to ``target``, within the hard limit.
+
+    Returns the soft limit in effect afterwards. Never lowers it.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        except (OSError, ValueError) as error:
+            logger.warning("Could not raise the open-file limit from %d: %s", soft, error)
+            return soft
+        logger.info("Raised the open-file limit from %d to %d", soft, wanted)
+        return wanted
+    return soft
+
+
 def main() -> None:
     """Parse CLI args and run the sensor."""
     configure_logging()
+    raise_open_file_limit()
 
     args = parse_args()
 
@@ -1687,6 +2443,13 @@ def main() -> None:
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
         sys.exit(0)
+    except SchemaMigrationFailedError:
+        # Logged where it failed. Waiting before the exit paces launchd's
+        # restarts; SIGTERM still ends the wait at once.
+        time.sleep(SCHEMA_FAILURE_RETRY_SECONDS)
+        sys.exit(EXIT_SCHEMA_MIGRATION_FAILED)
+    except ApiListenerExitError as error:
+        exit_for_listener(error)
 
 
 if __name__ == "__main__":

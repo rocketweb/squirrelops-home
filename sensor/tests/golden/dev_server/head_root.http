@@ -1,0 +1,8 @@
+HTTP/1.1 500 Internal Server Error
+X-Powered-By: Next.js
+Vary: rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, Accept-Encoding
+Cache-Control: no-cache, must-revalidate
+Content-Type: text/html; charset=utf-8
+Date: <masked>
+Connection: close
+

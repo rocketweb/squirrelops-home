@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.network.virtual_ip import IPAllocator, VirtualIPManager
 
 _SCHEMA = """
@@ -30,10 +31,22 @@ CREATE TABLE IF NOT EXISTS devices (
 @pytest.fixture
 async def db():
     """In-memory test database with virtual_ips schema."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await conn.executescript(_SCHEMA)
         yield conn
+
+
+@pytest.fixture
+async def broken_db():
+    """A coordinated connection where persisting a virtual IP always fails
+    (it has no tables), so every write transaction rolls back."""
+    async with connect_database(":memory:") as conn:
+        yield conn
+
+
+def _no_transaction_left(conn) -> bool:
+    return not conn.in_transaction and not conn.coordinator.locked()
 
 
 class TestIPAllocator:
@@ -261,13 +274,10 @@ class TestVirtualIPManager:
         assert alloc.allocate(1) == ["192.168.1.200"]
 
     @pytest.mark.asyncio
-    async def test_add_alias_rolls_back_os_when_persistence_fails(self) -> None:
+    async def test_add_alias_rolls_back_os_when_persistence_fails(self, broken_db) -> None:
         ops = AsyncMock()
         ops.add_ip_alias = AsyncMock(return_value=True)
         ops.remove_ip_alias = AsyncMock(return_value=True)
-        broken_db = AsyncMock()
-        broken_db.execute = AsyncMock(side_effect=RuntimeError("disk full"))
-        broken_db.rollback = AsyncMock()
         alloc = IPAllocator(
             "192.168.1.0/24",
             "192.168.1.1",
@@ -282,18 +292,15 @@ class TestVirtualIPManager:
         ops.remove_ip_alias.assert_awaited_once_with(
             "192.168.1.200", interface="en0"
         )
-        broken_db.rollback.assert_awaited_once()
+        assert _no_transaction_left(broken_db)
         assert mgr.active_ips == set()
         assert alloc.allocate(1) == ["192.168.1.200"]
 
     @pytest.mark.asyncio
-    async def test_failed_add_rollback_tracks_possible_live_alias(self) -> None:
+    async def test_failed_add_rollback_tracks_possible_live_alias(self, broken_db) -> None:
         ops = AsyncMock()
         ops.add_ip_alias = AsyncMock(return_value=True)
         ops.remove_ip_alias = AsyncMock(return_value=False)
-        broken_db = AsyncMock()
-        broken_db.execute = AsyncMock(side_effect=RuntimeError("disk full"))
-        broken_db.rollback = AsyncMock()
         alloc = IPAllocator(
             "192.168.1.0/24",
             "192.168.1.1",
@@ -344,26 +351,33 @@ class TestVirtualIPManager:
         assert row["released_at"] is not None
 
     @pytest.mark.asyncio
-    async def test_remove_alias_releases_os_before_persisting(self) -> None:
-        calls: list[str] = []
+    async def test_remove_alias_releases_os_before_persisting(self, db) -> None:
+        await db.execute(
+            "INSERT INTO virtual_ips (ip_address, interface, created_at) "
+            "VALUES ('192.168.1.200', 'en0', '2026-01-01T00:00:00Z')"
+        )
+        released_when_os_called: list[object] = []
         ops = AsyncMock()
 
         async def remove_ip_alias(*_args, **_kwargs):
-            calls.append("os")
+            cursor = await db.execute(
+                "SELECT released_at FROM virtual_ips WHERE ip_address = '192.168.1.200'"
+            )
+            released_when_os_called.append((await cursor.fetchone())["released_at"])
             return True
 
-        async def execute(*_args, **_kwargs):
-            calls.append("db")
-
         ops.remove_ip_alias.side_effect = remove_ip_alias
-        fake_db = AsyncMock()
-        fake_db.execute.side_effect = execute
         alloc = IPAllocator("192.168.1.0/24", "192.168.1.1", "192.168.1.50")
-        mgr = VirtualIPManager(ops, alloc, fake_db)
+        mgr = VirtualIPManager(ops, alloc, db)
         mgr._active.add("192.168.1.200")
 
         assert await mgr.remove_alias("192.168.1.200") is True
-        assert calls == ["os", "db"]
+        # The OS alias went first, while the row still reserved the address.
+        assert released_when_os_called == [None]
+        cursor = await db.execute(
+            "SELECT released_at FROM virtual_ips WHERE ip_address = '192.168.1.200'"
+        )
+        assert (await cursor.fetchone())["released_at"] is not None
 
     @pytest.mark.asyncio
     async def test_failed_remove_remains_active_and_unreleased(self, db) -> None:
@@ -431,14 +445,11 @@ class TestVirtualIPManager:
 
     @pytest.mark.asyncio
     async def test_remove_restores_protected_alias_when_persistence_fails(
-        self,
+        self, broken_db,
     ) -> None:
         ops = AsyncMock()
         ops.remove_ip_alias = AsyncMock(return_value=True)
         ops.add_ip_alias = AsyncMock(return_value=True)
-        broken_db = AsyncMock()
-        broken_db.execute = AsyncMock(side_effect=RuntimeError("read only"))
-        broken_db.rollback = AsyncMock()
         alloc = IPAllocator("192.168.1.0/24", "192.168.1.1", "192.168.1.50")
         mgr = VirtualIPManager(ops, alloc, broken_db)
         mgr._active.add("192.168.1.200")
@@ -451,6 +462,7 @@ class TestVirtualIPManager:
             "192.168.1.200", interface="en0"
         )
         assert "192.168.1.200" in mgr.active_ips
+        assert _no_transaction_left(broken_db)
 
     @pytest.mark.asyncio
     async def test_remove_all(self, db) -> None:

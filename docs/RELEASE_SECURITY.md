@@ -64,6 +64,12 @@ workflow builds both guest architectures for build coverage; neither establishes
 Intel Mac support. Linux architecture support and its publication block are
 separate.
 
+Home 2.3.0 adds no entitlement. The app lock reads USB FIDO security keys
+through IOKit HID, which the unsandboxed app can do without an entitlement or a
+privacy prompt, so `app/entitlements/app.entitlements` still holds only the
+sandbox-off and network-client keys. A signed build that gains a USB, HID, or
+other new entitlement has changed and needs review before release.
+
 ## Required GitHub settings
 
 Keep these settings in place for every release:
@@ -106,7 +112,7 @@ Linux publication, alter the product license or change the immutable APK archive
 Package refresh is a separate maintainer action, never part of a normal release
 build. Review inventory changes and deception behavior, run both offline builds
 and current ARM64 guest acceptance, then approve archive retention/publication.
-Home 2.1.1 through 2.2.1 use the approved, immutable
+Home 2.1.1 through 2.3.0 use the approved, immutable
 [guest-inputs-20261003-v1 prerelease](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 The signed archive-only tag points to source baseline
 `300569ba15c375a77201cccfe7c27dc2d0da888e` and binds the asset checksum manifest;
@@ -121,8 +127,6 @@ attaches the full third-party source companion, which adds the base-image
 supplement and the installer's Python runtime and dependencies (see
 [third-party distribution notes](THIRD_PARTY.md)). The archive release does not
 change the latest Home installer or authorize a Linux sensor publication.
-See the [guest input report](testing/2026-10-03-reproducible-guest-build.md) and
-[archive publication evidence](testing/2026-10-03-guest-input-publication.md).
 
 1. Enable **release immutability**. The workflow checks the repository setting
    before building and again immediately before publication. A published

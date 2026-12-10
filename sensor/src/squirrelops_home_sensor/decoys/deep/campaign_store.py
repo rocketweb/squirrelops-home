@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.deep.narrative import (
     CampaignState,
     InteractionEvidence,
@@ -16,13 +19,33 @@ from squirrelops_home_sensor.decoys.deep.narrative import (
     new_campaign,
 )
 
+logger = logging.getLogger(__name__)
+
+# Answers whether a connection from (source address, source port) is one the
+# sensor's own tooling made. Injected by the composition root; this package
+# never imports what backs it.
+GradingExclusion = Callable[[str, int], bool]
+
 
 class NarrativeStore:
-    """Serialize and persist campaign changes on the sensor event loop."""
+    """Serialize and persist campaign changes on the sensor event loop.
 
-    def __init__(self, db: Any) -> None:
+    ``exclude_from_grading`` lets the control surface keep its own
+    connections (the tripwire self-test probe) out of a campaign. An excluded
+    observation is advanced exactly like any other, and the advanced state is
+    returned so the response built from it is the same; only the write is
+    skipped, so the campaign is never changed and never has to be put back.
+    """
+
+    def __init__(
+        self,
+        db: Any,
+        *,
+        exclude_from_grading: GradingExclusion | None = None,
+    ) -> None:
         self._db = db
         self._lock = asyncio.Lock()
+        self._exclude = exclude_from_grading
 
     @staticmethod
     def _decode_scores(raw: object) -> dict[IntruderIntent, int]:
@@ -82,11 +105,18 @@ class NarrativeStore:
         source_ip: str,
         persona_id: str,
         evidence: InteractionEvidence,
+        source_port: int | None = None,
     ) -> CampaignState:
-        """Advance and atomically upsert a source's campaign state."""
+        """Advance and atomically upsert a source's campaign state.
+
+        With ``source_port``, an observation the grading exclusion claims is
+        advanced in memory and returned but not persisted.
+        """
         if persona_id != "studio-mini-v1":
             raise ValueError("Campaign persona must be the reviewed studio-mini identity")
-        async with self._lock:
+        # The read that decides the state and the upsert are one write
+        # transaction: no other writer can change the row in between.
+        async with self._lock, transaction(self._db):
             row = await self._row(decoy_id, source_ip)
             if row is None:
                 current = new_campaign(decoy_id, source_ip)
@@ -103,6 +133,8 @@ class NarrativeStore:
                 first_seen_at = (await timestamp_cursor.fetchone())[0]
 
             advanced = advance_campaign(current, evidence)
+            if self._excluded(source_ip, source_port):
+                return advanced
             now = datetime.now(UTC).isoformat()
             serialized_scores = json.dumps(
                 {
@@ -137,5 +169,15 @@ class NarrativeStore:
                     now,
                 ),
             )
-            await self._db.commit()
             return advanced
+
+    def _excluded(self, source_ip: str, source_port: int | None) -> bool:
+        if self._exclude is None or source_port is None:
+            return False
+        try:
+            return bool(self._exclude(source_ip, int(source_port)))
+        except Exception:
+            # An exclusion that cannot answer grades the observation: losing
+            # a real one is worse than keeping a probe.
+            logger.debug("Campaign grading exclusion failed", exc_info=True)
+            return False

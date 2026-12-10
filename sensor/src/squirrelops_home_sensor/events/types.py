@@ -20,6 +20,7 @@ class EventType:
     # Decoy events
     DECOY_TRIP = "decoy.trip"
     DECOY_CREDENTIAL_TRIP = "decoy.credential_trip"
+    DECOY_BAIT_FOLLOWED = "decoy.bait_followed"
     DECOY_HEALTH_CHANGED = "decoy.health_changed"
     DECOY_STATUS_CHANGED = "decoy.status_changed"
 

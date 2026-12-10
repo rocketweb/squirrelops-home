@@ -26,8 +26,15 @@ class UntrustedExecutableError(PermissionError):
     """
 
 _TRUSTED_EXECUTABLE_PATHS: dict[str, tuple[str, ...]] = {
+    # Asks systemd-resolved which links it runs LLMNR on (read-only property).
+    "busctl": ("/usr/bin/busctl", "/bin/busctl"),
     "ifconfig": ("/sbin/ifconfig", "/usr/sbin/ifconfig"),
     "ip": ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"),
+    # macOS network-identity observations (Router Guard). Read-only queries of
+    # the sensor host's own lease, routing table, and neighbor cache.
+    "ipconfig": ("/usr/sbin/ipconfig",),
+    "ndp": ("/usr/sbin/ndp",),
+    "route": ("/sbin/route",),
     "iptables-restore": ("/usr/sbin/iptables-restore", "/sbin/iptables-restore"),
     "iptables-save": ("/usr/sbin/iptables-save", "/sbin/iptables-save"),
     # nmap is the Linux service-scan path only; macOS uses the Swift helper's

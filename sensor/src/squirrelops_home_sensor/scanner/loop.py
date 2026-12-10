@@ -14,28 +14,45 @@ import asyncio
 import ipaddress
 import logging
 import socket
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from squirrelops_home_sensor.devices.manager import DeviceManager, ScanResult
+from squirrelops_home_sensor.events.attribution import HardwareSighting, SightingHistory
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
-from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+from squirrelops_home_sensor.scanner.port_scanner import PROBE_COOLDOWNS, PortScanner
 from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+from squirrelops_home_sensor.security.drift import DevicePortObservation
+from squirrelops_home_sensor.security.port_risks import drift_ports, risk_rule_ports
 
 logger = logging.getLogger(__name__)
 
-# Default ports to scan for service detection
-DEFAULT_SCAN_PORTS = [
+# Ports probed for device discovery and classification.
+DISCOVERY_PORTS: tuple[int, ...] = (
     22, 53, 80, 443, 445, 548, 554, 631, 993, 995,
     3000, 3001, 3389, 5000, 5173, 5353, 5900,
     8000, 8080, 8123, 8443, 8888, 9090, 49152,
-]
+)
+
+
+def _derive_scan_ports() -> list[int]:
+    """Discovery ports plus every port a risk rule or drift class names.
+
+    The scan loop is the only writer of ``device_open_ports``. A rule for a
+    port the scan never probes can never fire, which is how Telnet, FTP,
+    MySQL, and PostgreSQL stayed silent (issue #120).
+    """
+    return sorted(set(DISCOVERY_PORTS) | risk_rule_ports() | drift_ports())
+
+
+DEFAULT_SCAN_PORTS: list[int] = _derive_scan_ports()
 
 
 @dataclass(frozen=True)
@@ -171,6 +188,22 @@ def _resolve_subnet(subnet: str) -> str:
         return "192.168.1.0/24"
 
 
+def _known_network(configured: str, resolved: str) -> ipaddress.IPv4Network | None:
+    """The monitored LAN, or None when its prefix is a guess.
+
+    ``auto`` resolves to a /24 around the local address without knowing the
+    real prefix; on a wider LAN that /24's first and last addresses are
+    ordinary hosts. On macOS the helper-verified LAN replaces ``auto``
+    before the loop is built, so its prefix is known.
+    """
+    if configured.strip().lower() == "auto":
+        return None
+    try:
+        return ipaddress.IPv4Network(resolved, strict=False)
+    except ValueError:
+        return None
+
+
 class ScanLoop:
     """Periodic network scan loop with three-phase architecture.
 
@@ -207,6 +240,13 @@ class ScanLoop:
     security_analyzer:
         Optional SecurityInsightAnalyzer for generating security alerts
         from port scan data after Phase 2.
+    network_identity_monitor:
+        Optional NetworkIdentityMonitor (Router Guard). It sees every ARP
+        conflict first, takes the ones that involve the gateway, and hands
+        the rest to the grouped ARP alert.
+    drift_monitor:
+        Optional PortDriftMonitor that compares each approved device's
+        conclusive port results with its learned baseline after Phase 2.
     """
 
     def __init__(
@@ -225,6 +265,8 @@ class ScanLoop:
         config: dict[str, Any] | None = None,
         orchestrator: Any | None = None,
         security_analyzer: Any | None = None,
+        network_identity_monitor: Any | None = None,
+        drift_monitor: Any | None = None,
     ) -> None:
         if scan_interval <= 0:
             raise ValueError("Scan interval must be greater than zero")
@@ -232,6 +274,10 @@ class ScanLoop:
         self._bus = event_bus
         self._ops = privileged_ops
         self._subnet = _resolve_subnet(subnet)
+        self._monitored_network = _known_network(subnet, self._subnet)
+        # The device manager rejects the known LAN's network and broadcast
+        # addresses at the inventory boundary.
+        self._manager.set_monitored_network(self._monitored_network)
         self._scan_interval = scan_interval
         self._scan_ports = scan_ports or DEFAULT_SCAN_PORTS
         self._port_scanner = port_scanner or PortScanner()
@@ -242,10 +288,76 @@ class ScanLoop:
         self._config = config
         self._orchestrator = orchestrator
         self._security_analyzer = security_analyzer
+        self._network_identity_monitor = network_identity_monitor
+        self._drift_monitor = drift_monitor
         self._reschedule = asyncio.Event()
         self._ip_conflict_handler: (
             Callable[[list[tuple[str, str]]], Awaitable[Any]] | None
         ) = None
+        # Raw ARP sightings, unfiltered: an address-to-hardware history for
+        # attributing traffic, including from hosts not in inventory yet.
+        # Each entry keeps when a successful sweep saw it (monotonic clock,
+        # and UTC for the record), so a sweep that fails or comes back empty
+        # cannot keep an old answer authoritative, and an observation that
+        # reaches the sensor late is attributed as of when it was made.
+        self._arp_sightings = SightingHistory()
+        self._monotonic: Callable[[], float] = time.monotonic
+
+    @property
+    def subnet(self) -> str:
+        """The resolved LAN CIDR this loop scans."""
+        return self._subnet
+
+    @property
+    def monitored_network(self) -> ipaddress.IPv4Network | None:
+        """The scanned LAN when its prefix is known, None when only guessed."""
+        return self._monitored_network
+
+    @property
+    def arp_sighting_max_age(self) -> float:
+        """How long, in seconds, an ARP sighting may name the device at its address.
+
+        Two scan intervals: a device that misses one sweep (asleep, slow to
+        answer) still names itself, and an address no sweep has seen for
+        longer names nobody.
+        """
+        return 2.0 * self._scan_interval
+
+    def arp_sighting(self, ip: str, at: float | None = None) -> HardwareSighting | None:
+        """The hardware address ARP saw at ``ip`` as of ``at``, if a sweep saw it recently.
+
+        ``at`` is on this loop's monotonic clock, and defaults to now. The
+        answer is the latest sweep up to ``at``, if it was within
+        ``arp_sighting_max_age`` of ``at`` and ``at`` is within that age of
+        now. Otherwise, including once sweeps keep failing, None.
+        """
+        now = self._monotonic()
+        return self._arp_sightings.sighting(
+            ip,
+            at=now if at is None else at,
+            now=now,
+            max_age=self.arp_sighting_max_age,
+        )
+
+    def latest_mac_for(self, ip: str) -> str | None:
+        """The hardware address a recent ARP sweep saw at ``ip``, if any."""
+        sighting = self.arp_sighting(ip)
+        return sighting.mac if sighting is not None else None
+
+    def _record_arp_sightings(self, arp_results: list[tuple[str, str]]) -> None:
+        """Remember one successful sweep's answers and forget what has aged out."""
+        current: dict[str, str] = {}
+        for ip, mac in arp_results:
+            try:
+                current[ip] = normalize_mac(mac)
+            except (TypeError, ValueError):
+                continue
+        self._arp_sightings.record(
+            current,
+            now=self._monotonic(),
+            seen_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            max_age=self.arp_sighting_max_age,
+        )
 
     @property
     def scan_interval(self) -> int:
@@ -364,10 +476,15 @@ class ScanLoop:
         try:
             arp_results = await self._ops.arp_scan(self._subnet)
             logger.info("ARP scan found %d hosts", len(arp_results))
+            if arp_results:
+                self._record_arp_sightings(arp_results)
         except Exception:
             logger.exception("ARP scan failed")
 
         if not arp_results:
+            # Host-side identities (DHCP, DNS, IPv6 routers) do not depend on
+            # ARP. The gateway is unknown this cycle, never "changed".
+            await self._observe_network_identity([], [], arp_trusted=False)
             await self._bus.publish(
                 EventType.SYSTEM_SCAN_COMPLETE,
                 {
@@ -414,14 +531,15 @@ class ScanLoop:
                 if device.mac_address is not None
             }
             inventory_results = [pair for pair in inventory_results if pair in known_pairs]
+        conflict_dicts = [conflict.as_dict() for conflict in arp_identity_conflicts]
+        conflict_dicts = await self._observe_network_identity(
+            inventory_results,
+            conflict_dicts,
+            arp_trusted=not inventory_degraded,
+        )
         if self._security_analyzer is not None and not inventory_degraded:
             try:
-                await self._security_analyzer.record_arp_conflicts(
-                    [
-                        conflict.as_dict()
-                        for conflict in arp_identity_conflicts
-                    ]
-                )
+                await self._security_analyzer.record_arp_conflicts(conflict_dicts)
             except Exception:
                 logger.exception("Failed to record ARP identity conflicts")
 
@@ -481,12 +599,15 @@ class ScanLoop:
             if ip in observed_device_by_ip
         ]
         port_results: dict[str, list] = {}
+        port_observations: list[DevicePortObservation] = []
         port_scan_succeeded = False
         if target_ips:
             try:
+                deferred = await self._deferred_probes(target_ips, observed_device_by_ip)
                 port_results = await self._port_scanner.scan_with_banners(
                     targets=target_ips,
                     ports=self._scan_ports,
+                    deferred=deferred,
                 )
                 port_scan_succeeded = True
                 enriched_count = 0
@@ -495,16 +616,23 @@ class ScanLoop:
                     "inconclusive_ports",
                     {},
                 )
+                scanned_ports = frozenset(self._scan_ports)
                 for ip in target_ips:
                     results = port_results.get(ip, [])
+                    inconclusive = frozenset(inconclusive_by_ip.get(ip, frozenset()))
                     await self._manager.enrich_device_ports(
                         ip,
                         results,
                         device_id=observed_device_by_ip[ip],
-                        inconclusive_ports=inconclusive_by_ip.get(
-                            ip,
-                            frozenset(),
-                        ),
+                        inconclusive_ports=inconclusive,
+                    )
+                    port_observations.append(
+                        DevicePortObservation(
+                            device_id=observed_device_by_ip[ip],
+                            open_ports=frozenset(r.port for r in results),
+                            inconclusive_ports=inconclusive,
+                            scanned_ports=scanned_ports,
+                        )
                     )
                     if results:
                         enriched_count += 1
@@ -516,6 +644,18 @@ class ScanLoop:
                 logger.exception("Port scan failed, devices exist without port data")
                 port_results = {}
                 port_scan_succeeded = False
+
+        # ---- Phase 2.2: Known-device drift ----
+        # Only a completed port scan says anything about what a device offers.
+        # A degraded inventory scans unchanged identities only, which is still
+        # a trustworthy observation of those devices.
+        if self._drift_monitor is not None and port_scan_succeeded and port_observations:
+            try:
+                drift_alerts = await self._drift_monitor.observe(port_observations)
+                if drift_alerts:
+                    logger.info("Phase 2.2 complete: %d device drift alerts", drift_alerts)
+            except Exception:
+                logger.exception("Known-device drift analysis failed")
 
         # ---- Decoy auto-deploy (after Phase 2, if no decoys exist) ----
         if self._orchestrator is not None and not inventory_degraded:
@@ -611,6 +751,72 @@ class ScanLoop:
             device_count,
             _elapsed_ms(scan_start),
         )
+
+    async def _observe_network_identity(
+        self,
+        inventory: list[tuple[str, str]],
+        conflicts: list[dict[str, Any]],
+        *,
+        arp_trusted: bool,
+    ) -> list[dict[str, Any]]:
+        """Run Router Guard and return the conflicts left for the ARP alert.
+
+        If the monitor fails, every conflict stays with the grouped ARP
+        alert, so a gateway conflict is never silently dropped.
+        """
+        if self._network_identity_monitor is None:
+            return conflicts
+        try:
+            return await self._network_identity_monitor.observe_cycle(
+                inventory=inventory,
+                conflicts=conflicts,
+                arp_trusted=arp_trusted,
+                scan_interval=self._scan_interval,
+            )
+        except Exception:
+            logger.exception("Network identity observation failed")
+            return conflicts
+
+    async def _deferred_probes(
+        self,
+        target_ips: list[str],
+        device_by_ip: dict[str, int],
+    ) -> dict[str, frozenset[int]]:
+        """Ports to leave unprobed this scan, per target IP.
+
+        A port in ``PROBE_COOLDOWNS`` that a scan proved open on a device
+        within its cooldown is not probed again until the cooldown ends (see
+        ``PROBE_COOLDOWNS`` for why). The scanner reports a deferred port as
+        inconclusive, so the device keeps it as open and drift treats the
+        scan as saying nothing about it.
+
+        If the lookup fails, every cooldown port is deferred on every target:
+        missing one probe is recoverable, and locking the sensor host out of
+        someone's database is not.
+        """
+        cooldown_ports = {
+            port: cooldown
+            for port, cooldown in PROBE_COOLDOWNS.items()
+            if port in self._scan_ports
+        }
+        if not cooldown_ports:
+            return {}
+        now = datetime.now(UTC)
+        deferred: dict[str, set[int]] = {}
+        try:
+            for port, cooldown in cooldown_ports.items():
+                recent = await self._manager.ports_verified_open_since(
+                    device_by_ip.values(),
+                    [port],
+                    now - cooldown,
+                )
+                for ip in target_ips:
+                    if port in recent.get(device_by_ip[ip], frozenset()):
+                        deferred.setdefault(ip, set()).add(port)
+        except Exception:
+            logger.exception("Probe cooldown lookup failed; deferring cooldown ports")
+            return {ip: frozenset(cooldown_ports) for ip in target_ips}
+        return {ip: frozenset(found) for ip, found in deferred.items()}
 
     async def _run_mdns_ssdp_enrichment(
         self,

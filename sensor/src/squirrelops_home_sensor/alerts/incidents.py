@@ -20,11 +20,12 @@ from typing import Any, Protocol
 import aiosqlite
 
 from squirrelops_home_sensor.alerts.types import Severity
+from squirrelops_home_sensor.db.coordinator import transaction
 
 # -- Protocols for dependency injection ------------------------------
 
 class EventBusProtocol(Protocol):
-    async def publish(self, event_type: str, payload: dict[str, Any]) -> int: ...
+    def transaction(self, db: Any) -> Any: ...
 
 
 # -- Incident Grouper ------------------------------------------------
@@ -81,6 +82,13 @@ class IncidentGrouper:
         ):
             raise ValueError("source_event_seq must be a positive integer")
 
+        # The alert read, the grouping, the summary, and the event are one
+        # write transaction: a clear or a retention purge cannot fall between
+        # them, and a failure anywhere leaves no half-grouped alert.
+        async with self._event_bus.transaction(self._db) as events:
+            await self._group(events, alert_id, source_event_seq)
+
+    async def _group(self, events: Any, alert_id: int, source_event_seq: int) -> None:
         alert = await self._fetch_alert(alert_id)
         if alert is None:
             return
@@ -98,6 +106,7 @@ class IncidentGrouper:
 
         if incident is not None:
             await self._attach_to_incident(
+                events,
                 alert,
                 incident,
                 alert_severity,
@@ -106,6 +115,7 @@ class IncidentGrouper:
             )
         else:
             await self._create_incident(
+                events,
                 alert,
                 alert_severity,
                 alert_time,
@@ -118,13 +128,13 @@ class IncidentGrouper:
         cutoff = datetime.now(UTC) - self._close_window
         cutoff_str = _format_iso(cutoff)
 
-        cursor = await self._db.execute(
-            """UPDATE incidents
-               SET status = 'closed', closed_at = ?
-               WHERE status = 'active' AND last_alert_at < ?""",
-            (_format_iso(datetime.now(UTC)), cutoff_str),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                """UPDATE incidents
+                   SET status = 'closed', closed_at = ?
+                   WHERE status = 'active' AND last_alert_at < ?""",
+                (_format_iso(datetime.now(UTC)), cutoff_str),
+            )
         return cursor.rowcount
 
     # -- Private helpers ---------------------------------------------
@@ -155,6 +165,7 @@ class IncidentGrouper:
 
     async def _attach_to_incident(
         self,
+        events: Any,
         alert: aiosqlite.Row,
         incident: aiosqlite.Row,
         alert_severity: Severity,
@@ -163,97 +174,34 @@ class IncidentGrouper:
         source_event_seq: int,
     ) -> None:
         """Attach an alert to an existing incident, escalate severity,
-        regenerate summary."""
+        regenerate summary. The caller holds the write transaction."""
         incident_id = incident["id"]
         current_severity = Severity(incident["severity"])
         new_severity = max(current_severity, alert_severity)
         new_count = incident["alert_count"] + 1
 
-        # Link alert to incident
-        alert_update = await self._db.execute(
-            """UPDATE home_alerts
-               SET incident_id = ?
-               WHERE id = ?
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
-            (incident_id, alert["id"], source_event_seq),
-        )
-        if alert_update.rowcount != 1:
-            await self._db.commit()
+        # An alert event from before a history clear groups nothing.
+        if await self._cleared_since(source_event_seq):
             return
 
-        # Update incident
-        incident_update = await self._db.execute(
+        await self._db.execute(
+            "UPDATE home_alerts SET incident_id = ? WHERE id = ?",
+            (incident_id, alert["id"]),
+        )
+        # Read in this transaction, the incident is still there.
+        await self._db.execute(
             """UPDATE incidents
                SET alert_count = ?,
                    last_alert_at = ?,
                    severity = ?
-               WHERE id = ?
-                 AND EXISTS (
-                     SELECT 1
-                     FROM home_alerts
-                     WHERE id = ? AND incident_id = ?
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
-            (
-                new_count,
-                _format_iso(alert_time),
-                new_severity.value,
-                incident_id,
-                alert["id"],
-                incident_id,
-                source_event_seq,
-            ),
+               WHERE id = ?""",
+            (new_count, _format_iso(alert_time), new_severity.value, incident_id),
         )
-        if incident_update.rowcount != 1:
-            await self._db.execute(
-                "UPDATE home_alerts SET incident_id = NULL "
-                "WHERE id = ? AND incident_id = ?",
-                (alert["id"], incident_id),
-            )
-            await self._db.commit()
-            return
-        await self._db.commit()
-
-        # Regenerate summary
         summary = await self._generate_summary(incident_id)
-        summary_update = await self._db.execute(
-            """UPDATE incidents
-               SET summary = ?
-               WHERE id = ?
-                 AND EXISTS (
-                     SELECT 1
-                     FROM home_alerts
-                     WHERE id = ? AND incident_id = ?
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
-            (
-                summary,
-                incident_id,
-                alert["id"],
-                incident_id,
-                source_event_seq,
-            ),
+        await self._db.execute(
+            "UPDATE incidents SET summary = ? WHERE id = ?", (summary, incident_id)
         )
-        await self._db.commit()
-        if summary_update.rowcount != 1:
-            return
-
-        await self._event_bus.publish(
+        await events.publish(
             "incident.updated",
             {
                 "incident_id": incident_id,
@@ -265,96 +213,45 @@ class IncidentGrouper:
 
     async def _create_incident(
         self,
+        events: Any,
         alert: aiosqlite.Row,
         alert_severity: Severity,
         alert_time: datetime,
         *,
         source_event_seq: int,
     ) -> None:
-        """Create a new incident with this alert as the first child."""
+        """Create a new incident with this alert as the first child. The
+        caller holds the write transaction."""
+        if await self._cleared_since(source_event_seq):
+            return
         time_str = _format_iso(alert_time)
 
         cursor = await self._db.execute(
             """INSERT INTO incidents
                (source_ip, source_mac, status, severity, alert_count,
                 first_alert_at, last_alert_at)
-               SELECT ?, ?, 'active', ?, 1, ?, ?
-               WHERE EXISTS (
-                   SELECT 1 FROM home_alerts WHERE id = ?
-               )
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
+               VALUES (?, ?, 'active', ?, 1, ?, ?)""",
             (
                 alert["source_ip"],
                 alert["source_mac"],
                 alert_severity.value,
                 time_str,
                 time_str,
-                alert["id"],
-                source_event_seq,
             ),
         )
-        if cursor.rowcount != 1 or cursor.lastrowid is None:
-            await self._db.commit()
-            return
         incident_id = cursor.lastrowid
+        if incident_id is None:
+            raise RuntimeError("Incident insert did not return an id")
 
-        # Link alert to incident
-        alert_update = await self._db.execute(
-            """UPDATE home_alerts
-               SET incident_id = ?
-               WHERE id = ?
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
-            (incident_id, alert["id"], source_event_seq),
+        await self._db.execute(
+            "UPDATE home_alerts SET incident_id = ? WHERE id = ?",
+            (incident_id, alert["id"]),
         )
-        if alert_update.rowcount != 1:
-            await self._db.execute(
-                "DELETE FROM incidents WHERE id = ?",
-                (incident_id,),
-            )
-            await self._db.commit()
-            return
-        await self._db.commit()
-
-        # Generate initial summary
         summary = await self._generate_summary(incident_id)
-        summary_update = await self._db.execute(
-            """UPDATE incidents
-               SET summary = ?
-               WHERE id = ?
-                 AND EXISTS (
-                     SELECT 1
-                     FROM home_alerts
-                     WHERE id = ? AND incident_id = ?
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM events
-                     WHERE event_type = 'alerts.history_cleared'
-                       AND seq >= ?
-                 )""",
-            (
-                summary,
-                incident_id,
-                alert["id"],
-                incident_id,
-                source_event_seq,
-            ),
+        await self._db.execute(
+            "UPDATE incidents SET summary = ? WHERE id = ?", (summary, incident_id)
         )
-        await self._db.commit()
-        if summary_update.rowcount != 1:
-            return
-
-        await self._event_bus.publish(
+        await events.publish(
             "incident.new",
             {
                 "incident_id": incident_id,
@@ -363,6 +260,16 @@ class IncidentGrouper:
                 "source_event_seq": source_event_seq,
             },
         )
+
+    async def _cleared_since(self, source_event_seq: int) -> bool:
+        """Whether a history clear came after the alert's event."""
+        async with self._db.execute(
+            """SELECT 1 FROM events
+               WHERE event_type = 'alerts.history_cleared' AND seq >= ?
+               LIMIT 1""",
+            (source_event_seq,),
+        ) as cur:
+            return await cur.fetchone() is not None
 
     async def _generate_summary(self, incident_id: int) -> str:
         """Generate a template-based summary for an incident.

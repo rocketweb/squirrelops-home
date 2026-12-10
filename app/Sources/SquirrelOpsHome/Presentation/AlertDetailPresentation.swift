@@ -3,16 +3,20 @@ import Foundation
 /// The cards an alert detail sheet can show, in display order.
 enum AlertDetailSection: String, CaseIterable, Sendable {
     case status
+    case networkIdentity
     case arpConflicts
     case portRisk
     case device
     case macChange
+    case serviceDrift
+    case portForwards
     case source
     case intrusion
     case connections
     case credential
     case decoy
     case details
+    case delivery
     case guidance
 }
 
@@ -36,7 +40,11 @@ struct AlertDetailPresentation {
 
     /// Cards to draw, in order. Every one has content.
     var sections: [AlertDetailSection] {
-        candidateSections.filter(hasContent)
+        // Every type shows how its delivery went, just before the guidance.
+        var candidates = candidateSections
+        let guidanceIndex = candidates.firstIndex(of: .guidance) ?? candidates.endIndex
+        candidates.insert(.delivery, at: guidanceIndex)
+        return candidates.filter(hasContent)
     }
 
     func hasContent(_ section: AlertDetailSection) -> Bool {
@@ -45,8 +53,14 @@ struct AlertDetailPresentation {
             return !rows(.arpConflicts).isEmpty || !arpConflicts.isEmpty
         case .portRisk:
             return !rows(.portRisk).isEmpty || !(alert.affectedDevices ?? []).isEmpty
+        case .networkIdentity:
+            return !(RouterGuardAlertPresentation(alert)?.rows.isEmpty ?? true)
         case .connections:
             return !recentConnections.isEmpty
+        case .serviceDrift:
+            return !driftServices.isEmpty
+        case .portForwards:
+            return !exposureMappings.isEmpty
         case .details:
             return detailsText != nil || !rows(.details).isEmpty
         default:
@@ -60,11 +74,22 @@ struct AlertDetailPresentation {
             return [.status, .arpConflicts, .guidance]
         case "security.port_risk":
             return [.status, .portRisk, .guidance]
+        case "security.router_impersonation", "security.rogue_dhcp",
+             "security.dns_changed", "security.rogue_ipv6_router":
+            return [.status, .networkIdentity, .guidance]
+        case "security.name_poisoning":
+            return [.status, .source, .details, .guidance]
+        case "decoy.bait_followed":
+            return [.status, .source, .details, .decoy, .guidance]
         case "device.new", "device.verification_needed", "device.review_reminder",
              "behavioral.anomaly":
             return [.status, .device, .details, .guidance]
         case "device.mac_changed":
             return [.status, .device, .macChange, .guidance]
+        case "device.service_opened":
+            return [.status, .serviceDrift, .device, .guidance]
+        case "security.internet_exposure":
+            return [.status, .portForwards, .guidance]
         case "decoy.trip", "decoy.credential_trip":
             return [.status, .source, .intrusion, .connections, .credential, .decoy, .guidance]
         default:
@@ -107,9 +132,25 @@ struct AlertDetailPresentation {
                 add("Conflicts", String(count), mono: true)
             }
 
+        case .networkIdentity:
+            rows = RouterGuardAlertPresentation(alert)?.rows ?? []
+
         case .portRisk:
             add("Service", string("service_name"))
             add("Port", string("port"), mono: true)
+
+        case .serviceDrift:
+            if case .array(let ports)? = value("baseline_ports") {
+                let numbers = ports.compactMap { if case .int(let n) = $0 { n } else { nil } }
+                add("Baseline", numbers.isEmpty ? "No open ports" : numbers.map(String.init).joined(separator: ", "), mono: true)
+            }
+            addTime("Learned", string("baseline_established_at"))
+
+        case .portForwards:
+            if !exposureMappings.isEmpty {
+                let open = exposureMappings.filter { $0.state == "active" }.count
+                add("Open Now", String(open), mono: true)
+            }
 
         case .device:
             let name = string("custom_name") ?? string("device_name") ?? string("hostname")
@@ -177,6 +218,32 @@ struct AlertDetailPresentation {
             add("Decoy ID", alert.decoyId.map { "#\($0)" })
 
         case .details:
+            if alert.alertType == "security.name_poisoning" {
+                add("Answered Over", stringList("protocols")?
+                    .map(Self.friendlyLookupProtocol)
+                    .joined(separator: ", "))
+                add("Addresses Given", stringList("answered_addresses")?.joined(separator: ", "), mono: true)
+                add("Confirmations", string("confirmation_count"), mono: true)
+                addTime("First Confirmed", string("first_confirmed"))
+                addTime("Last Confirmed", string("last_confirmed"))
+                if case .bool(true)? = value("trusted_scanner") {
+                    add("Note", "Marked as your scanner. Answering other devices' lookups is not scanning, so this still alerts.")
+                }
+                break
+            }
+            if alert.alertType == "decoy.bait_followed" {
+                add("Looked Up", string("honey_name"), mono: true)
+                add("Planted In", string("planted_location"), mono: true)
+                add("Lookup Over", string("protocol").map(Self.friendlyLookupProtocol))
+                add("Lookups", string("lookup_count"), mono: true)
+                addTime("Bait Fetched", string("fetched_at"))
+                add("Fetch to Lookup", int("fetch_to_lookup_seconds").map(Self.friendlyDelay))
+                addTime("First Seen", string("first_seen"))
+                if (int("lookup_count") ?? 1) > 1 {
+                    addTime("Last Seen", string("last_seen"))
+                }
+                break
+            }
             // Only for types without a dedicated card: their primitive fields
             // are all the sensor recorded.
             guard !Self.dedicatedTypes.contains(alert.alertType),
@@ -184,6 +251,11 @@ struct AlertDetailPresentation {
             let shownBySource: Set<String> = ["hostname", "vendor"]
             for key in detail.keys.sorted() where !shownBySource.contains(key) {
                 add(Self.humanize(key), detail[key].flatMap(Self.primitive))
+            }
+
+        case .delivery:
+            for entry in alert.deliveries ?? [] {
+                add(entry.label, DeliveryHealthPresentation.alertLine(entry))
             }
 
         case .guidance:
@@ -264,13 +336,127 @@ struct AlertDetailPresentation {
         return labels.isEmpty ? nil : labels.joined(separator: " · ")
     }
 
+    // MARK: - Known-device drift
+
+    struct DriftService: Equatable, Identifiable, Sendable {
+        let port: Int
+        let protocolName: String
+        let serviceName: String
+        let severity: String
+        let reportedAt: String?
+
+        var id: Int { port }
+    }
+
+    /// Services an approved device started offering, most severe first.
+    var driftServices: [DriftService] {
+        guard case .array(let raw)? = value("services") else { return [] }
+        return raw.compactMap { entry in
+            guard case .object(let fields) = entry,
+                  case .int(let port)? = fields["port"] else { return nil }
+            func text(_ key: String) -> String? { fields[key].flatMap(Self.primitive) }
+            return DriftService(
+                port: port,
+                protocolName: text("protocol") ?? "tcp",
+                serviceName: text("service_name") ?? "port \(port)",
+                severity: text("severity") ?? "medium",
+                reportedAt: text("reported_at")
+            )
+        }
+    }
+
+    /// Recent changes to the device's ports, as recorded when the alert last changed.
+    var driftPortEvents: [DevicePortEvent] {
+        guard case .array(let raw)? = value("recent_port_events") else { return [] }
+        return raw.compactMap { entry in
+            guard case .object(let fields) = entry,
+                  case .int(let port)? = fields["port"],
+                  case .string(let change)? = fields["change"],
+                  case .string(let observedAt)? = fields["observed_at"] else { return nil }
+            func text(_ key: String) -> String? { fields[key].flatMap(Self.primitive) }
+            return DevicePortEvent(
+                port: port,
+                protocol_: text("protocol") ?? "tcp",
+                change: change,
+                serviceName: text("service_name"),
+                observedAt: observedAt
+            )
+        }
+    }
+
+    // MARK: - Internet exposure
+
+    /// The port forwards this exposure alert reports, in the order the router
+    /// first listed them. Closed and accepted forwards stay listed as history.
+    var exposureMappings: [PortMapping] {
+        guard alert.alertType == "security.internet_exposure",
+              case .array(let raw)? = value("mappings") else { return [] }
+        // Each entry decodes on its own, so one malformed entry drops only itself.
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        return raw.compactMap { entry in
+            guard let data = try? encoder.encode(entry) else { return nil }
+            return try? decoder.decode(PortMapping.self, from: data)
+        }
+    }
+
+    /// True while marking a forward Expected can still resolve this alert.
+    var exposureIsOpen: Bool {
+        alert.alertType == "security.internet_exposure"
+            && string("resolved_at") == nil
+            && alert.actionedAt == nil
+    }
+
+    /// True while "Expected" would change something: an unresolved drift
+    /// alert for a known device.
+    var canMarkServicesExpected: Bool {
+        alert.alertType == "device.service_opened"
+            && alert.deviceId != nil
+            && string("resolution") == nil
+            && string("resolved_at") == nil
+    }
+
     // MARK: - Detail access
 
     private static let dedicatedTypes: Set<String> = [
         "security.arp_conflict", "security.port_risk", "device.new",
         "device.verification_needed", "device.review_reminder", "behavioral.anomaly",
-        "device.mac_changed", "decoy.trip", "decoy.credential_trip",
+        "device.mac_changed", "device.service_opened", "security.internet_exposure",
+        "decoy.trip", "decoy.credential_trip",
+        "security.router_impersonation", "security.rogue_dhcp",
+        "security.dns_changed", "security.rogue_ipv6_router",
+        "decoy.bait_followed", "security.name_poisoning",
     ]
+
+    /// Seconds from fetching bait to using it, as a reader would say it.
+    static func friendlyDelay(_ seconds: Int) -> String {
+        let seconds = max(seconds, 0)
+        if seconds < 60 { return "\(seconds) s" }
+        if seconds < 3600 { return "\(seconds / 60) min" }
+        if seconds < 86400 {
+            let minutes = (seconds % 3600) / 60
+            return minutes == 0 ? "\(seconds / 3600) h" : "\(seconds / 3600) h \(minutes) min"
+        }
+        return "\(seconds / 86400) d \((seconds % 86400) / 3600) h"
+    }
+
+    private static func friendlyLookupProtocol(_ value: String) -> String {
+        switch value {
+        case "mdns": return "mDNS"
+        case "llmnr": return "LLMNR"
+        case "nbns": return "NetBIOS"
+        default: return value
+        }
+    }
+
+    private func stringList(_ key: String) -> [String]? {
+        guard case .array(let items)? = value(key) else { return nil }
+        let strings = items.compactMap { item -> String? in
+            if case .string(let text) = item { return text }
+            return nil
+        }
+        return strings.isEmpty ? nil : strings
+    }
 
     private func value(_ key: String) -> AnyCodableValue? {
         guard case .object(let detail) = alert.detail else { return nil }

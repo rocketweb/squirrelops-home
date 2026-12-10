@@ -1298,6 +1298,11 @@ echo "[postinstall] Loading sensor service..."
 if ! launchctl enable "system/${PLIST_NAME}" 2>/dev/null; then
     echo "[postinstall] Could not clear a disabled override for ${PLIST_NAME}; continuing." >&2
 fi
+# The sensor writes this file when it cannot bring its database schema to
+# this release's version, and removes it once the schema is current. One left
+# by the build being replaced says nothing about this one.
+SCHEMA_FAILURE_FILE="$DATA_DIR/schema-migration-failed"
+/bin/rm -f "$SCHEMA_FAILURE_FILE"
 BOOTSTRAP_ERR="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/squirrelops-bootstrap.XXXXXX")"
 if ! launchctl bootstrap system "$PLIST_DEST" 2>"$BOOTSTRAP_ERR"; then
     bootstrap_error="$(/usr/bin/tr -d '\n' < "$BOOTSTRAP_ERR")"
@@ -1390,6 +1395,14 @@ wait_for_sensor_handoff() {
     local sleep_seconds
 
     while [ "$(/bin/date "+%s")" -lt "$STARTUP_HANDOFF_DEADLINE" ]; do
+        if [ -e "$SCHEMA_FAILURE_FILE" ] || [ -L "$SCHEMA_FAILURE_FILE" ]; then
+            echo "[postinstall] Sensor could not bring its database up to date:" >&2
+            # Read as the account that wrote it, never as root.
+            /usr/bin/sudo -n -u "$SENSOR_USER" /usr/bin/head -c 512 "$SCHEMA_FAILURE_FILE" \
+                2>/dev/null | /usr/bin/head -n 1 >&2 || true
+            echo "[postinstall] Upgrade backups, if any, are in /Library/SquirrelOps/backups." >&2
+            return 1
+        fi
         if ! capture_sensor_service_snapshot; then
             echo "[postinstall] Sensor launchd job disappeared during startup." >&2
             return 1

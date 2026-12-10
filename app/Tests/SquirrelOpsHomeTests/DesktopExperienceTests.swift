@@ -93,6 +93,10 @@ struct DesktopExperienceTests {
             "troubleshooting",
             "privacy-security",
             "updates-verification",
+            "router-guard",
+            "internet-exposure",
+            "detection-self-test",
+            "app-lock",
         ]))
         #expect(HelpGuideContent.sections.allSatisfy {
             !$0.title.isEmpty && !$0.blocks.isEmpty
@@ -104,6 +108,52 @@ struct DesktopExperienceTests {
             $0.body.contains("--show-pairing-code")
                 && $0.body.contains("sudo -u _squirrelops")
         } == true)
+    }
+
+    @Test("Help guide describes current alert behavior and 2.3.0 features")
+    func helpGuideCurrentBehavior() {
+        let text = HelpGuideContent.sections.flatMap { section in
+            [section.title, section.summary] + section.blocks.flatMap {
+                [$0.heading, $0.body] + $0.bullets
+            }
+        }.joined(separator: "\n")
+
+        #expect(!text.contains("do not automatically create alert-feed rows"))
+        #expect(!text.contains("\u{2014}") && !text.contains("\u{2013}"))
+        for phrase in [
+            "New Device alert",
+            "MAC address change raises a High alert",
+            "New Service on Known Device",
+            "This was me",
+            "Check what Router Guard pinned",
+            "Router note",
+            "Alert Delivery Failed",
+            "Run self-test",
+            "Test from this Mac",
+            "network path not verified",
+            "Bait Followed",
+            "Reset This Mac",
+            "Automation Webhook",
+            "Home Assistant Events",
+            "not over a VPN or tailnet",
+        ] {
+            #expect(text.contains(phrase), "Help is missing \(phrase)")
+        }
+    }
+
+    @Test("Name-poisoning tripwire help stays in its own section")
+    func helpGuideNamePoisoningIsolated() {
+        let tripwire = HelpGuideContent.namePoisoningTripwire
+        #expect(HelpGuideContent.sections.contains { $0.id == tripwire.id })
+        #expect(tripwire.blocks.contains { $0.body.contains("Detect name poisoning") })
+
+        let others = HelpGuideContent.sections.filter { $0.id != tripwire.id }
+        #expect(others.allSatisfy { section in
+            let text = ([section.title, section.summary] + section.blocks.flatMap {
+                [$0.heading, $0.body] + $0.bullets
+            }).joined(separator: "\n").lowercased()
+            return !text.contains("poisoning") && !text.contains("tripwire")
+        })
     }
 
     @Test("Help menu exposes every guide section")

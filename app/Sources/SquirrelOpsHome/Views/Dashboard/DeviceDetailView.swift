@@ -16,6 +16,7 @@ struct DeviceDetailView: View {
     @State private var isFingerprintLoading = true
     @State private var openPorts: [OpenPortEntry]?
     @State private var isPortsLoading = true
+    @State private var portEvents: [DevicePortEvent] = []
     @State private var isProbing = false
     @State private var isEditing = false
     @State private var editName: String = ""
@@ -36,6 +37,7 @@ struct DeviceDetailView: View {
                 VStack(alignment: .leading, spacing: Spacing.lg) {
                     networkInfoSection
                     openPortsSection
+                    portHistorySection
                     fingerprintSection
                     actionsSection
                 }
@@ -292,6 +294,66 @@ struct DeviceDetailView: View {
                 openPorts = []
             }
             isPortsLoading = false
+        }
+    }
+
+    // MARK: - Port History
+
+    /// Recorded port changes: evidence for known-device drift, shown even
+    /// when a change raised no alert. Hidden until the sensor has any.
+    @ViewBuilder
+    private var portHistorySection: some View {
+        VStack(alignment: .leading, spacing: Spacing.s12) {
+            if !portEvents.isEmpty {
+                Text("PORT HISTORY")
+                    .font(Typography.caption)
+                    .tracking(Typography.captionTracking)
+                    .foregroundStyle(Theme.textTertiary(colorScheme))
+
+                VStack(spacing: 0) {
+                    ForEach(Array(portEvents.enumerated()), id: \.offset) { _, event in
+                        HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
+                            Text(event.changeLabel)
+                                .font(Typography.bodySmall)
+                                .foregroundStyle(Theme.textPrimary(colorScheme))
+                            Text("\(event.port)/\(event.protocol_)")
+                                .font(Typography.mono)
+                                .tracking(Typography.monoTracking)
+                                .foregroundStyle(Theme.textSecondary(colorScheme))
+                            if let name = event.serviceName {
+                                Text(name)
+                                    .font(Typography.caption)
+                                    .foregroundStyle(Theme.textTertiary(colorScheme))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(TimestampPresentation.local(event.observedAt))
+                                .font(Typography.mono)
+                                .tracking(Typography.monoTracking)
+                                .foregroundStyle(Theme.textTertiary(colorScheme))
+                        }
+                        .padding(.vertical, Spacing.sm)
+                        .padding(.horizontal, Spacing.md)
+                    }
+                }
+                .background(Theme.backgroundSecondary(colorScheme))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Spacing.radiusMd)
+                        .stroke(Theme.borderSubtle(colorScheme), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: Spacing.radiusMd))
+            }
+        }
+        .task {
+            do {
+                let response: DevicePortEventsResponse = try await appState
+                    .requireSensorClient()
+                    .request(.devicePortEvents(id: device.id, limit: 20))
+                portEvents = response.items
+            } catch {
+                // An older sensor has no port history. Show nothing.
+                portEvents = []
+            }
         }
     }
 

@@ -71,6 +71,10 @@ public enum Endpoint: Sendable {
     case profile
     case learning
     case updateProfile(profile: String)
+    case selfTest
+    case runSelfTest
+    case selfTestTicket(body: SelfTestTicketRequest)
+    case selfTestTicketResult(nonce: String)
 
     // Devices
     case devices(limit: Int = 50, offset: Int = 0)
@@ -82,6 +86,12 @@ public enum Endpoint: Sendable {
     case verifyDevice(id: Int)
     case deviceFingerprints(id: Int)
     case devicePorts(id: Int)
+    case devicePortEvents(id: Int, limit: Int = 50)
+    case acceptDevicePorts(id: Int)
+
+    // Internet exposure audit
+    case internetExposure
+    case markMappingExpected(id: Int)
 
     // Ports (network-wide)
     case networkPorts
@@ -96,6 +106,10 @@ public enum Endpoint: Sendable {
     case incident(id: Int)
     case readIncident(id: Int)
     case exportAlerts(dateFrom: String? = nil, dateTo: String? = nil)
+
+    // Router Guard
+    case networkPins
+    case acceptNetworkPin(body: NetworkPinAcceptRequest)
 
     // Decoys
     case decoys
@@ -144,6 +158,12 @@ public enum Endpoint: Sendable {
             return "/system/status"
         case .profile, .updateProfile:
             return "/system/profile"
+        case .selfTest, .runSelfTest:
+            return "/system/self-test"
+        case .selfTestTicket:
+            return "/system/self-test/ticket"
+        case .selfTestTicketResult(let nonce):
+            return "/system/self-test/ticket/\(nonce)/result"
         case .learning:
             return "/system/learning"
         case .devices:
@@ -164,6 +184,14 @@ public enum Endpoint: Sendable {
             return "/devices/\(id)/fingerprints"
         case .devicePorts(let id):
             return "/devices/\(id)/ports"
+        case .devicePortEvents(let id, _):
+            return "/devices/\(id)/port-events"
+        case .acceptDevicePorts(let id):
+            return "/devices/\(id)/ports/accept"
+        case .internetExposure:
+            return "/exposure"
+        case .markMappingExpected(let id):
+            return "/exposure/mappings/\(id)/expected"
         case .networkPorts:
             return "/ports/network"
         case .probePorts:
@@ -182,6 +210,10 @@ public enum Endpoint: Sendable {
             return "/incidents/\(id)/read"
         case .exportAlerts:
             return "/alerts/export"
+        case .networkPins:
+            return "/network/pins"
+        case .acceptNetworkPin:
+            return "/network/pins/accept"
         case .decoys:
             return "/decoys"
         case .decoy(let id):
@@ -241,21 +273,24 @@ public enum Endpoint: Sendable {
 
     public var method: String {
         switch self {
-        case .health, .status, .profile, .learning,
-             .devices, .device, .deviceFingerprints, .devicePorts,
+        case .health, .status, .profile, .learning, .selfTest,
+             .devices, .device, .deviceFingerprints, .devicePorts, .devicePortEvents,
+             .internetExposure,
              .alerts, .alert, .incident,
-             .exportAlerts,
+             .exportAlerts, .networkPins,
              .decoys, .decoy, .decoyCredentials, .decoyConnections,
              .config, .alertMethods, .haStatus,
              .networkPorts,
              .pairingChallenge,
              .scoutStatus, .scoutProfiles, .scoutProfile, .mimicDecoys:
             return "GET"
-        case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice,
+        case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice, .acceptDevicePorts,
+             .markMappingExpected,
              .restartDecoy, .enableDecoy, .disableDecoy,
-             .probePorts,
+             .probePorts, .acceptNetworkPin,
              .pairingVerify, .pairingComplete, .confirmLocalEnrollment,
-             .runScout, .deployMimics, .restartMimic, .aiModels, .aiTest:
+             .runScout, .deployMimics, .restartMimic, .aiModels, .aiTest,
+             .runSelfTest, .selfTestTicket, .selfTestTicketResult:
             return "POST"
         case .updateProfile, .updateDevice, .readAlert, .actionAlert,
              .readIncident,
@@ -294,6 +329,10 @@ public enum Endpoint: Sendable {
             return try? encoder.encode(body)
         case .probePorts(let body):
             return try? encoder.encode(body)
+        case .acceptNetworkPin(let body):
+            return try? encoder.encode(body)
+        case .selfTestTicket(let body):
+            return try? encoder.encode(body)
         default:
             return nil
         }
@@ -315,6 +354,8 @@ public enum Endpoint: Sendable {
                 items.append(URLQueryItem(name: "severity", value: severity))
             }
             return items
+        case .devicePortEvents(_, let limit):
+            return [URLQueryItem(name: "limit", value: String(limit))]
         case .decoyConnections(_, let limit, let offset):
             return [
                 URLQueryItem(name: "limit", value: String(limit)),
@@ -339,6 +380,9 @@ public enum Endpoint: Sendable {
         case .runScout, .deployMimics:
             return 600
         case .clearAlertHistory:
+            return 300
+        case .runSelfTest:
+            // Every decoy is probed in turn, each bounded by a few seconds.
             return 300
         default:
             return 60

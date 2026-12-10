@@ -54,8 +54,11 @@ async def test_apns_handler_sends_push():
 
 
 @pytest.mark.asyncio
-async def test_apns_handler_skips_when_no_token():
-    """When device_token is empty, handler does nothing (no HTTP call)."""
+async def test_apns_handler_without_a_token_fails_and_sends_nothing():
+    """No device token: no HTTP call, and the send fails rather than reporting
+    a delivery that never happened."""
+    from squirrelops_home_sensor.alerts.dispatcher import DeliveryNotConfiguredError
+
     factory, mock_session = _mock_session_factory(200)
     handler = create_apns_handler(
         "https://relay.example.com/api/push",
@@ -67,9 +70,20 @@ async def test_apns_handler_skips_when_no_token():
         "title": "Anomaly",
         "severity": "low",
     }
-    await handler(alert)
+    with pytest.raises(DeliveryNotConfiguredError):
+        await handler(alert)
 
     mock_session.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_apns_handler_never_follows_a_redirect():
+    factory, mock_session = _mock_session_factory(200)
+    handler = create_apns_handler(
+        "https://relay.example.com/api/push", device_token="d", session_factory=factory
+    )
+    await handler({"title": "t", "severity": "high"})
+    assert mock_session.post.call_args[1]["allow_redirects"] is False
 
 
 @pytest.mark.asyncio
@@ -94,3 +108,34 @@ async def test_apns_handler_includes_auth_header():
     headers = call_kwargs[1]["headers"]
     assert headers["Authorization"] == "Bearer secret-relay-token"
     assert headers["Content-Type"] == "application/json"
+
+
+@pytest.mark.asyncio
+async def test_apns_relay_error_raises_so_the_push_is_retried():
+    from squirrelops_home_sensor.alerts.dispatcher import AlertDeliveryError
+
+    factory, _ = _mock_session_factory(503)
+    handler = create_apns_handler(
+        "https://relay.example.invalid/push?token=SECRET",
+        device_token="device",
+        session_factory=factory,
+    )
+    with pytest.raises(AlertDeliveryError, match="HTTP 503"):
+        await handler({"title": "t", "severity": "high"})
+
+
+@pytest.mark.asyncio
+async def test_apns_client_error_is_credential_safe():
+    from squirrelops_home_sensor.alerts.dispatcher import AlertDeliveryError
+
+    url = "https://relay.example.invalid/push?token=SECRET"
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    session.post = AsyncMock(side_effect=OSError(f"cannot reach {url}"))
+    handler = create_apns_handler(url, device_token="device", session_factory=lambda: session)
+
+    with pytest.raises(AlertDeliveryError) as raised:
+        await handler({"title": "t", "severity": "high"})
+    assert "SECRET" not in str(raised.value)
+    assert raised.value.__cause__ is None

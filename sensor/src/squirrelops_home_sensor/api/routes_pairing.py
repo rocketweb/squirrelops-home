@@ -33,6 +33,7 @@ from squirrelops_home_sensor.api.pairing_authority import (
     sign_client_cert,
 )
 from squirrelops_home_sensor.api.pairing_validation import validated_client_name
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.secure_io import atomic_write_private_text
 from squirrelops_home_sensor.tls_client_auth import client_cert_fingerprint_from_scope
 
@@ -509,13 +510,13 @@ async def _complete_pairing(
     now = datetime.now(UTC).isoformat()
     client_host = request.client.host if request.client else None
     is_local = 1 if client_host in ("127.0.0.1", "::1", "localhost") else 0
-    cursor = await db.execute(
-        """INSERT INTO pairing (client_name, client_cert_fingerprint, is_local, paired_at)
-           VALUES (?, ?, ?, ?)""",
-        (session["client_name"], fingerprint, is_local, now),
-    )
+    async with transaction(db):
+        cursor = await db.execute(
+            """INSERT INTO pairing (client_name, client_cert_fingerprint, is_local, paired_at)
+               VALUES (?, ?, ?, ?)""",
+            (session["client_name"], fingerprint, is_local, now),
+        )
     pairing_id = cursor.lastrowid
-    await db.commit()
     if pairing_id is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -545,13 +546,14 @@ async def unpair(
     _auth: dict = Depends(verify_client_cert),
 ):
     """Remove a paired client. Requires authentication."""
-    cursor = await db.execute("SELECT * FROM pairing WHERE id = ?", (pairing_id,))
-    row = await cursor.fetchone()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pairing not found")
-
-    await db.execute("DELETE FROM pairing WHERE id = ?", (pairing_id,))
-    await db.commit()
+    async with transaction(db):
+        cursor = await db.execute("SELECT * FROM pairing WHERE id = ?", (pairing_id,))
+        row = await cursor.fetchone()
+        if not row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Pairing not found"
+            )
+        await db.execute("DELETE FROM pairing WHERE id = ?", (pairing_id,))
 
     # Regenerate a one-time setup key and resume mDNS (runtime wiring handles mDNS).
     ps = _init_pairing_state(request.app.state, config)

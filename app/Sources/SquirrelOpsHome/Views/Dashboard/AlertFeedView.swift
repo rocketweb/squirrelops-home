@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct AlertFeedView: View {
     let appState: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppLockController.self) private var lockController: AppLockController?
 
     @State private var searchText: String = ""
     @State private var severityFilter: String? = nil
@@ -39,18 +40,31 @@ struct AlertFeedView: View {
     ]
 
     private static let alertTypes: [(label: String, types: [String])] = [
-        ("Decoy Trip", ["decoy.trip", "decoy.credential_trip"]),
+        ("Decoy Trip", ["decoy.trip", "decoy.credential_trip", "decoy.bait_followed"]),
         ("New Device", ["device.new", "device.verification_needed"]),
         ("MAC Changed", ["device.mac_changed"]),
+        ("New Service", ["device.service_opened"]),
         (
             "Security",
             [
                 "security.arp_conflict",
                 "security.port_risk",
+                "security.internet_exposure",
                 "security.vendor_advisory",
+                "security.router_impersonation",
+                "security.rogue_dhcp",
+                "security.dns_changed",
+                "security.rogue_ipv6_router",
+                "security.name_poisoning",
             ]
         ),
-        ("System", ["system.sensor_offline", "system.learning_complete"]),
+        (
+            "System",
+            [
+                "system.sensor_offline", "system.learning_complete",
+                "system.delivery_failed", "system.tripwire_failed",
+            ]
+        ),
     ]
 
     private static let isoFormatter = ISO8601DateFormatter()
@@ -495,12 +509,15 @@ struct AlertFeedView: View {
                 let data = try encoder.encode(response)
 
                 await MainActor.run {
+                    // The request is async: the app may have locked since.
+                    guard lockController?.contentVisible ?? true else { return }
                     let panel = NSSavePanel()
                     let dateStr = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
                     panel.nameFieldStringValue = "squirrelops-alerts-\(dateStr).json"
                     panel.allowedContentTypes = [.json]
 
-                    if panel.runModal() == .OK, let url = panel.url {
+                    if panel.runModal() == .OK, let url = panel.url,
+                       lockController?.contentVisible ?? true {
                         try? data.write(to: url)
                     }
                 }

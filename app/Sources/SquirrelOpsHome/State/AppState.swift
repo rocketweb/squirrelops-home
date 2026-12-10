@@ -22,13 +22,30 @@ public enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
     public var id: Self { self }
 }
 
+// MARK: - SettingsAnchor
+
+/// A Settings section another screen can open directly.
+public enum SettingsAnchor: Hashable, Sendable {
+    case routerGuard
+}
+
 // MARK: - AppState
 
 @MainActor
 @Observable
 public final class AppState {
 
-    public var connectionState: ConnectionState = .disconnected
+    public var connectionState: ConnectionState = .disconnected {
+        didSet {
+            updateSensorWait()
+        }
+    }
+    /// When the current outage's first attempt failed; nil while the sensor
+    /// answers or before any attempt failed. Reconnect attempts keep it.
+    public private(set) var sensorWaitStartedAt: Date?
+    /// Clock for `sensorWaitStartedAt`; replaced in tests.
+    @ObservationIgnored
+    var waitClock: () -> Date = { Date() }
     public var sensorInfo: HealthResponse?
     public var devices: [DeviceSummary] = []
     public var alerts: [AlertSummary] = [] {
@@ -39,10 +56,33 @@ public final class AppState {
     public var incidents: [IncidentDetail] = []
     public var decoys: [DecoySummary] = []
     public var systemStatus: StatusResponse?
+    /// The router audit's latest report: the dashboard card's forwards, and
+    /// the numbering every view uses to name internet connections.
+    public var internetExposure: InternetExposureStatus?
     public var resourceProfile: ResourceProfileResponse?
     public var learningStatus: LearningStatusResponse?
     public var pairedSensor: PairingManager.PairedSensor?
+    /// Per-decoy verification from `GET /system/self-test`.
+    public var selfTestDetail: SelfTestDetail?
+    /// How "Test from this Mac" binds its probe socket; replaced in tests.
+    public var selfTestProbeSockets: any SelfTestProbeSocketFactory = BSDSelfTestProbeSocketFactory()
+    /// True while a "Test from this Mac" run is in flight. One run at a time.
+    public private(set) var isTestingFromThisMac = false
     public var selectedDashboardSection: DashboardSection? = .dashboard
+    /// The Settings section to scroll to when Settings next appears.
+    public private(set) var pendingSettingsAnchor: SettingsAnchor?
+
+    /// Show Settings scrolled to the Router Guard section.
+    public func openRouterGuardSettings() {
+        pendingSettingsAnchor = .routerGuard
+        selectedDashboardSection = .settings
+    }
+
+    /// The section Settings should reveal, cleared so it is revealed once.
+    public func takePendingSettingsAnchor() -> SettingsAnchor? {
+        defer { pendingSettingsAnchor = nil }
+        return pendingSettingsAnchor
+    }
 
     /// The active sensor client, set after connection. Views use this for actions.
     public var sensorClient: (any SensorClientProtocol)?
@@ -84,6 +124,14 @@ public final class AppState {
     /// that later changes count receives a new revision and can surface again.
     private var reviewedCriticalAlertRevisions: Set<CriticalAlertRevision> = []
 
+    /// Per alert id, the sequence of the newest WebSocket alert event applied
+    /// to `alerts`. `WSEventProcessor` skips an event at or below it: a
+    /// replayed frame can arrive after a newer live one. Alert ids are never
+    /// reused, so an entry holds until the history is cleared or the sensor
+    /// session ends.
+    @ObservationIgnored
+    var appliedAlertEventSequences: [Int: Int] = [:]
+
     public var isSilenced: Bool {
         guard let until = silenceUntil else { return false }
         return until > Date()
@@ -98,6 +146,34 @@ public final class AppState {
     /// Called for newly inserted or materially revised live alerts. Initial
     /// REST synchronization intentionally does not call this hook.
     public var onAlertNotificationsRequested: (([AlertSummary]) -> Void)?
+
+    /// True when the paired sensor runs on this Mac.
+    public var isLocalSensor: Bool {
+        pairedSensor.map { SensorWaitStatus.isLocal($0.baseURL) } ?? false
+    }
+
+    /// The waiting panel to show now, or nil when the sensor answered.
+    public func sensorWaitStatus(now: Date) -> SensorWaitStatus? {
+        SensorWaitStatus.make(
+            state: connectionState,
+            waitStartedAt: sensorWaitStartedAt,
+            now: now,
+            isLocalSensor: isLocalSensor
+        )
+    }
+
+    private func updateSensorWait() {
+        switch connectionState {
+        case .disconnected:
+            if sensorWaitStartedAt == nil {
+                sensorWaitStartedAt = waitClock()
+            }
+        case .connecting:
+            break
+        case .connected, .syncing, .live, .authFailed, .incompatible:
+            sensorWaitStartedAt = nil
+        }
+    }
 
     public var menuBarStatus: MenuBarStatus {
         switch connectionState {
@@ -334,6 +410,62 @@ public final class AppState {
         }
     }
 
+    // MARK: - Tripwire self-test
+
+    public func refreshSelfTest() async throws {
+        let client = try requireSensorClient()
+        let detail: SelfTestDetail = try await client.request(.selfTest)
+        selfTestDetail = detail
+    }
+
+    /// Probe every decoy now and send one labelled test event per alert method.
+    public func runSelfTest() async throws -> SelfTestRunResult {
+        let client = try requireSensorClient()
+        let result: SelfTestRunResult = try await client.request(.runSelfTest)
+        try? await refreshSystemStatus()
+        try? await refreshSelfTest()
+        return result
+    }
+
+    /// Prove the LAN path to one fake host: connect to it from this Mac,
+    /// through proxy ARP and port forwarding, as a device on the network
+    /// would.
+    ///
+    /// One run probes exactly one fake host, and the sensor draws it with a
+    /// CSPRNG; the ticket request names only this Mac's source port.
+    /// Connecting to every fake host in turn would show anyone watching the
+    /// LAN which hosts are decoys. Coverage builds up over several runs and
+    /// shows per host as its `lanVerifiedAt`. A second run while one is in
+    /// flight is refused before it asks for a ticket.
+    public func testFromThisMac() async throws -> SelfTestRunResult {
+        guard !isTestingFromThisMac else { throw SelfTestProbeError.runInProgress }
+        isTestingFromThisMac = true
+        defer { isTestingFromThisMac = false }
+
+        let client = try requireSensorClient()
+        if selfTestDetail == nil {
+            try await refreshSelfTest()
+        }
+        guard let detail = selfTestDetail, detail.lanTestAvailable else {
+            throw SensorClientError.connectionFailed(
+                "Test from this Mac needs the app on a different machine than the sensor."
+            )
+        }
+        let socket = try selfTestProbeSockets.makeSocket()
+        defer { socket.close() }
+        let ticket: SelfTestTicket = try await client.request(
+            .selfTestTicket(body: SelfTestTicketRequest(sourcePort: socket.localPort))
+        )
+        // A failed connection is the finding, reported by the sensor as
+        // stage 1; it is not an error of the test itself.
+        try? await socket.exchange(host: ticket.address, port: ticket.port)
+        let result: SelfTestRunResult = try await client.request(
+            .selfTestTicketResult(nonce: ticket.nonce)
+        )
+        try? await refreshSelfTest()
+        return result
+    }
+
     public func refreshSystemStatus() async throws {
         guard let client = sensorClient else {
             throw SensorClientError.connectionFailed("Sensor is not connected")
@@ -352,6 +484,13 @@ public final class AppState {
         decoys = response.items
         devices = Self.visibleDevices(devices, decoys: response.items)
         try await refreshSystemStatus()
+    }
+
+    /// Reload the router audit's report. On failure the last report is kept.
+    public func refreshInternetExposure() async throws {
+        let client = try requireSensorClient()
+        let status: InternetExposureStatus = try await client.request(.internetExposure)
+        internetExposure = status
     }
 
     public func refreshAlerts() async throws {
@@ -394,37 +533,41 @@ public final class AppState {
     public func applyAlertHistoryClearedEvent(throughSequence: Int? = nil) {
         WSEventProcessor.discardPendingAlertUpdates(throughSequence: throughSequence)
         alerts.removeAll()
+        appliedAlertEventSequences.removeAll()
         incidents.removeAll()
         reviewedCriticalAlertRevisions.removeAll()
         if let status = systemStatus {
-            systemStatus = StatusResponse(
-                profile: status.profile,
-                learningMode: status.learningMode,
-                deviceCount: status.deviceCount,
-                decoyCount: status.decoyCount,
-                alertCount: 0,
-                version: status.version,
-                apiProtocolVersion: status.apiProtocolVersion,
-                eventSeq: status.eventSeq,
-                deepDecoy: status.deepDecoy
-            )
+            systemStatus = status.replacing(alertCount: 0)
         }
+    }
+
+    /// Forget the paired sensor and everything learned from it. Used when
+    /// this Mac's pairing is reset, so no sensor data stays in memory.
+    public func clearSensorSession() {
+        WSEventProcessor.discardAllPending()
+        pairedSensor = nil
+        sensorClient = nil
+        connectionState = .disconnected
+        sensorInfo = nil
+        systemStatus = nil
+        internetExposure = nil
+        resourceProfile = nil
+        learningStatus = nil
+        selfTestDetail = nil
+        devices.removeAll()
+        alerts.removeAll()
+        appliedAlertEventSequences.removeAll()
+        incidents.removeAll()
+        decoys.removeAll()
+        reviewedCriticalAlertRevisions.removeAll()
+        silenceUntil = nil
+        selectedDashboardSection = .dashboard
     }
 
     public func applyResourceProfile(_ profile: ResourceProfileResponse) {
         resourceProfile = profile
         if let status = systemStatus {
-            systemStatus = StatusResponse(
-                profile: profile.profile,
-                learningMode: status.learningMode,
-                deviceCount: status.deviceCount,
-                decoyCount: status.decoyCount,
-                alertCount: status.alertCount,
-                version: status.version,
-                apiProtocolVersion: status.apiProtocolVersion,
-                eventSeq: status.eventSeq,
-                deepDecoy: status.deepDecoy
-            )
+            systemStatus = status.replacing(profile: profile.profile)
         }
     }
 

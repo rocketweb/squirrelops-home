@@ -29,9 +29,10 @@ and leaves a fingerprint behind.
 - `sensor/src/squirrelops_home_sensor/scouts/` where decoy hosts and services are generated
 - Decoy naming, banners, and any attacker-visible response content
 
-**Never** add rate limiting, security headers, authentication, lockouts, or modern TLS to a decoy
-service, and never remove verbose errors or version banners. Real vulnerable boxes do not have
-those, and their presence is a tell.
+A decoy sends exactly what the software it imitates sends, and nothing more. **Never** add rate
+limiting, security headers, authentication, lockouts, or modern TLS that the original does not
+have, and never remove verbose errors, version banners, or headers the original sends, security
+headers included. When unsure, capture the original and match it.
 
 **Always fine** on the decoy surface: typed exceptions plus internal debug logging, replacing
 `assert` with an explicit raise, and swapping a non-cryptographic PRNG for a CSPRNG where the
@@ -65,6 +66,17 @@ Sensor (Python):
   the helper.
 - The macOS ARP scanner returns unpadded MAC octets (`0:0:5e:0:53:a`), so `normalize_mac` pads
   each octet with `zfill(2)`.
+- Every write on the shared connection goes inside `transaction(db)` (or `EventBus.transaction`)
+  from `db/coordinator.py`. The connection refuses `commit()`, `rollback()`, raw `BEGIN` or
+  `SAVEPOINT`, and any write from code outside the open transaction; never hold one across a
+  network or helper call. See "Database Writes" in `docs/DEVELOPMENT.md`.
+- Reads from outside a write transaction go to a read-only connection pool and see only
+  committed data (the database is in WAL mode). A read that decides whether an alert is raised,
+  suppressed, or what it says belongs inside that alert's transaction. Copy the database only
+  with SQLite's backup API, never `squirrelops.db` alone. See "Reading: WAL and committed reads"
+  in `docs/DEVELOPMENT.md`.
+- Alert, incident, and delivery ids are never reused (V26): an update by id that matches no row
+  means the row is gone. Treat it as gone, not as an error.
 - `DeviceManager` uses SQLite-assigned IDs (`cursor.lastrowid`), not a counter that resets on
   restart. `DeviceManager.load_known_devices()` must run at startup (`ScanLoop.run()` calls it), or
   every device is duplicated on each restart.
@@ -78,6 +90,9 @@ Sensor (Python):
   there; the app needs authoritative mimic state from the API.
 - Stale WebSocket events that reference deleted rows replay as phantom decoys or alerts.
   `EventLog.prune_orphaned_events()` runs at startup and on entity deletion to prevent it.
+- `decoy_connections.self_test = 1` marks tripwire self-test evidence. Any new count, listing,
+  grading, or export over `decoy_connections` must filter `self_test = 0`, and nothing under
+  `decoys/` or `scouts/` may import `selftest/` (a test enforces it).
 - Grouped security alerts deduplicate on the `issue_key` column (for example `port_risk:ssh:22`):
   one alert per issue with an `affected_devices` JSON array. The alert reactivates (clears
   `read_at`) when new devices appear.

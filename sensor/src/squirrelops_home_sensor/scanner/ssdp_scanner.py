@@ -18,6 +18,15 @@ import defusedxml.ElementTree as ElementTree
 import httpx
 from defusedxml.common import DefusedXmlException
 
+from squirrelops_home_sensor.network.upnp_igd import (
+    IDENTITY_ENCODING_HEADERS,
+    BodyRefusedError,
+    GatewayDiscovery,
+    WanConnectionService,
+    parse_igd_description,
+    read_bounded_body,
+)
+
 logger = logging.getLogger(__name__)
 
 SSDP_ADDR = "239.255.255.250"
@@ -26,6 +35,9 @@ UPNP_NS = "urn:schemas-upnp-org:device-1-0"
 MAX_SSDP_RESPONSES = 256
 MAX_LOCATION_URLS = 64
 MAX_XML_BYTES = 1024 * 1024
+# A gateway usually announces one or two description documents (root and
+# per-service). The exposure audit fetches at most this many from it.
+MAX_GATEWAY_LOCATIONS = 8
 
 M_SEARCH_REQUEST = (
     "M-SEARCH * HTTP/1.1\r\n"
@@ -122,15 +134,25 @@ class SSDPScanner:
         Seconds to collect SSDP responses.
     xml_fetch_timeout:
         Seconds to wait for each XML fetch.
+    multicast_interface_ip:
+        The sensor's verified LAN address. The M-SEARCH leaves from it
+        (``IP_MULTICAST_IF``) rather than following the multicast route, which
+        points into the tunnel while a VPN is up. Applies to the local path;
+        the Linux sidecar sends from the host's own namespace.
     """
 
     def __init__(
         self,
         collect_timeout: float = 3.0,
         xml_fetch_timeout: float = 2.0,
+        *,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+        multicast_interface_ip: str | None = None,
     ) -> None:
         self._collect_timeout = collect_timeout
         self._xml_fetch_timeout = xml_fetch_timeout
+        self._http_transport = http_transport
+        self._multicast_interface_ip = multicast_interface_ip
 
     async def scan(self) -> list[SSDPResult]:
         """Send M-SEARCH and return discovered device results."""
@@ -156,15 +178,7 @@ class SSDPScanner:
         results: list[SSDPResult] = []
         xml_cache: dict[str, dict | None] = {}
 
-        # UPnP devices commonly use self-signed certificates. The request sends
-        # no secrets, is pinned to the UDP responder's private IP, and cannot
-        # follow redirects, so PKI identity is not the trust boundary here.
-        async with httpx.AsyncClient(  # nosec B501
-            timeout=self._xml_fetch_timeout,
-            verify=False,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
+        async with self._http_client() as client:
             for resp in parsed:
                 location = resp["location"]
                 if location not in xml_cache:
@@ -198,6 +212,95 @@ class SSDPScanner:
                 by_ip[r.ip] = r
         return list(by_ip.values())
 
+    async def gateway_services(self, gateway_ip: str) -> GatewayDiscovery:
+        """The UPnP WAN connection services the gateway itself announces.
+
+        Used by the internet exposure audit. Only SSDP answers sent from the
+        gateway address count, and only description documents on that same
+        address are fetched (``_is_safe_location_url`` pins each LOCATION to
+        its responder). Other devices that claim to be an Internet Gateway
+        Device are ignored without a request, but they are counted: a LAN that
+        answers while the gateway stays silent is a gateway without UPnP, and
+        a LAN where nobody answers is one the sensor could not hear.
+
+        A description the gateway offered but the sensor could not read in
+        full is counted in ``descriptions_unread``: a LOCATION it will not
+        fetch or that is past ``MAX_GATEWAY_LOCATIONS``, a failed or refused
+        fetch, XML that does not parse, a document that is not a UPnP device
+        description (a maintenance or login page), or a declared WAN
+        connection service it cannot use, such as one without a control URL.
+        That is "could not look", never "no UPnP". Usable services from a
+        partly readable description are still returned. Only a well-formed
+        UPnP device description that declares no WAN connection service says
+        the gateway offers none (``parse_igd_description``).
+        """
+        responses = await self._send_msearch()
+        responders = {source_ip for _, source_ip in responses}
+        locations: list[str] = []
+        unread: set[str] = set()
+        answered_without_location = False
+        for raw, source_ip in responses:
+            if source_ip != gateway_ip:
+                continue
+            parsed = parse_ssdp_response(raw, source_ip)
+            if parsed is None:
+                # No LOCATION: the answer offers no description to read.
+                answered_without_location = True
+                continue
+            location = parsed["location"]
+            if location in locations or location in unread:
+                continue
+            if not self._is_safe_location_url(location, gateway_ip):
+                logger.info("Gateway offered a UPnP description the sensor will not fetch")
+                unread.add(location)
+                continue
+            if len(locations) >= MAX_GATEWAY_LOCATIONS:
+                unread.add(location)
+                continue
+            locations.append(location)
+
+        services: list[WanConnectionService] = []
+        async with self._http_client() as client:
+            for location in locations:
+                text = await self._fetch_text(client, location, gateway_ip)
+                found = parse_igd_description(text, location) if text is not None else None
+                if found is None or not found.complete:
+                    unread.add(location)
+                if found is None:
+                    continue
+                for service in found.services:
+                    if service not in services:
+                        services.append(service)
+        if answered_without_location and not locations and not unread:
+            # The gateway answered the search but offered nothing to read:
+            # that says the sensor could not look, not that UPnP is off.
+            unread.add("<no LOCATION>")
+        if unread:
+            logger.warning(
+                "Could not read %d UPnP description(s) the gateway offered", len(unread)
+            )
+        return GatewayDiscovery(
+            services=tuple(services),
+            responders=len(responders),
+            gateway_answered=gateway_ip in responders,
+            descriptions_unread=len(unread),
+        )
+
+    def _http_client(self) -> httpx.AsyncClient:
+        # UPnP devices commonly use self-signed certificates. The request sends
+        # no secrets, is pinned to the UDP responder's private IP, and cannot
+        # follow redirects, so PKI identity is not the trust boundary here.
+        # Identity encoding: a compressed answer is refused unread
+        # (``read_bounded_body``), so MAX_XML_BYTES bounds what is kept.
+        return httpx.AsyncClient(  # nosec B501
+            timeout=self._xml_fetch_timeout,
+            verify=False,
+            follow_redirects=False,
+            trust_env=False,
+            headers=IDENTITY_ENCODING_HEADERS,
+            transport=self._http_transport,
+        )
+
     async def _send_msearch(self) -> list[tuple[str, str]]:
         """Send M-SEARCH multicast and collect responses.
 
@@ -219,8 +322,17 @@ class SSDPScanner:
         responses: list[tuple[str, str]] = []
 
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock = self._open_msearch_socket()
+        except OSError:
+            # Never fall back to the default route: with a VPN up it carries
+            # the search into the tunnel, where no LAN device can answer.
+            logger.warning(
+                "Cannot send multicast from the LAN address; not sending M-SEARCH",
+                exc_info=True,
+            )
+            return responses
+
+        try:
             sock.settimeout(0)
 
             sock.sendto(M_SEARCH_REQUEST.encode(), (SSDP_ADDR, SSDP_PORT))
@@ -249,6 +361,22 @@ class SSDPScanner:
 
         logger.info("SSDP collected %d responses", len(responses))
         return responses
+
+    def _open_msearch_socket(self) -> socket.socket:
+        """A UDP socket for the M-SEARCH, pinned to the LAN address if known."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if self._multicast_interface_ip:
+                sock.setsockopt(
+                    socket.IPPROTO_IP,
+                    socket.IP_MULTICAST_IF,
+                    socket.inet_aton(self._multicast_interface_ip),
+                )
+        except OSError:
+            sock.close()
+            raise
+        return sock
 
     @staticmethod
     def _is_safe_location_url(url: str, source_ip: str) -> bool:
@@ -295,22 +423,27 @@ class SSDPScanner:
 
         Validates the URL against SSRF before fetching.
         """
+        text = await self._fetch_text(client, url, source_ip)
+        return parse_upnp_xml(text) if text is not None else None
+
+    async def _fetch_text(
+        self, client: httpx.AsyncClient, url: str, source_ip: str
+    ) -> str | None:
+        """Fetch a bounded description document from a validated LOCATION."""
         if not self._is_safe_location_url(url, source_ip):
             logger.warning("Blocked SSDP LOCATION fetch to non-local URL: %s", url)
             return None
 
         try:
-            async with client.stream("GET", url, follow_redirects=False) as resp:
+            async with client.stream(
+                "GET", url, headers=IDENTITY_ENCODING_HEADERS, follow_redirects=False
+            ) as resp:
                 resp.raise_for_status()
-                declared_length = resp.headers.get("content-length")
-                if declared_length is not None and int(declared_length) > MAX_XML_BYTES:
-                    return None
-                body = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > MAX_XML_BYTES:
-                        return None
-            return parse_upnp_xml(body.decode("utf-8", errors="replace"))
+                body = await read_bounded_body(resp, MAX_XML_BYTES)
+            return body.decode("utf-8", errors="replace")
+        except BodyRefusedError as exc:
+            logger.debug("Refused UPnP XML from %s: %s", url, exc)
+            return None
         except Exception:
             logger.debug("Failed to fetch UPnP XML from %s", url, exc_info=True)
             return None

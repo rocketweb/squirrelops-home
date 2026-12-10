@@ -103,5 +103,7 @@ def test_mdns_uses_physical_lan_even_when_vpn_owns_default():
         patch.object(entry, "_detect_sensor_ip", side_effect=AssertionError("VPN lookup")),
         patch("squirrelops_home_sensor.mdns.ServiceAdvertiser") as advertiser,
     ):
-        entry.create_mdns_advertiser({"_lan_context": LAN}, 8443)
-    assert advertiser.call_args.kwargs["preferred_ip"] == LAN["sensor_ip"]
+        config = {"_lan_context": LAN}
+        plan = entry.plan_listen_addresses(config, no_tls=False, environ={})
+        entry.create_mdns_advertiser(config, 8443, plan)
+    assert advertiser.call_args.kwargs["address"] == LAN["sensor_ip"]

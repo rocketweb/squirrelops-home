@@ -1,0 +1,23 @@
+HTTP/1.1 412 Precondition Failed
+X-Powered-By: Express
+Accept-Ranges: bytes
+Cache-Control: public, max-age=0
+Last-Modified: Mon, 17 Aug 2026 16:34:59 GMT
+ETag: W/"88-1a0109389b4"
+Content-Type: text/html; charset=utf-8
+Content-Security-Policy: default-src 'none'
+X-Content-Type-Options: nosniff
+Content-Length: 708
+Date: <masked>
+Connection: close
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Error</title>
+</head>
+<body>
+<pre>PreconditionFailedError: Precondition Failed<br> &nbsp; &nbsp;at createHttpError (/Users/nick/code/dashboard/node_modules/send/index.js:978:12)<br> &nbsp; &nbsp;at SendStream.error (/Users/nick/code/dashboard/node_modules/send/index.js:270:31)<br> &nbsp; &nbsp;at SendStream.send (/Users/nick/code/dashboard/node_modules/send/index.js:627:12)<br> &nbsp; &nbsp;at onstat (/Users/nick/code/dashboard/node_modules/send/index.js:724:10)<br> &nbsp; &nbsp;at FSReqCallback.oncomplete (node:fs:197:5)<br> &nbsp; &nbsp;at FSReqCallback.callbackTrampoline (node:internal/async_hooks:132:14)</pre>
+</body>
+</html>

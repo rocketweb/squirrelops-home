@@ -63,6 +63,16 @@ enum HelpGuideContent {
                     "The Dashboard summarizes the current sensor state. Select a card or use the sidebar to move into Devices, Alerts, Decoys, Scouts, or Settings."
                 ),
                 .init(
+                    "Status cards and prompts",
+                    "Some cards appear only when they have something to report.",
+                    bullets: [
+                        "Check what Router Guard pinned lists network identities the sensor pinned on first use. It stays until you confirm them in Settings.",
+                        "Internet Exposure lists every port your router reports forwarding from the internet, the device behind each one, and whether you marked it Expected.",
+                        "Detection shows when the sensor last proved that a decoy connection still becomes an alert, with Run self-test and, on a Mac other than the sensor's, Test from this Mac.",
+                        "A banner names any alert method that has been failing for ten minutes.",
+                    ]
+                ),
+                .init(
                     "Menu bar access",
                     "Choose Open Dashboard from the menu bar icon. If the dashboard already exists, SquirrelOps restores it, brings it in front of other apps, and gives it keyboard focus."
                 ),
@@ -82,9 +92,19 @@ enum HelpGuideContent {
                     "Set trust deliberately",
                     "Approve devices you recognize, reject identities that should not be present, and leave uncertain devices Unknown while investigating.",
                     bullets: [
-                        "Fingerprint and MAC-change events do not automatically create alert-feed rows in this version.",
-                        "Custom names and notes help preserve your reasoning.",
+                        "A device that is not approved raises a Medium New Device alert, and an uncertain fingerprint match raises Device Needs Verification. Approving a device stops both for it, but does not dismiss an alert already raised.",
+                        "A MAC address change raises a High alert whatever the device's trust status.",
+                        "Custom names help preserve your reasoning.",
                         "Offline means not recently observed; it does not delete the device history.",
+                    ]
+                ),
+                .init(
+                    "New services on approved devices",
+                    "Once you approve a device, the sensor learns what it offers over at least three scans spread across 24 hours. After that, a service that was not in that set and is seen in two scans in a row raises a New Service on Known Device alert, one per device. Remote shell, remote desktop, file, and database services are High; web admin pages and other ports are Medium.",
+                    bullets: [
+                        "If a firmware update or your own change explains the service, open the alert and click Expected. The device's current ports become its normal set, and a service that appears later alerts again.",
+                        "Closed ports and changed banners are recorded in the device's Port History card without an alert.",
+                        "Once MySQL is found open on a device, its port is rechecked weekly, so a change there can take up to a week to be noticed.",
                     ]
                 ),
             ]
@@ -116,8 +136,86 @@ enum HelpGuideContent {
                     "Understand repeated decoy trips",
                     "Repeated connections from one source update one active alert instead of opening a dialog for every socket. The alert shows the total and the count for each service. Open its detail sheet for the recent connection timeline. Clear acknowledges that alert; a later connection then creates a new active alert."
                 ),
+                .init(
+                    "Delivery retries",
+                    "Alerts for Slack, the Automation Webhook, Home Assistant Events, and push wait in a queue on the sensor until the method accepts them, including across a sensor restart. A failing method backs off from 30 seconds to 15 minutes, then sends what waited, oldest first.",
+                    bullets: [
+                        "An alert that cannot be delivered within 24 hours is given up. Each method holds at most 500 waiting alerts and drops the oldest, lowest-severity ones first, Critical last.",
+                        "Either case, or a method failing for 30 minutes, raises a Medium Alert Delivery Failed alert through your other methods, never the failing one. It resolves when the method delivers again.",
+                        "When more than five alerts are due for Slack at once, they arrive as one summary message. The webhook and Home Assistant get every event.",
+                        "Each alert's detail view has a Delivery card showing whether each method delivered it, is retrying, or gave up.",
+                        "Turning a method off discards what was waiting for it.",
+                    ]
+                ),
             ]
         ),
+        .init(
+            id: "router-guard",
+            title: "Router Guard",
+            symbol: "wifi.router",
+            summary: "Watch the router, DHCP, DNS, and IPv6 routers for changes you did not make.",
+            blocks: [
+                .init(
+                    "What it watches",
+                    "Pretending to be the router, the DHCP server, the DNS resolver, or an IPv6 router puts a device in the path of everything else without touching a decoy. The sensor pins your router's IP and MAC address, the DHCP servers, the DNS resolvers, and the IPv6 routers, then compares every scan with those pins.",
+                    bullets: [
+                        "The router answering from a new MAC address, several devices answering for it at once, or the default gateway moving is a Critical Router Impersonation alert.",
+                        "A rogue DHCP server, a changed DNS resolver, or a new IPv6 router is High, and Critical when a resolver change arrives within 15 minutes of a new DHCP server or IPv6 router from the same MAC address.",
+                        "A check that fails or cannot be read is unknown. It never raises an alert and never clears one.",
+                    ]
+                ),
+                .init(
+                    "Confirm the first pins",
+                    "Trust on first use cannot tell whether the router was already being impersonated when the sensor started. Until you confirm what it pinned, the Dashboard shows Check what Router Guard pinned. Choose Review in Settings, check each value against the router's label or admin page, and click Confirm. If you do not recognize a value, do not confirm it."
+                ),
+                .init(
+                    "This was me",
+                    "If you replaced your router, changed its DNS settings, or turned on IPv6, open the alert, click This was me, and confirm. The sensor pins what it sees now, records which paired Mac accepted it, and resolves the alert. It refuses if the network changed again since the alert was shown, or while several devices answer for the gateway; disconnect the one you do not recognize, and the alert resolves once only your router answers."
+                ),
+                .init(
+                    "Limits",
+                    "Router Guard only observes. It never blocks a device or changes router settings. Do not wire its alerts to an automatic block: after you replace your router, the new router is the device the alert names.",
+                    bullets: [
+                        "On macOS it reads the sensor host's own ARP cache, so an ARP spoof aimed only at another device is not visible.",
+                        "On macOS the DHCP check sees only the server that granted the sensor host's current lease.",
+                    ]
+                ),
+            ]
+        ),
+        .init(
+            id: "internet-exposure",
+            title: "Internet Exposure",
+            symbol: "globe",
+            summary: "See which ports your router forwards from the internet, and to which devices.",
+            blocks: [
+                .init(
+                    "What it reads",
+                    "Every 30 minutes the sensor asks your router which ports it forwards from the internet and names the device behind each one. The first read is one review alert listing everything already forwarded. After that, new forwards alert grouped by service. The Dashboard's Internet Exposure card lists every forward. The audit runs on every profile, Lite included."
+                ),
+                .init(
+                    "Severity",
+                    "Each forward is rated by what it reaches.",
+                    bullets: [
+                        "High: a TCP forward to a remote shell, remote desktop, file, database, or camera stream service; a forward to a device that is not approved or not in inventory; and any forward that reaches the sensor or a decoy.",
+                        "Medium: any other forward.",
+                        "Low: the router accepts UPnP port forwards at all, or it answers NAT-PMP or PCP.",
+                    ]
+                ),
+                .init(
+                    "Expected",
+                    "If you set up a forward on purpose, open its alert and click Expected next to it. Expected covers that device, protocol, and internal port, so a renewed lease or a new external port does not alert again. A forward that reaches the sensor or a decoy cannot be marked Expected. The alert resolves when every forward in it is Expected or gone."
+                ),
+                .init(
+                    "Read only",
+                    "The audit never adds or removes a forward and never asks for your public IP address. It talks only to the router address the privileged helper verified, and asks nothing while Router Guard has not pinned that router or has an open Router Impersonation alert. The text a device gave the router appears in the app as Router note and is never sent to Slack, push, or webhooks."
+                ),
+                .init(
+                    "What it cannot tell you",
+                    "The audit reports what the router says; it is not an outside scan. NAT-PMP and PCP cannot be listed, so a clean audit on a router that answers them is not proof that nothing is exposed. Forwards set by hand appear only on routers that include them in the UPnP list."
+                ),
+            ]
+        ),
+        namePoisoningTripwire,
         .init(
             id: "decoys",
             title: "Decoys",
@@ -139,6 +237,49 @@ enum HelpGuideContent {
                 .init(
                     "Respond to a trip",
                     "Unexpected decoy activity raises an alert, but operator tests and legitimate scanners can also trigger it. Automatic printer discovery is retained without an intrusion alert. Check the source IP, time, repeated interactions, recognized credentials, and related device history before isolating a device. SSH and SMB relays record connections, not login success or file operations."
+                ),
+                .init(
+                    "Honey names",
+                    "The Dev Server decoy's bait names a host that exists nowhere on your network. A device that looks that name up raises a High Bait Followed alert, because whoever fetched the bait is now acting on it. The alert shows the name, the file it was planted in, and, when the same address fetched the file earlier, how long the device took to use it.",
+                    bullets: [
+                        "The sensor only listens. It sees lookups made over multicast DNS on its own subnet, not lookups sent to a DNS server or made from another subnet or VLAN.",
+                        "Honey names exist only while a Dev Server decoy is deployed. There is no setting; they replace the older DNS canaries.",
+                        "Lookups from devices marked as trusted scanners are recorded without an alert.",
+                    ]
+                ),
+                .init(
+                    "Health checks",
+                    "Classic listeners are checked every 30 minutes, and one that stopped answering is restarted. After three failed restarts within five minutes it is marked Degraded and retried every 30 minutes. Click Restart on its card to try sooner."
+                ),
+            ]
+        ),
+        .init(
+            id: "detection-self-test",
+            title: "Detection Self-Test",
+            symbol: "checkmark.shield",
+            summary: "Prove that each active decoy still turns a connection into an alert.",
+            blocks: [
+                .init(
+                    "What it checks",
+                    "A decoy that listens but cannot raise an alert is worse than none. A few minutes after the sensor starts and then daily, the sensor proves for each active decoy the listener, the recorded evidence, and the alert it would raise. A failure raises a High Detection Self-Test alert naming the decoy and stage, and so does 48 hours without a passing run. The alert resolves on the next passing run.",
+                    bullets: [
+                        "The Dashboard's Detection line turns amber when the last pass is more than 36 hours old, and red when the last run failed.",
+                        "Each decoy card shows when it was last verified or the stage where it failed.",
+                        "A test connection is recognized only after the decoy has answered it, so the decoy cannot tell it from any other client. It never becomes an alert, a notification, or a connection count.",
+                        "On the Studio Build Mac the self-test covers the AI API listeners, not SSH and SMB logins.",
+                    ]
+                ),
+                .init(
+                    "Run self-test",
+                    "Run self-test on the Dashboard runs the checks now and also sends one labelled test message to each enabled alert method. On the Automation Webhook and Home Assistant Events its event type is alert.test, so an automation keyed on alert.new never acts on it. A test message is sent once and not retried; a method that refuses it is reported as failing."
+                ),
+                .init(
+                    "Test from this Mac",
+                    "A test from the sensor itself does not cross the path a device on your network takes. When the app runs on a different Mac than the sensor, Test from this Mac connects across the network to one fake host chosen at random by the sensor and proves the path an intruder would take. Coverage builds up over several clicks: the Detection card lists each fake host as Network path verified or Network path not verified yet. Without fake hosts, the classic decoys stand in."
+                ),
+                .init(
+                    "Network path not verified",
+                    "On the Mac that runs the sensor, Test from this Mac is not shown, because a test from that Mac cannot cross the network path. The card reads Local path verified; network path not verified once the local self-test passes, or Network path not verified while it has not. To verify the network path, click Test from this Mac in the app on another paired Mac."
                 ),
             ]
         ),
@@ -177,6 +318,10 @@ enum HelpGuideContent {
                     "If connection fails",
                     "Verify the token is current, the sensor can route to the URL, DNS resolves from the sensor, and TLS certificates are valid. For a local self-signed deployment, prefer a trusted local CA rather than disabling verification."
                 ),
+                .init(
+                    "Home Assistant Events",
+                    "Turn on the Home Assistant Events alert method to fire a squirrelops_alert event in Home Assistant for each alert, over the same connection. Nothing is sent until the integration is enabled with a URL and token. The event always includes the source MAC address and device ID, because it stays on your LAN. Self-test messages carry the event type alert.test, so automations keyed on alert.new ignore them."
+                ),
             ]
         ),
         .init(
@@ -207,7 +352,7 @@ enum HelpGuideContent {
             id: "settings",
             title: "Settings",
             symbol: "gearshape",
-            summary: "Control resources, alerts, integrations, appearance, and updates.",
+            summary: "Control resources, alerts, integrations, appearance, the app lock, and updates.",
             blocks: [
                 .init(
                     "Resource profiles",
@@ -215,11 +360,62 @@ enum HelpGuideContent {
                 ),
                 .init(
                     "Alert methods",
-                    "Configure macOS notifications, menu bar alerts, and an optional Slack webhook independently. Minimum Severity limits each method. Enabling device identifiers for Slack sends those identifiers outside your network."
+                    "Configure macOS notifications, menu bar alerts, Slack, the Automation Webhook, and Home Assistant Events independently. Minimum Severity limits each method.",
+                    bullets: [
+                        "Slack posts alert summaries to a channel through an incoming webhook. Enabling Include Device Identifiers sends MAC addresses and device IDs outside your network. With it off, no MAC address appears in a Slack message and the summary carries no IP address; each reads [hidden].",
+                        "Automation Webhook posts one JSON event per alert to an endpoint you run. Set a Signing Secret and each request carries a signature your receiver verifies. Use it to connect a router or controller that can block a device: the sensor reports, your automation acts.",
+                        "Home Assistant Events fires the same event in Home Assistant through the Home Assistant integration.",
+                    ]
+                ),
+                .init(
+                    "Router Guard",
+                    "Lists what the sensor accepts as your router, DHCP server, DNS resolvers, and IPv6 routers. A value pinned on first use has a Confirm button. Check it against your router's label or admin page before confirming."
                 ),
                 .init(
                     "Updates",
                     "The Home distribution, macOS app, and sensor have independent versions. Settings shows all three. Compatibility uses the sensor API protocol rather than requiring matching version numbers. Check for Updates compares the installed Home distribution with the latest home-v release. Verify downloaded packages and release attestations before installation."
+                ),
+            ]
+        ),
+        .init(
+            id: "app-lock",
+            title: "App Lock",
+            symbol: "lock",
+            summary: "Require Touch ID or a security key to open the app on this Mac.",
+            blocks: [
+                .init(
+                    "Set it up",
+                    "In Settings under App Lock, click Set Up next to Touch ID, or click Add Security Key, name the key, and touch it when asked. Then turn on Require Touch ID or a security key to open SquirrelOps Home.",
+                    bullets: [
+                        "Any FIDO2 security key connected by USB works. NFC, Bluetooth, and older U2F-only keys do not.",
+                        "Set a PIN on your key. A key with no PIN and no fingerprint reader unlocks the app with a touch alone.",
+                        "There is no password fallback, so enroll more than one method if you can, such as Touch ID and a key, or two keys.",
+                    ]
+                ),
+                .init(
+                    "When it locks",
+                    "At every launch, when the Mac sleeps, when the screen locks, and when you switch to another user or the login window. A display that sleeps without locking the screen does not lock the app, and there is no idle timer."
+                ),
+                .init(
+                    "What is hidden while locked",
+                    "Only this app on this Mac is hidden. It stays connected to the sensor, and Slack, webhooks, Home Assistant, and other paired Macs receive what they did before.",
+                    bullets: [
+                        "The window shows only the lock screen.",
+                        "The menu bar shows a lock, and its menu offers only Unlock.",
+                        "Notifications say only that an alert arrived. Detailed notifications already in Notification Center are withdrawn.",
+                        "The High and Critical alert prompt is replaced by the same notice on the lock screen.",
+                    ]
+                ),
+                .init(
+                    "Reset This Mac",
+                    "If you lose your key or Touch ID stops working, choose Reset This Mac on the lock screen. It removes this Mac's pairing with the sensor and its lock settings, and the app returns to pairing. A sensor on another machine needs its setup key; a sensor on this Mac pairs automatically. Nothing on the sensor is lost.",
+                    bullets: [
+                        "The lock settings are signed with this Mac's pairing key. If they are deleted or edited, the app does not open unlocked and does not connect to the sensor. Reset This Mac, pair again, and set the lock up again.",
+                    ]
+                ),
+                .init(
+                    "Limits",
+                    "The lock is a privacy screen against someone at your unlocked Mac. It does not protect against someone who knows this Mac's login password or has an administrator account. On the Mac that runs the sensor, someone at the unlocked Mac can reset the app and pair again without a setup key."
                 ),
             ]
         ),
@@ -231,7 +427,7 @@ enum HelpGuideContent {
             blocks: [
                 .init(
                     "Sensor disconnected",
-                    "Confirm the sensor is running, the Mac is on the correct network, and firewalls allow the sensor connection. If Authentication Failed appears, use Repair Pairing and verify the new pairing code rather than bypassing certificate checks."
+                    "Confirm the sensor is running, the Mac is on the correct network, and firewalls allow the sensor connection. The sensor listens only on its Mac's LAN address and on that Mac itself, not over a VPN or tailnet. After an update the sensor can take several minutes to start; if the sensor on this Mac has not answered after 20 minutes, see The Sensor Will Not Start After an Upgrade in the user guide. If Authentication Failed appears, use Repair Pairing and verify the new pairing code rather than bypassing certificate checks."
                 ),
                 .init(
                     "Dashboard or menu issues",
@@ -239,7 +435,11 @@ enum HelpGuideContent {
                 ),
                 .init(
                     "Notifications missing",
-                    "Confirm macOS Notifications is enabled in SquirrelOps Settings, the alert meets the selected severity, alerts are not silenced, and macOS Focus or Notification settings are not suppressing banners."
+                    "Confirm macOS Notifications is enabled in SquirrelOps Settings, the alert meets the selected severity, alerts are not silenced, and macOS Focus or Notification settings are not suppressing banners. While the app is locked, notifications say only that an alert arrived."
+                ),
+                .init(
+                    "Alerts not reaching Slack or a webhook",
+                    "Open the alert and check its Delivery card to see whether the method delivered it, is retrying, or gave up. A method that keeps failing raises Alert Delivery Failed through your other methods. Run self-test on the Dashboard sends one labelled test message to each enabled method."
                 ),
                 .init(
                     "Get useful diagnostics",
@@ -259,7 +459,11 @@ enum HelpGuideContent {
                 ),
                 .init(
                     "Explicit external services",
-                    "Slack, cloud or custom remote AI, manually configured APNs relay delivery, and requested GitHub update checks can send data outside your network. AI naming can include a sanitized hostname sample. Home Assistant enrichment is restricted to validated private-LAN destinations. Configure optional services only with endpoints you trust."
+                    "Slack, the Automation Webhook, cloud or custom remote AI, manually configured APNs relay delivery, and requested GitHub update checks can send data outside your network. The Automation Webhook includes the source MAC address and device ID unless you turn off Include Device Identifiers for it. AI naming can include a sanitized hostname sample. Home Assistant enrichment and Home Assistant Events are restricted to validated private-LAN destinations. Configure optional services only with endpoints you trust."
+                ),
+                .init(
+                    "App lock stays on this Mac",
+                    "The app lock's settings stay in this Mac's Keychain, signed with the pairing key. Nothing about the lock is sent to the sensor or anywhere else."
                 ),
                 .init(
                     "Safe response",
@@ -284,6 +488,37 @@ enum HelpGuideContent {
             ]
         ),
     ]
+
+    // The opt-in name-poisoning tripwire. Every mention of it in the guide lives in this one
+    // section, so withholding it means deleting this constant, its line in `sections`, and its
+    // test in DesktopExperienceTests.
+    static let namePoisoningTripwire = HelpGuideSection(
+        id: "name-poisoning",
+        title: "Name-Poisoning Tripwire",
+        symbol: "exclamationmark.bubble",
+        summary: "Opt in to catch a device that answers name lookups meant for other devices.",
+        blocks: [
+            .init(
+                "What it catches",
+                "A device that answers name lookups meant for other devices can capture their connections and the credentials that come with them. It is a common first step on a home network, and it never touches a decoy."
+            ),
+            .init(
+                "Turn it on",
+                "Detect name poisoning, under Tripwires in Settings, is off by default because it adds a small amount of network traffic from the sensor. Turning it on needs no sensor restart, but the first check can be hours later.",
+                bullets: [
+                    "The sensor confirms a finding before it alerts, so an alert can take a day or more to appear after a device starts answering.",
+                ]
+            ),
+            .init(
+                "The alert",
+                "A device caught answering raises a Critical Name Poisoning alert naming the device, or its address when it is not in your inventory, and the addresses it gave. Devices marked as trusted scanners still raise it. The alert and every outbound message leave out the names the sensor looked up."
+            ),
+            .init(
+                "Limits",
+                "It cannot catch a device that only listens, or one that answers only particular names or particular devices. Devices on another subnet or VLAN, and a DNS server that gives false answers, are not covered."
+            ),
+        ]
+    )
 }
 
 @MainActor

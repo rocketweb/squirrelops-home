@@ -9,143 +9,97 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# -- Lightweight event bus stub --------------------------------------
+from squirrelops_home_sensor.events.bus import EventBus
+from squirrelops_home_sensor.events.log import EventLog
 
-class StubEventBus:
-    """Minimal event bus for testing."""
+# -- Harness --------------------------------------------------------
+#
+# Delivery is durable: alerts are queued per method and sent by drain_once().
+# These tests drive the real queue through the real event bus.
+from tests.integration.outbox_harness import (  # noqa: E402
+    Clock,
+    Endpoint,
+    make_dispatcher,
+    raise_alert,
+    rows,
+)
 
-    def __init__(self) -> None:
-        self.published: list[tuple[str, dict[str, Any]]] = []
-        self._subscribers: dict[str, list[Any]] = {}
 
-    async def publish(self, event_type: str, payload: dict[str, Any]) -> int:
-        self.published.append((event_type, payload))
-        for cb in self._subscribers.get(event_type, []):
-            await cb(event_type, payload)
-        for cb in self._subscribers.get("*", []):
-            await cb(event_type, payload)
-        return len(self.published)
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
 
-    def subscribe(self, event_types: list[str], callback: Any) -> None:
-        for et in event_types:
-            self._subscribers.setdefault(et, []).append(callback)
+
+@pytest.fixture
+def event_bus(db, clock):
+    """The event log stamps events with the test clock: delivery age and
+    lateness are measured from when an event was raised."""
+    return EventBus(EventLog(db, clock=clock))
 
 
 # -- Tests -----------------------------------------------------------
 
 
 class TestFanOut:
-    """Dispatcher fans out alerts to all configured methods."""
+    """Dispatcher delivers each alert to every configured method."""
 
     @pytest.mark.asyncio
-    async def test_dispatches_to_slack_and_log(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+    async def test_dispatches_to_slack_and_log(self, db, event_bus, clock):
+        slack, log = Endpoint(), Endpoint()
+        dispatcher = make_dispatcher(db, event_bus, clock, [("slack", slack), ("log", log)])
 
-        mock_slack = AsyncMock()
-        mock_log = AsyncMock()
+        await raise_alert(db, event_bus)
+        assert len(log.sent) == 1, "the log method is written at once"
+        await dispatcher.drain_once()
 
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "slack", "handler": mock_slack, "min_severity": "low"},
-                {"name": "log", "handler": mock_log, "min_severity": "low"},
-            ]
-        )
-
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "decoy.trip",
-            "severity": "high",
-            "title": "Decoy tripped",
-            "detail": "Connection to fake-nas:8445",
-            "source_ip": "192.168.1.99",
-            "created_at": "2026-02-22T10:00:00.000Z",
-        }
-
-        await dispatcher.dispatch(alert_payload)
-
-        mock_slack.assert_awaited_once()
-        mock_log.assert_awaited_once()
-
-        # Both handlers receive the same payload
-        slack_call_payload = mock_slack.call_args[0][0]
-        assert slack_call_payload["alert_type"] == "decoy.trip"
-        log_call_payload = mock_log.call_args[0][0]
-        assert log_call_payload["alert_type"] == "decoy.trip"
+        assert len(slack.sent) == 1
+        assert slack.sent[0]["alert_type"] == "decoy.trip"
+        assert log.sent[0]["alert_type"] == "decoy.trip"
 
     @pytest.mark.asyncio
-    async def test_dispatches_to_all_methods_even_if_one_fails(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        mock_slack = AsyncMock(side_effect=Exception("Slack is down"))
-        mock_log = AsyncMock()
-
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "slack", "handler": mock_slack, "min_severity": "low"},
-                {"name": "log", "handler": mock_log, "min_severity": "low"},
-            ]
+    async def test_dispatches_to_all_methods_even_if_one_fails(self, db, event_bus, clock):
+        slack, log, webhook = Endpoint(failing=True), Endpoint(), Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("slack", slack), ("log", log), ("webhook", webhook)]
         )
 
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "decoy.trip",
-            "severity": "high",
-            "title": "Decoy tripped",
-            "detail": "Connection to fake-nas:8445",
-            "source_ip": "192.168.1.99",
-            "created_at": "2026-02-22T10:00:00.000Z",
-        }
+        await raise_alert(db, event_bus)
+        await dispatcher.drain_once()
 
-        # Should not raise even though Slack fails
-        await dispatcher.dispatch(alert_payload)
-
-        mock_slack.assert_awaited_once()
-        mock_log.assert_awaited_once()
+        assert slack.attempts == 1
+        assert len(log.sent) == 1
+        assert len(webhook.sent) == 1
 
     @pytest.mark.asyncio
     async def test_failed_method_uses_backoff_without_logging_exception_text(
-        self, caplog
+        self, db, event_bus, clock, caplog
     ):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        secret = "https://hooks.slack.com/services/SECRET/WEBHOOK"
-        mock_slack = AsyncMock(side_effect=RuntimeError(secret))
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "slack", "handler": mock_slack, "min_severity": "low"},
-            ],
-            failure_backoff_base=10,
-            failure_backoff_max=60,
+        slack = Endpoint(failing=True)
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("slack", slack)],
+            failure_backoff_base=10, failure_backoff_max=60,
         )
-        now = [100.0]
-        dispatcher._clock = lambda: now[0]
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "decoy.trip",
-            "severity": "high",
-            "title": "Decoy tripped",
-            "detail": "Connection detected",
-            "source_ip": "192.168.1.99",
-            "created_at": "2026-07-23T10:00:00.000Z",
-        }
 
         with caplog.at_level(
             logging.ERROR,
             logger="squirrelops_home_sensor.alerts.dispatcher",
         ):
-            await dispatcher.dispatch(alert_payload)
-            await dispatcher.dispatch({**alert_payload, "alert_id": 2})
-            now[0] = 110.0
-            await dispatcher.dispatch({**alert_payload, "alert_id": 3})
+            await raise_alert(db, event_bus)
+            await dispatcher.drain_once()
+            await raise_alert(db, event_bus)
+            await dispatcher.drain_once()
+            clock.advance(10)
+            await raise_alert(db, event_bus)
+            await dispatcher.drain_once()
 
-        assert mock_slack.await_count == 2
+        # One probe per backoff interval, not one per alert.
+        assert slack.attempts == 2
         assert len(caplog.records) == 2
-        assert secret not in caplog.text
+        assert "SECRET-TOKEN" not in caplog.text
         assert "RuntimeError" in caplog.text
 
 
@@ -153,111 +107,49 @@ class TestSeverityFiltering:
     """Each method can have a minimum severity threshold."""
 
     @pytest.mark.asyncio
-    async def test_filters_below_minimum_severity(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        mock_slack = AsyncMock()
-        mock_log = AsyncMock()
-
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "slack", "handler": mock_slack, "min_severity": "high"},
-                {"name": "log", "handler": mock_log, "min_severity": "low"},
-            ]
+    async def test_filters_below_minimum_severity(self, db, event_bus, clock):
+        slack, log = Endpoint(), Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock,
+            [("slack", slack, {"min_severity": "high"}), ("log", log)],
         )
+        await raise_alert(db, event_bus, severity="medium")
+        await dispatcher.drain_once()
 
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "device.new",
-            "severity": "medium",
-            "title": "New device detected",
-            "detail": "Unknown device appeared",
-            "source_ip": "192.168.1.50",
-            "created_at": "2026-02-22T10:00:00.000Z",
-        }
-
-        await dispatcher.dispatch(alert_payload)
-
-        # Slack has min_severity=high, so medium alert should NOT be dispatched
-        mock_slack.assert_not_awaited()
-        # Log has min_severity=low, so medium alert SHOULD be dispatched
-        mock_log.assert_awaited_once()
+        assert slack.sent == []
+        assert len(log.sent) == 1
+        queued = await rows(db, "SELECT method FROM alert_deliveries")
+        assert queued == [], "a filtered alert is never queued"
 
     @pytest.mark.asyncio
-    async def test_dispatches_at_exact_threshold(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        mock_slack = AsyncMock()
-
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "slack", "handler": mock_slack, "min_severity": "high"},
-            ]
+    async def test_dispatches_at_exact_threshold(self, db, event_bus, clock):
+        slack = Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("slack", slack, {"min_severity": "high"})]
         )
-
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "decoy.trip",
-            "severity": "high",
-            "title": "Decoy tripped",
-            "detail": "Probe detected",
-            "source_ip": "192.168.1.99",
-            "created_at": "2026-02-22T10:00:00.000Z",
-        }
-
-        await dispatcher.dispatch(alert_payload)
-
-        mock_slack.assert_awaited_once()
+        await raise_alert(db, event_bus, severity="high")
+        await dispatcher.drain_once()
+        assert len(slack.sent) == 1
 
     @pytest.mark.asyncio
-    async def test_critical_always_dispatched(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        mock_slack = AsyncMock()
-
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "slack", "handler": mock_slack, "min_severity": "critical"},
-            ]
+    async def test_critical_always_dispatched(self, db, event_bus, clock):
+        slack = Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("slack", slack, {"min_severity": "critical"})]
         )
-
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "decoy.credential_trip",
-            "severity": "critical",
-            "title": "Credential used",
-            "detail": "passwords.txt downloaded",
-            "source_ip": "192.168.1.99",
-            "created_at": "2026-02-22T10:00:00.000Z",
-        }
-
-        await dispatcher.dispatch(alert_payload)
-        mock_slack.assert_awaited_once()
+        await raise_alert(db, event_bus, severity="critical")
+        await dispatcher.drain_once()
+        assert len(slack.sent) == 1
 
     @pytest.mark.asyncio
-    async def test_low_alert_blocked_by_medium_threshold(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
-
-        mock_handler = AsyncMock()
-
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "test", "handler": mock_handler, "min_severity": "medium"},
-            ]
+    async def test_low_alert_blocked_by_medium_threshold(self, db, event_bus, clock):
+        handler = Endpoint()
+        dispatcher = make_dispatcher(
+            db, event_bus, clock, [("test", handler, {"min_severity": "medium"})]
         )
-
-        alert_payload = {
-            "alert_id": 1,
-            "alert_type": "system.learning_complete",
-            "severity": "low",
-            "title": "Learning complete",
-            "detail": "48-hour learning period finished",
-            "source_ip": None,
-            "created_at": "2026-02-22T10:00:00.000Z",
-        }
-
-        await dispatcher.dispatch(alert_payload)
-        mock_handler.assert_not_awaited()
+        await raise_alert(db, event_bus, severity="low")
+        await dispatcher.drain_once()
+        assert handler.sent == []
 
 
 class TestSlackPayload:
@@ -470,85 +362,63 @@ class TestLogHandler:
 
 
 class TestEventBusIntegration:
-    """Dispatcher can subscribe to event bus and auto-dispatch."""
+    """Dispatcher subscribes to the event bus and queues alert events."""
 
     @pytest.mark.asyncio
-    async def test_subscribes_to_alert_new_events(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+    async def test_subscribes_to_alert_new_events(self, db, event_bus, clock):
+        handler = Endpoint()
+        dispatcher = make_dispatcher(db, event_bus, clock, [("test", handler)])
 
-        event_bus = StubEventBus()
-        mock_handler = AsyncMock()
+        await raise_alert(db, event_bus)
+        await dispatcher.drain_once()
 
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "test", "handler": mock_handler, "min_severity": "low"},
-            ]
-        )
-
-        dispatcher.subscribe_to(event_bus)
-
-        await event_bus.publish(
-            "alert.new",
-            {
-                "alert_id": 1,
-                "alert_type": "decoy.trip",
-                "severity": "high",
-                "title": "Decoy tripped",
-                "detail": "Connection",
-                "source_ip": "192.168.1.99",
-                "created_at": "2026-02-22T10:00:00.000Z",
-            },
-        )
-
-        mock_handler.assert_awaited_once()
+        assert len(handler.sent) == 1
 
     @pytest.mark.asyncio
-    async def test_accepts_production_event_bus_shape(self):
+    async def test_accepts_production_event_bus_shape(self, db, event_bus, clock):
         from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
 
-        mock_handler = AsyncMock()
+        handler = Endpoint()
         dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "test", "handler": mock_handler, "min_severity": "low"},
-            ]
+            [{"name": "test", "handler": handler, "min_severity": "low"}],
+            db=db, clock=clock,
         )
+        cursor = await db.execute(
+            "INSERT INTO home_alerts (alert_type, severity, title, detail) "
+            "VALUES ('decoy.trip', 'high', 'Decoy tripped', '{}')"
+        )
+        await db.commit()
+        payload = {
+            "id": cursor.lastrowid,
+            "alert_type": "decoy.trip",
+            "severity": "high",
+            "title": "Decoy tripped",
+            "created_at": "2026-02-22T10:00:00.000Z",
+        }
+        from squirrelops_home_sensor.events.log import EventLog
+
+        seq = await EventLog(db).append("alert.new", payload)
 
         await dispatcher._on_alert_event({
-            "seq": 1,
+            "seq": seq,
             "event_type": "alert.new",
-            "payload": {
-                "alert_id": 1,
-                "alert_type": "decoy.trip",
-                "severity": "high",
-                "title": "Decoy tripped",
-                "created_at": "2026-02-22T10:00:00.000Z",
-            },
+            "payload": payload,
             "source_id": None,
         })
+        await dispatcher.drain_once()
 
-        mock_handler.assert_awaited_once()
+        assert len(handler.sent) == 1
 
     @pytest.mark.asyncio
-    async def test_ignores_non_alert_events(self):
-        from squirrelops_home_sensor.alerts.dispatcher import AlertDispatcher
+    async def test_ignores_non_alert_events(self, db, event_bus, clock):
+        handler = Endpoint()
+        dispatcher = make_dispatcher(db, event_bus, clock, [("test", handler)])
 
-        event_bus = StubEventBus()
-        mock_handler = AsyncMock()
+        await event_bus.publish("device.discovered", {"device_id": 5, "ip": "192.0.2.10"})
+        await dispatcher.drain_once()
 
-        dispatcher = AlertDispatcher(
-            methods=[
-                {"name": "test", "handler": mock_handler, "min_severity": "low"},
-            ]
-        )
-
-        dispatcher.subscribe_to(event_bus)
-
-        await event_bus.publish(
-            "device.discovered",
-            {"device_id": 5, "ip": "192.168.1.10"},
-        )
-
-        mock_handler.assert_not_awaited()
+        assert handler.sent == []
+        assert await rows(db, "SELECT id FROM alert_deliveries") == []
 
 
 class TestApnsStub:

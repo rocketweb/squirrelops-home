@@ -227,6 +227,8 @@ class TestWebSocketLiveEvents:
 
     These tests use broadcast_event directly to avoid timing issues between
     the async EventBus subscriber scheduling and the synchronous TestClient.
+    Live events wait for the client's replay, so each client asks for one
+    first, as the app does.
     """
 
     def _auth(self, ws, db):
@@ -234,6 +236,8 @@ class TestWebSocketLiveEvents:
         ws.send_json({"type": "auth", "cert_fingerprint": "sha256:testfp"})
         msg = ws.receive_json()
         assert msg["type"] == "auth_ok"
+        ws.send_json({"type": "replay", "since_seq": 2**62})
+        assert ws.receive_json()["type"] == "replay_complete"
 
     def _receive_event(self, ws, max_attempts=5):
         """Receive the next event message, skipping any ping frames."""

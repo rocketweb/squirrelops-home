@@ -5,7 +5,8 @@ routes, banners, connection logging, and credential detection.
 """
 
 import asyncio
-from datetime import datetime
+import dataclasses
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -24,7 +25,8 @@ TEST_SEED = b"dev-server-integration-seed-00000000000"
 def credentials():
     """Generate a standard set of planted credentials for the decoy."""
     gen = CredentialGenerator()
-    env_cred = gen.generate_env_file()
+    # The orchestrator dates a served .env; these tests date it now.
+    env_cred = dataclasses.replace(gen.generate_env_file(), modified_at=datetime.now(UTC))
     aws_cred = gen.generate_aws_key()
     return [env_cred, aws_cred]
 
@@ -149,6 +151,22 @@ class TestApiHealthRoute:
             assert "application/json" in resp.headers.get("content-type", "")
 
     @pytest.mark.asyncio
+    async def test_uptime_counts_up_from_when_the_server_started(self, decoy, base_url):
+        """A custom health route reports process.uptime(): it grows between requests.
+
+        A value fixed per install, the same seconds apart, is something no
+        running server reports. It restarts near zero with the listener, as a
+        server process does.
+        """
+        async with httpx.AsyncClient() as client:
+            first = (await client.get(f"{base_url}/api/health")).json()["uptime"]
+            await asyncio.sleep(0.25)
+            second = (await client.get(f"{base_url}/api/health")).json()["uptime"]
+        assert isinstance(first, float)
+        assert 0 < first < 60
+        assert second - first >= 0.2
+
+    @pytest.mark.asyncio
     async def test_has_status_field(self, decoy, base_url):
         async with httpx.AsyncClient() as client:
             resp = await client.get(f"{base_url}/api/health")
@@ -174,11 +192,11 @@ class TestEnvRoute:
             assert "=" in body
 
     @pytest.mark.asyncio
-    async def test_content_type_is_text(self, decoy, base_url):
+    async def test_content_type_is_what_express_static_sends(self, decoy, base_url):
+        # send finds no MIME type for a dotfile and falls back to a binary type.
         async with httpx.AsyncClient() as client:
             resp = await client.get(f"{base_url}/.env")
-            content_type = resp.headers.get("content-type", "")
-            assert "text" in content_type
+            assert resp.headers.get("content-type") == "application/octet-stream"
 
 
 # ---------------------------------------------------------------------------

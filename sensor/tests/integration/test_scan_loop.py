@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import TransactionObserver, connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.devices.classifier import (
     DeviceClassificationEvidence,
@@ -53,7 +55,7 @@ SIGNATURES_PATH = SENSOR_ROOT / "signatures" / "device_signatures.json"
 
 @pytest.fixture
 async def db():
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await apply_migrations(conn)
@@ -146,6 +148,28 @@ def scan_loop(
         event_bus=event_bus,
         privileged_ops=mock_ops,
         subnet="192.168.1.0/24",
+        scan_interval=1,
+        port_scanner=mock_port_scanner,
+        mdns_browser=mock_mdns_browser,
+        ssdp_scanner=mock_ssdp_scanner,
+    )
+
+
+@pytest.fixture
+def documentation_scan_loop(
+    device_manager: DeviceManager,
+    event_bus: EventBus,
+    mock_ops: AsyncMock,
+    mock_port_scanner: AsyncMock,
+    mock_mdns_browser: AsyncMock,
+    mock_ssdp_scanner: AsyncMock,
+) -> ScanLoop:
+    """The same scan loop on the 192.0.2.0/24 documentation network."""
+    return ScanLoop(
+        device_manager=device_manager,
+        event_bus=event_bus,
+        privileged_ops=mock_ops,
+        subnet="192.0.2.0/24",
         scan_interval=1,
         port_scanner=mock_port_scanner,
         mdns_browser=mock_mdns_browser,
@@ -282,14 +306,21 @@ class TestScanLoopExecution:
     ) -> None:
         await scan_loop.run_single_scan()
         first_id = device_manager.get_known_devices()[0].device_id
-        monkeypatch.setattr(
-            db,
-            "commit",
-            AsyncMock(side_effect=OSError("disk unavailable")),
-        )
 
-        with pytest.raises(OSError, match="disk unavailable"):
-            await device_manager.reconcile_online_state({first_id})
+
+        def failing_commit(conn: object) -> None:
+            raise OSError("disk unavailable")
+
+        # The write coordinator's commit step fails: the transaction rolls back.
+        with monkeypatch.context() as patch:
+            patch.setattr("squirrelops_home_sensor.db.coordinator._commit", failing_commit)
+            with pytest.raises(OSError, match="disk unavailable"):
+                await device_manager.reconcile_online_state({first_id})
+
+        rows = await (await db.execute(
+            "SELECT is_online FROM devices ORDER BY id"
+        )).fetchall()
+        assert [row["is_online"] for row in rows] == [1, 1]
 
         assert [device.is_online for device in device_manager.get_known_devices()] == [
             True,
@@ -1262,7 +1293,7 @@ class TestReclassifyOnLoad:
     @pytest.mark.asyncio
     async def test_unknown_device_gets_reclassified(self, tmp_path):
         """A device stored as Unknown but with a known Apple MAC gets reclassified on load."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -1293,7 +1324,7 @@ class TestReclassifyOnLoad:
     @pytest.mark.asyncio
     async def test_already_classified_not_changed(self, tmp_path):
         """A device that already has a non-Unknown vendor should NOT be reclassified."""
-        db = await aiosqlite.connect(str(tmp_path / "test.db"))
+        db = await connect_database(str(tmp_path / "test.db"))
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
 
@@ -1942,3 +1973,437 @@ class TestScanLoopPhase3Conditional:
         # mDNS/SSDP should have been called as fallback
         mock_mdns_browser.browse.assert_called_once()
         mock_ssdp_scanner.scan.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Known-device drift
+# ---------------------------------------------------------------------------
+
+class TestDriftObservation:
+    @pytest.fixture
+    def scan_loop(self, documentation_scan_loop: ScanLoop) -> ScanLoop:
+        return documentation_scan_loop
+
+    async def test_drift_monitor_receives_open_inconclusive_and_scanned_ports(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+    ) -> None:
+        from squirrelops_home_sensor.security.drift import DevicePortObservation
+
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {"192.0.2.1": [PortResult(port=22, service_name="ssh")]},
+            inconclusive_ports={"192.0.2.1": frozenset({80})},
+        )
+        drift = AsyncMock()
+        drift.observe.return_value = 0
+        scan_loop._drift_monitor = drift
+
+        await scan_loop.run_single_scan()
+
+        (device,) = device_manager.get_known_devices()
+        drift.observe.assert_awaited_once()
+        (observations,) = drift.observe.await_args.args
+        assert observations == [
+            DevicePortObservation(
+                device_id=device.device_id,
+                open_ports=frozenset({22}),
+                inconclusive_ports=frozenset({80}),
+                scanned_ports=frozenset(scan_loop._scan_ports),
+            )
+        ]
+
+    async def test_drift_monitor_is_skipped_when_the_port_scan_fails(
+        self,
+        scan_loop: ScanLoop,
+        mock_port_scanner: AsyncMock,
+    ) -> None:
+        mock_port_scanner.scan_with_banners.side_effect = RuntimeError("scan failed")
+        drift = AsyncMock()
+        scan_loop._drift_monitor = drift
+
+        await scan_loop.run_single_scan()
+
+        drift.observe.assert_not_awaited()
+
+    async def test_drift_failure_does_not_break_the_scan(
+        self,
+        scan_loop: ScanLoop,
+        event_bus: EventBus,
+    ) -> None:
+        drift = AsyncMock()
+        drift.observe.side_effect = RuntimeError("drift broke")
+        scan_loop._drift_monitor = drift
+        completed: list[dict] = []
+
+        async def record(event: dict) -> None:
+            completed.append(event)
+
+        event_bus.subscribe([EventType.SYSTEM_SCAN_COMPLETE], record)
+
+        await scan_loop.run_single_scan()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert len(completed) == 1
+
+
+class TestProbeCooldown:
+    """A port in PROBE_COOLDOWNS that is known open is probed once per cooldown.
+
+    MariaDB blocks a host after 100 connections in a row that never log in, so
+    probing 3306 every scan locks the sensor host out of a real database.
+    """
+
+    @pytest.fixture
+    def scan_loop(self, documentation_scan_loop: ScanLoop) -> ScanLoop:
+        return documentation_scan_loop
+
+    async def _scan_once(
+        self,
+        scan_loop: ScanLoop,
+        mock_port_scanner: AsyncMock,
+        results: list[PortResult],
+    ) -> dict:
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {"192.0.2.1": results} if results else {}
+        )
+        await scan_loop.run_single_scan()
+        return mock_port_scanner.scan_with_banners.await_args.kwargs
+
+    async def test_unknown_port_is_probed_every_scan(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+    ) -> None:
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
+        for _ in range(2):
+            kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
+            assert 3306 in kwargs["ports"]
+            assert kwargs["deferred"] == {}
+
+    async def test_port_verified_open_is_deferred_until_the_cooldown_ends(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+        db: aiosqlite.Connection,
+    ) -> None:
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
+        mysql = PortResult(port=3306, service_name="mysql", banner_identity="mysql 8.4.11")
+
+        first = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
+        assert first["deferred"] == {}
+
+        # The scanner reports a deferred port as inconclusive; mirror that.
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {}, inconclusive_ports={"192.0.2.1": frozenset({3306})}
+        )
+        await scan_loop.run_single_scan()
+        second = mock_port_scanner.scan_with_banners.await_args.kwargs
+        assert second["deferred"] == {"192.0.2.1": frozenset({3306})}
+
+        (device,) = device_manager.get_known_devices()
+        assert 3306 in device.open_ports, "a deferred port stays known open"
+
+        # Two days after the last probe: still inside the weekly cooldown.
+        await self._age_mysql(db, days=2)
+        mock_port_scanner.scan_with_banners.return_value = PortScanResults(
+            {}, inconclusive_ports={"192.0.2.1": frozenset({3306})}
+        )
+        await scan_loop.run_single_scan()
+        third = mock_port_scanner.scan_with_banners.await_args.kwargs
+        assert third["deferred"] == {"192.0.2.1": frozenset({3306})}
+
+        await self._age_mysql(db, days=8)
+        fourth = await self._scan_once(scan_loop, mock_port_scanner, [mysql])
+        assert fourth["deferred"] == {}
+
+    @staticmethod
+    async def _age_mysql(db: aiosqlite.Connection, *, days: int) -> None:
+        """Pretend the last probe that proved 3306 open was ``days`` ago."""
+        stale = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        await db.execute(
+            "UPDATE device_open_ports SET last_seen = ? WHERE port = 3306", (stale,)
+        )
+        await db.commit()
+
+    async def test_lookup_failure_defers_cooldown_ports_everywhere(
+        self,
+        scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mock_ops.arp_scan.return_value = [("192.0.2.1", "00:00:5e:00:53:01")]
+
+        async def broken(*args, **kwargs):
+            raise RuntimeError("db unavailable")
+
+        monkeypatch.setattr(device_manager, "ports_verified_open_since", broken)
+        kwargs = await self._scan_once(scan_loop, mock_port_scanner, [])
+        assert kwargs["deferred"] == {"192.0.2.1": frozenset({3306})}
+
+
+class TestArpAttributionSnapshot:
+    """The address-to-hardware map used to attribute traffic says how old it is."""
+
+    @staticmethod
+    def _loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+              mock_mdns_browser, mock_ssdp_scanner) -> ScanLoop:
+        return ScanLoop(
+            device_manager=device_manager,
+            event_bus=event_bus,
+            privileged_ops=mock_ops,
+            subnet="192.0.2.0/24",
+            scan_interval=300,
+            port_scanner=mock_port_scanner,
+            mdns_browser=mock_mdns_browser,
+            ssdp_scanner=mock_ssdp_scanner,
+        )
+
+    @pytest.mark.parametrize("later_sweep", ["failed", "empty", "without_the_address"])
+    async def test_an_address_not_seen_again_stops_naming_a_device_after_a_bounded_age(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner, later_sweep,
+    ):
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [
+            ("192.0.2.50", "0:0:5e:0:53:50"),
+            ("192.0.2.51", "00:00:5E:00:53:51"),
+        ]
+        await loop.run_single_scan()
+        assert loop.latest_mac_for("192.0.2.50") == "00:00:5E:00:53:50"
+
+        if later_sweep == "failed":
+            mock_ops.arp_scan.side_effect = RuntimeError("helper unavailable")
+        elif later_sweep == "empty":
+            mock_ops.arp_scan.return_value = []
+        else:
+            mock_ops.arp_scan.return_value = [("192.0.2.51", "00:00:5E:00:53:51")]
+        now[0] += 300
+        await loop.run_single_scan()
+        # One missed sweep is tolerated: a quiet device still names itself.
+        assert loop.latest_mac_for("192.0.2.50") == "00:00:5E:00:53:50"
+
+        now[0] += 301
+        await loop.run_single_scan()
+        assert loop.latest_mac_for("192.0.2.50") is None
+        if later_sweep == "without_the_address":
+            # Seen in every sweep, so still trusted.
+            assert loop.latest_mac_for("192.0.2.51") == "00:00:5E:00:53:51"
+        else:
+            assert loop.latest_mac_for("192.0.2.51") is None
+
+    async def test_hardware_seen_at_a_new_address_no_longer_names_the_old_one(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        mock_ops.arp_scan.return_value = [("192.0.2.52", "00:00:5E:00:53:52")]
+        await loop.run_single_scan()
+        mock_ops.arp_scan.return_value = [("192.0.2.53", "00:00:5E:00:53:52")]
+        await loop.run_single_scan()
+
+        assert loop.latest_mac_for("192.0.2.52") is None
+        sighting = loop.arp_sighting("192.0.2.53")
+        assert sighting is not None and sighting.mac == "00:00:5E:00:53:52"
+        assert sighting.seen_at.endswith("Z")
+
+    async def test_a_sighting_as_of_an_earlier_time_names_the_device_seen_then(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        """An observation that reaches the sensor late is attributed as of when it was made."""
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.54", "00:00:5E:00:53:54")]
+        await loop.run_single_scan()
+        now[0] += 300
+        mock_ops.arp_scan.return_value = [("192.0.2.54", "00:00:5E:00:53:41")]
+        await loop.run_single_scan()
+        now[0] += 5
+
+        assert loop.latest_mac_for("192.0.2.54") == "00:00:5E:00:53:41"
+        earlier = loop.arp_sighting("192.0.2.54", 1100.0)
+        assert earlier is not None and earlier.mac == "00:00:5E:00:53:54"
+        # Before the first sweep, nobody is known there.
+        assert loop.arp_sighting("192.0.2.54", 999.0) is None
+        # The sweep at an observation's own instant may postdate it, so the one before counts.
+        at_sweep = loop.arp_sighting("192.0.2.54", 1299.9)
+        assert at_sweep is not None and at_sweep.mac == "00:00:5E:00:53:54"
+
+    async def test_an_observation_older_than_the_window_names_nobody(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.55", "00:00:5E:00:53:55")]
+        for _ in range(4):
+            await loop.run_single_scan()
+            now[0] += 300
+        # Seen in every sweep, but an observation from 601 seconds ago is past
+        # the two-interval window the history answers for.
+        assert loop.arp_sighting("192.0.2.55", now[0] - 600) is not None
+        assert loop.arp_sighting("192.0.2.55", now[0] - 601) is None
+
+    async def test_hardware_that_moved_names_nobody_at_the_old_address_from_then_on(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.56", "00:00:5E:00:53:56")]
+        await loop.run_single_scan()
+        now[0] += 300
+        mock_ops.arp_scan.return_value = [("192.0.2.57", "00:00:5E:00:53:56")]
+        await loop.run_single_scan()
+        now[0] += 5
+
+        assert loop.arp_sighting("192.0.2.56") is None
+        before = loop.arp_sighting("192.0.2.56", 1200.0)
+        assert before is not None and before.mac == "00:00:5E:00:53:56"
+
+    async def test_the_history_per_address_stays_bounded(
+        self, device_manager, event_bus, mock_ops, mock_port_scanner,
+        mock_mdns_browser, mock_ssdp_scanner,
+    ):
+        from squirrelops_home_sensor.events.attribution import HISTORY_DEPTH
+
+        now = [1000.0]
+        loop = self._loop(device_manager, event_bus, mock_ops, mock_port_scanner,
+                          mock_mdns_browser, mock_ssdp_scanner)
+        loop._monotonic = lambda: now[0]
+        mock_ops.arp_scan.return_value = [("192.0.2.58", "00:00:5E:00:53:58")]
+        for _ in range(HISTORY_DEPTH * 3):
+            await loop.run_single_scan()
+            now[0] += 1
+        assert len(loop._arp_sightings._by_ip["192.0.2.58"]) == HISTORY_DEPTH
+        # An observation older than what is kept names nobody rather than a guess.
+        assert loop.arp_sighting("192.0.2.58", 1000.5) is None
+
+
+# ---------------------------------------------------------------------------
+# Bounded write transactions
+# ---------------------------------------------------------------------------
+
+
+class _TransactionSizes(TransactionObserver):
+    """Counts, per write transaction of the shared connection, the statements
+    its holder ran and the events it announced."""
+
+    def __init__(self, db: aiosqlite.Connection, bus: EventBus) -> None:
+        self.statements: list[int] = []
+        self.events: list[int] = []
+        self._open: int | None = None
+        coordinator = db.coordinator  # type: ignore[attr-defined]
+        coordinator.observers.append(self)
+        original_execute = db._execute
+
+        async def counting(fn, *args, **kwargs):
+            if self._open is not None and coordinator.holds():
+                self._open += 1
+            return await original_execute(fn, *args, **kwargs)
+
+        db._execute = counting  # type: ignore[method-assign]
+        original_broadcast = bus._broadcast
+
+        def broadcast(seq, event_type, payload, source_id):
+            # After-commit callbacks run after ``exited``: the event belongs
+            # to the transaction that closed last.
+            self.events[-1] += 1
+            original_broadcast(seq, event_type, payload, source_id)
+
+        bus._broadcast = broadcast  # type: ignore[method-assign]
+
+    async def waiting(self, label: str) -> None:
+        return None
+
+    def entered(self, transaction) -> None:
+        self._open = 0
+
+    def exited(self, transaction, committed: bool) -> None:
+        self.statements.append(self._open or 0)
+        self.events.append(0)
+        self._open = None
+
+
+class TestBoundedWriteTransactions:
+    """No write transaction of a scan grows with the number of devices: each
+    device is written in its own transaction, and passes over every device
+    are split into batches of at most ``DEVICE_WRITE_BATCH``."""
+
+    DEVICES = 240
+
+    async def test_a_large_scan_writes_in_bounded_transactions(
+        self,
+        documentation_scan_loop: ScanLoop,
+        mock_ops: AsyncMock,
+        mock_port_scanner: AsyncMock,
+        device_manager: DeviceManager,
+        db: aiosqlite.Connection,
+        event_bus: EventBus,
+    ) -> None:
+        from squirrelops_home_sensor.devices.manager import DEVICE_WRITE_BATCH
+
+        hosts = [
+            (f"192.0.2.{index + 1}", f"00:00:5E:00:53:{index:02X}")
+            for index in range(self.DEVICES)
+        ]
+        mock_ops.arp_scan.return_value = hosts
+        mock_port_scanner.scan_with_banners.return_value = {
+            ip: [PortResult(port=22, service_name="ssh"), PortResult(port=80)]
+            for ip, _ in hosts
+        }
+        sizes = _TransactionSizes(db, event_bus)
+
+        await documentation_scan_loop.run_single_scan()
+
+        assert len(device_manager.get_known_devices()) == self.DEVICES
+        # At least one transaction per device, none of them scan-sized.
+        assert len(sizes.statements) >= self.DEVICES
+        assert max(sizes.statements) <= 40, max(sizes.statements)
+        assert max(sizes.events) <= DEVICE_WRITE_BATCH
+
+        # All but one device drops off the LAN: their offline notices go out
+        # in batches, not in one transaction.
+        sizes.statements.clear()
+        sizes.events.clear()
+        mock_ops.arp_scan.return_value = hosts[:1]
+        mock_port_scanner.scan_with_banners.return_value = {}
+        offline: list[dict] = []
+
+        async def capture(event: dict) -> None:
+            offline.append(event)
+
+        event_bus.subscribe([EventType.DEVICE_OFFLINE], capture)
+        await documentation_scan_loop.run_single_scan()
+        await asyncio.sleep(0)
+
+        assert len(offline) == self.DEVICES - 1
+        assert max(sizes.events) <= DEVICE_WRITE_BATCH
+        assert sum(1 for count in sizes.events if count) >= (
+            (self.DEVICES - 1) // DEVICE_WRITE_BATCH
+        )
+        assert max(sizes.statements) <= 4 * DEVICE_WRITE_BATCH
+        rows = await (await db.execute(
+            "SELECT COUNT(*) FROM devices WHERE is_online = 0"
+        )).fetchone()
+        assert rows[0] == self.DEVICES - 1

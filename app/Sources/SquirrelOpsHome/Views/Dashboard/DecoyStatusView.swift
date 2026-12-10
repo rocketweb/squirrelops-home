@@ -65,6 +65,7 @@ struct DecoyStatusView: View {
         .task {
             await appState.refreshDecoys()
             try? await appState.refreshSystemStatus()
+            try? await appState.refreshSelfTest()
         }
         .task(id: refreshFeedback.confirmationID) {
             guard let id = refreshFeedback.confirmationID else { return }
@@ -386,6 +387,22 @@ struct DecoyStatusView: View {
                 Text(decoy.deploymentScopeLabel)
                     .font(Typography.caption)
                     .foregroundStyle(Theme.textTertiary(colorScheme))
+                if let verdict = DecoyVerificationPresentation.label(
+                    appState.selfTestDetail?.verification(forDecoyIDs: [decoy.id]),
+                    now: .now
+                ) {
+                    Label(
+                        verdict.text,
+                        systemImage: verdict.isWarning ? "exclamationmark.triangle" : "checkmark.shield"
+                    )
+                    .font(Typography.caption)
+                    .foregroundStyle(
+                        verdict.isWarning
+                            ? Theme.statusWarning(colorScheme)
+                            : Theme.textTertiary(colorScheme)
+                    )
+                    .help("When the detection self-test last proved this decoy raises alerts")
+                }
             }
 
             // Shared-IP mimics have one lifecycle control on their host card.

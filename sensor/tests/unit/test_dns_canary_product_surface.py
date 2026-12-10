@@ -121,4 +121,4 @@ def test_public_docs_do_not_advertise_dns_canary_monitoring() -> None:
     for claim in unsupported_claims:
         assert claim not in public_docs
 
-    assert "DNS canaries are not available in this release" in user_guide
+    assert "The older DNS canaries are not available" in user_guide

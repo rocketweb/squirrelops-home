@@ -1,0 +1,13 @@
+HTTP/1.1 206 Partial Content
+X-Powered-By: Express
+Accept-Ranges: bytes
+Cache-Control: public, max-age=0
+Last-Modified: Mon, 17 Aug 2026 16:34:59 GMT
+ETag: W/"88-1a0109389b4"
+Content-Type: application/octet-stream
+Content-Range: bytes 0-9/136
+Content-Length: 10
+Date: <masked>
+Connection: close
+
+API_KEY=sk

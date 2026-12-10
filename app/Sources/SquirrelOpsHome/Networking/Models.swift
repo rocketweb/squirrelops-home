@@ -35,13 +35,20 @@ public enum AlertType: String, Codable, Sendable {
     case macChanged = "device.mac_changed"
     case decoyTrip = "decoy.trip"
     case credentialTrip = "decoy.credential_trip"
+    case baitFollowed = "decoy.bait_followed"
     case sensorOffline = "system.sensor_offline"
     case learningComplete = "system.learning_complete"
+    case tripwireFailed = "system.tripwire_failed"
     case reviewReminder = "device.review_reminder"
     case behavioralAnomaly = "behavioral.anomaly"
     case securityARPConflict = "security.arp_conflict"
     case securityPortRisk = "security.port_risk"
     case securityVendorAdvisory = "security.vendor_advisory"
+    case securityRouterImpersonation = "security.router_impersonation"
+    case securityRogueDHCP = "security.rogue_dhcp"
+    case securityDNSChanged = "security.dns_changed"
+    case securityRogueIPv6Router = "security.rogue_ipv6_router"
+    case securityNamePoisoning = "security.name_poisoning"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -389,7 +396,10 @@ public struct AlertSummary: Codable, Sendable, Identifiable, Equatable, Hashable
     public var groupedDeviceCount: Int? {
         // Destination keys deduplicate a single device's behavioral alert;
         // only grouped security findings replace the source address with a count.
-        guard alertType.hasPrefix("security."), issueKey != nil,
+        // Router Guard alerts carry a count of changed identities, not
+        // devices, and name their claimant by address instead.
+        guard alertType.hasPrefix("security."), let issueKey,
+              !issueKey.hasPrefix("netid:"),
               let deviceCount, deviceCount > 0 else { return nil }
         return deviceCount
     }
@@ -550,6 +560,322 @@ public struct DeviceOpenPortsResponse: Codable, Sendable {
     }
 }
 
+/// One recorded change to a device's open ports (known-device drift evidence).
+public struct DevicePortEvent: Codable, Sendable, Equatable, Hashable {
+    public let port: Int
+    public let protocol_: String
+    public let change: String
+    public let serviceName: String?
+    public let banner: String?
+    public let observedAt: String
+
+    public init(
+        port: Int,
+        protocol_: String = "tcp",
+        change: String,
+        serviceName: String? = nil,
+        banner: String? = nil,
+        observedAt: String
+    ) {
+        self.port = port
+        self.protocol_ = protocol_
+        self.change = change
+        self.serviceName = serviceName
+        self.banner = banner
+        self.observedAt = observedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case protocol_ = "protocol"
+        case change
+        case serviceName = "service_name"
+        case banner
+        case observedAt = "observed_at"
+    }
+
+    /// "Opened", "Closed", or "Banner changed".
+    public var changeLabel: String {
+        switch change {
+        case "opened": return "Opened"
+        case "closed": return "Closed"
+        case "banner_changed": return "Banner changed"
+        default: return change.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+}
+
+public struct DevicePortEventsResponse: Codable, Sendable {
+    public let items: [DevicePortEvent]
+
+    public init(items: [DevicePortEvent]) {
+        self.items = items
+    }
+}
+
+/// The sensor's answer to "Expected": the device's accepted ports.
+public struct AcceptDevicePortsResponse: Codable, Sendable, Equatable {
+    public let deviceId: Int
+    public let baselinePorts: [Int]
+    public let acceptedAt: String
+    public let resolvedAlertId: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case baselinePorts = "baseline_ports"
+        case acceptedAt = "accepted_at"
+        case resolvedAlertId = "resolved_alert_id"
+    }
+}
+
+/// A port the router reports forwarding from the internet (internet exposure audit).
+///
+/// `mappingDescription` is text the device chose when it asked the router for
+/// the mapping. It is shown as is, as plain text, and never trusted.
+public struct PortMapping: Codable, Sendable, Identifiable, Equatable, Hashable {
+    public let mappingId: Int
+    /// The router's WAN connection service that lists the forward. Two
+    /// forwards that differ only here are the same forward on two internet
+    /// connections. `nil` from an older sensor or for a row no read has
+    /// listed since the upgrade.
+    public let wanService: String?
+    public let protocol_: String
+    public let externalPort: Int
+    public let internalIp: String
+    public let internalPort: Int
+    public let deviceId: Int?
+    public let deviceName: String
+    public let trustStatus: String?
+    public let serviceName: String
+    public let severity: String
+    public let flags: [String]
+    public let mappingDescription: String?
+    public let firstSeen: String
+    public let lastSeen: String
+    public let acceptedAt: String?
+    public let state: String
+    public let canMarkExpected: Bool
+
+    public var id: Int { mappingId }
+
+    public init(
+        mappingId: Int,
+        wanService: String? = nil,
+        protocol_: String = "tcp",
+        externalPort: Int,
+        internalIp: String,
+        internalPort: Int,
+        deviceId: Int? = nil,
+        deviceName: String,
+        trustStatus: String? = nil,
+        serviceName: String,
+        severity: String = "medium",
+        flags: [String] = [],
+        mappingDescription: String? = nil,
+        firstSeen: String,
+        lastSeen: String,
+        acceptedAt: String? = nil,
+        state: String = "active",
+        canMarkExpected: Bool = true
+    ) {
+        self.mappingId = mappingId
+        self.wanService = wanService
+        self.protocol_ = protocol_
+        self.externalPort = externalPort
+        self.internalIp = internalIp
+        self.internalPort = internalPort
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.trustStatus = trustStatus
+        self.serviceName = serviceName
+        self.severity = severity
+        self.flags = flags
+        self.mappingDescription = mappingDescription
+        self.firstSeen = firstSeen
+        self.lastSeen = lastSeen
+        self.acceptedAt = acceptedAt
+        self.state = state
+        self.canMarkExpected = canMarkExpected
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mappingId = "mapping_id"
+        case wanService = "wan_service"
+        case protocol_ = "protocol"
+        case externalPort = "external_port"
+        case internalIp = "internal_ip"
+        case internalPort = "internal_port"
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+        case trustStatus = "trust_status"
+        case serviceName = "service_name"
+        case severity
+        case flags
+        case mappingDescription = "description"
+        case firstSeen = "first_seen"
+        case lastSeen = "last_seen"
+        case acceptedAt = "accepted_at"
+        case state
+        case canMarkExpected = "can_mark_expected"
+    }
+
+    /// "Internet 2222 → 22/tcp", the forward as the router reports it.
+    public var forwardLabel: String {
+        "Internet \(externalPort) \u{2192} \(internalPort)/\(protocol_)"
+    }
+
+    /// "Open", "Expected", or "Closed".
+    public var stateLabel: String {
+        switch state {
+        case "active": return "Open"
+        case "accepted": return "Expected"
+        case "removed": return "Closed"
+        default: return state.capitalized
+        }
+    }
+
+    /// Why this forward is graded High beyond its service, for display.
+    public var flagLabels: [String] {
+        flags.map { flag in
+            switch flag {
+            case "sensor_or_decoy": return "Reaches the sensor or a decoy"
+            case "unknown_device": return "Unknown device"
+            case "unapproved_device": return "Device not approved"
+            default: return flag.replacingOccurrences(of: "_", with: " ").capitalized
+            }
+        }
+    }
+}
+
+/// "Connection 1", "Connection 2": the names the app gives the router's
+/// internet connections. The router's service identities mean nothing to a
+/// person, so they are numbered in a stable order instead.
+///
+/// The numbering is made once, from the open forwards the exposure status
+/// reports (the dashboard card's list), and every view that names a
+/// connection uses it, so one connection has one name everywhere. A view
+/// showing a connection that has no open forward, such as an alert's closed
+/// forward, numbers it after the others (``including(_:)``). Names are shown
+/// only when there is more than one connection to tell apart.
+public struct ConnectionNames: Sendable, Equatable {
+    /// Service identities in numbering order.
+    private let services: [String]
+
+    public init(openMappings: [PortMapping]) {
+        services = Set(openMappings.compactMap(\.wanService)).sorted()
+    }
+
+    private init(services: [String]) {
+        self.services = services
+    }
+
+    /// The same numbering, with any connection of ``mappings`` it lacks
+    /// numbered after the rest.
+    public func including(_ mappings: [PortMapping]) -> ConnectionNames {
+        let known = Set(services)
+        let extra = Set(mappings.compactMap(\.wanService)).subtracting(known).sorted()
+        return ConnectionNames(services: services + extra)
+    }
+
+    /// The name of the connection ``mapping`` is on, or nil when there is
+    /// only one connection or the router did not say which.
+    public func name(for mapping: PortMapping) -> String? {
+        guard services.count > 1,
+              let service = mapping.wanService,
+              let index = services.firstIndex(of: service) else { return nil }
+        return "Connection \(index + 1)"
+    }
+}
+
+/// What the router reports forwarding now, and its router-wide findings.
+public struct InternetExposureStatus: Codable, Sendable, Equatable {
+    public let establishedAt: String?
+    public let lastRunAt: String?
+    public let lastStatus: String?
+    public let lastReadComplete: Bool?
+    public let upnpEnabled: Bool?
+    public let natpmpEnabled: Bool?
+    public let mappings: [PortMapping]
+
+    public init(
+        establishedAt: String? = nil,
+        lastRunAt: String? = nil,
+        lastStatus: String? = nil,
+        lastReadComplete: Bool? = nil,
+        upnpEnabled: Bool? = nil,
+        natpmpEnabled: Bool? = nil,
+        mappings: [PortMapping] = []
+    ) {
+        self.establishedAt = establishedAt
+        self.lastRunAt = lastRunAt
+        self.lastStatus = lastStatus
+        self.lastReadComplete = lastReadComplete
+        self.upnpEnabled = upnpEnabled
+        self.natpmpEnabled = natpmpEnabled
+        self.mappings = mappings
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case establishedAt = "established_at"
+        case lastRunAt = "last_run_at"
+        case lastStatus = "last_status"
+        case lastReadComplete = "last_read_complete"
+        case upnpEnabled = "upnp_enabled"
+        case natpmpEnabled = "natpmp_enabled"
+        case mappings
+    }
+
+    /// The forwards the router reports open now: the dashboard card's list.
+    public var openMappings: [PortMapping] {
+        mappings.filter { $0.state == "active" }
+    }
+
+    /// The app's names for the router's internet connections, numbered from
+    /// ``openMappings``.
+    public var connectionNames: ConnectionNames {
+        ConnectionNames(openMappings: openMappings)
+    }
+
+    /// One line on where the audit stands, or nil when it read the router.
+    public var auditNote: String? {
+        switch lastStatus {
+        case nil:
+            return "Not checked yet. The first check runs shortly after the sensor's first scan."
+        case "no_gateway":
+            return "The sensor has not verified your router's address, so it has not asked the router."
+        case "gateway_unverified":
+            return "Skipped: Router Guard has not confirmed this router, or reports that it changed. The sensor does not ask a router it cannot vouch for. Check Router Guard in Settings and any Router Guard alert."
+        case "timeout":
+            return "The router did not finish answering. The next cycle tries again."
+        case "no_upnp":
+            return "Your router does not offer UPnP port mapping, so devices cannot open ports through it."
+        case "discovery_silent":
+            return "No device on your network answered the sensor's UPnP search, so it could not check your router. A VPN or a network privacy setting on the sensor's computer can cause this. The last known forwards are kept."
+        case "description_unreadable":
+            return "Your router answered the sensor's UPnP search, but the sensor could not read its UPnP description, so it could not check the router. The last known forwards and findings are kept, and the next cycle tries again."
+        case "error":
+            return "The last check failed before it reached the router. The next cycle tries again."
+        default:
+            return nil
+        }
+    }
+}
+
+/// The sensor's answer to marking a port forward Expected.
+public struct MarkMappingExpectedResponse: Codable, Sendable, Equatable {
+    public let mappingId: Int
+    public let acceptedAt: String
+    public let resolvedAlertIds: [Int]
+    public let updatedAlertIds: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case mappingId = "mapping_id"
+        case acceptedAt = "accepted_at"
+        case resolvedAlertIds = "resolved_alert_ids"
+        case updatedAlertIds = "updated_alert_ids"
+    }
+}
+
 public struct NetworkPortDevice: Codable, Sendable, Identifiable, Equatable, Hashable {
     public var id: Int { deviceId }
     public let deviceId: Int
@@ -690,6 +1016,8 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
     public let deviceCount: Int?
     public let riskDescription: String?
     public let remediation: String?
+    /// Each delivery method's latest state for this alert (GET /alerts/{id} only).
+    public let deliveries: [AlertDeliveryEntry]?
 
     public init(
         id: Int,
@@ -710,7 +1038,8 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
         affectedDevices: [AffectedDevice]? = nil,
         deviceCount: Int? = nil,
         riskDescription: String? = nil,
-        remediation: String? = nil
+        remediation: String? = nil,
+        deliveries: [AlertDeliveryEntry]? = nil
     ) {
         self.id = id
         self.incidentId = incidentId
@@ -731,6 +1060,7 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
         self.deviceCount = deviceCount
         self.riskDescription = riskDescription
         self.remediation = remediation
+        self.deliveries = deliveries
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -757,6 +1087,48 @@ public struct AlertDetail: Codable, Sendable, Identifiable, Equatable, Hashable 
         case deviceCount = "device_count"
         case riskDescription = "risk_description"
         case remediation
+        case deliveries
+    }
+}
+
+/// One delivery method's latest state for an alert. ``lastError`` is an
+/// exception class name; the sensor never sends message text or a URL.
+public struct AlertDeliveryEntry: Codable, Sendable, Equatable, Hashable {
+    public let method: String
+    public let label: String
+    public let state: String
+    public let attempts: Int
+    public let lastError: String?
+    public let enqueuedAt: String
+    public let deliveredAt: String?
+    public let finishedAt: String?
+
+    public init(
+        method: String,
+        label: String,
+        state: String,
+        attempts: Int,
+        lastError: String? = nil,
+        enqueuedAt: String,
+        deliveredAt: String? = nil,
+        finishedAt: String? = nil
+    ) {
+        self.method = method
+        self.label = label
+        self.state = state
+        self.attempts = attempts
+        self.lastError = lastError
+        self.enqueuedAt = enqueuedAt
+        self.deliveredAt = deliveredAt
+        self.finishedAt = finishedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case method, label, state, attempts
+        case lastError = "last_error"
+        case enqueuedAt = "enqueued_at"
+        case deliveredAt = "delivered_at"
+        case finishedAt = "finished_at"
     }
 }
 
@@ -1394,6 +1766,11 @@ public struct StatusResponse: Codable, Sendable {
     public let alertCount: Int
     public let eventSeq: Int?
     public let deepDecoy: DeepDecoyStatus?
+    /// Queued delivery methods' health. Absent from sensors before durable delivery.
+    public let alertDelivery: [AlertDeliveryStatus]?
+    /// When detection was last proven end to end. `nil` from a sensor that
+    /// predates the tripwire self-test.
+    public let tripwire: TripwireStatus?
 
     public init(
         profile: String,
@@ -1404,7 +1781,9 @@ public struct StatusResponse: Codable, Sendable {
         version: String? = nil,
         apiProtocolVersion: Int? = nil,
         eventSeq: Int? = nil,
-        deepDecoy: DeepDecoyStatus? = nil
+        deepDecoy: DeepDecoyStatus? = nil,
+        alertDelivery: [AlertDeliveryStatus]? = nil,
+        tripwire: TripwireStatus? = nil
     ) {
         self.version = version
         self.apiProtocolVersion = apiProtocolVersion
@@ -1415,6 +1794,26 @@ public struct StatusResponse: Codable, Sendable {
         self.alertCount = alertCount
         self.eventSeq = eventSeq
         self.deepDecoy = deepDecoy
+        self.alertDelivery = alertDelivery
+        self.tripwire = tripwire
+    }
+
+    /// The same status with a different profile or alert count; everything
+    /// else, the tripwire summary included, carries over.
+    public func replacing(profile: String? = nil, alertCount: Int? = nil) -> StatusResponse {
+        StatusResponse(
+            profile: profile ?? self.profile,
+            learningMode: learningMode,
+            deviceCount: deviceCount,
+            decoyCount: decoyCount,
+            alertCount: alertCount ?? self.alertCount,
+            version: version,
+            apiProtocolVersion: apiProtocolVersion,
+            eventSeq: eventSeq,
+            deepDecoy: deepDecoy,
+            alertDelivery: alertDelivery,
+            tripwire: tripwire
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1427,6 +1826,45 @@ public struct StatusResponse: Codable, Sendable {
         case alertCount = "alert_count"
         case eventSeq = "event_seq"
         case deepDecoy = "deep_decoy"
+        case alertDelivery = "alert_delivery"
+        case tripwire
+    }
+}
+
+/// One queued alert delivery method's health, from GET /system/status.
+public struct AlertDeliveryStatus: Codable, Sendable, Equatable {
+    public let method: String
+    public let label: String
+    public let pending: Int
+    public let failingSince: String?
+    public let lastDeliveredAt: String?
+    public let expired24h: Int
+    public let dropped24h: Int
+
+    public init(
+        method: String,
+        label: String,
+        pending: Int,
+        failingSince: String? = nil,
+        lastDeliveredAt: String? = nil,
+        expired24h: Int = 0,
+        dropped24h: Int = 0
+    ) {
+        self.method = method
+        self.label = label
+        self.pending = pending
+        self.failingSince = failingSince
+        self.lastDeliveredAt = lastDeliveredAt
+        self.expired24h = expired24h
+        self.dropped24h = dropped24h
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case method, label, pending
+        case failingSince = "failing_since"
+        case lastDeliveredAt = "last_delivered_at"
+        case expired24h = "expired_24h"
+        case dropped24h = "dropped_24h"
     }
 }
 
@@ -1991,5 +2429,400 @@ public struct MimicDeployResponse: Codable, Sendable {
         }
         let noun = deployed == 1 ? "mimic" : "mimics"
         return "Deployed \(deployed) \(noun)."
+    }
+}
+
+
+// MARK: - Router Guard (network identity pins)
+
+/// The inventory device the sensor matched to a pinned identity.
+public struct NetworkPinDevice: Codable, Sendable, Equatable, Hashable {
+    public let deviceId: Int
+    public let displayName: String?
+    public let vendor: String?
+    public let ipAddress: String?
+    public let macAddress: String?
+
+    public init(
+        deviceId: Int,
+        displayName: String? = nil,
+        vendor: String? = nil,
+        ipAddress: String? = nil,
+        macAddress: String? = nil
+    ) {
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.vendor = vendor
+        self.ipAddress = ipAddress
+        self.macAddress = macAddress
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case displayName = "display_name"
+        case vendor
+        case ipAddress = "ip_address"
+        case macAddress = "mac_address"
+    }
+}
+
+/// One accepted network identity: the gateway, the DHCP servers, the DNS
+/// resolvers, or the IPv6 routers. `confirmed` is false for a value the
+/// sensor pinned on first use that no operator has confirmed yet.
+public struct NetworkPin: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let kind: String
+    public let value: AnyCodableValue
+    public let acceptedAt: String
+    public let confirmed: Bool
+    public let device: NetworkPinDevice?
+
+    public var id: String { kind }
+
+    public init(
+        kind: String,
+        value: AnyCodableValue,
+        acceptedAt: String,
+        confirmed: Bool,
+        device: NetworkPinDevice? = nil
+    ) {
+        self.kind = kind
+        self.value = value
+        self.acceptedAt = acceptedAt
+        self.confirmed = confirmed
+        self.device = device
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(acceptedAt)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case value
+        case acceptedAt = "accepted_at"
+        case confirmed
+        case device
+    }
+}
+
+public struct NetworkPinsResponse: Codable, Sendable, Equatable {
+    public let pins: [NetworkPin]
+
+    public init(pins: [NetworkPin]) {
+        self.pins = pins
+    }
+}
+
+/// "This was me": accept what the sensor currently observes, or confirm a
+/// first-use pin. The sensor refuses a value it is not currently seeing.
+public struct NetworkPinAcceptRequest: Codable, Sendable, Equatable {
+    public let kind: String
+    public let value: AnyCodableValue
+
+    public init(kind: String, value: AnyCodableValue) {
+        self.kind = kind
+        self.value = value
+    }
+}
+
+public struct NetworkPinAcceptResponse: Codable, Sendable, Equatable {
+    public let pin: NetworkPin
+    public let resolvedAlertId: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case pin
+        case resolvedAlertId = "resolved_alert_id"
+    }
+}
+
+// MARK: - Tripwire self-test
+
+/// One thing the last self-test found broken: a decoy at a stage, or a
+/// delivery method (stage 4).
+public struct TripwireFailure: Codable, Sendable, Equatable {
+    public let decoyId: Int?
+    public let method: String?
+    public let name: String?
+    /// The port the decoy is published on. A fake host publishes several
+    /// services under one name, so the port says which one failed.
+    public let port: Int?
+    public let stage: Int?
+    public let stageName: String?
+    public let reason: String?
+
+    public init(
+        decoyId: Int? = nil,
+        method: String? = nil,
+        name: String? = nil,
+        port: Int? = nil,
+        stage: Int? = nil,
+        stageName: String? = nil,
+        reason: String? = nil
+    ) {
+        self.decoyId = decoyId
+        self.method = method
+        self.name = name
+        self.port = port
+        self.stage = stage
+        self.stageName = stageName
+        self.reason = reason
+    }
+
+    /// "docs.local port 445 (listener)", "Dev Server (alert path)", or
+    /// "slack (delivery)".
+    public var label: String {
+        var subject = name ?? method ?? "Decoy"
+        if name != nil, let port, port > 0 {
+            subject += " port \(port)"
+        }
+        guard let stageName, !stageName.isEmpty else { return subject }
+        return "\(subject) (\(stageName))"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case decoyId = "decoy_id"
+        case method, name, port, stage
+        case stageName = "stage_name"
+        case reason
+    }
+}
+
+/// The `tripwire` block of `GET /system/status`.
+public struct TripwireStatus: Codable, Sendable, Equatable {
+    public let lastPassedAt: String?
+    public let lastRunAt: String?
+    public let result: String?
+    public let failing: [TripwireFailure]
+    public let stale: Bool
+
+    public init(
+        lastPassedAt: String? = nil,
+        lastRunAt: String? = nil,
+        result: String? = nil,
+        failing: [TripwireFailure] = [],
+        stale: Bool = false
+    ) {
+        self.lastPassedAt = lastPassedAt
+        self.lastRunAt = lastRunAt
+        self.result = result
+        self.failing = failing
+        self.stale = stale
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        lastPassedAt = try container.decodeIfPresent(String.self, forKey: .lastPassedAt)
+        lastRunAt = try container.decodeIfPresent(String.self, forKey: .lastRunAt)
+        result = try container.decodeIfPresent(String.self, forKey: .result)
+        failing = try container.decodeIfPresent([TripwireFailure].self, forKey: .failing) ?? []
+        stale = try container.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case lastPassedAt = "last_passed_at"
+        case lastRunAt = "last_run_at"
+        case result, failing, stale
+    }
+}
+
+public struct SelfTestDecoyResult: Codable, Sendable, Equatable, Identifiable {
+    public let decoyId: Int
+    public let name: String
+    public let decoyType: String
+    public let address: String
+    public let port: Int
+    public let status: String
+    public let lastStagePassed: Int
+    public let failedStage: Int?
+    public let reason: String?
+
+    public var id: Int { decoyId }
+
+    enum CodingKeys: String, CodingKey {
+        case decoyId = "decoy_id"
+        case name
+        case decoyType = "decoy_type"
+        case address, port, status
+        case lastStagePassed = "last_stage_passed"
+        case failedStage = "failed_stage"
+        case reason
+    }
+}
+
+public struct SelfTestDeliveryCheck: Codable, Sendable, Equatable {
+    public let method: String
+    public let ok: Bool
+    public let source: String
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case method, ok, source, error
+    }
+}
+
+/// One run, as `POST /system/self-test` and the app ticket result return it.
+public struct SelfTestRunResult: Codable, Sendable, Equatable {
+    public let runId: Int?
+    public let mode: String
+    public let result: String
+    public let startedAt: String
+    public let finishedAt: String
+    public let reason: String?
+    public let decoys: [SelfTestDecoyResult]
+    public let delivery: [SelfTestDeliveryCheck]
+    public let failing: [TripwireFailure]
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case mode, result
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case reason, decoys, delivery, failing
+    }
+}
+
+/// Per decoy service: when a local run last proved it, and when this Mac
+/// last proved the LAN path to it.
+public struct SelfTestDecoyVerification: Codable, Sendable, Equatable, Identifiable {
+    public let decoyId: Int
+    public let name: String
+    public let decoyType: String
+    public let address: String
+    public let port: Int
+    public let lastVerifiedAt: String?
+    public let lanVerifiedAt: String?
+    public let lastResult: String?
+    public let failedStage: Int?
+    public let reason: String?
+
+    public var id: Int { decoyId }
+
+    public init(
+        decoyId: Int,
+        name: String,
+        decoyType: String,
+        address: String,
+        port: Int,
+        lastVerifiedAt: String? = nil,
+        lanVerifiedAt: String? = nil,
+        lastResult: String? = nil,
+        failedStage: Int? = nil,
+        reason: String? = nil
+    ) {
+        self.decoyId = decoyId
+        self.name = name
+        self.decoyType = decoyType
+        self.address = address
+        self.port = port
+        self.lastVerifiedAt = lastVerifiedAt
+        self.lanVerifiedAt = lanVerifiedAt
+        self.lastResult = lastResult
+        self.failedStage = failedStage
+        self.reason = reason
+    }
+
+    /// Fake hosts sit behind proxy ARP and port forwarding, which only a
+    /// probe from another machine crosses.
+    public var isFakeHost: Bool { decoyType == "mimic" || decoyType == "deep" }
+
+    enum CodingKeys: String, CodingKey {
+        case decoyId = "decoy_id"
+        case name
+        case decoyType = "decoy_type"
+        case address, port
+        case lastVerifiedAt = "last_verified_at"
+        case lanVerifiedAt = "lan_verified_at"
+        case lastResult = "last_result"
+        case failedStage = "failed_stage"
+        case reason
+    }
+}
+
+/// `GET /system/self-test`.
+public struct SelfTestDetail: Codable, Sendable, Equatable {
+    public let summary: TripwireStatus
+    public let decoys: [SelfTestDecoyVerification]
+    public let lanTestAvailable: Bool
+    public let nextScheduledAt: String?
+
+    public init(
+        summary: TripwireStatus,
+        decoys: [SelfTestDecoyVerification] = [],
+        lanTestAvailable: Bool = false,
+        nextScheduledAt: String? = nil
+    ) {
+        self.summary = summary
+        self.decoys = decoys
+        self.lanTestAvailable = lanTestAvailable
+        self.nextScheduledAt = nextScheduledAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        summary = try TripwireStatus(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        decoys = try container.decodeIfPresent(
+            [SelfTestDecoyVerification].self, forKey: .decoys
+        ) ?? []
+        lanTestAvailable = try container.decodeIfPresent(Bool.self, forKey: .lanTestAvailable) ?? false
+        nextScheduledAt = try container.decodeIfPresent(String.self, forKey: .nextScheduledAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try summary.encode(to: encoder)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(decoys, forKey: .decoys)
+        try container.encode(lanTestAvailable, forKey: .lanTestAvailable)
+        try container.encodeIfPresent(nextScheduledAt, forKey: .nextScheduledAt)
+    }
+
+    /// Verification for one decoy row. A fake host's card covers several
+    /// service rows; it is only as verified as its least recent service.
+    public func verification(forDecoyIDs ids: [Int]) -> SelfTestDecoyVerification? {
+        let matches = decoys.filter { ids.contains($0.decoyId) }
+        guard !matches.isEmpty else { return nil }
+        if let failed = matches.first(where: { $0.lastResult == "failed" }) {
+            return failed
+        }
+        if matches.contains(where: { $0.lastVerifiedAt == nil }) {
+            return matches.first(where: { $0.lastVerifiedAt == nil })
+        }
+        return matches.min { ($0.lastVerifiedAt ?? "") < ($1.lastVerifiedAt ?? "") }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case decoys
+        case lanTestAvailable = "lan_test_available"
+        case nextScheduledAt = "next_scheduled_at"
+    }
+}
+
+/// `POST /system/self-test/ticket`. It names only the port this Mac bound;
+/// the sensor draws which fake host the run probes.
+public struct SelfTestTicketRequest: Encodable, Sendable {
+    public let sourcePort: Int
+
+    public init(sourcePort: Int) {
+        self.sourcePort = sourcePort
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourcePort = "source_port"
+    }
+}
+
+public struct SelfTestTicket: Codable, Sendable, Equatable {
+    public let nonce: String
+    public let decoyId: Int
+    public let name: String
+    public let address: String
+    public let port: Int
+    public let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case nonce
+        case decoyId = "decoy_id"
+        case name, address, port
+        case expiresAt = "expires_at"
     }
 }

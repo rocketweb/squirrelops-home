@@ -1675,8 +1675,13 @@ func buildPFRules(
         // second LAN interface through a stale or forged neighbor entry. If the
         // block were scoped only to `interface`, those packets could reach
         // wildcard-bound host services and make the mimic mirror the real Mac.
+        //
+        // Loopback is the one exception. A packet arrives on lo0 only from a
+        // process on this Mac, never from a neighbor, so passing it there
+        // exposes nothing to the LAN. The sensor's detection self-test
+        // reaches each decoy over lo0; blocking it there failed every probe.
         filterRules.append(
-            "block drop in quick inet from any to \(ip)"
+            "block drop in quick on ! lo0 inet from any to \(ip)"
         )
     }
 

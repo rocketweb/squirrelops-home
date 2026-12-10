@@ -128,6 +128,20 @@ enum ARPScanner {
         return ips
     }
 
+    /// Whether a MAC is a group address: broadcast (ff:ff:ff:ff:ff:ff) or
+    /// multicast. The I/G bit, the low bit of the first octet, marks both.
+    /// Accepts the unpadded octets `arp -an` prints. A string that is not a
+    /// six-octet MAC is not judged here.
+    static func isGroupMAC(_ mac: String) -> Bool {
+        let octets = mac.split(separator: ":", omittingEmptySubsequences: false)
+        guard octets.count == 6,
+              octets.allSatisfy({ (1...2).contains($0.count) && UInt8($0, radix: 16) != nil }),
+              let first = UInt8(octets[0], radix: 16) else {
+            return false
+        }
+        return first & 0x01 == 0x01
+    }
+
     /// Parse `arp -an` output, filtering to the target subnet.
     static func parseARPTable(
         _ output: String,
@@ -166,6 +180,11 @@ enum ARPScanner {
 
             // Skip incomplete entries
             if mac == "(incomplete)" { continue }
+
+            // Skip the subnet broadcast and multicast group entries. They
+            // are not hosts. The sensor applies the same rule where results
+            // enter inventory; this keeps them out of the reply as well.
+            if isGroupMAC(mac) { continue }
 
             // Check if IP is in subnet
             let octets = ip.split(separator: ".").compactMap { UInt32($0) }

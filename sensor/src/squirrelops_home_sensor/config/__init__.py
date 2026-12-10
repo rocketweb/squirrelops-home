@@ -7,13 +7,14 @@ nesting (e.g., SQUIRRELOPS_NETWORK__SCAN_INTERVAL=120).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import pathlib
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,34 @@ class SensorConfig(StrictConfigModel):
     port: int = Field(default=8443, ge=1, le=65535)
     tls: TLSConfig = Field(default_factory=TLSConfig)
     secret_passphrase: str | None = None
+    # Operator opt-in. Empty means automatic: the helper-verified LAN address
+    # and 127.0.0.1 on macOS, the private bridge address and 127.0.0.1 in the
+    # constrained Linux deployment. A list replaces that choice exactly. Read
+    # from the configuration file or SQUIRRELOPS_SENSOR__BIND_ADDRESSES (comma
+    # separated); never written by PUT /config.
+    bind_addresses: list[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("bind_addresses", mode="before")
+    @classmethod
+    def _split_bind_addresses(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        return value
+
+    @field_validator("bind_addresses")
+    @classmethod
+    def _literal_bind_addresses(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            try:
+                address = str(ipaddress.ip_address(entry.strip()))
+            except ValueError as error:
+                raise ValueError(
+                    f"sensor.bind_addresses entries must be IP addresses, not {entry!r}"
+                ) from error
+            if address not in normalized:
+                normalized.append(address)
+        return normalized
 
 
 class NetworkConfig(StrictConfigModel):
@@ -55,6 +84,15 @@ class NetworkConfig(StrictConfigModel):
 class DecoyConfig(StrictConfigModel):
     max_decoys: int = Field(default=3, ge=0, le=64)
     health_check_interval: int = Field(default=1800, ge=1, le=86400)
+    # Automatic restarts of a crashed classic listener: the first at the
+    # failed health check, the rest spread evenly over restart_window_seconds,
+    # so the window does not depend on health_check_interval. A listener whose
+    # restart failed shows degraded at once; one still down after every
+    # attempt is retried every 30 minutes. 0 turns automatic restarts off: the
+    # listener is marked degraded at its first failed check and held, across
+    # sensor restarts, until the operator restarts or enables it. 2.2.1
+    # accepted 0 without scheduling checks, so it must keep loading after an
+    # upgrade.
     restart_max_attempts: int = Field(default=3, ge=0, le=20)
     restart_window_seconds: int = Field(default=300, ge=1, le=86400)
     deep_enabled: bool = True
@@ -116,10 +154,22 @@ class ScoutsConfig(StrictConfigModel):
         return self
 
 
+class ExposureAuditConfig(StrictConfigModel):
+    """The internet exposure audit's own schedule, independent of Scouts."""
+
+    interval_minutes: int = Field(default=30, ge=5, le=1440)
+
+
 class HomeAssistantConfig(StrictConfigModel):
     enabled: bool = False
     url: str = Field(default="", max_length=2048)
     token: str = Field(default="", max_length=8192)
+
+
+class TripwiresConfig(StrictConfigModel):
+    """Detections that add traffic from the sensor host. Off until enabled."""
+
+    name_poisoning: bool = False
 
 
 class LearningModeConfig(StrictConfigModel):
@@ -185,6 +235,8 @@ class Settings(BaseModel):
     profiles: ProfilesConfig = Field(default_factory=ProfilesConfig)
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
     scouts: ScoutsConfig = Field(default_factory=ScoutsConfig)
+    exposure_audit: ExposureAuditConfig = Field(default_factory=ExposureAuditConfig)
+    tripwires: TripwiresConfig = Field(default_factory=TripwiresConfig)
     learning_mode: LearningModeConfig = Field(default_factory=LearningModeConfig)
     pairing: PairingConfig = Field(default_factory=PairingConfig)
     alert_methods: dict[str, Any] = Field(default_factory=dict)

@@ -15,6 +15,7 @@ random-looking value is itself a tell.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -26,7 +27,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from squirrelops_home_sensor.decoys import corpora
 
-PROFILE_SCHEMA = "squirrelops.decoy-profile/1"
+PROFILE_SCHEMA = "squirrelops.decoy-profile/3"
 
 _MIN_SEED_BYTES = 32
 _DOMAIN = b"squirrelops.decoy.v1"
@@ -64,14 +65,18 @@ def _uniform(key: bytes, n: int) -> int:
     return int.from_bytes(key[:8], "big") % n
 
 
-def _weighted(key: bytes, entries: list[dict[str, Any]]) -> str:
+def _weighted_entry(key: bytes, entries: list[dict[str, Any]]) -> dict[str, Any]:
     total = sum(int(entry["weight"]) for entry in entries)
     point = _uniform(key, total)
     for entry in entries:
         point -= int(entry["weight"])
         if point < 0:
-            return str(entry["version"])
-    return str(entries[-1]["version"])
+            return entry
+    return entries[-1]
+
+
+def _weighted(key: bytes, entries: list[dict[str, Any]]) -> str:
+    return str(_weighted_entry(key, entries)["version"])
 
 
 @cache
@@ -99,8 +104,9 @@ class DecoyProfile:
     framework_version: str | None
     hostname: str
     app_version: str
-    uptime_seconds: int
     listing: tuple[ListingEntry, ...] = ()
+    project_root: str | None = None
+    """The dev server's project directory, which its error pages name."""
     schema: str = field(default=PROFILE_SCHEMA)
 
     def to_json(self) -> str:
@@ -132,11 +138,15 @@ def compile_profile(
     decoy_type: str,
     decoy_id: int,
     password_filename: str = "passwords.txt",
+    host_platform: str | None = None,
 ) -> DecoyProfile:
     """Compile the profile for one decoy on one install.
 
     ``decoy_id`` is part of every derivation so two decoys of the same type on
-    one install do not present the same values.
+    one install do not present the same values. ``host_platform`` is the
+    ``sys.platform`` of the machine the decoy answers from (this one when not
+    given): the dev server's project directory is a home directory of that
+    operating system.
     """
     if decoy_type not in _CLASSIC_TYPES:
         raise ValueError(f"no profile compiler for decoy type {decoy_type!r}")
@@ -152,7 +162,6 @@ def compile_profile(
         else str(_uniform(key("app_version", str(index)), 20))
         for index in range(3)
     )
-    uptime_seconds = 60 + _uniform(key("uptime"), 90 * 86400 - 60)
 
     if decoy_type == "file_share":
         version = _weighted(key("server_version"), versions["nginx"])
@@ -165,7 +174,6 @@ def compile_profile(
             framework_version=None,
             hostname="",
             app_version=app_version,
-            uptime_seconds=uptime_seconds,
             listing=_compile_listing(key, password_filename),
         )
 
@@ -179,7 +187,7 @@ def compile_profile(
             framework_version=_weighted(key("framework_version"), versions["next"]),
             hostname="",
             app_version=app_version,
-            uptime_seconds=uptime_seconds,
+            project_root=_compile_project_root(key, host_platform or sys.platform),
         )
 
     hostnames = _corpus("hostnames")["home_assistant"]
@@ -192,8 +200,24 @@ def compile_profile(
         framework_version=None,
         hostname=hostnames[_uniform(key("hostname"), len(hostnames))],
         app_version=app_version,
-        uptime_seconds=uptime_seconds,
     )
+
+
+def _compile_project_root(key, host_platform: str) -> str:
+    """A project directory in a home directory of the sensor's operating system.
+
+    ``/home/<user>/<parent>/<app>`` on Linux, ``/Users/<user>/<parent>/<app>``
+    elsewhere. A Linux host whose error pages name a macOS home is a tell.
+    The draws are the same on both, so only the home and the parent differ.
+    """
+    paths = _corpus("dev_paths")
+    linux = host_platform.startswith("linux")
+    home = "/home" if linux else "/Users"
+    parents = paths["parents"]["linux" if linux else "macos"]
+    user = paths["users"][_uniform(key("project_root", "user"), len(paths["users"]))]
+    parent = str(_weighted_entry(key("project_root", "parent"), parents)["value"])
+    app = paths["apps"][_uniform(key("project_root", "app"), len(paths["apps"]))]
+    return f"{home}/{user}/{parent}/{app}"
 
 
 def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:
@@ -237,3 +261,226 @@ def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:
             for index, entry in enumerate(entries)
         ]
     return tuple(entries)
+
+
+# -- Name-probe profile ---------------------------------------------------------
+
+# Shapes a stray lookup takes on a real network: a mistyped hostname, a stale
+# name built from words this LAN already uses, an old appliance or share name.
+NAME_PROBE_SHAPES = ("typo", "stale", "legacy")
+_SEPARATORS = ("-", "", "_")
+_SEPARATOR_WEIGHTS = (14, 5, 1)
+
+
+@dataclass(frozen=True)
+class NameProbeProfile:
+    """Per-install distribution the name-probe draws from.
+
+    The profile fixes the shape of this install's lookups and their rhythm.
+    Each probe then draws inside it with the CSPRNG, so the profile says what
+    an install's stray lookups tend to look like without making any one of
+    them predictable.
+    """
+
+    shape_weights: tuple[tuple[str, int], ...]
+    separator: str
+    suffix_percent: int
+    devices: tuple[str, ...]
+    places: tuple[str, ...]
+    legacy: tuple[str, ...]
+    qualifiers: tuple[str, ...]
+    mean_interval_seconds: int
+    min_interval_seconds: int
+    confirm_delay_seconds: tuple[int, int]
+    # How often a second lookup follows the first within the confirm delay.
+    # Drawn before the first is sent, so an answer never changes it.
+    follow_up_percent: int
+    # How often an answered lookup is followed by a connection to the address,
+    # as the program that asked would make. Drawn before the lookup is sent.
+    connect_back_percent: int
+    # How many earlier names this install keeps asking for, the way a host
+    # keeps looking for a retired printer or an old share, how long on
+    # average before each comes back, and how long each keeps coming back.
+    recurring_slots: int
+    recurring_mean_gap_seconds: int
+    recurring_life_seconds: tuple[int, int]
+    # The install's own night, used until the sensor has learned when this
+    # LAN is busy: a quiet window in local time, and the share of the busy
+    # rate that rounds keep inside it.
+    quiet_start_minutes: int
+    quiet_minutes: int
+    quiet_percent: int
+
+
+def compile_name_probe_profile(seed: bytes) -> NameProbeProfile:
+    """Compile the name-probe distribution for one install."""
+
+    def key(*parts: str) -> bytes:
+        return derive_key(seed, "name_probe", *parts)
+
+    corpus = _corpus("lookup_names")
+
+    def subset(field_name: str, keep_percent: int) -> tuple[str, ...]:
+        entries = list(corpus[field_name])
+        kept = tuple(
+            entry
+            for index, entry in enumerate(entries)
+            if _uniform(key("subset", field_name, str(index)), 100) < keep_percent
+        )
+        # Never empty: an install with no stems would fall back to one shape.
+        return kept or (entries[_uniform(key("subset", field_name, "floor"), len(entries))],)
+
+    separator_point = _uniform(key("separator"), sum(_SEPARATOR_WEIGHTS))
+    separator = _SEPARATORS[-1]
+    for candidate, weight in zip(_SEPARATORS, _SEPARATOR_WEIGHTS, strict=True):
+        separator_point -= weight
+        if separator_point < 0:
+            separator = candidate
+            break
+
+    low = 15 + _uniform(key("confirm", "low"), 61)
+    high = 150 + _uniform(key("confirm", "high"), 451)
+    return NameProbeProfile(
+        shape_weights=tuple(
+            (shape, 1 + _uniform(key("shape", shape), 10)) for shape in NAME_PROBE_SHAPES
+        ),
+        separator=separator,
+        suffix_percent=10 + _uniform(key("suffix"), 36),
+        devices=subset("devices", 55 + _uniform(key("keep", "devices"), 31)),
+        places=subset("places", 55 + _uniform(key("keep", "places"), 31)),
+        legacy=subset("legacy", 40 + _uniform(key("keep", "legacy"), 41)),
+        qualifiers=subset("qualifiers", 50 + _uniform(key("keep", "qualifiers"), 41)),
+        # A handful of lookups a day: the mean gap is three to eight hours,
+        # averaged over the day; the daily rhythm decides when they fall.
+        mean_interval_seconds=3 * 3600 + _uniform(key("interval", "mean"), 5 * 3600 + 1),
+        min_interval_seconds=15 * 60 + _uniform(key("interval", "min"), 30 * 60 + 1),
+        confirm_delay_seconds=(low, high),
+        follow_up_percent=30 + _uniform(key("follow_up"), 41),
+        connect_back_percent=50 + _uniform(key("connect_back"), 36),
+        # At least two, so an attacker who answers only names it has heard
+        # before still answers two unrelated ones.
+        recurring_slots=2 + _uniform(key("recurring", "slots"), 3),
+        recurring_mean_gap_seconds=12 * 3600 + _uniform(key("recurring", "gap"), 36 * 3600 + 1),
+        recurring_life_seconds=(
+            (3 + _uniform(key("recurring", "life", "low"), 5)) * 86400,
+            (10 + _uniform(key("recurring", "life", "high"), 21)) * 86400,
+        ),
+        # Starts between 22:00 and 01:30 and lasts six to nine hours.
+        quiet_start_minutes=22 * 60 + _uniform(key("quiet", "start"), 211),
+        quiet_minutes=6 * 60 + _uniform(key("quiet", "length"), 181),
+        quiet_percent=5 + _uniform(key("quiet", "share"), 16),
+    )
+
+
+# -- Honey names ------------------------------------------------------------------
+
+# A honey name is a host that exists only inside one planted bait file. It
+# resolves by multicast (mDNS for ``.local``), so a lookup reaches every host
+# on the segment, the sensor included, and only something that read the file
+# would make one. Names are always two words: a bare ``postgres`` or ``db`` is
+# a name a household device might look up for its own reasons.
+HONEY_NAME_DOMAIN = "local"
+HONEY_NAME_SHAPES = ("stem_qualifier", "prefix_stem")
+_HONEY_SHAPE_WEIGHTS = (3, 2)
+_HONEY_SEPARATORS = ("-", "")
+_HONEY_SEPARATOR_WEIGHTS = (4, 1)
+HONEY_LABEL_MIN = 4
+HONEY_LABEL_MAX = 20
+
+
+def compile_honey_name(
+    seed: bytes, *, decoy_type: str, decoy_id: int, attempt: int = 0
+) -> str:
+    """Draw one decoy's honey name, ``<label>.local``.
+
+    The same seed, decoy and attempt always give the same name. The caller
+    raises ``attempt`` to step past a name that collides with something on the
+    LAN; the result is then persisted, so a restart serves the stored name.
+    """
+    if attempt < 0:
+        raise ValueError("attempt must not be negative")
+
+    def key(*parts: str) -> bytes:
+        return derive_key(
+            seed, "honey_name", decoy_type, str(int(decoy_id)), str(int(attempt)), *parts
+        )
+
+    corpus = _corpus("honey_names")
+    stems: list[str] = corpus["stems"]
+    shape_point = _uniform(key("shape"), sum(_HONEY_SHAPE_WEIGHTS))
+    shape = HONEY_NAME_SHAPES[0] if shape_point < _HONEY_SHAPE_WEIGHTS[0] else HONEY_NAME_SHAPES[1]
+    separator_point = _uniform(key("separator"), sum(_HONEY_SEPARATOR_WEIGHTS))
+    separator = (
+        _HONEY_SEPARATORS[0]
+        if separator_point < _HONEY_SEPARATOR_WEIGHTS[0]
+        else _HONEY_SEPARATORS[1]
+    )
+    stem = stems[_uniform(key("stem"), len(stems))]
+    if shape == "stem_qualifier":
+        qualifiers: list[str] = corpus["qualifiers"]
+        other = qualifiers[_uniform(key("qualifier"), len(qualifiers))]
+        first, second = stem, other
+    else:
+        prefixes: list[str] = corpus["prefixes"]
+        other = prefixes[_uniform(key("prefix"), len(prefixes))]
+        first, second = other, stem
+    # Words run together only before a number ("pg01"); two words with no
+    # separator ("appdbdev") stop reading as a host name.
+    if not separator and not second.isdigit():
+        separator = "-"
+    label = f"{first}{separator}{second}"
+    if not HONEY_LABEL_MIN <= len(label) <= HONEY_LABEL_MAX:
+        label = f"{first}-{second}"[:HONEY_LABEL_MAX].rstrip("-")
+    return f"{label}.{HONEY_NAME_DOMAIN}"
+
+
+# -- .env template ------------------------------------------------------------------
+
+# Earlier releases wrote the same header, database user and name, Redis URL and
+# Sentry project into every dev server's .env, so any copy of the file named
+# the product. These are the non-secret values a real project picks once and
+# keeps; each decoy draws its own.
+
+
+@dataclass(frozen=True)
+class EnvTemplate:
+    """The non-secret values of one dev server's ``.env``."""
+
+    header: str | None
+    db_user: str
+    db_name: str
+    redis_url: str
+    sentry_path: str
+    """What follows ``@`` in ``SENTRY_DSN``: ingest host and project ID."""
+
+
+def compile_env_template(seed: bytes, *, decoy_type: str, decoy_id: int) -> EnvTemplate:
+    """Draw one decoy's ``.env`` template values. Same seed and decoy, same values."""
+
+    def key(*parts: str) -> bytes:
+        return derive_key(seed, "env_template", decoy_type, str(int(decoy_id)), *parts)
+
+    def number(field_name: str, bounds: list[int]) -> int:
+        low, high = int(bounds[0]), int(bounds[1])
+        return low + _uniform(key("sentry", field_name), high - low + 1)
+
+    corpus = _corpus("env_template")
+
+    def pick(field_name: str) -> str:
+        return str(_weighted_entry(key(field_name), corpus[field_name])["value"])
+
+    sentry = _weighted_entry(key("sentry"), corpus["sentry"])
+    org = number("org", sentry["org"]) if "org" in sentry else None
+    if "project_after_org" in sentry:
+        # Projects in the newer ID space are created after their organisation.
+        project = (org or 0) + number("project", sentry["project_after_org"])
+    else:
+        project = number("project", sentry["project"])
+    header = pick("header")
+    return EnvTemplate(
+        header=header or None,
+        db_user=pick("db_user"),
+        db_name=pick("db_name"),
+        redis_url=pick("redis_url"),
+        sentry_path=str(sentry["value"]).format(org=org, project=project),
+    )

@@ -15,8 +15,10 @@ import aiosqlite
 import pytest
 
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.security.analyzer import SecurityInsightAnalyzer
+from tests.fake_event_transactions import add_transactions
 
 
 def _now_iso() -> str:
@@ -70,7 +72,7 @@ def _make_device_dict(
 @pytest.fixture
 async def db():
     """In-memory SQLite DB with full schema (all migrations applied)."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await apply_migrations(conn)
         yield conn
@@ -87,7 +89,7 @@ def mock_event_bus() -> AsyncMock:
         yield
 
     bus.serialized = serialized
-    return bus
+    return add_transactions(bus)
 
 
 # ---------------------------------------------------------------------------

@@ -146,6 +146,7 @@ class AIWorkbenchDecoy(BaseDecoy):
         campaign = await self._campaigns.observe(
             decoy_id=self.decoy_id,
             source_ip=source_ip,
+            source_port=source_port,
             persona_id=self._persona.persona_id,
             evidence=InteractionEvidence(
                 method=request.method,

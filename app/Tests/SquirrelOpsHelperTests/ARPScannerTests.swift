@@ -58,6 +58,38 @@ struct ARPScannerTests {
         #expect(results[1]["ip"] == "192.168.1.2")
     }
 
+    @Test("ARP table parser skips broadcast and multicast entries")
+    func parseARPTableSkipsGroupAddresses() {
+        // macOS lists the LAN broadcast and joined multicast groups in its
+        // ARP table. None of them is a host. MACs print without leading zeros.
+        let output = """
+        ? (192.0.2.1) at 0:0:5e:0:53:1 on en0 ifscope [ethernet]
+        ? (192.0.2.20) at 2:0:5e:0:53:14 on en0 ifscope [ethernet]
+        ? (192.0.2.30) at 1:0:5e:0:53:1e on en0 ifscope permanent [ethernet]
+        ? (192.0.2.40) at 33:33:0:0:0:1 on en0 ifscope permanent [ethernet]
+        ? (192.0.2.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]
+        ? (192.0.2.254) at FF:FF:FF:FF:FF:FF on en0 ifscope [ethernet]
+        """
+
+        let results = ARPScanner.parseARPTable(
+            output,
+            subnet: "192.0.2.0/24",
+            interface: "en0"
+        )
+        #expect(results.map { $0["ip"] } == ["192.0.2.1", "192.0.2.20"])
+    }
+
+    @Test("Group MAC check reads the I/G bit of the first octet")
+    func groupMACDetection() {
+        #expect(ARPScanner.isGroupMAC("ff:ff:ff:ff:ff:ff"))
+        #expect(ARPScanner.isGroupMAC("1:0:5e:0:53:1"))
+        #expect(ARPScanner.isGroupMAC("33:33:0:0:0:1"))
+        #expect(!ARPScanner.isGroupMAC("0:0:5e:0:53:1"))
+        // Locally administered (randomized) unicast sets bit 1, not bit 0.
+        #expect(!ARPScanner.isGroupMAC("2:0:5e:0:53:1"))
+        #expect(!ARPScanner.isGroupMAC("not-a-mac"))
+    }
+
     @Test("Parse arp output with empty string returns empty")
     func parseARPEmpty() {
         let results = ARPScanner.parseARPTable("", subnet: "192.168.1.0/24")

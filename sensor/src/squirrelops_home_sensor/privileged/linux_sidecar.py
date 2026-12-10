@@ -22,12 +22,16 @@ import contextlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
+import secrets
 import socket
 import stat
 import struct
 import subprocess
+import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -35,6 +39,15 @@ from typing import Any
 from zeroconf import ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
 
+from squirrelops_home_sensor.decoys.honey_names import is_honey_name
+from squirrelops_home_sensor.decoys.name_listener import (
+    MAX_BUFFERED_QUERIES,
+    MAX_WATCHED_NAMES,
+    MdnsReceiver,
+    NameQuery,
+    NameQueryBatch,
+    QueryCollector,
+)
 from squirrelops_home_sensor.netvalidation import is_valid_ipv4
 from squirrelops_home_sensor.privileged.helper import (
     DNSQuery,
@@ -42,7 +55,17 @@ from squirrelops_home_sensor.privileged.helper import (
     PrivilegedOperations,
     ServiceResult,
 )
+from squirrelops_home_sensor.privileged.network_identity_probe import (
+    NetworkIdentityProbe,
+)
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
+from squirrelops_home_sensor.security.name_connect import ConnectPlan
+from squirrelops_home_sensor.security.name_wire import (
+    LINUX_WIRE,
+    NameAnswer,
+    linux_local_transport,
+    linux_probe_protocols,
+)
 from squirrelops_home_sensor.subprocess_security import trusted_executable
 
 logger = logging.getLogger(__name__)
@@ -65,10 +88,22 @@ CAPABILITIES = (
     "multicast_discovery",
     "mdns_advertisement",
 )
+# Reported by ping but not required by ``is_available``. A sensor paired with
+# an older helper keeps every required feature: it has no name-probe
+# transport or name listener, and it treats a missing network identity
+# observation as unknown.
+OPTIONAL_CAPABILITIES = ("name_probe", "name_listener", "network_identity")
+MAX_NAME_PROBE_ANSWERS = 64
+MAX_CONNECT_OWN_ADDRESSES = 64
 
 _SERVICE_TYPE_RE = re.compile(r"^_[a-z0-9-]{1,32}\._(?:tcp|udp)(?:\.local\.)?$")
 _HOST_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
 _INSTANCE_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9 _-]{0,62})$")
+# Names one name listener for its lifetime; a new listener, such as one after a
+# helper restart, gets a new id.
+_NAME_LISTENER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# The SHA-256 digest of a listener's watch list.
+_WATCH_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class SidecarProtocolError(RuntimeError):
@@ -108,8 +143,11 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         *,
         sensor_ip: str | None = None,
         rpc_timeout: float = RPC_TIMEOUT_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._socket_path = socket_path
+        # The sensor's monotonic clock, which its ARP sightings are kept on.
+        self._clock = clock
         self._sensor_ip = sensor_ip or os.environ.get(
             "SQUIRRELOPS_SENSOR_BRIDGE_IP",
             "172.30.0.2",
@@ -346,6 +384,17 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         )
         return isinstance(result, dict) and result.get("success") is True
 
+    async def observe_network_identity(self) -> dict[str, Any]:
+        """Gateway, DHCP servers, resolvers and IPv6 routers seen by the helper.
+
+        Shapes are validated again by the sensor; anything malformed there is
+        treated as unknown, never as a change.
+        """
+        result = await self._call("observe_network_identity", timeout=20.0)
+        if not isinstance(result, dict):
+            raise SidecarProtocolError("invalid network identity result")
+        return result
+
     async def mdns_browse(
         self,
         service_types: list[str],
@@ -378,6 +427,135 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                 raise SidecarProtocolError("invalid SSDP entry")
             responses.append((item["raw"], item["source_ip"]))
         return responses
+
+    async def name_probe_protocols(self) -> list[str]:
+        result = await self._call("name_probe_protocols", {})
+        if not isinstance(result, list) or not all(isinstance(item, str) for item in result):
+            raise SidecarProtocolError("invalid name-probe protocol list")
+        return result
+
+    async def name_probe(
+        self, name: str, protocols: list[str], *, connect: ConnectPlan | None = None
+    ) -> list[NameAnswer]:
+        params: dict[str, Any] = {"name": name, "protocols": protocols}
+        if connect is not None:
+            params["connect"] = connect.to_params()
+        result = await self._call("name_probe", params, timeout=RPC_TIMEOUT_SECONDS)
+        if not isinstance(result, list) or len(result) > MAX_NAME_PROBE_ANSWERS:
+            raise SidecarProtocolError("invalid name-probe result")
+        answers: list[NameAnswer] = []
+        for item in result:
+            if not isinstance(item, dict) or not all(
+                isinstance(item.get(key), str) for key in ("protocol", "source_ip", "address")
+            ):
+                raise SidecarProtocolError("invalid name-probe answer")
+            ipaddress.ip_address(item["source_ip"])
+            ipaddress.ip_address(item["address"])
+            answers.append(NameAnswer(item["protocol"], item["source_ip"], item["address"]))
+        return answers
+
+    async def start_name_listener(self, names: list[str]) -> tuple[str, int, str]:
+        """Watch the host network for lookups of ``names``.
+
+        Returns the listener's id, its latest cursor, and the digest of the
+        watch list it now holds. The helper keeps one listener and replaces its
+        watch list on each call; a new listener's cursor is 0.
+        """
+        if len(names) > MAX_WATCHED_NAMES or not all(is_honey_name(name) for name in names):
+            raise ValueError("invalid honey-name watch list")
+        result = await self._call("start_name_listener", {"names": names})
+        if not isinstance(result, dict):
+            raise SidecarProtocolError("invalid name-listener result")
+        listener = result.get("listener")
+        cursor = result.get("cursor")
+        watch = result.get("watch")
+        if not isinstance(listener, str) or not _NAME_LISTENER_ID_RE.fullmatch(listener):
+            raise SidecarProtocolError("invalid name-listener id")
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+            raise SidecarProtocolError("invalid name-listener cursor")
+        if not isinstance(watch, str) or not _WATCH_DIGEST_RE.fullmatch(watch):
+            raise SidecarProtocolError("invalid name-listener watch digest")
+        return listener, cursor, watch
+
+    async def get_name_queries(self, cursor: int) -> NameQueryBatch:
+        """Lookups after ``cursor`` and the state of the listener that saw them.
+
+        The listener id and watch digest are ``None`` when the helper has no
+        listener, as after it restarts; the caller reinstalls its watch list
+        then. The cursor belongs to the listener named, so it can be lower than
+        ``cursor`` when that is a new one. ``dropped`` counts lookups after
+        ``cursor`` the helper overwrote before this read.
+
+        Each lookup comes with its age, so its ``received_at`` is placed on
+        this sensor's clock without comparing the two processes' clocks. It
+        is measured from before the request, which can only place the
+        receipt early, never after a sweep that followed it.
+        """
+        asked_at = self._clock()
+        result = await self._call("get_name_queries", {"cursor": cursor})
+        if not isinstance(result, dict):
+            raise SidecarProtocolError("invalid name-listener result")
+        queries = result.get("queries")
+        next_cursor = result.get("cursor")
+        listener = result.get("listener")
+        watch = result.get("watch")
+        dropped = result.get("dropped")
+        if (
+            not isinstance(queries, list)
+            or len(queries) > MAX_BUFFERED_QUERIES
+            or isinstance(next_cursor, bool)
+            or not isinstance(next_cursor, int)
+            or next_cursor < 0
+            or not (
+                listener is None
+                or (isinstance(listener, str) and _NAME_LISTENER_ID_RE.fullmatch(listener))
+            )
+            or not (
+                (listener is None and watch is None)
+                or (
+                    listener is not None
+                    and isinstance(watch, str)
+                    and _WATCH_DIGEST_RE.fullmatch(watch)
+                )
+            )
+            or isinstance(dropped, bool)
+            or not isinstance(dropped, int)
+            or dropped < 0
+            or dropped > next_cursor
+            or (listener is None and (queries or dropped))
+        ):
+            raise SidecarProtocolError("invalid name-listener result")
+        parsed: list[NameQuery] = []
+        for item in queries:
+            if not isinstance(item, dict) or not all(
+                isinstance(item.get(key), str)
+                for key in ("name", "source_ip", "protocol", "observed_at")
+            ):
+                raise SidecarProtocolError("invalid name-listener query")
+            if not is_honey_name(item["name"]) or item["protocol"] != "mdns":
+                raise SidecarProtocolError("invalid name-listener query")
+            age = item.get("age")
+            if (
+                isinstance(age, bool)
+                or not isinstance(age, int | float)
+                or not math.isfinite(age)
+                or age < 0
+            ):
+                raise SidecarProtocolError("invalid name-listener query age")
+            ipaddress.IPv4Address(item["source_ip"])
+            parsed.append(
+                NameQuery(
+                    item["name"],
+                    item["source_ip"],
+                    item["protocol"],
+                    item["observed_at"][:64],
+                    asked_at - float(age),
+                )
+            )
+        return NameQueryBatch(parsed, next_cursor, listener, watch, dropped)
+
+    async def stop_name_listener(self) -> None:
+        await self._call("stop_name_listener", {})
 
     async def register_mdns(
         self,
@@ -424,6 +602,7 @@ class LinuxNetworkHelperServer:
         sensor_ip: str = "172.30.0.2",
         interface: str = "auto",
         operations: LinuxPrivilegedOps | None = None,
+        network_identity: NetworkIdentityProbe | None = None,
     ) -> None:
         if allowed_uid <= 0:
             raise ValueError("sensor UID must be non-root")
@@ -434,6 +613,7 @@ class LinuxNetworkHelperServer:
         self.sensor_ip = str(ipaddress.IPv4Address(sensor_ip))
         self.interface = interface
         self.operations = operations or LinuxPrivilegedOps()
+        self.network_identity = network_identity or NetworkIdentityProbe()
         self._server: asyncio.AbstractServer | None = None
         self._owned_aliases: set[str] = set()
         self._mimic_rules: list[dict[str, Any]] = []
@@ -443,6 +623,9 @@ class LinuxNetworkHelperServer:
         self._mdns_services: dict[str, ServiceInfo] = {}
         self._mdns_registrations: dict[str, dict[str, Any]] = {}
         self._dispatch_lock = asyncio.Lock()
+        self._name_collector: QueryCollector | None = None
+        self._name_receiver: MdnsReceiver | None = None
+        self._name_listener_id: str | None = None
 
     def _peer_uid(self, writer: asyncio.StreamWriter) -> int:
         transport_socket = writer.get_extra_info("socket")
@@ -528,7 +711,7 @@ class LinuxNetworkHelperServer:
             return {
                 "status": "ok",
                 "protocol_version": PROTOCOL_VERSION,
-                "capabilities": list(CAPABILITIES),
+                "capabilities": [*CAPABILITIES, *OPTIONAL_CAPABILITIES],
             }
         if method == "arp_scan":
             subnet = self._lan_subnet(params.get("subnet"))
@@ -613,10 +796,30 @@ class LinuxNetworkHelperServer:
             else:
                 self._persist_state()
             return {"success": success}
+        if method == "observe_network_identity":
+            if params:
+                raise ValueError("observe_network_identity does not accept parameters")
+            interface = self._effective_interface(None)
+            return await self.network_identity.observe(interface, self.allowed_subnet)
         if method == "mdns_browse":
             return await self._mdns_browse(params)
         if method == "ssdp_msearch":
             return await self._ssdp_msearch(params)
+        if method == "name_probe_protocols":
+            if params:
+                raise ValueError("name_probe_protocols does not accept parameters")
+            return sorted(self._name_probe_protocols())
+        if method == "name_probe":
+            return await self._name_probe(params)
+        if method == "start_name_listener":
+            return await self._start_name_listener(params)
+        if method == "get_name_queries":
+            return self._get_name_queries(params)
+        if method == "stop_name_listener":
+            if params:
+                raise ValueError("stop_name_listener does not accept parameters")
+            await self._stop_name_listener()
+            return {"success": True}
         if method == "register_mdns":
             return await self._register_mdns(params)
         if method == "unregister_mdns":
@@ -918,6 +1121,162 @@ class LinuxNetworkHelperServer:
             if ipaddress.IPv4Address(item.ip) in self.allowed_subnet
         ]
 
+    def _name_probe_protocols(self) -> frozenset[str]:
+        """What this host's own resolver sends, so the probe matches it.
+
+        Read from the host's listening sockets on every call, so enabling or
+        disabling Avahi or LLMNR on the host takes effect without a restart.
+        This helper's own mDNS advertisement sockets are excluded.
+        """
+        return linux_probe_protocols()
+
+    async def _name_probe(self, params: dict[str, Any]) -> list[dict[str, str]]:
+        name = params.get("name")
+        if not isinstance(name, str) or not _HOST_LABEL_RE.fullmatch(name) or len(name) > 24:
+            raise ValueError("invalid probe name")
+        protocols = params.get("protocols")
+        if (
+            not isinstance(protocols, list)
+            or not protocols
+            or not all(isinstance(item, str) for item in protocols)
+        ):
+            raise ValueError("protocols must be a non-empty list")
+        allowed = self._name_probe_protocols()
+        if not set(protocols) <= allowed:
+            raise ValueError("protocol is not used by this host's resolver")
+        connect = self._name_probe_connect(params.get("connect"), name)
+        host_ip = self._host_lan_ip()
+        own = {host_ip, *self._owned_aliases}
+        if connect is not None:
+            # Never this host or an address the helper holds, whatever the
+            # sensor sent; the transport keeps it inside the LAN.
+            connect = ConnectPlan(
+                kind=connect.kind,
+                host=connect.host,
+                delay=connect.delay,
+                hold=connect.hold,
+                salt=connect.salt,
+                client_guid=connect.client_guid,
+                own=connect.own | own,
+            )
+        # The container's /etc is not the host's, so the host's hosts line is
+        # unknown here.
+        transport = await linux_local_transport(
+            host_ip, protocols, host_root=None, lan=str(self.allowed_subnet)
+        )
+        answers = await transport.probe(name, protocols, connect)
+        results: list[dict[str, str]] = []
+        for answer in answers:
+            try:
+                source = ipaddress.IPv4Address(answer.source_ip)
+            except ValueError:
+                continue
+            if answer.source_ip in own or source not in self.allowed_subnet:
+                continue
+            results.append(
+                {
+                    "protocol": answer.protocol,
+                    "source_ip": answer.source_ip,
+                    "address": answer.address,
+                }
+            )
+            if len(results) >= MAX_NAME_PROBE_ANSWERS:
+                break
+        return results
+
+    @staticmethod
+    def _name_probe_connect(value: Any, name: str) -> ConnectPlan | None:
+        """The sensor's connect plan for one lookup, checked field by field.
+
+        Only a client this host's profile has, for the name being looked up,
+        with draws in range: the helper builds every byte itself.
+        """
+        if value is None:
+            return None
+        plan = ConnectPlan.from_params(value, max_own=MAX_CONNECT_OWN_ADDRESSES)
+        if LINUX_WIRE.connect_back.client(plan.kind) is None:
+            raise ValueError("connect kind is not used on this host")
+        if plan.host not in (name, f"{name}.local"):
+            raise ValueError("connect host does not match the probe name")
+        return plan
+
+    async def _start_name_listener(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Receive mDNS queries on the host network and keep those for ``names``.
+
+        Passive: the receiver joins the mDNS group and never sends. Queries
+        from this host and its decoy aliases, and from outside the LAN, are
+        dropped here. Calling it again replaces the watch list. The listener's
+        id lets the sensor tell when it is talking to a new one: the watch list
+        lives only in this process, so a restart loses it. The reply carries
+        the digest of the watch list now held, which every read repeats, so
+        the sensor can confirm the helper holds the list it sent.
+        """
+        names = params.get("names")
+        if (
+            set(params) != {"names"}
+            or not isinstance(names, list)
+            or len(names) > MAX_WATCHED_NAMES
+            or not all(isinstance(name, str) and is_honey_name(name) for name in names)
+        ):
+            raise ValueError("names must be a list of honey names")
+        collector = self._name_collector
+        listener_id = self._name_listener_id
+        if collector is None or listener_id is None:
+            await self._stop_name_listener()
+            host_ip = self._host_lan_ip()
+            collector = QueryCollector(
+                own_addresses=lambda: {host_ip, *self._owned_aliases},
+                allowed_network=self.allowed_subnet,
+            )
+            receiver = MdnsReceiver(collector, interface_ip=host_ip)
+            await receiver.start()
+            listener_id = secrets.token_hex(16)
+            self._name_collector = collector
+            self._name_receiver = receiver
+            self._name_listener_id = listener_id
+        collector.set_names(names)
+        _queries, cursor, _dropped = collector.since(0)
+        return {"listener": listener_id, "cursor": cursor, "watch": collector.watch}
+
+    def _get_name_queries(self, params: dict[str, Any]) -> dict[str, Any]:
+        cursor = params.get("cursor")
+        if (
+            set(params) != {"cursor"}
+            or isinstance(cursor, bool)
+            or not isinstance(cursor, int)
+            or cursor < 0
+        ):
+            raise ValueError("cursor must be a non-negative integer")
+        if self._name_collector is None:
+            return {"queries": [], "cursor": cursor, "listener": None, "watch": None, "dropped": 0}
+        collector = self._name_collector
+        queries, next_cursor, dropped = collector.since(cursor)
+        return {
+            "queries": [
+                {
+                    "name": query.name,
+                    "source_ip": query.source_ip,
+                    "protocol": query.protocol,
+                    "observed_at": query.observed_at,
+                    # Seconds since it was received, on this process's clock;
+                    # the sensor places that on its own.
+                    "age": collector.age(query),
+                }
+                for query in queries
+            ],
+            "cursor": next_cursor,
+            "listener": self._name_listener_id,
+            "watch": self._name_collector.watch,
+            "dropped": dropped,
+        }
+
+    async def _stop_name_listener(self) -> None:
+        if self._name_receiver is not None:
+            await self._name_receiver.stop()
+        self._name_receiver = None
+        self._name_collector = None
+        self._name_listener_id = None
+
     async def _ssdp_msearch(self, params: dict[str, Any]) -> list[dict[str, str]]:
         timeout = self._bounded_timeout(params.get("timeout"))
         from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
@@ -1110,6 +1469,9 @@ class LinuxNetworkHelperServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        await self._stop_name_listener()
+        with contextlib.suppress(Exception):
+            await self.network_identity.stop()
         # Do not remove aliases or packet-filter state merely because the
         # helper is restarting. The sensor withdraws its own state before a
         # normal stack shutdown; retaining state here keeps a helper-only

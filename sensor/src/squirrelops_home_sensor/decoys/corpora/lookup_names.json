@@ -1,0 +1,24 @@
+{
+  "devices": [
+    "laptop", "desktop", "macbook", "imac", "mini", "studio", "ipad", "tablet", "pc", "tower",
+    "workstation", "notebook", "surface", "chromebook", "thinkpad", "server", "homeserver",
+    "nas", "storage", "backup", "media", "mediaserver", "plex", "files", "share", "shared",
+    "printer", "scanner", "copier", "camera", "nvr", "dvr", "tv", "appletv", "roku", "shield",
+    "xbox", "playstation", "switch", "pi", "raspberrypi", "octopi", "pihole", "hub", "bridge",
+    "router", "extender", "repeater", "ap", "accesspoint", "gateway", "modem", "dock"
+  ],
+  "places": [
+    "office", "den", "study", "kitchen", "living", "livingroom", "family", "bedroom", "master",
+    "guest", "kids", "playroom", "garage", "basement", "attic", "upstairs", "downstairs", "loft",
+    "shop", "workshop", "porch", "back", "front", "home", "main", "spare"
+  ],
+  "legacy": [
+    "laserjet", "officejet", "deskjet", "envy", "pixma", "mfc", "brother", "epson", "canon",
+    "timecapsule", "airport", "diskstation", "readynas", "mycloud", "drobo", "lacie", "freenas",
+    "truenas", "unraid", "omv", "openmediavault", "whs", "homeassistant", "hassio", "kodi",
+    "osmc", "libreelec", "mythtv", "tivo", "sonos", "squeezebox", "slingbox"
+  ],
+  "qualifiers": [
+    "old", "new", "2", "3", "bak", "backup", "spare", "test", "temp", "dev", "main", "home", "work"
+  ]
+}

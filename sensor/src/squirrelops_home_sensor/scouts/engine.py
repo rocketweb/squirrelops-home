@@ -26,6 +26,8 @@ import httpx
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
+from squirrelops_home_sensor.db.coordinator import transaction
+
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
 
 # Ports that serve HTTP and should get a full GET probe
@@ -156,10 +158,13 @@ class ScoutEngine:
                 all_tasks.append(self._scout_port(device_id, ip, port))
 
         results = await asyncio.gather(*all_tasks, return_exceptions=True)
-        try:
+        # The probes are done before the write transaction opens: it holds
+        # only the upserts and the reconciliation, and applies whole or not
+        # at all.
+        async with transaction(self._db):
             for r in results:
                 if isinstance(r, ServiceProfile):
-                    await self._persist_profile(r, commit=False)
+                    await self._persist_profile(r)
                     count += 1
                 elif isinstance(r, Exception):
                     logger.debug("Scout probe failed: %s", r)
@@ -169,10 +174,6 @@ class ScoutEngine:
             # longer exist in that authoritative snapshot, including every
             # profile when the successful snapshot is empty.
             await self._remove_profiles_not_in(inventory_keys)
-            await self._db.commit()
-        except Exception:
-            await self._db.rollback()
-            raise
         return count
 
     async def _remove_profiles_not_in(
@@ -180,20 +181,21 @@ class ScoutEngine:
         inventory_keys: set[tuple[int, int, str]],
     ) -> None:
         """Delete profiles absent from a successful current inventory."""
-        cursor = await self._db.execute(
-            "SELECT id, device_id, port, protocol FROM service_profiles"
-        )
-        stale_ids = [
-            row["id"]
-            for row in await cursor.fetchall()
-            if (row["device_id"], row["port"], row["protocol"])
-            not in inventory_keys
-        ]
-        if stale_ids:
-            await self._db.executemany(
-                "DELETE FROM service_profiles WHERE id = ?",
-                [(profile_id,) for profile_id in stale_ids],
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                "SELECT id, device_id, port, protocol FROM service_profiles"
             )
+            stale_ids = [
+                row["id"]
+                for row in await cursor.fetchall()
+                if (row["device_id"], row["port"], row["protocol"])
+                not in inventory_keys
+            ]
+            if stale_ids:
+                await self._db.executemany(
+                    "DELETE FROM service_profiles WHERE id = ?",
+                    [(profile_id,) for profile_id in stale_ids],
+                )
 
     async def get_profiles_for_device(self, device_id: int) -> list[ServiceProfile]:
         """Load stored profiles from DB."""
@@ -569,49 +571,43 @@ class ScoutEngine:
     # Persistence
     # ------------------------------------------------------------------
 
-    async def _persist_profile(
-        self, profile: ServiceProfile, *, commit: bool = True,
-    ) -> None:
+    async def _persist_profile(self, profile: ServiceProfile) -> None:
         """Upsert a service profile into the database.
 
-        Parameters
-        ----------
-        commit:
-            When ``False``, the caller is responsible for committing.
-            Used by ``scout_all()`` to batch all writes into a single commit.
+        Runs in a write transaction of its own, or as part of the caller's
+        (``scout_all`` batches every upsert into one).
         """
         headers_json = json.dumps(profile.http_headers) if profile.http_headers else None
+        async with transaction(self._db):
+            await self._db.execute(
+                """INSERT INTO service_profiles
+                   (device_id, ip_address, port, protocol, service_name,
+                    http_status, http_headers, http_body_snippet, http_server_header,
+                    favicon_hash, favicon_body, tls_cn, tls_issuer, tls_not_after,
+                    protocol_version, scouted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(device_id, port, protocol) DO UPDATE SET
+                       ip_address = excluded.ip_address,
+                       service_name = excluded.service_name,
+                       http_status = excluded.http_status,
+                       http_headers = excluded.http_headers,
+                       http_body_snippet = excluded.http_body_snippet,
+                       http_server_header = excluded.http_server_header,
+                       favicon_hash = excluded.favicon_hash,
+                       favicon_body = excluded.favicon_body,
+                       tls_cn = excluded.tls_cn,
+                       tls_issuer = excluded.tls_issuer,
+                       tls_not_after = excluded.tls_not_after,
+                       protocol_version = excluded.protocol_version,
+                       scouted_at = excluded.scouted_at""",
+                (
+                    profile.device_id, profile.ip_address, profile.port,
+                    profile.protocol, profile.service_name,
+                    profile.http_status, headers_json, profile.http_body_snippet,
+                    profile.http_server_header, profile.favicon_hash,
+                    profile.favicon_body,
+                    profile.tls_cn, profile.tls_issuer, profile.tls_not_after,
+                    profile.protocol_version, profile.scouted_at,
+                ),
+            )
 
-        await self._db.execute(
-            """INSERT INTO service_profiles
-               (device_id, ip_address, port, protocol, service_name,
-                http_status, http_headers, http_body_snippet, http_server_header,
-                favicon_hash, favicon_body, tls_cn, tls_issuer, tls_not_after,
-                protocol_version, scouted_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(device_id, port, protocol) DO UPDATE SET
-                   ip_address = excluded.ip_address,
-                   service_name = excluded.service_name,
-                   http_status = excluded.http_status,
-                   http_headers = excluded.http_headers,
-                   http_body_snippet = excluded.http_body_snippet,
-                   http_server_header = excluded.http_server_header,
-                   favicon_hash = excluded.favicon_hash,
-                   favicon_body = excluded.favicon_body,
-                   tls_cn = excluded.tls_cn,
-                   tls_issuer = excluded.tls_issuer,
-                   tls_not_after = excluded.tls_not_after,
-                   protocol_version = excluded.protocol_version,
-                   scouted_at = excluded.scouted_at""",
-            (
-                profile.device_id, profile.ip_address, profile.port,
-                profile.protocol, profile.service_name,
-                profile.http_status, headers_json, profile.http_body_snippet,
-                profile.http_server_header, profile.favicon_hash,
-                profile.favicon_body,
-                profile.tls_cn, profile.tls_issuer, profile.tls_not_after,
-                profile.protocol_version, profile.scouted_at,
-            ),
-        )
-        if commit:
-            await self._db.commit()

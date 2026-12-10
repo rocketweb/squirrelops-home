@@ -13,17 +13,25 @@ Neither test enumerates a tell. They assert the shape of the property.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
+import random
 import re
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from clownpeanuts.services.http.nextjs import released_at
 from squirrelops_home_sensor.decoys import types as decoy_types
 from squirrelops_home_sensor.decoys.credentials import GeneratedCredential
+from squirrelops_home_sensor.decoys.file_times import first_file_time
 from squirrelops_home_sensor.decoys.orchestrator import _create_decoy_instance
 from squirrelops_home_sensor.decoys.profile import compile_profile
+
+# The moment every seed's bait is "first served", so only the draw varies.
+_FIRST_SERVED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 
 SEEDS = [hashlib.sha256(f"entropy-seed-{index}".encode()).digest() for index in range(16)]
 
@@ -32,6 +40,10 @@ CONSTANT_OBSERVABLES = {
     "header:Content-Type",
     "header:X-Powered-By",
     "status",
+    # Next.js sends these on every page, and send on every static file.
+    "header:Accept-Ranges",
+    "header:Cache-Control",
+    "header:Vary",
 }
 
 # Whole responses that are fixed strings in the imitated product itself (its
@@ -51,8 +63,23 @@ _CREDENTIALS = [
 
 def _observables(decoy_type: str, seed: bytes) -> dict[str, str]:
     profile = compile_profile(seed, decoy_type=decoy_type, decoy_id=7)
+    credentials = _CREDENTIALS
+    if profile.framework_version is not None:
+        # The orchestrator draws the .env's time with the CSPRNG when it plants
+        # the file; a seeded stand-in gives each seed its own draw.
+        written = first_file_time(
+            released_at(profile.framework_version),
+            _FIRST_SERVED,
+            randbelow=random.Random(seed).randrange,
+        )
+        credentials = [
+            dataclasses.replace(cred, modified_at=written)
+            if cred.credential_type == "env_file"
+            else cred
+            for cred in _CREDENTIALS
+        ]
     decoy = _create_decoy_instance(
-        decoy_type, 7, "QA", 0, "127.0.0.1", _CREDENTIALS, {}, profile=profile
+        decoy_type, 7, "QA", 0, "127.0.0.1", credentials, {}, profile=profile
     )
     seen: dict[str, str] = {}
     for route in decoy._build_routes():
@@ -79,11 +106,12 @@ def test_no_attacker_visible_observable_is_constant_across_seeds(decoy_type: str
         if len(seen) == 1 and key.split(" ", 2)[-1] not in CONSTANT_OBSERVABLES
     )
     # Bait routes whose body is the planted credential itself are the
-    # credentials' entropy, not the profile's; they are fixed here on purpose.
+    # credentials' entropy, not the profile's; they are fixed here on purpose,
+    # and so are the length and ETag computed from that body.
     constant = [
         key
         for key in constant
-        if not _is_bait_body(decoy_type, key)
+        if not _is_bait_derived(decoy_type, key)
         and key not in PRODUCT_CONSTANT_RESPONSES.get(decoy_type, set())
     ]
     assert constant == [], (
@@ -92,13 +120,17 @@ def test_no_attacker_visible_observable_is_constant_across_seeds(decoy_type: str
     )
 
 
-def _is_bait_body(decoy_type: str, key: str) -> bool:
-    bait_paths = {
-        "file_share": {"GET /passwords.txt body", "GET /.ssh/id_rsa body"},
-        "dev_server": {"GET /.env body"},
+_BAIT_DERIVED = ("body", "header:Content-Length", "header:ETag")
+
+
+def _is_bait_derived(decoy_type: str, key: str) -> bool:
+    bait_routes = {
+        "file_share": {"GET /passwords.txt", "GET /.ssh/id_rsa"},
+        "dev_server": {"GET /.env"},
         "home_assistant": set(),
     }
-    return key in bait_paths[decoy_type]
+    method, path, observable = key.split(" ", 2)
+    return f"{method} {path}" in bait_routes[decoy_type] and observable in _BAIT_DERIVED
 
 
 def test_two_decoys_on_one_install_do_not_share_their_listing() -> None:
@@ -137,3 +169,38 @@ def test_decoy_modules_carry_no_wire_identity_literals(module: str) -> None:
         f"{module}: version, server, or date-shaped literals must come from the "
         f"compiled profile, not the source: {offenders}"
     )
+
+
+def _dev_server_env(seed: bytes) -> str:
+    from squirrelops_home_sensor.decoys.honey_names import draw_honey_name
+    from squirrelops_home_sensor.decoys.orchestrator import _generate_credentials
+    from squirrelops_home_sensor.decoys.profile import compile_env_template
+
+    name = draw_honey_name(seed, decoy_type="dev_server", decoy_id=7, reserved=set())
+    template = compile_env_template(seed, decoy_type="dev_server", decoy_id=7)
+    return next(
+        cred.credential_value
+        for cred in _generate_credentials("dev_server", honey_name=name, env_template=template)
+        if cred.planted_location == ".env"
+    )
+
+
+def test_dev_server_env_database_host_is_not_shared_across_installs() -> None:
+    from squirrelops_home_sensor.decoys.honey_names import database_host
+
+    hosts = {database_host(_dev_server_env(seed)) for seed in SEEDS}
+    assert None not in hosts
+    assert len(hosts) >= len(SEEDS) * 3 // 4
+
+
+def test_dev_server_env_template_values_are_not_shared_across_installs() -> None:
+    from squirrelops_home_sensor.decoys.credentials import has_legacy_env_template
+    from squirrelops_home_sensor.decoys.profile import compile_env_template
+
+    templates = [compile_env_template(seed, decoy_type="dev_server", decoy_id=7) for seed in SEEDS]
+    assert len({template.sentry_path for template in templates}) == len(SEEDS)
+    assert len({(t.header, t.db_user, t.db_name, t.redis_url) for t in templates}) >= len(SEEDS) // 2
+    for seed in SEEDS:
+        env = _dev_server_env(seed)
+        assert not has_legacy_env_template(env)
+        assert "sentry.io/123456" not in env

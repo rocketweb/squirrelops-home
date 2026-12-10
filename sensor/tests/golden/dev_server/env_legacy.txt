@@ -1,0 +1,62 @@
+=== seed 0 ===
+# Application environment configuration
+
+SENTRY_DSN=https://<32 hex>@sentry.io/123456
+GITHUB_TOKEN=ghp_<36 alnum>
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
+AWS_SECRET_ACCESS_KEY=<40 urlsafe>
+SECRET_KEY=<43 urlsafe>
+SMTP_PASSWORD=<22 urlsafe>
+DATABASE_URL=postgresql://app:<16 urlsafe>@db.local:5432/prod
+=== seed 1 ===
+# Application environment configuration
+
+JWT_SECRET=<43 urlsafe>
+DATABASE_URL=postgresql://app:<16 urlsafe>@db.local:5432/prod
+GITHUB_TOKEN=ghp_<36 alnum>
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
+REDIS_URL=redis://localhost:6379/0
+API_KEY=sk-<48 hex>
+SECRET_KEY=<43 urlsafe>
+AWS_SECRET_ACCESS_KEY=<40 urlsafe>
+=== seed 2 ===
+# Application environment configuration
+
+REDIS_URL=redis://localhost:6379/0
+SENTRY_DSN=https://<32 hex>@sentry.io/123456
+GITHUB_TOKEN=ghp_<36 alnum>
+API_KEY=sk-<48 hex>
+JWT_SECRET=<43 urlsafe>
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
+AWS_SECRET_ACCESS_KEY=<40 urlsafe>
+SMTP_PASSWORD=<22 urlsafe>
+=== seed 3 ===
+# Application environment configuration
+
+JWT_SECRET=<43 urlsafe>
+AWS_SECRET_ACCESS_KEY=<40 urlsafe>
+REDIS_URL=redis://localhost:6379/0
+SECRET_KEY=<43 urlsafe>
+SMTP_PASSWORD=<22 urlsafe>
+GITHUB_TOKEN=ghp_<36 alnum>
+DATABASE_URL=postgresql://app:<16 urlsafe>@db.local:5432/prod
+=== seed 4 ===
+# Application environment configuration
+
+SENTRY_DSN=https://<32 hex>@sentry.io/123456
+JWT_SECRET=<43 urlsafe>
+GITHUB_TOKEN=ghp_<36 alnum>
+REDIS_URL=redis://localhost:6379/0
+AWS_SECRET_ACCESS_KEY=<40 urlsafe>
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
+SECRET_KEY=<43 urlsafe>
+=== seed 5 ===
+# Application environment configuration
+
+AWS_SECRET_ACCESS_KEY=<40 urlsafe>
+GITHUB_TOKEN=ghp_<36 alnum>
+SENTRY_DSN=https://<32 hex>@sentry.io/123456
+REDIS_URL=redis://localhost:6379/0
+AWS_ACCESS_KEY_ID=AKIA<16 upper-digit>
+DATABASE_URL=postgresql://app:<16 urlsafe>@db.local:5432/prod
+JWT_SECRET=<43 urlsafe>

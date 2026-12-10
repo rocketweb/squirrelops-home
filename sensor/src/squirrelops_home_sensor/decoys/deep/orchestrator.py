@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import os
@@ -16,8 +17,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.deep.ai_workbench import AIWorkbenchDecoy
-from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
+from squirrelops_home_sensor.decoys.deep.campaign_store import (
+    GradingExclusion,
+    NarrativeStore,
+)
 from squirrelops_home_sensor.decoys.deep.guest_runtime import (
     GuestAuthenticationTelemetry,
     GuestConnectionTelemetry,
@@ -29,6 +34,7 @@ from squirrelops_home_sensor.decoys.deep.persona import (
     build_studio_mini_persona,
 )
 from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
+from squirrelops_home_sensor.events.attribution import HardwareLookup, source_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +61,25 @@ _AI_SURFACES = (
 )
 
 
+async def load_deployment_secret(secret_store: Any) -> bytes | None:
+    """Read the stable persona seed from encrypted storage, or None if unset."""
+    encoded = await secret_store.get(DEEP_SECRET_KEY)
+    if encoded is None:
+        return None
+    try:
+        value = base64.urlsafe_b64decode(encoded.encode("ascii"))
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError("Stored deep-decoy persona seed is invalid") from exc
+    if len(value) != 32:
+        raise RuntimeError("Stored deep-decoy persona seed has an invalid length")
+    return value
+
+
 async def load_or_create_deployment_secret(secret_store: Any) -> bytes:
     """Load the stable persona seed from encrypted storage, creating it once."""
-    encoded = await secret_store.get(DEEP_SECRET_KEY)
-    if encoded is not None:
-        try:
-            value = base64.urlsafe_b64decode(encoded.encode("ascii"))
-        except (ValueError, UnicodeError) as exc:
-            raise RuntimeError("Stored deep-decoy persona seed is invalid") from exc
-        if len(value) != 32:
-            raise RuntimeError("Stored deep-decoy persona seed has an invalid length")
-        return value
+    existing = await load_deployment_secret(secret_store)
+    if existing is not None:
+        return existing
 
     value = secrets.token_bytes(32)
     await secret_store.set(DEEP_SECRET_KEY, base64.urlsafe_b64encode(value).decode("ascii"))
@@ -102,6 +116,8 @@ class DeepDecoyOrchestrator:
         trusted_uids: set[int] | None = None,
         guest_factory: Callable[..., Any] = GuestRuntimeController,
         ai_factory: Callable[..., AIWorkbenchDecoy] = AIWorkbenchDecoy,
+        grading_exclusion: GradingExclusion | None = None,
+        hardware_sighting: HardwareLookup | None = None,
     ) -> None:
         if len(deployment_secret) < 32:
             raise ValueError("Deep-decoy deployment secret must be at least 32 bytes")
@@ -112,6 +128,13 @@ class DeepDecoyOrchestrator:
         self._mdns = mdns_advertiser
         self._backend_bind_address_for = backend_bind_address_for
         self._deployment_secret = deployment_secret
+        # Keeps the sensor's own self-test probes out of campaign grading. It
+        # only decides whether the advanced state is saved, never the state a
+        # response is built from; see NarrativeStore.
+        self._grading_exclusion = grading_exclusion
+        # Which hardware a recent ARP sweep saw at a connecting address,
+        # recorded with each trip as its telemetry arrives.
+        self._hardware_sighting = hardware_sighting
         self._runtime_path = runtime_path
         self._guest_bundle = guest_bundle
         self._state_dir = state_dir or (
@@ -181,6 +204,47 @@ class DeepDecoyOrchestrator:
             return "degraded"
         return persisted_status
 
+    async def self_test_targets(self) -> list[dict[str, Any]]:
+        """Where the Studio Build Mac's synthetic API listeners are, for the self-test.
+
+        Read-only, and only the AI workbench surfaces: an SSH or SMB login
+        self-test needs its own deception review first. A probe is kept out
+        of campaign grading by the exclusion this orchestrator was given.
+        """
+        active = self._active
+        if active is None:
+            return []
+        busy = self._lifecycle_lock.locked()
+        bind_address = self._backend_bind_address_for(active.virtual_ip)
+        targets: list[dict[str, Any]] = []
+        for advertised_port, _surface in _AI_SURFACES:
+            service_id = active.service_ids.get(advertised_port)
+            if service_id is None:
+                continue
+            backend_port = active.backend_ports.get(advertised_port, 0)
+            if busy:
+                state, reason = "restarting", "decoy restarting"
+            elif self.effective_status(service_id, "active") != "active":
+                state, reason = "unavailable", "Studio services or Bonjour publication are incomplete"
+            elif not backend_port:
+                state, reason = "unavailable", "listener has no bound port"
+            else:
+                state, reason = "ready", None
+            targets.append(
+                {
+                    "decoy_id": int(service_id),
+                    "name": "Studio Build Mac",
+                    "decoy_type": "deep",
+                    "connect_host": bind_address,
+                    "connect_port": int(backend_port),
+                    "advertised_host": active.virtual_ip,
+                    "advertised_port": int(advertised_port),
+                    "state": state,
+                    "reason": reason,
+                }
+            )
+        return targets
+
     def _schedule(self, coroutine: Any) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -237,74 +301,75 @@ class DeepDecoyOrchestrator:
         now = created_at.isoformat()
         service_ids: dict[int, int] = {}
         try:
-            host_cursor = await self._db.execute(
-                """INSERT INTO decoy_hosts
-                       (hostname, bind_address, created_at, updated_at)
-                   VALUES (?, ?, ?, ?)""",
-                (persona.hostname, virtual_ip, now, now),
-            )
-            if host_cursor.lastrowid is None:
-                raise RuntimeError("Deep-decoy host insert did not return an ID")
-            host_id = int(host_cursor.lastrowid)
-            for port, protocol, service_name, primary in _SERVICES:
-                config = json.dumps(
-                    {
-                        "persona_id": persona.persona_id,
-                        "persona_created_at": now,
-                        "release": "2.1",
-                    },
-                    separators=(",", ":"),
+            # The host, its services, and their credentials are one write
+            # transaction: a failure leaves none of them.
+            async with transaction(self._db):
+                host_cursor = await self._db.execute(
+                    """INSERT INTO decoy_hosts
+                           (hostname, bind_address, created_at, updated_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (persona.hostname, virtual_ip, now, now),
                 )
-                cursor = await self._db.execute(
-                    """INSERT INTO decoys
-                           (name, decoy_type, bind_address, port, status, config,
-                            created_at, updated_at, host_id, protocol,
-                            service_name, is_primary)
-                       VALUES (?, 'deep', ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)""",
+                if host_cursor.lastrowid is None:
+                    raise RuntimeError("Deep-decoy host insert did not return an ID")
+                host_id = int(host_cursor.lastrowid)
+                for port, protocol, service_name, primary in _SERVICES:
+                    config = json.dumps(
+                        {
+                            "persona_id": persona.persona_id,
+                            "persona_created_at": now,
+                            "release": "2.1",
+                        },
+                        separators=(",", ":"),
+                    )
+                    cursor = await self._db.execute(
+                        """INSERT INTO decoys
+                               (name, decoy_type, bind_address, port, status, config,
+                                created_at, updated_at, host_id, protocol,
+                                service_name, is_primary)
+                           VALUES (?, 'deep', ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            persona.display_name,
+                            virtual_ip,
+                            port,
+                            config,
+                            now,
+                            now,
+                            host_id,
+                            protocol,
+                            service_name,
+                            1 if primary else 0,
+                        ),
+                    )
+                    if cursor.lastrowid is None:
+                        raise RuntimeError("Deep-decoy service insert did not return an ID")
+                    service_ids[port] = int(cursor.lastrowid)
+                primary_id = service_ids[445]
+                credentials = (
+                    (service_ids[22], "password", persona.login_password, "SSH buildbot login"),
+                    (service_ids[445], "password", persona.login_password, "SMB buildbot login"),
                     (
-                        persona.display_name,
-                        virtual_ip,
-                        port,
-                        config,
-                        now,
-                        now,
-                        host_id,
-                        protocol,
-                        service_name,
-                        1 if primary else 0,
+                        service_ids[1234],
+                        "api_key",
+                        persona.openai_api_key,
+                        "/Users/buildbot/Projects/fieldkit-ios/.env.local",
+                    ),
+                    (
+                        service_ids[8765],
+                        "source_token",
+                        persona.source_token,
+                        "/Users/buildbot/Projects/fieldkit-ios/.env.local",
                     ),
                 )
-                if cursor.lastrowid is None:
-                    raise RuntimeError("Deep-decoy service insert did not return an ID")
-                service_ids[port] = int(cursor.lastrowid)
-            primary_id = service_ids[445]
-            credentials = (
-                (service_ids[22], "password", persona.login_password, "SSH buildbot login"),
-                (service_ids[445], "password", persona.login_password, "SMB buildbot login"),
-                (
-                    service_ids[1234],
-                    "api_key",
-                    persona.openai_api_key,
-                    "/Users/buildbot/Projects/fieldkit-ios/.env.local",
-                ),
-                (
-                    service_ids[8765],
-                    "source_token",
-                    persona.source_token,
-                    "/Users/buildbot/Projects/fieldkit-ios/.env.local",
-                ),
-            )
-            for decoy_id, kind, value, location in credentials:
-                await self._db.execute(
-                    """INSERT INTO planted_credentials
-                           (credential_type, credential_value, planted_location,
-                            decoy_id, created_at)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (kind, value, location, decoy_id, now),
-                )
-            await self._db.commit()
+                for decoy_id, kind, value, location in credentials:
+                    await self._db.execute(
+                        """INSERT INTO planted_credentials
+                               (credential_type, credential_value, planted_location,
+                                decoy_id, created_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (kind, value, location, decoy_id, now),
+                    )
         except BaseException:
-            await self._db.rollback()
             self._ip_manager.release_reservation(virtual_ip)
             raise
 
@@ -320,6 +385,81 @@ class DeepDecoyOrchestrator:
             persona=persona,
             freshly_allocated=True,
         )
+
+    def _on_current_network(self, address: str) -> bool:
+        try:
+            return ipaddress.IPv4Address(address) in ipaddress.IPv4Network(
+                self._ip_manager.subnet, strict=False
+            )
+        except ValueError:
+            return True  # Not an address to judge; the helper decides as before.
+
+    async def _retire_off_network(self, host_id: int, virtual_ip: str) -> bool:
+        """Retire a Studio host saved on another network, records kept.
+
+        Its address is withdrawn first (absent is success). Returns False,
+        retiring nothing, if it could not be.
+        """
+        if not await self._ip_manager.remove_alias(virtual_ip):
+            logger.error(
+                "Studio Build Mac address %s from a previous network could not "
+                "be withdrawn",
+                virtual_ip,
+            )
+            return False
+        now = datetime.now(UTC).isoformat()
+        async with transaction(self._db):
+            cursor = await self._db.execute(
+                """SELECT id, name, port FROM decoys
+                   WHERE host_id = ? AND decoy_type = 'deep' AND retired_at IS NULL
+                   ORDER BY port, id""",
+                (host_id,),
+            )
+            services = list(await cursor.fetchall())
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = 'stopped', retired_at = ?,
+                       retirement_reason = 'network_changed', updated_at = ?
+                   WHERE host_id = ? AND retired_at IS NULL""",
+                (now, now, host_id),
+            )
+            await self._db.execute(
+                """UPDATE decoy_hosts
+                   SET retired_at = ?, retirement_reason = 'network_changed',
+                       updated_at = ?
+                   WHERE id = ?""",
+                (now, now, host_id),
+            )
+            await self._db.execute(
+                "DELETE FROM virtual_ips WHERE ip_address = ?", (virtual_ip,)
+            )
+        logger.warning(
+            "Retired the saved Studio Build Mac at %s: it is outside the current "
+            "network %s. Its records are kept for history; a new one is set up "
+            "on this network.",
+            virtual_ip,
+            self._ip_manager.subnet,
+        )
+        for service in services:
+            try:
+                await self._event_bus.publish(
+                    "decoy.status_changed",
+                    {
+                        "id": service["id"],
+                        "name": service["name"],
+                        "decoy_type": "deep",
+                        "bind_address": virtual_ip,
+                        "port": service["port"],
+                        "status": "removed",
+                    },
+                )
+            except Exception:
+                logger.exception(
+                    "Studio service %d was retired but its removal event could "
+                    "not be published",
+                    service["id"],
+                )
+        return True
 
     async def _service_ids(self, host_id: int) -> dict[int, int]:
         cursor = await self._db.execute(
@@ -339,6 +479,16 @@ class DeepDecoyOrchestrator:
         primary_id = int(row["id"])
         host_id = int(row["deep_host_id"])
         virtual_ip = str(row["bind_address"])
+        if not freshly_allocated and not self._on_current_network(virtual_ip):
+            # Saved on a network the sensor has left: the helper would refuse
+            # to quarantine or publish it. A new host on this network takes
+            # its place.
+            if not await self._retire_off_network(host_id, virtual_ip):
+                return self._failed(
+                    "The Studio address from the previous network could not be "
+                    "withdrawn. Check the privileged helper."
+                )
+            return await self._provision()
         service_ids = await self._service_ids(host_id)
         if set(service_ids) != {service[0] for service in _SERVICES}:
             logger.error("Deep-decoy service set is incomplete")
@@ -368,11 +518,13 @@ class DeepDecoyOrchestrator:
             return self._failed("Studio virtual IP could not be published. Check the privileged helper.")
 
         try:
-            await self._db.execute(
-                "UPDATE virtual_ips SET decoy_id = ? WHERE ip_address = ?",
-                (primary_id, virtual_ip),
-            )
-            await self._db.commit()
+            # Short write transactions around the side effects: none spans
+            # the guest start, publication, or mDNS.
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE virtual_ips SET decoy_id = ? WHERE ip_address = ?",
+                    (primary_id, virtual_ip),
+                )
             active = await self._start_components(
                 primary_id=primary_id,
                 host_id=host_id,
@@ -390,15 +542,15 @@ class DeepDecoyOrchestrator:
             self._active = active
             self._mdns_degraded = not await self._register_mdns(active)
             now = datetime.now(UTC).isoformat()
-            await self._db.execute(
-                "UPDATE decoys SET status = 'active', updated_at = ? WHERE host_id = ?",
-                (now, host_id),
-            )
-            await self._db.execute(
-                "UPDATE decoy_hosts SET updated_at = ? WHERE id = ?",
-                (now, host_id),
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE decoys SET status = 'active', updated_at = ? WHERE host_id = ?",
+                    (now, host_id),
+                )
+                await self._db.execute(
+                    "UPDATE decoy_hosts SET updated_at = ? WHERE id = ?",
+                    (now, host_id),
+                )
             self._startup_status = "active"
             self._failure_reason = None
             await self._publish_status(active, "active", now)
@@ -427,7 +579,9 @@ class DeepDecoyOrchestrator:
         persona: StudioMiniPersona,
     ) -> _ActiveDeepHost:
         bind_address = self._backend_bind_address_for(virtual_ip)
-        campaigns = NarrativeStore(self._db)
+        campaigns = NarrativeStore(
+            self._db, exclude_from_grading=self._grading_exclusion
+        )
         guest_kwargs: dict[str, Any] = {
             "executable": self._runtime_path,
             "bundle_root": self._guest_bundle,
@@ -495,8 +649,13 @@ class DeepDecoyOrchestrator:
         campaigns: NarrativeStore,
     ) -> Callable[[GuestConnectionTelemetry], None]:
         def callback(telemetry: GuestConnectionTelemetry) -> None:
+            # Who was behind the address as the telemetry arrives, before the
+            # trip waits for the loop and for campaign grading.
+            hardware = source_hardware(self._hardware_sighting, telemetry.source_ip)
             self._schedule(
-                self._handle_guest_connection(primary_id, persona, campaigns, telemetry)
+                self._handle_guest_connection(
+                    primary_id, persona, campaigns, telemetry, hardware
+                )
             )
 
         return callback
@@ -508,8 +667,11 @@ class DeepDecoyOrchestrator:
         campaigns: NarrativeStore,
     ) -> Callable[[GuestAuthenticationTelemetry], None]:
         def callback(telemetry: GuestAuthenticationTelemetry) -> None:
+            hardware = source_hardware(self._hardware_sighting, telemetry.source_ip)
             self._schedule(
-                self._handle_guest_authentication(primary_id, persona, campaigns, telemetry)
+                self._handle_guest_authentication(
+                    primary_id, persona, campaigns, telemetry, hardware
+                )
             )
 
         return callback
@@ -519,7 +681,10 @@ class DeepDecoyOrchestrator:
         service_ids: dict[int, int],
     ) -> Callable[[DecoyConnectionEvent], None]:
         def callback(event: DecoyConnectionEvent) -> None:
-            self._schedule(self._publish_trip(event, service_ids.get(event.dest_port)))
+            hardware = source_hardware(self._hardware_sighting, event.source_ip)
+            self._schedule(
+                self._publish_trip(event, service_ids.get(event.dest_port), hardware=hardware)
+            )
 
         return callback
 
@@ -561,6 +726,7 @@ class DeepDecoyOrchestrator:
         persona: StudioMiniPersona,
         campaigns: NarrativeStore,
         telemetry: GuestConnectionTelemetry,
+        hardware: dict[str, Any] | None,
     ) -> None:
         campaign = await campaigns.observe(
             decoy_id=primary_id,
@@ -585,7 +751,7 @@ class DeepDecoyOrchestrator:
         )
         active = self._active
         service_id = None if active is None else active.service_ids.get(event.dest_port)
-        await self._publish_trip(event, service_id)
+        await self._publish_trip(event, service_id, hardware=hardware)
 
     async def _handle_guest_authentication(
         self,
@@ -593,6 +759,7 @@ class DeepDecoyOrchestrator:
         persona: StudioMiniPersona,
         campaigns: NarrativeStore,
         telemetry: GuestAuthenticationTelemetry,
+        hardware: dict[str, Any] | None,
     ) -> None:
         """Turn a guest login into evidence, and into a credential trip when it used the bait.
 
@@ -638,6 +805,7 @@ class DeepDecoyOrchestrator:
         await self._publish_trip(
             event,
             service_id,
+            hardware=hardware,
             extra={
                 "username": telemetry.username,
                 "auth_method": telemetry.method,
@@ -650,14 +818,17 @@ class DeepDecoyOrchestrator:
         event: DecoyConnectionEvent,
         service_id: int | None,
         *,
+        hardware: dict[str, Any] | None,
         extra: dict[str, Any] | None = None,
     ) -> None:
+        """Publish a trip with the sighting its callback captured on arrival."""
         if service_id is None:
             logger.error(
                 "Discarding deep-decoy telemetry for unknown service port %d",
                 event.dest_port,
             )
             return
+        attribution = {"source_hardware": hardware} if hardware is not None else {}
         await self._event_bus.publish(
             "decoy.trip",
             {
@@ -674,6 +845,7 @@ class DeepDecoyOrchestrator:
                 "decoy_id": service_id,
                 "decoy_name": "Studio Build Mac",
                 **(extra or {}),
+                **attribution,
             },
         )
         if event.credential_used is not None:
@@ -693,6 +865,7 @@ class DeepDecoyOrchestrator:
                     "decoy_id": service_id,
                     "decoy_name": "Studio Build Mac",
                     **(extra or {}),
+                    **attribution,
                 },
             )
 
@@ -794,11 +967,11 @@ class DeepDecoyOrchestrator:
                     return False
                 if not await self._port_forward.remove_forwards(primary_id):
                     return False
-                await self._db.execute(
-                    "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE host_id = ?",
-                    (datetime.now(UTC).isoformat(), row["host_id"]),
-                )
-                await self._db.commit()
+                async with transaction(self._db):
+                    await self._db.execute(
+                        "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE host_id = ?",
+                        (datetime.now(UTC).isoformat(), row["host_id"]),
+                    )
                 self._startup_status, self._failure_reason = "stopped", None
                 return True
             if decoy_id not in active.service_ids.values():
@@ -806,11 +979,11 @@ class DeepDecoyOrchestrator:
             if not await self._withdraw_active_host(active):
                 return False
             now = datetime.now(UTC).isoformat()
-            await self._db.execute(
-                "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE host_id = ?",
-                (now, active.host_id),
-            )
-            await self._db.commit()
+            async with transaction(self._db):
+                await self._db.execute(
+                    "UPDATE decoys SET status = 'stopped', updated_at = ? WHERE host_id = ?",
+                    (now, active.host_id),
+                )
             self._startup_status, self._failure_reason = "stopped", None
             await self._publish_status(active, "stopped", now)
             return True
@@ -886,16 +1059,16 @@ class DeepDecoyOrchestrator:
 
     async def _save_host_failure(self, host_id: int, now: str) -> None:
         """Persist that an enabled host is down for a reason the operator did not choose."""
-        await self._db.execute(
-            """UPDATE decoys
-               SET status = 'degraded',
-                   failure_count = failure_count + 1,
-                   last_failure_at = ?,
-                   updated_at = ?
-               WHERE host_id = ? AND retired_at IS NULL""",
-            (now, now, host_id),
-        )
-        await self._db.commit()
+        async with transaction(self._db):
+            await self._db.execute(
+                """UPDATE decoys
+                   SET status = 'degraded',
+                       failure_count = failure_count + 1,
+                       last_failure_at = ?,
+                       updated_at = ?
+                   WHERE host_id = ? AND retired_at IS NULL""",
+                (now, now, host_id),
+            )
 
     async def handle_ip_conflict(self, ip: str, owner_mac: str | None = None) -> bool:
         """Evacuate the deep host when a real LAN device claims its address.

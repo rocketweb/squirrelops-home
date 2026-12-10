@@ -1,4 +1,4 @@
-# SquirrelOps Home — Development Guide
+# SquirrelOps Home Development Guide
 
 Local development setup for working on the sensor, macOS app, and privileged helper.
 
@@ -8,13 +8,13 @@ Local development setup for working on the sensor, macOS app, and privileged hel
 
 | Tool | Version | Install |
 |------|---------|---------|
-| macOS | 14 (Sonoma)+ | — |
+| macOS | 14 (Sonoma)+ | Apple Silicon Mac |
 | Xcode | 16+ | Mac App Store or `xcode-select --install` |
 | Python | 3.11+ | `brew install python@3.11` |
 | uv | 0.10.2 (required) | `curl -LsSf https://astral.sh/uv/0.10.2/install.sh \| sh` |
 
 The supported macOS app and native sensor require Apple Silicon (ARM64).
-Intel Macs are not supported. This includes the Home 2.2 releases; the source
+Intel Macs are not supported. This includes the Home 2.3 releases; the source
 builders' architecture options are not a broader hardware-support commitment.
 
 Sensor CI, release builds, and the macOS installer require uv 0.10.2 exactly.
@@ -122,6 +122,15 @@ Useful flags:
 | `--config path/to/config.yaml` | Custom config file |
 | `--no-tls` | Disable TLS and force a loopback-only bind (for quick testing) |
 
+With TLS the API listens on the helper-verified LAN address and `127.0.0.1`
+on macOS, and on `127.0.0.1` alone where no LAN is verified (a Linux source
+run without the network helper). Set `sensor.bind_addresses` (or
+`SQUIRRELOPS_SENSOR__BIND_ADDRESSES=198.51.100.7,127.0.0.1`) to choose the
+addresses yourself; see "Where the Sensor API Listens" in the
+[User Guide](USER_GUIDE.md). A source run on a Mac that also runs the packaged
+sensor needs another `--port`: port 8443 on `127.0.0.1` is already taken, and
+the sensor exits with code 78 after saying so.
+
 ### macOS App
 
 ```bash
@@ -163,6 +172,31 @@ test seed; a changed hash is a deception review, not a value to update.
 
 ```bash
 uv run pytest tests/unit/test_decoy_profile.py tests/unit/test_decoy_entropy_properties.py -q
+```
+
+Golden files under `sensor/tests/golden/` pin what the dev server decoy and the
+name-poisoning tripwire put on the wire. A failing golden test is a deception
+or detection review, not a value to update. After that review, regenerate the
+dev server's `.env` snapshot and the tripwire's wire goldens:
+
+```bash
+cd sensor
+SQUIRRELOPS_UPDATE_GOLDEN=1 uv run pytest tests/unit/test_dev_server_env_snapshot.py -q
+SQUIRRELOPS_UPDATE_WIRE_GOLDEN=1 uv run pytest tests/unit/test_name_wire_golden.py tests/unit/test_name_connect_golden.py -q
+```
+
+The dev server decoy's response templates and their test vectors are generated
+from captures of the real software. Changing them is a deception review.
+
+App lock security-key tests use in-memory CTAPHID devices and software
+authenticators, so they need no hardware. To check a real FIDO2 key, attach it
+and run the opt-in diagnostic, which lists FIDO HID devices and reads
+`authenticatorGetInfo` and the PIN retry count. It needs no touch and never
+creates credentials:
+
+```bash
+cd app
+SQUIRRELOPS_FIDO_DIAGNOSTIC=1 swift test --filter FIDOHardwareDiagnostic
 ```
 
 AI setup checks are covered by
@@ -208,6 +242,305 @@ database resources and no network listeners. `SQUIRRELOPS_TEST_SENSOR_PYTHON`
 also selects an extracted package runtime for this test. A passing disposable
 job is not real-VM restart or upgrade acceptance; repeat those separately on
 the attended test machine before release.
+
+## Database Writes: the Write Coordinator
+
+The sensor keeps one SQLite connection for its whole life and shares it
+between the API routes, the alert recorders, the alert outbox, the scan loop,
+device management, retention, Clear History, and the rest. SQLite transactions
+belong to a connection, not to a coroutine. Before 2.3.0 any coroutine's
+`commit()` committed whatever every other coroutine had pending, any
+`rollback()` discarded it, and a cancellation between two statements left half
+a write for the next committer. `sensor/src/squirrelops_home_sensor/db/coordinator.py`
+makes every write transaction exclusive and whole. Its module docstring is the
+reference; this section is the working summary.
+
+### Writing to the database
+
+Every write goes inside a transaction of the connection's coordinator:
+
+```python
+from squirrelops_home_sensor.db.coordinator import transaction
+
+async with transaction(db):
+    row = await db.execute("SELECT ... FROM home_alerts WHERE id = ?", (alert_id,))
+    ...
+    await db.execute("UPDATE home_alerts SET ... WHERE id = ?", (..., alert_id))
+```
+
+- `transaction(db)` waits for the coordinator's lock, begins with
+  `BEGIN IMMEDIATE`, and yields. A clean exit commits. Any exception,
+  cancellation included, rolls back. The commit or rollback always runs to
+  completion; a cancellation that arrives meanwhile is delivered after it.
+- A row change and the event that announces it go in one
+  `EventBus.transaction`: `async with bus.transaction(db) as events:` then
+  `await events.publish(...)`. The event is written in the transaction and
+  fanned out to subscribers only after it commits, in sequence order.
+  `bus.publish(...)` outside a transaction opens one for the event; inside
+  one it joins it.
+- Read inside the transaction anything that decides the write: whether to
+  raise, suppress, or update an alert, and what it says. Reads outside a
+  transaction see only committed data (below), but nothing stops the row
+  changing before your write. A value that must be read before slow work
+  (a router query, a network probe) is checked again inside the
+  transaction that writes, as the exposure audit does with the Router Guard
+  pin.
+- Keep transactions short. Never send on the network, call the privileged
+  helper, sleep, or wait on another task inside one: every other writer waits.
+  Do the side effect first and record it in a short transaction afterwards, or
+  record the intent, do the side effect outside, then record the outcome.
+  `coordinator_for(db).require_no_transaction("...")` refuses slow work at
+  the call site (the outbox's send uses it). A transaction held longer than
+  two seconds is logged with the holder's stack while it is still held, and
+  recorded in `db.coordinator.long_holds`.
+- An update by id that finds no row means the row is gone (Clear History or
+  retention deleted it). Alert, incident, and delivery ids are never reused
+  (migration V26), so treat that as gone: change nothing and announce nothing.
+
+### Reading: WAL and committed reads
+
+The database runs in SQLite's WAL journal mode. `connect_database` sets it
+when the connection opens; the mode is stored in the database file, so the
+file always has `squirrelops.db-wal` and `squirrelops.db-shm` beside it while
+the sensor runs. When the sensor closes the database cleanly it checkpoints
+the WAL into the main file and removes both.
+
+Readers outside a write transaction only ever see committed data:
+
+- Statements from the code that holds the open transaction (and every write)
+  run on the shared connection, as before.
+- Every other `execute` and `execute_fetchall` is a committed read. It runs
+  on one of `READ_POOL_SIZE` (3) read-only connections to the same file
+  (`ReadPool` in `db/coordinator.py`; `query_only` on, no transaction
+  control, no `ATTACH`). In WAL mode a reader never waits for the writer and
+  never sees a page the writer has not committed. The read runs to
+  completion on the reader's thread and returns its rows whole
+  (`CommittedCursor`), so no statement stays open between awaits and pins
+  an old snapshot.
+- So the API's GET handlers, `verify_client_cert`, `/system/status` and its
+  replay cursor, WebSocket authentication and replay, every event-bus
+  subscriber's reads (the recorders' lookups, the dispatcher's), and the
+  scan loop's reads all read the last committed snapshot, with no change
+  at their call sites. A read that decides a write still belongs inside
+  that write's transaction, on the shared connection.
+- A private `:memory:` database (tests) cannot be opened twice. There,
+  committed reads wait until no transaction is open and run whole on the
+  shared connection before any later `BEGIN`: the same guarantee,
+  serialized. `db.committed_reads` says which (`"reader pool"` or
+  `"serialized"`). Tests that need a writer and a reader at once use a file
+  database (`open_db`).
+- Events reach subscribers, the WebSocket fan-out included, only after the
+  transaction that wrote them commits (`after_commit`). WebSocket replay
+  reads the log in pages of committed events, up to the highest sequence
+  committed when it began; one writer commits at a time in sequence order,
+  so no lower sequence can commit after a higher one is read.
+
+Why it matters: SQLite reuses an AUTOINCREMENT id or event sequence whose
+transaction rolled back (the `sqlite_sequence` update rolls back with the
+row). Before 2.3.0 a reader on the shared connection could return an alert
+id or replay cursor from a transaction that then rolled back, and the next
+committed alert reused it: the app skipped that alert on replay, and Dismiss
+on the stale id marked it read. V26 stops reuse of committed ids; committed
+reads stop the app ever seeing one that was not.
+
+Anything that copies the database must take the WAL into account. Use
+SQLite's backup API (Clear History's recovery backup, the name-probe lab's
+scratch copy, the package preinstall's `.backup`), never a plain file copy of
+`squirrelops.db` alone, and switch the copy to `journal_mode=DELETE` so it is
+one standalone file. Restoring a copy means stopping the sensor and deleting
+any `squirrelops.db-wal` and `squirrelops.db-shm` first: SQLite applies a
+`-wal` file to whatever database file sits beside it. To inspect a stopped
+sensor's database by hand, run
+`sqlite3` as the sensor's user (`sudo -u _squirrelops`), or open it with
+`?immutable=1` when no `-wal` file exists: a connection as another user can
+leave `-wal` and `-shm` files the sensor cannot open.
+
+### Nesting
+
+A `transaction(db)` opened by code already inside one, in the same task or a
+task it started inside the transaction, joins it as a SAVEPOINT. The nested
+block commits with the outer transaction. An exception that leaves the nested
+block rolls back only that block's writes and drops the after-commit
+callbacks (events) it registered; the outer code decides what happens next. So
+a helper that writes opens `transaction(db)` itself: called alone it is
+atomic, called from a larger transaction it is part of it. The query helpers in
+`db/queries.py` and every migration work this way. A task started inside a
+transaction counts as its holder only while that transaction is open; start
+independent background work outside transactions.
+
+### Lock order
+
+There is one lock: the coordinator's. The event bus has no ordering lock of
+its own; its order is the coordinator's (one transaction writes events at a
+time, and its events are announced after it commits and before the next one
+begins). Clear History and retention run inside coordinator transactions on
+the shared connection; the name-poisoning recorder uses `EventBus.transaction`
+like every other recorder. SQLite's write lock is taken only by `BEGIN
+IMMEDIATE`, after the coordinator's lock, so the order is always: coordinator,
+then SQLite. Nothing in the sensor writes through a second connection. If a
+future writer must, it holds `transaction(db)` on the shared connection for
+its whole duration before it begins its own: then no shared-connection writer
+can hold SQLite's write lock while it waits for anything the other connection
+holds.
+
+### The guard
+
+`open_db` returns a `CoordinatedConnection` in autocommit mode. On it:
+
+- `commit()` and `rollback()` raise `TransactionControlError`, and so do
+  `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, and `RELEASE` statements and
+  `executescript` inside a transaction (it would commit first). Use
+  `execute_script(db, script)` for a multi-statement script.
+- Any statement from code that does not hold the open transaction runs with
+  `PRAGMA query_only` on, so a write outside the coordinator raises
+  `WriteOutsideTransactionError` instead of joining someone else's
+  transaction. This holds in production.
+- `tests/unit/test_write_coordinator.py` asserts that the production
+  connection is guarded and that no sensor module calls `commit()`,
+  `rollback()`, or issues transaction control itself.
+
+The test suite turns on test mode (`tests/conftest.py`): test code may seed
+rows with direct statements while no transaction is open, and its `commit()`
+is then a no-op. Sensor code never may: a statement with any sensor frame on
+its stack is held to the production rule, so a test that reaches an
+unconverted write path fails with `WriteOutsideTransactionError`. Test code
+that writes while sensor work may hold a transaction (a delivery loop running
+in the background, say) writes as a producer does, inside
+`bus.transaction(db)`. Open test connections with `connect_database`, not
+`aiosqlite.connect`; `coordinator_for` refuses an unguarded connection.
+
+### Concurrency tests
+
+- `tests/integration/test_committed_reads.py` reproduces the fourth review's
+  uncommitted-read failures (an alert id and replay cursor that rolled back,
+  a scanner exemption that never committed) with real writers paused inside
+  their transactions on a file database.
+- `tests/integration/test_shared_connection_writes.py` reproduces the third
+  release review's shared-connection failures with real writers paused
+  between two of their statements, and the stale-writer cases after Clear
+  History.
+- `tests/integration/test_write_concurrency_stress.py` runs the real
+  recorders, the operator's API writes, Clear History, and the outbox at once
+  on one file database, cancels a share of them at random, some inside their
+  transaction, and checks `PRAGMA integrity_check`, `foreign_key_check`, and
+  that every stored alert and incident has its announcing event and every
+  such event a stored row. `STRESS_SEEDS=<n>` runs that many fresh seeds,
+  `STRESS_SEED=<n>` replays one, and `STRESS_OPS` sets the writers per seed.
+- The alert outbox invariant harness
+  (`tests/integration/test_alert_outbox_invariants.py`) runs the API routes,
+  Clear History, retention, producers, and a real recorder on the shared
+  connection at random interleaving points and cancels writers mid-transaction;
+  `OUTBOX_SCHEDULES`, `OUTBOX_SEED`, `OUTBOX_STEPS`, and `OUTBOX_DB_POINTS` run
+  longer batches.
+
+## Schema Migrations
+
+`sensor/src/squirrelops_home_sensor/db/migrations.py` holds every migration and
+the runner, `apply_migrations`, which the sensor calls at startup before
+anything else uses the database.
+
+### How a migration is identified
+
+A version number alone does not say which migration ran. During 2.3.0 testing
+an unreleased local build registered its own migration as version 14 on a
+2.2.1 database; later 2.3.0 builds saw 14 recorded, skipped their own 14 (the
+name-probe tables), and the sensor failed on the missing tables.
+
+So from version 14 on, each migration has an identity: its version, a name,
+and a probe.
+
+```python
+@_migration(version=17, name="network_identity_pins", probe=_probe_v17)
+async def _apply_v17(db: aiosqlite.Connection) -> None:
+    ...
+```
+
+- The **name** is stable. Once any build, release or test, has shipped it, it
+  never changes and is never reused.
+- The **probe** returns what the migration creates that the database lacks
+  (tables, columns, indexes, a rebuilt table's AUTOINCREMENT key), as short
+  descriptions; an empty list means its schema is present. It checks only
+  what stays true after every later migration: V23 rebuilds
+  `alert_deliveries`, V24 rebuilds `idx_port_mappings_active`, and V26 rebuilds
+  three tables, so the earlier probes do not ask for what those change.
+- `schema_version` has a `name` column, added by the runner when missing. Rows
+  from before it, and rows any other build writes with only `(version,
+  applied_at)`, have a NULL name. Older builds can still record their versions.
+
+Each migration runs as one write transaction (`RegisteredMigration`). A named
+migration then runs its own probe and records its version and name in the
+same transaction, so a migration that did not produce its schema is rolled
+back, and a recorded name always means the schema was there when it was
+recorded.
+
+### The runner's rule
+
+For each named migration, in ascending version order:
+
+| `schema_version` row for its version | Probe | Runner |
+| --- | --- | --- |
+| none | not run | applies it |
+| its own name | passes | skips it |
+| its own name | fails | logs an error (the schema was changed outside the sensor) and applies it again |
+| NULL name | passes | records its name without running it (an earlier 2.3.0 build applied it) |
+| NULL name | fails | logs a warning (another build used the number) and applies it |
+| another name | not run | logs a warning and applies it; its row replaces the other's |
+
+A version the release does not list is left alone. What another build's
+migration created (tables, columns) is never removed. Versions 1 to 13 have no
+names: they are pending only while above the highest recorded version, as the
+2.2.x runner had it.
+
+Because a named migration can run on a database where it already applied,
+every one of them must be idempotent: create with `IF NOT EXISTS`, add a column
+only when missing, rebuild a table only when it lacks the new shape, and only
+raise a sequence. It can also run after higher-numbered ones, so it must not
+depend on their absence.
+
+### Adding a migration
+
+1. Take the next free version and a new name. Write the body idempotently and
+   its probe, register it with `@_migration(version=..., name=..., probe=...)`,
+   add it to `_MIGRATIONS`, and raise `SCHEMA_VERSION` in `db/schema.py`.
+2. If it rebuilds or changes something an earlier migration created, check
+   that the earlier probes still pass afterwards.
+3. `tests/unit/test_migration_identity.py` runs every named migration twice,
+   with its row missing, with its row unnamed, and with its row under another
+   name, on a populated database, and checks that each probe fails before its
+   migration runs and passes after. New migrations are picked up from
+   `_MIGRATIONS`.
+
+### Local and test builds
+
+A build made for local testing must never take a version a release might use.
+Give an unreleased migration a version from 9000 up
+(`LOCAL_BUILD_VERSIONS_FROM`; no release migration takes one, and a test
+enforces it) and a name of its own. The released runner ignores versions it
+does not list, and when the feature ships it gets a real version and a probe;
+a NULL or foreign row at that version can no longer block it.
+
+### When a migration fails at startup
+
+The sensor starts nothing else. It logs one critical line naming the version
+and migration, writes the same line to `data/schema-migration-failed`, waits
+`SCHEMA_FAILURE_RETRY_SECONDS` (five minutes), and exits with status 65
+(`EXIT_SCHEMA_MIGRATION_FAILED`). launchd's `KeepAlive` then starts it again,
+so the migration is retried every few minutes, not every `ThrottleInterval`.
+The file is removed once the schema is current. The package's `postinstall`
+clears a stale file before it starts the sensor and fails the install with
+that line if the file appears during the startup handoff. Operator steps are in
+the user guide under "The Sensor Will Not Start After an Upgrade".
+
+### Upgrade tests
+
+- `tests/integration/test_upgrade_from_v2_2_1.py` loads a 2.2.1 database
+  (`tests/fixtures/sensor-v2.2.1-schema.sql`, created by the `sensor-v2.2.1`
+  tag's own runner and checked against the tag when it is fetched) and
+  upgrades it straight to the current schema. It also rebuilds the database
+  that failed in 2.3.0 testing: the foreign version 14, then 15 to 22 and 23 to
+  26 as the release candidates applied them, then the current runner.
+- `TestUpgradeFromV13` in `tests/unit/test_migrations.py` upgrades a populated
+  schema-13 database built by the current code.
 
 ---
 
@@ -263,8 +596,7 @@ PF development tests use injected command runners and `pfctl -n` for syntax
 validation. They do not load rules. `PFListenerGuardTests` covers translation
 tags, socket-owner UID checks, failed quarantine writes, state-cleanup retries,
 and UID changes. The native CLT test runner needs an absolute test-bundle path
-for app resource lookup. Current commands, results, and the separate live-PF
-acceptance gate are in the [PF safety record](testing/2026-09-26-pf-safety-development.md).
+for app resource lookup. Live PF acceptance is a separate release gate.
 
 **On Linux/Docker**, the source Compose configuration runs the sensor as an
 unprivileged UID on a private bridge with all capabilities dropped. Only the
@@ -369,10 +701,8 @@ running it: `build-pkg.sh` cleans `build/pkg`.
 
 The local release app bundle was built successfully with these options. That
 does not establish signed-installer or upgrade acceptance. Do not substitute a
-stale app from another directory or disable package checks. See the
-[2.1 publication readiness](testing/2026-10-01-publication-readiness.md) for the
-2.1 test evidence and acceptance gates. Xcode license acceptance is a
-separate operator action; these tests did not accept it.
+stale app from another directory or disable package checks. Xcode license
+acceptance is a separate operator action; these tests did not accept it.
 
 ### Studio Mini guest
 
@@ -448,12 +778,11 @@ disabled. `packages.lock` checks the complete installed inventory;
 `packages.world` preserves the original top-level package requests. There is
 no fallback to live package repositories. Missing unpublished archives stop
 the build; use `SQUIRRELOPS_GUEST_PACKAGE_ARCHIVE` for an explicit local archive
-subject to the same checks. The current lock, used from Home 2.1.1 through 2.2.1, uses the immutable
+subject to the same checks. The current lock, used from Home 2.1.1 through 2.3.0, uses the immutable
 [guest-inputs-20261003-v1 prerelease](https://github.com/rocketweb/squirrelops-home/releases/tag/guest-inputs-20261003-v1).
 That separate build-input publication includes both APK archives, a source
 companion, notices, an inventory, and a checksum manifest bound by its signed
-tag. It is not an installer release. See the
-[publication evidence](testing/2026-10-03-guest-input-publication.md).
+tag. It is not an installer release.
 
 See the [guest build instructions](../guest/studio-mini/README.md) for the
 maintainer-only online capture workflow and review requirements. Refreshing
@@ -465,7 +794,7 @@ into the macOS job, selects the package architecture, and validates the copied
 app resource before signing.
 
 The x86_64 guest build is build coverage, not Intel Mac release support.
-The supported Home 2.2 macOS package contains the ARM64 app, native runtime,
+The supported Home 2.3 macOS package contains the ARM64 app, native runtime,
 and guest. Perform macOS runtime and installed-package acceptance on Apple
 Silicon; Intel execution is not a release gate for this ARM64-only release.
 
@@ -516,8 +845,6 @@ repeated authenticated SSH and SMB close-and-reconnect cycles beyond the
 listeners in a disposable VM, not the installed sensor or its virtual IPs.
 `SocketRelayTests` separately exercises deterministic delayed workers,
 exact-once descriptor/lease release, cancellation, and concurrent byte parity.
-See the [relay/control fix report](testing/2026-09-26-relay-control-fixes.md)
-for the current candidate's results and limitations.
 
 The follow-up availability test adds unauthenticated banner grabs, failed
 passwords followed by a valid login, and a full 16-slot pool. It leaves one
@@ -525,8 +852,7 @@ client silent after the guest closes, then checks that the real 30-second
 half-close deadline restores that slot and records capacity rejection exactly
 once. Guest connection setup is bounded at 10 seconds. Unit tests cover late
 callbacks, blocked writers, deadline cancellation, and responses that continue
-past the idle interval while making progress. See the
-[availability follow-up report](testing/2026-09-26-availability-review-fixes.md).
+past the idle interval while making progress.
 
 Cross-device Finder and `smbutil` acceptance through the production virtual IP
 and packet-filter rules, Time Machine discovery, Bonjour discovery from another

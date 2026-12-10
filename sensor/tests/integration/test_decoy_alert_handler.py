@@ -17,10 +17,12 @@ import pytest_asyncio
 
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.types import AlertType, Severity
+from squirrelops_home_sensor.db.coordinator import connect_database
+from tests.fake_event_transactions import TransactionalFake
 
 # -- Helpers ---------------------------------------------------------------
 
-class FakeEventBus:
+class FakeEventBus(TransactionalFake):
     """Minimal event bus that records publications and delivers to subscribers."""
 
     def __init__(self) -> None:
@@ -54,7 +56,7 @@ class FakeEventBus:
 
 @pytest_asyncio.fixture
 async def db():
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     from squirrelops_home_sensor.db.schema import create_all_tables
@@ -940,6 +942,221 @@ class TestTrustedScanner:
 
         async with db.execute("SELECT COUNT(*) FROM home_alerts") as cur:
             assert (await cur.fetchone())[0] == 1
+
+
+class TestTrustedScannerIdentity:
+    """Trust, and the device an alert names, follow the hardware address.
+
+    The hardware address a recent ARP sweep saw at the source address when
+    the connection arrived, recorded in the trip, names the device. A device
+    the inventory does not know never inherits the trust or the identity of
+    the device last seen at that address. When no recent sweep had seen the
+    address, no device is named; only a trip from a producer with no sweep to
+    consult falls back to the address.
+    """
+
+    SCANNER_MAC = "00:00:5E:00:53:10"
+    NEWCOMER_MAC = "00:00:5E:00:53:20"
+    SEEN_AT = "2026-10-18T11:58:00.000000Z"
+
+    def _handler(self, db, bus, arp: dict[str, str] | None) -> DecoyAlertHandler:
+        """``arp`` is what the producer's sweep shows; None for no sweep at all."""
+        self._arp = arp
+        h = DecoyAlertHandler(db=db, event_bus=bus, incident_grouper=AsyncMock())
+        h.subscribe_to(bus)
+        return h
+
+    def _hardware(self, ip: str) -> dict[str, Any]:
+        arp = getattr(self, "_arp", None)
+        if arp is None:
+            return {}
+        mac = arp.get(ip)
+        return {"source_hardware": {"mac": mac, "seen_at": self.SEEN_AT if mac else None}}
+
+    async def _seed_scanner(self, db, ip: str) -> int:
+        cursor = await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, vendor, device_type,
+               first_seen, last_seen, is_online, trusted_scanner)
+               VALUES (?, ?, 'scanner-box', 'Intel', 'computer', ?, ?, 1, 1)""",
+            (ip, self.SCANNER_MAC, "2026-10-01T00:00:00Z", "2026-10-18T00:00:00Z"),
+        )
+        await db.commit()
+        return int(cursor.lastrowid)
+
+    async def _trip(self, bus, ip: str, **extra: Any) -> None:
+        """A trip as its producer publishes it, with the sweep's sighting then."""
+        await bus.deliver("decoy.trip", {
+            "source_ip": ip, "source_port": 40000, "dest_port": 80, "protocol": "tcp",
+            "timestamp": "2026-10-18T12:00:00Z", **self._hardware(ip), **extra,
+        })
+
+    @pytest.mark.asyncio
+    async def test_a_new_device_on_a_trusted_scanners_old_address_raises_an_alert(
+        self, db, bus
+    ):
+        from squirrelops_home_sensor.db import queries as q
+
+        await self._seed_scanner(db, "192.0.2.20")
+        decoy_id = await q.insert_decoy(
+            db, name="Web", decoy_type="mimic", bind_address="192.0.2.240", port=80,
+            created_at="2026-10-18T00:00:00Z", updated_at="2026-10-18T00:00:00Z",
+        )
+        self._handler(db, bus, {"192.0.2.20": self.NEWCOMER_MAC})
+
+        await self._trip(bus, "192.0.2.20", decoy_id=decoy_id)
+
+        async with db.execute("SELECT source_mac, device_id, detail FROM home_alerts") as cur:
+            rows = await cur.fetchall()
+        assert len(rows) == 1
+        # The alert names the device that connected, not the scanner.
+        assert rows[0]["source_mac"] == self.NEWCOMER_MAC
+        assert rows[0]["device_id"] is None
+        assert "hostname" not in json.loads(rows[0]["detail"])
+        assert len(bus.events_of_type("alert.new")) == 1
+        connections = await q.list_decoy_connections(db, source_ip="192.0.2.20")
+        assert [c["source_mac"] for c in connections] == [self.NEWCOMER_MAC]
+
+    @pytest.mark.asyncio
+    async def test_a_different_device_at_the_same_address_gets_its_own_trip_alert(
+        self, db, bus
+    ):
+        """An open trip alert folds repeat hits from one device, not one address.
+
+        When the address passes to another device, its trips must not fold
+        into the earlier device's unread alert, which names that device.
+        """
+        arp = {"192.0.2.30": "00:00:5e:00:53:31"}
+        self._handler(db, bus, arp)
+        await self._trip(bus, "192.0.2.30")
+        arp["192.0.2.30"] = "00:00:5e:00:53:32"
+        await self._trip(bus, "192.0.2.30")
+        await self._trip(bus, "192.0.2.30")
+
+        async with db.execute(
+            "SELECT source_mac FROM home_alerts ORDER BY id"
+        ) as cur:
+            macs = [row["source_mac"] for row in await cur.fetchall()]
+        assert [m.lower() for m in macs] == ["00:00:5e:00:53:31", "00:00:5e:00:53:32"]
+
+    @pytest.mark.asyncio
+    async def test_a_trip_keeps_the_device_seen_when_it_connected(self, db, bus):
+        """The address passes to a trusted scanner while the trip waits its turn.
+
+        The trip carries the hardware address the ARP sweep had seen when the
+        connection was made. A later sweep that gives the address to the
+        operator's scanner must not lend the earlier connection its exemption.
+        """
+        await self._seed_scanner(db, "192.0.2.21")
+        arp = {"192.0.2.21": self.NEWCOMER_MAC}
+        self._handler(db, bus, arp)
+        payload = self._trip_payload("192.0.2.21")
+        # The trip was recorded; a sweep now finds the scanner at the address
+        # before the handler gets to it.
+        arp["192.0.2.21"] = self.SCANNER_MAC
+        await bus.deliver("decoy.trip", payload)
+
+        async with db.execute("SELECT source_mac, device_id FROM home_alerts") as cur:
+            rows = await cur.fetchall()
+        assert [(r["source_mac"], r["device_id"]) for r in rows] == [(self.NEWCOMER_MAC, None)]
+        assert len(bus.events_of_type("alert.new")) == 1
+
+    def _trip_payload(self, ip: str) -> dict[str, Any]:
+        return {
+            "source_ip": ip, "source_port": 40000, "dest_port": 80, "protocol": "tcp",
+            "timestamp": "2026-10-18T12:00:00Z", **self._hardware(ip),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_folded_update_carries_the_hardware_address_it_recorded(self, db, bus):
+        """The first trip came before the device was known; the second names it."""
+        self._handler(db, bus, None)
+        await self._trip(bus, "192.0.2.22")
+        await db.execute(
+            """INSERT INTO devices (ip_address, mac_address, hostname, first_seen, last_seen)
+               VALUES ('192.0.2.22', ?, 'test-host-c', '2026-10-18T00:00:00Z',
+                       '2026-10-18T12:00:00Z')""",
+            (self.NEWCOMER_MAC,),
+        )
+        await db.commit()
+
+        await self._trip(bus, "192.0.2.22")
+
+        async with db.execute("SELECT source_mac FROM home_alerts") as cur:
+            assert [r["source_mac"] for r in await cur.fetchall()] == [self.NEWCOMER_MAC]
+        [first] = bus.events_of_type("alert.new")
+        [update] = bus.events_of_type("alert.updated")
+        assert first["source_mac"] is None
+        assert update["id"] == first["id"]
+        assert update["source_mac"] == self.NEWCOMER_MAC
+        assert update["device_id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_the_scanner_at_its_own_address_is_still_exempt(self, db, bus):
+        await self._seed_scanner(db, "192.0.2.20")
+        self._handler(db, bus, {"192.0.2.20": self.SCANNER_MAC.lower()})
+
+        await self._trip(bus, "192.0.2.20")
+
+        async with db.execute("SELECT COUNT(*) FROM home_alerts") as cur:
+            assert (await cur.fetchone())[0] == 0
+
+    @pytest.mark.asyncio
+    async def test_the_exemption_follows_the_scanner_to_a_new_address(self, db, bus):
+        from squirrelops_home_sensor.db import queries as q
+
+        await self._seed_scanner(db, "192.0.2.20")
+        self._handler(db, bus, {"192.0.2.31": self.SCANNER_MAC})
+
+        await self._trip(bus, "192.0.2.31")
+
+        async with db.execute("SELECT COUNT(*) FROM home_alerts") as cur:
+            assert (await cur.fetchone())[0] == 0
+        connections = await q.list_decoy_connections(db, source_ip="192.0.2.31")
+        assert connections == []  # no decoy_id in the payload, so no connection row
+
+    @pytest.mark.asyncio
+    async def test_without_a_sweep_to_consult_the_ip_still_decides(self, db, bus):
+        await self._seed_scanner(db, "192.0.2.20")
+        self._handler(db, bus, None)
+
+        await self._trip(bus, "192.0.2.20")
+
+        async with db.execute("SELECT COUNT(*) FROM home_alerts") as cur:
+            assert (await cur.fetchone())[0] == 0
+
+    @pytest.mark.asyncio
+    async def test_an_address_no_recent_sweep_saw_names_no_device(self, db, bus):
+        """The inventory's address for the scanner is as stale as the sweep.
+
+        No recent sweep saw who was at the address, so the scanner that was
+        last recorded there neither excuses the trip nor names its source.
+        """
+        await self._seed_scanner(db, "192.0.2.20")
+        self._handler(db, bus, {})
+
+        await self._trip(bus, "192.0.2.20")
+
+        async with db.execute("SELECT source_mac, device_id FROM home_alerts") as cur:
+            rows = await cur.fetchall()
+        assert [(r["source_mac"], r["device_id"]) for r in rows] == [(None, None)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("observed", [SCANNER_MAC, NEWCOMER_MAC])
+    async def test_credential_use_is_critical_whoever_holds_the_address(
+        self, db, bus, observed
+    ):
+        await self._seed_scanner(db, "192.0.2.20")
+        self._handler(db, bus, {"192.0.2.20": observed})
+
+        await bus.deliver("decoy.credential_trip", {
+            "source_ip": "192.0.2.20", "source_port": 40001, "dest_port": 445,
+            "credential_used": "admin:example-only", "timestamp": "2026-10-18T12:00:00Z",
+            "detection_method": "decoy_http", **self._hardware("192.0.2.20"),
+        })
+
+        async with db.execute("SELECT severity, source_mac FROM home_alerts") as cur:
+            rows = await cur.fetchall()
+        assert [(r["severity"], r["source_mac"]) for r in rows] == [("critical", observed)]
 
 
 # ---------------------------------------------------------------------------

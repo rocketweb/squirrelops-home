@@ -21,8 +21,26 @@ authorized service rather than moving root privileges into the app or sensor.
 
 ## LAN API exposure
 
-The production sensor listens on all IPv4 interfaces so a paired app elsewhere
-on the LAN can reach it. Every protected HTTP route requires a verified client
+The production sensor's API listens on two addresses only: the physical LAN
+address the privileged helper verifies at startup, so a paired app elsewhere on
+the LAN can reach it, and `127.0.0.1`, for the app on the sensor's own Mac. It
+never binds the wildcard address, so VPN, tailnet and other interfaces, and the
+decoys' virtual addresses, carry no API listener. mDNS advertises exactly the
+LAN address the API listens on. Both addresses are bound before any decoy,
+virtual address, or packet-filter rule is created; if one is taken the sensor
+logs one critical line and exits with code 78 without publishing anything. When
+the verified LAN address later changes, the sensor stops in order and exits
+with code 75 so launchd starts it on the new address.
+
+The constrained Linux deployment listens on the sensor's private bridge address
+and loopback inside its container; Docker's port publication on the host
+decides which host addresses forward to it. An operator can replace the
+automatic addresses with `sensor.bind_addresses` in the configuration file or
+`SQUIRRELOPS_SENSOR__BIND_ADDRESSES`. A paired client can neither change nor
+persist that setting through `PUT /config`. `--no-tls` development runs listen
+on `127.0.0.1` only, whatever the setting says.
+
+Every protected HTTP route requires a verified client
 certificate, the WebSocket authenticates the same certificate, proxy headers
 are ignored, and plaintext development authentication is restricted to a
 literal loopback peer. mDNS is discovery only and is not an authorization
@@ -33,6 +51,26 @@ rejected; malformed messages after authentication close the connection with a
 protocol error. Replay cursors must be nonnegative signed-64-bit integers, not
 booleans or coerced strings. These checks apply to the management API, not to
 decoy protocols.
+
+Routes added in 2.3.0 follow the same rule. Each requires a paired client
+certificate. There is no separate read-only role, so any paired client can
+read these and accept a change. An acceptance records the accepting
+certificate's fingerprint with the pin, forward, or learned port set it
+changed:
+
+- `GET /network/pins` and `POST /network/pins/accept` (Router Guard, below).
+- `GET /exposure` and `POST /exposure/mappings/{id}/expected` (internet
+  exposure audit, below). A forward to the sensor or a decoy cannot be marked
+  Expected.
+- `GET /devices/{id}/port-events` and `POST /devices/{id}/ports/accept`
+  (known-device drift: accepting makes the device's current ports its learned
+  set).
+- `GET /system/self-test`, `POST /system/self-test`,
+  `POST /system/self-test/ticket`, and
+  `POST /system/self-test/ticket/{nonce}/result` (detection self-test, below).
+  An on-demand run sends one labelled test event to each enabled alert method.
+- `GET /alerts/{id}` gains `deliveries`, `GET /system/status` gains
+  `alert_delivery` and `tripwire`, and `PUT /config` accepts `tripwires`.
 
 Remote pairing and local enrollment use the same nonempty, trimmed client name
 with a 128-character maximum and no ASCII control characters. The app aborts
@@ -107,8 +145,10 @@ user, and the server refuses to replace a non-socket path.
 ## Untrusted LAN device probes
 
 The running sensor performs ARP and selected TCP port scans, with mDNS/SSDP or
-Home Assistant enrichment. It does not currently collect passive DHCP or
-connection destinations. The baseline collector and anomaly detector have
+Home Assistant enrichment. It does not collect client DHCP fingerprints or
+connection destinations. The passive listeners it does run are bounded and
+described below: the honey-name listener, and Router Guard's DHCP and router
+advertisement listener in the Linux network helper. The baseline collector and anomaly detector have
 standalone tests but are not wired into sensor startup. A learning status in
 the API or app therefore does not establish automatic behavioral monitoring.
 
@@ -125,13 +165,15 @@ printer-discovery requests are retained without an intrusion alert.
 The source of the classic decoys is public, so what a decoy presents must not
 be learnable from it. Every attacker-visible value a classic decoy serves (its
 claimed server version, the names, dates and sizes in a directory listing, the
-hostname and version on a login page, an application's version and uptime) is
+hostname and version on a login page, an application's version) is
 compiled per decoy from the install's deployment secret with HKDF, drawing from
 version-frequency and naming corpora shipped as data. Each value is drawn
 independently per install and per decoy, so reading the source tells an
 attacker the possible values but not which ones a given install presents. Any
 single value can coincide with another install's, as it would between real
-devices, and a restart reproduces the same presentation. Two tests enforce this in CI: one compiles the decoys under
+devices, and a restart reproduces the same presentation. The Dev Server's
+reported uptime is not drawn: it counts from the decoy's own start, offset by a
+few seconds drawn per start, as a restarted server's would. Two tests enforce this in CI: one compiles the decoys under
 many seeds and fails if any observable is constant that the imitated software
 does not itself hold constant, and one scans the decoy modules for version,
 server, or date-shaped string literals. Draws stay inside their corpora; a
@@ -145,22 +187,314 @@ install from the persona corpus. The hostname, username, organization, and
 share names are baked into the guest image and stay fixed until the guest is
 built per install.
 
+### Honey-name listener
+
+Honey names are `.local` hosts that exist only inside a planted bait file (the
+Dev Server decoy's `.env`). Each is drawn per install and checked against
+every name the network, the decoys, the other bait, and the tripwire use. The
+listener that watches for them is passive: it joins the IPv4 mDNS group on the
+sensor's LAN interface, parses only the question section of each query, with a
+bounded datagram size and at most 16 questions, and never sends. It watches at
+most 256 names and ignores queries from the sensor's own addresses. A match
+publishes `decoy.bait_followed`. The alert names the device and the planted
+file; its outbound summary never carries the looked-up name.
+
+In the constrained Linux deployment the network helper runs the same receiver
+on the host network, through two methods: one sets the watch list and accepts
+only honey-name-shaped names, the other returns matching queries. The helper
+drops queries from the host, its decoy aliases, and outside the configured
+LAN.
+
+The sensor changes its record of what is watched only when the listener
+acknowledges a new watch list. Each refresh, and on Linux each poll of the
+helper, compares a digest of the list the listener holds with the one the
+sensor wants and installs it again when they differ, so a failed or lost
+update, or a listener that failed to start, is retried rather than left
+stale. Work after a match is bounded at each step: the sensor's publishing
+queue and the alert handler's honey-name queue each hold at most 256
+lookups, and a lookup arriving at a full queue is dropped, counted, and
+logged. One dropped by the alert handler stays in the event log without an
+alert. The
+helper buffers at most 256 matches between polls; it reports how many it
+overwrote before they were read, and the sensor counts and logs them.
+
 ### Trusted scanners
 
 An operator can mark a device as a trusted scanner from its detail view, through
-the paired-client API. The mark is read at event time and matched against the
-most recently seen device holding a connection's source IP. That device's decoy
-connections are recorded and counted but do not create or update Decoy Trip
-alerts. Credential trips always alert. A host that takes over a trusted
-scanner's IP address is suppressed the same way, so mark only devices with
-stable addresses. The mark never changes a decoy's responses.
+the paired-client API. The mark is read at event time. The device it applies to
+is named by the hardware address an ARP sweep saw at the connection's source IP
+within the last two scan intervals, recorded with the event when the connection
+or honey-name lookup arrives, so a sweep that later gives the address to the
+scanner cannot excuse an earlier connection. A failed or empty sweep refreshes
+nothing, so its predecessor's answers age out. With no recent sighting the
+event names no device and nothing is excused. That device's decoy connections
+are recorded and counted but do not create or update Decoy Trip alerts.
+Credential trips always alert. A host that takes over a trusted scanner's IP
+address has a different hardware address and still alerts. The mark never
+changes a decoy's responses.
+
+### Detection self-test probes
+
+The tripwire self-test connects to each decoy from the sensor host and must not
+become an alert. Before connecting, a run binds its source port and registers
+`(source address, source port, decoy)` in an in-memory table with a ten-second
+expiry. The decoy alert handler claims an entry only after the decoy has
+answered and the event is recorded. No decoy listener, emulator, guest, or
+Scout imports the table; a test enforces that. A match is marked as self-test
+evidence and stops before an alert row exists. Each entry matches one
+connection. A snapshot test checks, for every classic decoy type, a fake host's
+HTTP and banner listeners, and the Studio Build Mac's API listener, that a
+registered probe receives the same bytes as an unregistered client.
+
+On macOS a decoy's virtual IP lives on `lo0`, so a probe from the sensor host
+reaches it over loopback. The helper's PF default-deny for each virtual IP
+therefore covers every ingress interface except `lo0`: a packet arrives on
+`lo0` only from a process on the same Mac, never from a LAN peer, so passing
+it there changes nothing a neighbor can reach. Every other interface still
+drops anything that did not come through a tagged redirect or a published
+port. A process on the sensor's own Mac that connects to a decoy is recorded as
+a decoy connection like any other.
+
+The table has no API. The one way in is a probe ticket for **Test from this
+Mac**: `POST /system/self-test/ticket` requires a verified client certificate,
+refuses callers on the sensor host, and binds the entry to the address the
+certificate called from and to a port of 1024 or above that the caller names.
+The caller cannot name a decoy. Each ticket is one run and probes one fake host,
+which the sensor draws with a CSPRNG (a host first, then one of its services),
+so a run never connects to every decoy in turn where a LAN observer could list
+them. A paired client holds at most one ticket at a time, and the app refuses a
+second run while one is in flight. A nonce is redeemable once, by the
+certificate it was issued to, within ten seconds. A LAN client without a paired
+certificate cannot mark its own connection as a test. Runs from the app happen
+only on demand; nothing schedules them.
+
+Even a matched connection never hides credential use: only a plain
+`decoy.trip` can match, so a `decoy.credential_trip` always raises its Critical
+alert.
+
+On the Studio Build Mac, the AI listeners grade each request into a per-source
+campaign before the alert handler sees it. Grading leaves self-test probes out.
+The composition root hands the campaign store a callable backed by the table's
+read-only `expects` lookup; the decoy package never imports the table. The
+store advances an observation exactly as for any client and builds the response
+from that state, then skips saving it when the callable claims the connection.
+The campaign is never changed, so nothing has to be put back, and real activity
+from the same address in that window is graded normally.
 
 SSDP and Scout probes may connect to self-signed HTTPS services. Certificate
 verification is intentionally disabled only for these credential-free
 fingerprinting requests. Targets are restricted to private LAN addresses,
 SSDP description requests are pinned to the UDP responder address, redirects
 and environment proxies are disabled, and response sizes and deadlines are
-bounded. Probe results are untrusted observations, never authentication input.
+bounded. SSDP description and UPnP SOAP requests ask for identity encoding and
+refuse a compressed answer before any decoder runs, then read the raw body and
+check the limit before keeping each chunk, so the size bound covers the bytes
+kept in memory and not only the bytes on the wire. Probe results are untrusted
+observations, never authentication input.
+
+### Router Guard
+
+Router Guard compares the network's gateway, DHCP servers, DNS resolvers, and
+IPv6 routers against operator-accepted pins in `network_identity_pins`. It is
+an observer: it never blocks, never changes router settings, and never reads
+traffic contents.
+
+On macOS it adds no helper RPC. The sensor process runs read-only queries of
+its own host state (`route -n get`, `ipconfig getpacket`, `scutil --dns`,
+`ndp -rn`, `ndp -an`) through the executable allowlist described under
+[Secrets and executable integrity](#secrets-and-executable-integrity), with
+bounded output and timeouts. `route`, `ipconfig`, and `ndp` were added to the
+allowlist for this.
+
+On Linux the constrained network helper answers one new method,
+`observe_network_identity`, which takes no parameters and uses the helper's
+own configured interface. It is reported as an optional capability, so a
+sensor paired with an older helper keeps running and treats every Router
+Guard observation from it as unknown.
+
+The helper observes DHCP servers and IPv6 routers passively, so a probe on a
+timer cannot give the sensor away:
+
+- A packet listener on the helper's own interface, not promiscuous, whose
+  filter passes only DHCP server answers and Router Advertisements. It stores
+  no packets. It keeps a bounded table of server and router addresses with
+  their MAC addresses, and each entry expires: a DHCP server a day after it was
+  last seen, a router after its advertised lifetime within the RFC 4861
+  bounds. Only DHCP OFFER, ACK, and NAK messages with a server identifier
+  count, and only advertisements from a link-local source with hop limit 255,
+  as RFC 4861 requires. A packet the listener cannot parse is dropped.
+- No DHCP traffic is sent at all, so no lease is taken.
+- One Router Solicitation when the listener first starts, from the host's
+  link-local address with a source link-layer address option, shaped like the
+  kernel's own at link up. A listener that restarts does not solicit again,
+  and a host without a usable link-local address sends none.
+
+DHCP servers and gateways outside the configured LAN are dropped before they
+reach the sensor. Resolvers are not filtered that way, because a public
+resolver is a legitimate configuration. Every observation is untrusted input: an observation
+that fails or does not parse is treated as unknown, which neither raises nor
+resolves an alert.
+
+Accepting a change (`POST /network/pins/accept`) is a paired-client action
+behind mutual TLS. The sensor records the accepting client certificate's
+fingerprint with the new pin and keeps the superseded pin as an audit row. It
+accepts only the value it currently observes, or the active pin itself (to
+confirm a first-use pin), and refuses a gateway that several MAC addresses are
+claiming at once. An observation stops being current when a later check of the
+same identity is unknown or when no scan has reported it within two scan
+intervals and ten minutes; without a current observation only the active pin
+can be confirmed, and that resolves no alert. Trust on first use cannot detect an impersonation already in
+place when the sensor starts, so the app shows first-use pins as unconfirmed
+and asks the operator to check them, on the dashboard until every pin is
+confirmed or accepted. A source whose list may still be incomplete, the Linux
+helper's IPv6 router list before it has listened for a full advertisement
+interval, establishes no first-use pin: a router that had not announced yet
+would otherwise be pinned as absent and later reported as new.
+
+### Name-poisoning tripwire
+
+When the operator turns on **Detect name poisoning**, the sensor looks up names
+that no device on the network owns, over the name protocols its host uses:
+NetBIOS on macOS, as its file-sharing clients use it, and on Linux whichever of
+mDNS and LLMNR the host's resolver uses. A device that answers is the evidence. The setting is off by
+default, and changing it is a paired-client action behind mutual TLS
+(`PUT /config`).
+
+On macOS, and on a Linux sensor that runs on the host network, the sensor
+process sends the lookups itself. On macOS it sends each lookup from each of
+the host's addresses on the configured LAN in turn, as the Mac's own clients
+do, and from no address outside it. In the constrained Linux deployment the
+network helper sends them, through methods reported together as the optional
+`name_probe` capability: one reports the protocols the host's resolver uses,
+the other performs a lookup. The helper validates every request against its
+own limits, uses only protocols it reported, and sends from its own interface,
+which the sensor cannot choose. It adds no Linux capability for this.
+
+Every answer is untrusted input. The helper drops answers from its own
+addresses and from outside the configured LAN, and returns a bounded number.
+The alert names the answering device and the addresses it gave, never the name
+the sensor asked for, and neither does any webhook, Home Assistant or Slack
+delivery. Probe names are drawn per install and checked against every name the
+network, the decoys, and the bait use, so the public source does not reveal
+which names an install asks for and no real device owns one.
+
+### Internet exposure audit
+
+On its own schedule (every 30 minutes by default, independent of Squirrel
+Scouts) the sensor reads the gateway's UPnP port mapping table. It is control surface and read only. The only SOAP action the
+client can build is `GetGenericPortMappingEntry`; it cannot send
+`AddPortMapping`, `DeletePortMapping`, or `GetExternalIPAddress`. The gateway
+is the address the privileged helper verified (`lan_context`); without one, as
+on the Linux deployment today, the audit sends nothing. Only SSDP answers from
+the gateway address are used, each description is fetched from that same
+address, and a control URL whose host is not the gateway's IPv4 literal is
+refused before any request. The M-SEARCH is sent from the verified LAN
+address (`IP_MULTICAST_IF`); if that cannot be set, nothing is sent rather
+than letting the search follow a VPN's route. When no LAN host answers, the
+audit records that it could not look and changes no state, so silence never
+reads as "UPnP off". The same holds when the gateway answers but a description
+it offers cannot be read (a refused LOCATION, a failed or refused fetch, XML
+that does not parse, well-formed XML that is not a UPnP device description such
+as a maintenance page, or a declared WAN connection service the sensor cannot
+use, such as one without a control URL): the audit records
+`description_unreadable` and changes no state. Only a well-formed UPnP device
+description (a `root` element in the `urn:schemas-upnp-org:device-1-0`
+namespace with a typed `device`) that declares no WAN connection service
+counts as "UPnP off". If some descriptions or services were read and others
+were not, the table read is marked incomplete, so it can add mappings but never
+conclude one is gone. Redirects and environment proxies are disabled, each answer is capped
+at 64 KiB on the wire and in memory (compressed answers are refused), and
+parsed with `defusedxml`, and a read stops at 256 entries and two minutes. Each run also requires Router Guard's gateway
+pin to be intact for the verified gateway address, and otherwise records
+`gateway_unverified` and sends nothing. Intact means a gateway pin exists for
+that address (a first-use pin the operator has not confirmed counts), no Router
+Guard gateway alert is open (a changed MAC, a move, or several MACs claiming
+the address), and the latest gateway observation, if any, matches the pin. No
+pin at all is not intact: nothing vouches for the gateway yet. An unknown
+observation proves nothing either way, so the last conclusion stands, and the
+open alert is in the database, so a change seen before a restart still stops
+the audit after it. The first run waits for the first completed scan, so
+Router Guard has observed the gateway before the audit asks.
+
+The NAT-PMP check sends one PCP ANNOUNCE to UDP 5351 on the gateway. ANNOUNCE
+creates nothing and its answer carries no external address, and the probe
+never sends NAT-PMP opcode 0, whose answer is the public address.
+
+An operator's "Expected" is keyed on the WAN connection service and the
+device (or, for a device not in inventory, its address) and never passes to
+another device or another internet connection. The router forwards to an
+address, so when the address behind an active mapping comes to lead to a
+different device, to a device the inventory has just identified, or to the
+sensor or a decoy, the old row ends and the forward is recorded and alerted as
+a new mapping. A mapping to the sensor or a decoy can never be accepted.
+
+A gateway with several internet connections lists one table per WAN
+connection service, and each table is its own: two connections can use the
+same external port for different internal destinations. The audit tags every
+entry with the service that listed it and the ledger keys each row on that
+service as well as on protocol, external port, internal address, and internal
+port (schema V24), so an accepted forward on one connection cannot hide a
+forward to the sensor on another. A service is named by its family
+(`WANIPConnection` or `WANPPPConnection`) and its control URL's path, which the
+router's firmware fixes; the port is left out because many UPnP servers pick a
+new one at each start, and two services that would share a name (one path on
+two ports) are named by their full control URLs instead. The same forward on a
+second connection is a second way in, so it is a new exposure that alerts, and
+Expected on one connection does not cover it.
+
+A mapping's description is chosen by whichever device asked for it. It is
+bounded, stripped of control and format characters, stored locally, and shown
+as plain text in the app. It never enters an alert title or summary, and
+exposure alert payloads carry no source address, MAC, or device id, so outbound
+channels receive services and counts only (#113).
+
+### Device identifiers in outbound alerts
+
+Every outbound method has an Include Device Identifiers setting except push,
+which never carries identifiers. With it off, the dispatcher leaves out
+`source.mac` and `source.device_id` (Slack's MAC and device id fields), and it
+also applies a rule to the free text, whatever produced the alert: no MAC
+address in the title, and neither a MAC nor an IP address in the summary.
+Each is replaced by `[hidden]` (`alerts/identifiers.py`). The rule sits in
+the dispatcher rather than in each producer, so device alerts, Router Guard
+claimants, ARP conflicts, and any later alert type are covered, and so are
+rows written by an earlier version and sent again. Titles keep IP addresses
+because the source IP is a documented field of every channel that has one.
+The stored alert and the app are unchanged.
+
+### Alert delivery queue
+
+Outbound delivery to Slack, the Automation Webhook, Home Assistant Events, and
+push goes through a queue in the sensor's database (`alert_deliveries`,
+schema V20), so an outage, or anyone who can make an endpoint fail at the
+right moment, cannot silently drop an alert. A queue row holds the alert, the
+method, the event it renders, its state and attempt count, and the title and
+severity last delivered. It holds no rendered message, endpoint URL, or
+secret: each send is built from the alert at send time, under the identifier
+rules in force then. A failure is recorded as an exception class name only, so
+an endpoint's error text never reaches the database or the app. What cannot
+be delivered within 24 hours, or is dropped from the 500-entry bound per
+method, raises `system.delivery_failed` through the other methods.
+`ALERT_WEBHOOK.md` has the delivery semantics.
+
+### Outbound alert destinations
+
+An alert goes only to the destination the operator configured (#114). The
+Automation Webhook, Slack, and APNs relay posts are made with redirect
+following off, and any 3xx answer is a delivery failure (`RedirectRefusedError`)
+that is retried under the method's backoff. A 307 or 308 would otherwise re-post
+the signed event, device identifiers, or the APNs device token to the
+`Location` host; the `Location` value is never logged or stored. Home Assistant
+Events use the LAN-pinned client with redirects off, and the app's own Sensor
+Disconnected Slack message refuses redirects in its URLSession delegate.
+
+Each send reads the method's configuration at that moment. Turning a method
+off, or changing its URL or Include Device Identifiers, takes effect for the
+next row of a backlog already being sent, so an operator who disables a
+misdirected endpoint stops further disclosure after the request in flight.
+Push is sent only when an http(s) relay URL and a device token are both set;
+the app's macOS Notifications toggle alone never makes the sensor report a
+push delivery it did not make.
 
 ## Deep-decoy guest boundary
 
@@ -186,7 +520,7 @@ changes therefore require state cleanup; a guarded rule is not proof that all
 old states are gone. Rule-generation tests, injected recovery failures, and the
 macOS syntax parser cover the source change. Live listener replacement, state
 reuse, upgrade from older rules, and second-machine LAN acceptance remain
-release gates. See the [PF safety development record](testing/2026-09-26-pf-safety-development.md).
+release gates.
 
 ### Disposable guest
 
@@ -249,6 +583,83 @@ sensor listeners on private backend ports. They accept limited request sizes
 and deadlines, return only synthetic data, and persist only source address,
 classified intent, narrative stage, and decoy evidence. They do not invoke a
 model, tool, repository, command, or external service.
+
+## App lock
+
+The optional app lock (2.3.0) is a privacy screen for the macOS app against
+someone using the Mac while it is unlocked and unattended.
+
+### Threat model
+
+In scope: a person at the unlocked Mac who does not know the macOS login
+password. They may open the app, read notifications or the menu bar, and use
+`security` or Keychain Access to delete or add Keychain items and read item
+attributes and certificates.
+
+Out of scope: anyone with the login password or an administrator account (they
+can use the login keychain, run code as the user, or replace the app), what
+other paired Macs and alert channels receive, and data the operating system
+captured while the app was unlocked. On a Mac that runs the sensor, local
+enrollment re-pairs a reset app without a setup key, so there the lock is
+tamper-evident rather than a barrier to a deliberate reset.
+
+While locked, the window and menu bar render no sensor data, notifications
+carry only a fixed notice, and the sensor connection continues. A locked app
+that detects tampering, or cannot read the Keychain, does not connect at all.
+
+### Authenticators
+
+Touch ID uses the biometrics-only policy with no password fallback and is bound
+to the biometry domain state captured at enrolment, so a fingerprint added later
+does not unlock the app. Security keys speak CTAP2 over CTAPHID directly through
+IOKit, USB HID only, with no AuthenticationServices or associated domain, no
+NFC or Bluetooth transport, and no U2F fallback. The app is not sandboxed and
+needs no added entitlement for this. Credentials are non-discoverable ES256
+credentials for the fixed, never-resolved RP ID `squirrelops-home.local`, with
+no extensions. Attestation is not verified: any authenticator that produces
+valid ES256 assertions for the enrolled credential is accepted. A key with a
+PIN always requires it, through PIN/UV auth protocol two where the key
+supports it; a key with built-in user verification and no PIN uses that; a key
+with neither unlocks on user presence alone, so possession of that key is
+enough. Once a key enrolled with user verification, every unlock requires it.
+Each unlock checks the RP ID hash, user presence, user verification where
+required, the ES256 signature over freshly random client data, and that a
+reported sign counter advanced; the new counter is stored before the app
+unlocks, and a failed store fails the unlock.
+
+Changing the lock (turning it on or off, adding or removing a method) requires
+a confirmation by an enrolled method within the last 60 seconds, except adding
+the first method. Unlocking is not a confirmation, and any lock trigger clears
+one.
+
+### Storage binding
+
+The lock configuration is a Keychain item per pairing, signed with the pairing
+identity's private key, the same key that authenticates the Mac to the sensor
+over mutual TLS. The signature covers the pairing's credential identifier and
+client certificate digest, so the record cannot be edited, forged, or moved
+from another pairing without using that key, which another process cannot do
+without the login keychain password.
+
+Deletion is detected through the pairing record, which carries a seal by the
+same key over the pairing fields, the CA and client certificate digests, and a
+`lockEverEnabled` marker written before the first lock record. With the marker
+set, a missing or unverifiable lock record is treated as tampering: the app
+shows only Reset This Mac and does not connect. Deleting the pairing record
+itself unpairs the app, which then holds no sensor data and must pair again.
+Pairing records from earlier versions are sealed on first launch only if no
+lock record exists and the record was written within an hour of the client
+certificate's notBefore; an unsealed record written later is refused. That
+rule relies on the Keychain modification date, which is the residual risk
+recorded in the spec.
+
+Both records are written by deleting and re-adding the Keychain item, never by
+updating it, so an item planted in advance with an open access list cannot
+collect copies of what the app writes. The seal also records the newest lock
+record generation, and an older lock record is refused as a replay.
+
+Reset This Mac deletes the lock record, the pairing identity, and the pairing
+record. It does not revoke the pairing on the sensor.
 
 ## Secrets and executable integrity
 

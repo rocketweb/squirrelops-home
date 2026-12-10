@@ -18,9 +18,31 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
+from squirrelops_home_sensor.db.coordinator import connect_database
+
 # -- Schema ----------------------------------------------------------
 
 SCHEMA_SQL = """
+-- The alert outbox tables retention consults: it keeps an alert, and its
+-- events, while a delivery notice for it is still owed.
+CREATE TABLE alert_deliveries (
+    id INTEGER PRIMARY KEY,
+    alert_id INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    state TEXT NOT NULL
+);
+
+CREATE TABLE alert_delivery_held (
+    seq INTEGER PRIMARY KEY,
+    alert_id INTEGER NOT NULL
+);
+
+CREATE TABLE alert_delivery_watermark (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    last_seq INTEGER NOT NULL
+);
+
 CREATE TABLE incidents (
     id INTEGER PRIMARY KEY,
     source_ip TEXT NOT NULL,
@@ -91,7 +113,17 @@ CREATE TABLE decoy_connections (
     credential_used TEXT,
     credential_id INTEGER,
     event_seq INTEGER REFERENCES events(seq),
-    timestamp TEXT NOT NULL
+    timestamp TEXT NOT NULL,
+    self_test INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE self_test_runs (
+    id INTEGER PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    mode TEXT NOT NULL,
+    result TEXT NOT NULL,
+    detail TEXT NOT NULL
 );
 
 CREATE TABLE planted_credentials (
@@ -115,6 +147,37 @@ CREATE TABLE canary_observations (
     event_seq INTEGER REFERENCES events(seq),
     observed_at TEXT NOT NULL
 );
+
+CREATE TABLE name_probe_observations (
+    id INTEGER PRIMARY KEY,
+    probed_at TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    answered_by_ip TEXT,
+    answered_by_mac TEXT,
+    answer TEXT,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    probe_round TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    probed_name TEXT
+);
+
+CREATE TABLE devices (
+    id INTEGER PRIMARY KEY,
+    ip_address TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+);
+
+CREATE TABLE device_port_events (
+    id INTEGER PRIMARY KEY,
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    port INTEGER NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'tcp',
+    change TEXT NOT NULL,
+    service_name TEXT,
+    banner TEXT,
+    observed_at TEXT NOT NULL
+);
 """
 
 
@@ -125,7 +188,7 @@ def _iso_at(dt: datetime) -> str:
 @pytest_asyncio.fixture
 async def db():
     """In-memory SQLite database with full schema."""
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON")
         await conn.executescript(SCHEMA_SQL)
@@ -475,6 +538,62 @@ class TestDecoyConnectionPurge:
         assert await _count(db, "decoy_connections") == 1
 
 
+class TestSelfTestPurge:
+    """Tripwire self-test evidence is kept for seven days, not ninety."""
+
+    @pytest.mark.asyncio
+    async def test_purges_self_test_rows_after_seven_days_only(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        service = AlertRetentionService(db=db, retention_days=90)
+        decoy_id = await _insert_decoy(db)
+        eight_days = NOW - timedelta(days=8)
+        six_days = NOW - timedelta(days=6)
+        for timestamp, self_test in (
+            (eight_days, 1),
+            (six_days, 1),
+            (eight_days, 0),
+        ):
+            await db.execute(
+                """INSERT INTO decoy_connections
+                   (decoy_id, source_ip, port, timestamp, self_test)
+                   VALUES (?, '192.0.2.10', 8080, ?, ?)""",
+                (decoy_id, _iso_at(timestamp), self_test),
+            )
+        await db.commit()
+
+        result = await service.purge()
+
+        assert result.self_test_connections_purged == 1
+        rows = await (
+            await db.execute(
+                "SELECT self_test, timestamp FROM decoy_connections ORDER BY id"
+            )
+        ).fetchall()
+        assert [(row["self_test"], row["timestamp"]) for row in rows] == [
+            (1, _iso_at(six_days)),
+            (0, _iso_at(eight_days)),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_purges_self_test_runs_beyond_retention(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        service = AlertRetentionService(db=db, retention_days=90)
+        for started in (OLD, RECENT):
+            await db.execute(
+                """INSERT INTO self_test_runs (started_at, mode, result, detail)
+                   VALUES (?, 'scheduled', 'passed', '{}')""",
+                (_iso_at(started),),
+            )
+        await db.commit()
+
+        result = await service.purge()
+
+        assert result.self_test_runs_purged == 1
+        assert await _count(db, "self_test_runs") == 1
+
+
 class TestCanaryObservationPurge:
     """Canary observations older than 90 days are purged."""
 
@@ -492,6 +611,30 @@ class TestCanaryObservationPurge:
 
         assert result.canary_observations_purged == 1
         assert await _count(db, "canary_observations") == 1
+
+
+class TestNameProbeObservationPurge:
+    """Name-probe observations, and any probed names they hold, follow alert retention."""
+
+    @pytest.mark.asyncio
+    async def test_purges_old_name_probe_observations(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        for when, name in ((OLD, "answered-old"), (RECENT, None)):
+            await db.execute(
+                """INSERT INTO name_probe_observations
+                   (probed_at, protocol, answered_by_ip, answer, probe_round, stage, probed_name)
+                   VALUES (?, 'mdns', ?, ?, 'r1', 'probe', ?)""",
+                (_iso_at(when), "192.0.2.66" if name else None, "192.0.2.66" if name else None, name),
+            )
+        await db.commit()
+
+        result = await AlertRetentionService(db=db, retention_days=90).purge()
+
+        assert result.name_probe_observations_purged == 1
+        assert result.canary_observations_purged == 0
+        cursor = await db.execute("SELECT probed_name FROM name_probe_observations")
+        assert [row[0] for row in await cursor.fetchall()] == [None]
 
 
 class TestClosedIncidentPurge:
@@ -632,14 +775,14 @@ class TestRetentionFailureSafety:
 
         db_path = tmp_path / "retention.db"
         old_event_seq: int
-        async with aiosqlite.connect(db_path) as conn:
+        async with connect_database(db_path) as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA foreign_keys = ON")
             await conn.executescript(SCHEMA_SQL)
             old_event_seq = await _insert_event(conn, created_at=OLD)
             await AlertRetentionService(db=conn, retention_days=90).purge()
 
-        async with aiosqlite.connect(db_path) as reopened:
+        async with connect_database(db_path) as reopened:
             row = await (
                 await reopened.execute(
                     "SELECT COUNT(*) FROM events WHERE seq = ?",
@@ -647,3 +790,30 @@ class TestRetentionFailureSafety:
                 )
             ).fetchone()
             assert row[0] == 0
+
+
+class TestDevicePortEventPurge:
+    """Port-change history follows the same retention as alerts."""
+
+    @pytest.mark.asyncio
+    async def test_purges_old_port_events(self, db):
+        from squirrelops_home_sensor.alerts.retention import AlertRetentionService
+
+        await db.execute(
+            "INSERT INTO devices (id, ip_address, first_seen, last_seen) "
+            "VALUES (1, '192.0.2.40', ?, ?)",
+            (_iso_at(OLD), _iso_at(RECENT)),
+        )
+        for observed_at in (OLD, RECENT):
+            await db.execute(
+                "INSERT INTO device_port_events (device_id, port, change, observed_at) "
+                "VALUES (1, 22, 'opened', ?)",
+                (_iso_at(observed_at),),
+            )
+        await db.commit()
+
+        result = await AlertRetentionService(db=db, retention_days=90).purge()
+
+        assert result.device_port_events_purged == 1
+        assert await _count(db, "device_port_events") == 1
+        assert result.total_purged >= 1

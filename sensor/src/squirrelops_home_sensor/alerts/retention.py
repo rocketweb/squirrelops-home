@@ -6,24 +6,31 @@ Runs as a daily background task. Purges:
   - ``decoy_connections`` older than retention period
   - ``canary_observations`` older than retention period
   - ``incidents`` that are closed and older than retention period
+  - tripwire self-test evidence (``decoy_connections.self_test = 1``) after
+    seven days, and ``self_test_runs`` older than the retention period
 
 Active incidents and their linked alerts are always preserved regardless
-of age. Sequence numbers (events.seq) are never reused because the
-table uses AUTOINCREMENT.
+of age. Sequence numbers (events.seq) and alert, incident, and delivery
+ids are never reused: those tables use AUTOINCREMENT (migration V26).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import aiosqlite
 
+from squirrelops_home_sensor.db.coordinator import transaction
+
 logger = logging.getLogger(__name__)
 _DAILY_INTERVAL_SECONDS = 24 * 60 * 60
+# Self-test evidence proves the alert path worked. It is not forensic
+# evidence of anyone, so it is kept only long enough to explain a recent run.
+SELF_TEST_EVIDENCE_DAYS = 7
 
 
 @dataclass
@@ -34,7 +41,11 @@ class PurgeResult:
     events_purged: int = 0
     decoy_connections_purged: int = 0
     canary_observations_purged: int = 0
+    name_probe_observations_purged: int = 0
+    device_port_events_purged: int = 0
     incidents_purged: int = 0
+    self_test_connections_purged: int = 0
+    self_test_runs_purged: int = 0
 
     @property
     def total_purged(self) -> int:
@@ -43,7 +54,11 @@ class PurgeResult:
             + self.events_purged
             + self.decoy_connections_purged
             + self.canary_observations_purged
+            + self.name_probe_observations_purged
+            + self.device_port_events_purged
             + self.incidents_purged
+            + self.self_test_connections_purged
+            + self.self_test_runs_purged
         )
 
 
@@ -56,6 +71,8 @@ class AlertRetentionService:
         An open aiosqlite connection.
     retention_days:
         Number of days to retain records (default 90).
+    clock:
+        Returns the current UTC time. Injected by tests.
     """
 
     def __init__(
@@ -63,11 +80,13 @@ class AlertRetentionService:
         *,
         db: aiosqlite.Connection,
         retention_days: int = 90,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not 1 <= retention_days <= 3650:
             raise ValueError("retention_days must be between 1 and 3650")
         self._db = db
         self._retention_days = retention_days
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
 
     async def purge(self) -> PurgeResult:
         """Execute the retention purge. Returns a summary of purged counts.
@@ -75,46 +94,67 @@ class AlertRetentionService:
         Order of operations matters -- alerts are purged before incidents
         to respect foreign key relationships.
         """
-        cutoff = datetime.now(UTC) - timedelta(days=self._retention_days)
+        now = self._clock()
+        cutoff = now - timedelta(days=self._retention_days)
         cutoff_str = _format_iso(cutoff)
+        self_test_cutoff_str = _format_iso(
+            now - timedelta(days=SELF_TEST_EVIDENCE_DAYS)
+        )
 
         result = PurgeResult()
-        await self._db.execute("SAVEPOINT alert_retention")
-        try:
+        # One write transaction: a purge applies whole or not at all, and no
+        # other writer's work is committed or rolled back with it.
+        async with transaction(self._db, label="retention purge"):
             result.alerts_purged = await self._purge_alerts(cutoff_str)
             result.incidents_purged = await self._purge_incidents(cutoff_str)
+            result.self_test_connections_purged = (
+                await self._purge_self_test_connections(self_test_cutoff_str)
+            )
+            result.self_test_runs_purged = await self._purge_self_test_runs(
+                cutoff_str
+            )
             result.decoy_connections_purged = await self._purge_decoy_connections(
                 cutoff_str
             )
             result.canary_observations_purged = (
                 await self._purge_canary_observations(cutoff_str)
             )
+            result.name_probe_observations_purged = (
+                await self._purge_name_probe_observations(cutoff_str)
+            )
+            result.device_port_events_purged = (
+                await self._purge_device_port_events(cutoff_str)
+            )
             await self._detach_old_event_references(cutoff_str)
             result.events_purged = await self._purge_events(cutoff_str)
-        except BaseException:
-            await self._db.execute("ROLLBACK TO SAVEPOINT alert_retention")
-            await self._db.execute("RELEASE SAVEPOINT alert_retention")
-            raise
-        await self._db.execute("RELEASE SAVEPOINT alert_retention")
-        await self._db.commit()
 
         if result.total_purged > 0:
             logger.info(
                 "Retention purge complete: %d total records purged "
-                "(alerts=%d, events=%d, connections=%d, observations=%d, incidents=%d)",
+                "(alerts=%d, events=%d, connections=%d, observations=%d, "
+                "name_probe_observations=%d, port_events=%d, incidents=%d, "
+                "self-test evidence=%d, self-test runs=%d)",
                 result.total_purged,
                 result.alerts_purged,
                 result.events_purged,
                 result.decoy_connections_purged,
                 result.canary_observations_purged,
+                result.name_probe_observations_purged,
+                result.device_port_events_purged,
                 result.incidents_purged,
+                result.self_test_connections_purged,
+                result.self_test_runs_purged,
             )
 
         return result
 
     async def _purge_alerts(self, cutoff_str: str) -> int:
         """Purge alerts older than cutoff, preserving those linked to
-        active incidents."""
+        active incidents and those with a notice still owed to a delivery
+        method (queued, being sent, held, or in an alert event the outbox has
+        not read yet): deleting one would cancel the notice without telling
+        anyone. A notice is delivered, or reported and finished,
+        within 24 hours, and the next purge removes the alert."""
         await self._db.execute(
             """UPDATE security_insight_state
                SET alert_id = NULL
@@ -128,6 +168,14 @@ class AlertRetentionService:
                              SELECT id FROM incidents WHERE status = 'active'
                          )
                      )
+                     AND id NOT IN (SELECT alert_id FROM alert_deliveries
+                                    WHERE state IN ('pending', 'sending'))
+                     AND id NOT IN (SELECT alert_id FROM alert_delivery_held)
+                     AND id NOT IN (SELECT json_extract(payload, '$.id') FROM events
+                                    WHERE event_type IN ('alert.new', 'alert.updated')
+                                      AND seq > (SELECT COALESCE(MAX(last_seq), 0)
+                                                 FROM alert_delivery_watermark)
+                                      AND json_valid(payload))
                )""",
             (cutoff_str,),
         )
@@ -139,7 +187,15 @@ class AlertRetentionService:
                      OR incident_id NOT IN (
                          SELECT id FROM incidents WHERE status = 'active'
                      )
-                 )""",
+                 )
+                 AND id NOT IN (SELECT alert_id FROM alert_deliveries
+                                WHERE state IN ('pending', 'sending'))
+                 AND id NOT IN (SELECT alert_id FROM alert_delivery_held)
+                 AND id NOT IN (SELECT json_extract(payload, '$.id') FROM events
+                                WHERE event_type IN ('alert.new', 'alert.updated')
+                                  AND seq > (SELECT COALESCE(MAX(last_seq), 0)
+                                             FROM alert_delivery_watermark)
+                                  AND json_valid(payload))""",
             (cutoff_str,),
         )
         return cursor.rowcount
@@ -162,10 +218,19 @@ class AlertRetentionService:
         """Purge events older than cutoff.
 
         Referencing child history is purged or detached first. Sequence
-        numbers are never reused (AUTOINCREMENT).
+        numbers are never reused (AUTOINCREMENT). The delivery outbox reads
+        alert events from this log: one it has not read yet (after its
+        watermark), one a queued delivery still has to render, or a held one
+        still to be queued is kept until the outbox is done with it.
         """
         cursor = await self._db.execute(
-            "DELETE FROM events WHERE created_at < ?",
+            """DELETE FROM events WHERE created_at < ?
+                 AND (event_type NOT IN ('alert.new', 'alert.updated')
+                      OR seq <= (SELECT COALESCE(MAX(last_seq), 0)
+                                 FROM alert_delivery_watermark))
+                 AND seq NOT IN (SELECT event_seq FROM alert_deliveries
+                                 WHERE state IN ('pending', 'sending'))
+                 AND seq NOT IN (SELECT seq FROM alert_delivery_held)""",
             (cutoff_str,),
         )
         return cursor.rowcount
@@ -200,6 +265,22 @@ class AlertRetentionService:
         )
         return cursor.rowcount
 
+    async def _purge_self_test_connections(self, cutoff_str: str) -> int:
+        """Purge tripwire self-test evidence older than seven days."""
+        cursor = await self._db.execute(
+            "DELETE FROM decoy_connections WHERE self_test = 1 AND timestamp < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
+    async def _purge_self_test_runs(self, cutoff_str: str) -> int:
+        """Purge self-test run records older than the retention period."""
+        cursor = await self._db.execute(
+            "DELETE FROM self_test_runs WHERE started_at < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
     async def _purge_canary_observations(self, cutoff_str: str) -> int:
         """Purge canary observation records older than cutoff."""
         cursor = await self._db.execute(
@@ -208,19 +289,39 @@ class AlertRetentionService:
         )
         return cursor.rowcount
 
+    async def _purge_name_probe_observations(self, cutoff_str: str) -> int:
+        """Purge name-probe observations, and the names they hold, older than cutoff."""
+        cursor = await self._db.execute(
+            "DELETE FROM name_probe_observations WHERE probed_at < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
+    async def _purge_device_port_events(self, cutoff_str: str) -> int:
+        """Purge recorded port changes older than cutoff.
+
+        A flapping port records a change every scan, so the history needs the
+        same bound as the alerts it is evidence for.
+        """
+        cursor = await self._db.execute(
+            "DELETE FROM device_port_events WHERE observed_at < ?",
+            (cutoff_str,),
+        )
+        return cursor.rowcount
+
 
 class AlertRetentionScheduler:
     """Run retention immediately at startup and once per day thereafter.
 
-    Each purge uses a dedicated SQLite connection so its savepoint cannot
-    accidentally include work from another coroutine sharing the sensor's
-    primary connection.
+    Each purge is one write transaction on the sensor's shared connection
+    (see ``db/coordinator.py``): no other writer can commit part of it or
+    roll it back.
     """
 
     def __init__(
         self,
         *,
-        db_path: Path,
+        db: aiosqlite.Connection,
         retention_days: int = 90,
         interval_seconds: float = _DAILY_INTERVAL_SECONDS,
     ) -> None:
@@ -228,7 +329,7 @@ class AlertRetentionScheduler:
             raise ValueError("interval_seconds must be positive")
         if not 1 <= retention_days <= 3650:
             raise ValueError("retention_days must be between 1 and 3650")
-        self._db_path = Path(db_path)
+        self._db = db
         self._retention_days = retention_days
         self._interval_seconds = interval_seconds
         self._shutdown = asyncio.Event()
@@ -280,18 +381,11 @@ class AlertRetentionScheduler:
                 continue
 
     async def _purge_once(self) -> PurgeResult:
-        db = await aiosqlite.connect(str(self._db_path))
-        try:
-            db.row_factory = aiosqlite.Row
-            await db.execute("PRAGMA foreign_keys = ON")
-            await db.execute("PRAGMA busy_timeout = 30000")
-            service = AlertRetentionService(
-                db=db,
-                retention_days=self._retention_days,
-            )
-            return await service.purge()
-        finally:
-            await db.close()
+        service = AlertRetentionService(
+            db=self._db,
+            retention_days=self._retention_days,
+        )
+        return await service.purge()
 
 
 def _format_iso(dt: datetime) -> str:

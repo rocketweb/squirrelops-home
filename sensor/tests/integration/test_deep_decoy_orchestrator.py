@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.decoys.deep.orchestrator import (
     DEEP_SECRET_KEY,
@@ -33,6 +34,8 @@ class _SecretStore:
 
 
 class _IPManager:
+    subnet = "192.0.2.0/24"
+
     def __init__(self, calls: list[str]) -> None:
         self.calls = calls
         self.free = True
@@ -121,6 +124,7 @@ class _AI:
 
     def __init__(self, calls: list[str], **kwargs: Any) -> None:
         self.calls = calls
+        self.kwargs = kwargs
         self.surface = kwargs["surface"]
         self.port = 0
         self.on_connection = None
@@ -150,6 +154,9 @@ async def _orchestrator(
     calls: list[str],
     *,
     guest_factory: Any | None = None,
+    ai_factory: Any | None = None,
+    grading_exclusion: Any | None = None,
+    hardware_sighting: Any | None = None,
 ) -> tuple[DeepDecoyOrchestrator, _Events]:
     events = _Events()
     ip_manager = _IPManager(calls)
@@ -165,7 +172,9 @@ async def _orchestrator(
             runtime_path=Path("/trusted/runtime"),
             guest_bundle=Path("/trusted/bundle"),
             guest_factory=guest_factory or (lambda **kwargs: _Guest(calls, **kwargs)),
-            ai_factory=lambda **kwargs: _AI(calls, **kwargs),
+            ai_factory=ai_factory or (lambda **kwargs: _AI(calls, **kwargs)),
+            grading_exclusion=grading_exclusion,
+            hardware_sighting=hardware_sighting,
         ),
         events,
     )
@@ -186,7 +195,7 @@ async def test_deployment_secret_is_stable_and_stored_opaque() -> None:
 @pytest.mark.asyncio
 async def test_provision_publishes_one_grouped_host_fail_closed(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(db, calls)
@@ -220,7 +229,7 @@ async def test_provision_publishes_one_grouped_host_fail_closed(tmp_path) -> Non
 @pytest.mark.asyncio
 async def test_repeated_start_does_not_leak_a_second_guest(tmp_path):
     calls = []
-    async with aiosqlite.connect(tmp_path / "idempotent.db") as db:
+    async with connect_database(tmp_path / "idempotent.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -243,7 +252,7 @@ async def test_classic_startup_preserves_persisted_deep_host(
     """
     database = tmp_path / "persisted-deep.db"
     calls = []
-    async with aiosqlite.connect(database) as db:
+    async with connect_database(database) as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         first, _ = await _orchestrator(db, calls)
@@ -255,7 +264,7 @@ async def test_classic_startup_preserves_persisted_deep_host(
         before = [tuple(row) for row in await (await db.execute("SELECT * FROM decoys ORDER BY id")).fetchall()]
         credentials = [tuple(row) for row in await (await db.execute("SELECT * FROM planted_credentials ORDER BY id")).fetchall()]
 
-    async with aiosqlite.connect(database) as db:
+    async with connect_database(database) as db:
         db.row_factory = aiosqlite.Row
         if upgrade:
             await apply_migrations(db)
@@ -285,7 +294,7 @@ async def test_classic_startup_preserves_persisted_deep_host(
 async def test_unallocated_studio_is_explained_and_retried_after_cooldown(tmp_path):
     from unittest.mock import AsyncMock
     calls = []
-    async with aiosqlite.connect(tmp_path / "retry.db") as db:
+    async with connect_database(tmp_path / "retry.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -316,7 +325,7 @@ async def test_degraded_host_can_be_stopped_without_retry_resurrecting_it(tmp_pa
     class RejectedGuest(_Guest):
         async def start(self):
             raise RuntimeError("invalid artifact")
-    async with aiosqlite.connect(tmp_path / "stop-degraded.db") as db:
+    async with connect_database(tmp_path / "stop-degraded.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls, guest_factory=lambda **kw: RejectedGuest(calls, **kw))
@@ -332,7 +341,7 @@ async def test_degraded_host_can_be_stopped_without_retry_resurrecting_it(tmp_pa
 async def test_persisted_degraded_host_is_retried_at_startup(tmp_path) -> None:
     """Only ``stopped`` is operator intent; a saved ``degraded`` host should run."""
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "degraded.db") as db:
+    async with connect_database(tmp_path / "degraded.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         first, _ = await _orchestrator(db, calls)
@@ -369,7 +378,7 @@ class _GuestThatFailsOnce(_Guest):
 async def test_failed_restart_is_saved_as_degraded_not_as_an_operator_stop(tmp_path) -> None:
     calls: list[str] = []
     _GuestThatFailsOnce.boots = 0
-    async with aiosqlite.connect(tmp_path / "restart-fail.db") as db:
+    async with connect_database(tmp_path / "restart-fail.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(
@@ -409,7 +418,7 @@ async def test_ip_conflict_evacuation_is_saved_as_degraded_not_as_an_operator_st
     tmp_path,
 ) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "evacuate.db") as db:
+    async with connect_database(tmp_path / "evacuate.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(db, calls)
@@ -465,7 +474,7 @@ async def test_ip_conflict_evacuation_is_saved_as_degraded_not_as_an_operator_st
 @pytest.mark.asyncio
 async def test_ip_conflict_on_another_address_leaves_the_host_running(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "other-ip.db") as db:
+    async with connect_database(tmp_path / "other-ip.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(db, calls)
@@ -488,7 +497,7 @@ async def test_failed_enable_of_a_stopped_host_keeps_it_stopped(tmp_path) -> Non
     """Enable has no prior running intent to restore, so its contract is unchanged."""
     calls: list[str] = []
     _GuestThatFailsOnce.boots = 0
-    async with aiosqlite.connect(tmp_path / "enable-fail.db") as db:
+    async with connect_database(tmp_path / "enable-fail.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _ = await _orchestrator(
@@ -514,7 +523,7 @@ async def test_failed_enable_of_a_stopped_host_keeps_it_stopped(tmp_path) -> Non
 @pytest.mark.asyncio
 async def test_restart_withdraws_and_reverifies_address_before_republish(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _events = await _orchestrator(db, calls)
@@ -542,7 +551,7 @@ async def test_restart_withdraws_and_reverifies_address_before_republish(tmp_pat
 @pytest.mark.asyncio
 async def test_callback_from_worker_thread_uses_lifecycle_loop(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _events = await _orchestrator(db, calls)
@@ -571,7 +580,7 @@ async def test_invalid_guest_stays_degraded_and_never_publishes_ports(tmp_path) 
             self.calls.append("guest:reject")
             raise RuntimeError("guest digest rejected")
 
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, _events = await _orchestrator(
@@ -608,7 +617,7 @@ async def test_runtime_crash_quarantines_and_withdraws_the_complete_host(tmp_pat
         guests.append(guest)
         return guest
 
-    async with aiosqlite.connect(tmp_path / "deep.db") as db:
+    async with connect_database(tmp_path / "deep.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events = await _orchestrator(
@@ -695,7 +704,7 @@ async def _planted_password(db) -> str:
 @pytest.mark.asyncio
 async def test_guest_login_with_the_planted_password_is_a_credential_trip(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -724,7 +733,7 @@ async def test_guest_login_with_the_planted_password_is_a_credential_trip(tmp_pa
 @pytest.mark.asyncio
 async def test_failed_guest_login_is_evidence_not_a_credential_trip(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -742,7 +751,7 @@ async def test_failed_guest_login_is_evidence_not_a_credential_trip(tmp_path) ->
 @pytest.mark.asyncio
 async def test_unresolved_login_still_raises_without_inventing_a_peer(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -760,7 +769,7 @@ async def test_unresolved_login_still_raises_without_inventing_a_peer(tmp_path) 
 @pytest.mark.asyncio
 async def test_login_as_an_unplanted_account_is_not_a_credential_trip(tmp_path) -> None:
     calls: list[str] = []
-    async with aiosqlite.connect(tmp_path / "auth.db") as db:
+    async with connect_database(tmp_path / "auth.db") as db:
         db.row_factory = aiosqlite.Row
         await apply_migrations(db)
         orchestrator, events, guest = await _started_with_guest(db, calls)
@@ -771,3 +780,244 @@ async def test_login_as_an_unplanted_account_is_not_a_credential_trip(tmp_path) 
         assert [p["interaction_type"] for kind, p in events.items if kind == "decoy.trip"] == ["ssh.auth_accepted"]
         assert not [kind for kind, _ in events.items if kind == "decoy.credential_trip"]
         await orchestrator.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_self_test_targets_cover_only_the_synthetic_api_listeners(tmp_path) -> None:
+    calls: list[str] = []
+    async with connect_database(tmp_path / "targets.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        orchestrator, _ = await _orchestrator(db, calls)
+        assert await orchestrator.start() is True
+
+        targets = await orchestrator.self_test_targets()
+
+        rows = {
+            row["port"]: row
+            for row in await (
+                await db.execute("SELECT id, port, is_primary FROM decoys WHERE decoy_type = 'deep'")
+            ).fetchall()
+        }
+        primary_id = next(row["id"] for row in rows.values() if row["is_primary"])
+        # SSH and SMB logins are phase 2 and need their own deception review.
+        assert sorted(t["advertised_port"] for t in targets) == [1234, 8765, 11434]
+        for target in targets:
+            assert target["decoy_id"] == rows[target["advertised_port"]]["id"]
+            assert target["advertised_host"] == "192.0.2.240"
+            assert target["connect_host"] == "192.0.2.240"
+            assert target["connect_port"] > 0
+            assert target["state"] == "ready"
+            # Grading leaves probes out; there is no campaign to put back.
+            assert "campaign_decoy_id" not in target
+        assert primary_id not in {target["decoy_id"] for target in targets}
+
+        async with orchestrator._lifecycle_lock:
+            busy = await orchestrator.self_test_targets()
+        assert {t["state"] for t in busy} == {"restarting"}
+        await orchestrator.stop_all()
+        assert await orchestrator.self_test_targets() == []
+
+
+@pytest.mark.asyncio
+async def test_grading_exclusion_reaches_the_shared_campaign_store(tmp_path) -> None:
+    """The exclusion __main__ wires in keeps a probe out of the campaign."""
+    from squirrelops_home_sensor.decoys.deep.narrative import InteractionEvidence
+
+    calls: list[str] = []
+    services: list[_AI] = []
+    asked: list[tuple[str, int]] = []
+
+    def ai_factory(**kwargs: Any) -> _AI:
+        service = _AI(calls, **kwargs)
+        services.append(service)
+        return service
+
+    def exclusion(source_ip: str, source_port: int) -> bool:
+        asked.append((source_ip, source_port))
+        return source_port == 50001
+
+    async with connect_database(tmp_path / "grading.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        orchestrator, _ = await _orchestrator(
+            db, calls, ai_factory=ai_factory, grading_exclusion=exclusion
+        )
+        assert await orchestrator.start() is True
+        stores = {id(service.kwargs["campaign_store"]) for service in services}
+        assert len(services) == 3 and len(stores) == 1
+        store = services[0].kwargs["campaign_store"]
+        primary_id = services[0].kwargs["decoy_id"]
+
+        probe = await store.observe(
+            decoy_id=primary_id,
+            source_ip="192.0.2.10",
+            source_port=50001,
+            persona_id="studio-mini-v1",
+            evidence=InteractionEvidence(method="GET", path="/"),
+        )
+        assert probe.observation_count == 1, "advanced like any client"
+        assert await store.get(primary_id, "192.0.2.10") is None, "but not saved"
+
+        real = await store.observe(
+            decoy_id=primary_id,
+            source_ip="192.0.2.10",
+            source_port=50002,
+            persona_id="studio-mini-v1",
+            evidence=InteractionEvidence(method="GET", path="/"),
+        )
+        assert real.observation_count == 1
+        saved = await store.get(primary_id, "192.0.2.10")
+        assert saved is not None and saved.observation_count == 1
+        assert asked == [("192.0.2.10", 50001), ("192.0.2.10", 50002)]
+        await orchestrator.stop_all()
+
+
+# ---------------------------------------------------------------------------
+# Attribution
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_deep_trips_keep_the_hardware_seen_when_their_telemetry_arrived(tmp_path) -> None:
+    """The address passes to a trusted scanner while a trip waits for the loop.
+
+    Every deep-decoy trip is handled later than its telemetry arrives, and
+    a guest's waits on campaign grading first. Each must name the hardware
+    a sweep had seen at the address when its telemetry arrived.
+    """
+    from squirrelops_home_sensor.decoys.deep.guest_runtime import GuestConnectionTelemetry
+    from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
+    from squirrelops_home_sensor.events.attribution import HardwareSighting
+
+    peer, peer_mac, scanner_mac = "192.0.2.44", "00:00:5e:00:53:44", "00:00:5e:00:53:41"
+    arp = {peer: peer_mac}
+
+    def sighting(ip: str, *_at: Any) -> HardwareSighting | None:
+        return HardwareSighting(arp[ip], "2026-12-05T12:00:00.000000Z") if ip in arp else None
+
+    calls: list[str] = []
+    guests: list[_Guest] = []
+    ais: list[_AI] = []
+
+    def guest_factory(**kwargs):
+        guest = _Guest(calls, **kwargs)
+        guests.append(guest)
+        return guest
+
+    def ai_factory(**kwargs):
+        ai = _AI(calls, **kwargs)
+        ais.append(ai)
+        return ai
+
+    async with connect_database(tmp_path / "attribution.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        orchestrator, events = await _orchestrator(
+            db, calls, guest_factory=guest_factory, ai_factory=ai_factory,
+            hardware_sighting=sighting,
+        )
+        assert await orchestrator.start()
+        [guest] = guests
+        ai_port = next(
+            port for port in orchestrator._active.service_ids if port not in (22, 445)
+        )
+        arrived = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+
+        guest.kwargs["on_connection"](
+            GuestConnectionTelemetry(peer, 51001, 22, "tcp", "ssh.connect", arrived)
+        )
+        guest.kwargs["on_authentication"](_auth(source_ip=peer, timestamp=arrived))
+        ais[0].on_connection(
+            DecoyConnectionEvent(
+                source_ip=peer, source_port=51002, dest_port=ai_port, protocol="tcp",
+                timestamp=arrived,
+            )
+        )
+        # The next sweep, before any of them is handled, finds the scanner there.
+        arp[peer] = scanner_mac
+        await _settle()
+
+        trips = [
+            payload for kind, payload in events.items
+            if kind in ("decoy.trip", "decoy.credential_trip")
+        ]
+        assert len(trips) == 4
+        assert {trip["source_hardware"]["mac"] for trip in trips} == {peer_mac}
+        await orchestrator.stop_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intentionally_stopped", [False, True], ids=["active", "user-stopped"])
+async def test_a_studio_saved_on_another_network_is_retired_and_set_up_anew(
+    tmp_path, caplog, intentionally_stopped,
+) -> None:
+    """Fifth release review, High 4, for the Studio Build Mac. Its saved
+    address from the previous network can never be quarantined or published
+    again (the helper refuses an unowned address outside the current
+    subnet), so the host stayed degraded on every launch. It is now retired,
+    records kept, and a new one is set up on this network when the host is
+    meant to run; an operator stop is kept until the operator enables it."""
+    import logging
+
+    calls: list[str] = []
+    async with connect_database(tmp_path / "moved.db") as db:
+        db.row_factory = aiosqlite.Row
+        await apply_migrations(db)
+        first, _ = await _orchestrator(db, calls)
+        assert await first.start()
+        old_host = first._active
+        assert old_host is not None
+        if intentionally_stopped:
+            assert await first.disable(old_host.primary_id)
+        await first.stop_all()
+
+        second, events = await _orchestrator(db, calls)
+        moved = cast(_IPManager, second._ip_manager)
+        moved.subnet = "198.51.100.0/24"
+
+        async def allocate_on_new_network(count: int) -> list[str]:
+            calls.append("allocate")
+            return ["198.51.100.240"]
+
+        moved.allocate_verified = allocate_on_new_network  # type: ignore[method-assign]
+        calls.clear()
+        with caplog.at_level(logging.WARNING):
+            if intentionally_stopped:
+                assert await second.start() is False
+                assert calls == []
+                assert await second.enable(old_host.primary_id)
+            else:
+                assert await second.start()
+        try:
+            assert second._active is not None
+            assert second._active.virtual_ip == "198.51.100.240"
+            assert not any("quarantine:192.0.2.240" in call for call in calls)
+            assert calls[0] == "alias:remove:192.0.2.240"
+            retired = await (
+                await db.execute(
+                    """SELECT COUNT(*) AS n FROM decoys
+                       WHERE host_id = ? AND retirement_reason = 'network_changed'
+                         AND retired_at IS NOT NULL""",
+                    (old_host.host_id,),
+                )
+            ).fetchone()
+            assert retired["n"] == 5
+            host = await (
+                await db.execute(
+                    "SELECT retirement_reason FROM decoy_hosts WHERE id = ?",
+                    (old_host.host_id,),
+                )
+            ).fetchone()
+            assert host["retirement_reason"] == "network_changed"
+            assert sorted(
+                payload["id"] for kind, payload in events.items
+                if kind == "decoy.status_changed" and payload["status"] == "removed"
+            ) == sorted(old_host.service_ids.values())
+            warnings = [
+                r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING and "192.0.2.240" in r.getMessage()
+            ]
+            assert len(warnings) == 1 and "outside the current network" in warnings[0]
+        finally:
+            await second.stop_all()

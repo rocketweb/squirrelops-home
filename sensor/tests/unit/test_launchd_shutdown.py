@@ -22,6 +22,14 @@ SCRIPTS = (
 )
 
 
+def test_the_sensor_runs_as_an_interactive_job():
+    # A default launchd daemon's select() timers end far later than a user
+    # process's; the tripwire's NetBIOS resends wait in select() like macOS's SMB
+    # clients and must get a user process's timer slack (name_wire.MACOS_WIRE).
+    template = plistlib.loads(TEMPLATE.read_bytes())
+    assert template.get("ProcessType") == "Interactive"
+
+
 def test_launchd_has_finite_budget_for_ordered_runtime_cleanup():
     template = plistlib.loads(TEMPLATE.read_bytes())
     # mDNS goodbye (~3s), scan drain (10s), scout drain (10s), guest (8s),

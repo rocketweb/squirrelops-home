@@ -10,6 +10,7 @@ import pathlib
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.devices.classifier import DeviceClassifier, LLMClassifier
 from squirrelops_home_sensor.devices.manager import DeviceManager, ScanResult
@@ -31,7 +32,7 @@ SIGNATURES_PATH = SENSOR_ROOT / "signatures" / "device_signatures.json"
 @pytest.fixture
 async def db():
     """In-memory SQLite with full schema applied."""
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = ON")
     await apply_migrations(conn)
@@ -403,7 +404,7 @@ class TestDeviceManagerPipeline:
         )
         scan2 = ScanResult(
             ip_address="192.168.1.101",
-            mac_address="11:22:33:44:55:66",
+            mac_address="00:00:5E:00:53:66",
             hostname="macbook-pro.local",
             mdns_hostname="macbook-pro.local",
             dhcp_options=[1, 3, 6, 15, 28, 51, 53],
@@ -495,7 +496,7 @@ class TestDeviceManagerPipeline:
         # Only 1 non-MAC signal matches -> capped at 0.50 -> verification needed
         scan2 = ScanResult(
             ip_address="192.168.1.101",
-            mac_address="11:22:33:44:55:66",
+            mac_address="00:00:5E:00:53:66",
             hostname="macbook-pro.local",
             mdns_hostname="macbook-pro.local",
             open_ports=[8080, 9090],          # Different ports
@@ -536,7 +537,7 @@ class TestDeviceManagerPipeline:
         # Same device returns with different MAC but strong signal match
         scan2 = ScanResult(
             ip_address="192.168.1.100",
-            mac_address="11:22:33:44:55:66",  # Different MAC
+            mac_address="00:00:5E:00:53:66",  # Different MAC
             hostname="macbook-pro.local",
             mdns_hostname="macbook-pro.local",  # Same mDNS
             open_ports=[22, 80, 443],            # Same ports
@@ -550,7 +551,7 @@ class TestDeviceManagerPipeline:
         assert len(mac_events) >= 1
         payload = mac_events[0]["payload"]
         assert payload["old_mac"] == "A4:83:E7:11:22:33"
-        assert payload["new_mac"] == "11:22:33:44:55:66"
+        assert payload["new_mac"] == "00:00:5E:00:53:66"
 
 
 class TestDeviceManagerMultipleDevices:

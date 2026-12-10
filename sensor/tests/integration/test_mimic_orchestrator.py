@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.network.virtual_ip import IPAllocator, VirtualIPManager
 from squirrelops_home_sensor.scouts.engine import ServiceProfile
 from squirrelops_home_sensor.scouts.orchestrator import (
@@ -63,6 +64,10 @@ class FakeMimic:
     @property
     def port_remaps(self):
         return dict(self._port_remaps)
+
+    @property
+    def backend_bind_address(self):
+        return self.bind_address
 
     def rename_identity(
         self,
@@ -132,6 +137,7 @@ async def mimic_setup(db, monkeypatch):
         release_reservation=lambda _: None,
         mark_possibly_active=lambda ip: ip_manager.active_ips.add(ip),
         active_ips=set(),
+        subnet="192.168.1.0/24",
         _allocator=allocator,
     )
     port_forward = SimpleNamespace(
@@ -2131,13 +2137,14 @@ async def test_startup_preserves_stopped_history_without_deleting_active_binding
     )
 
     async def remove_alias(ip):
-        await db.execute(
-            """UPDATE virtual_ips
-               SET released_at = '2026-01-01T00:01:00Z'
-               WHERE ip_address = ?""",
-            (ip,),
-        )
-        await db.commit()
+        # As VirtualIPManager.remove_alias does: its own write transaction.
+        async with transaction(db):
+            await db.execute(
+                """UPDATE virtual_ips
+                   SET released_at = '2026-01-01T00:01:00Z'
+                   WHERE ip_address = ?""",
+                (ip,),
+            )
         return True
 
     mimic_setup.ip_manager.remove_alias.side_effect = remove_alias
@@ -2668,3 +2675,49 @@ async def test_operator_disable_publishes_one_stop_and_records_no_failure(
     assert row["status"] == "stopped"
     assert row["failure_count"] == 0
     assert _status_events(mimic_setup, 1) == ["stopped"]
+
+
+@pytest.mark.asyncio
+async def test_self_test_targets_report_each_running_service(mimic_setup, db):
+    mimic_setup.ip_manager.allocate_verified.return_value = ["192.0.2.200"]
+    assert await mimic_setup.orchestrator.evaluate_and_deploy() == 1
+
+    [target] = await mimic_setup.orchestrator.self_test_targets()
+
+    row = await (
+        await db.execute("SELECT id, name FROM decoys WHERE decoy_type = 'mimic'")
+    ).fetchone()
+    assert target == {
+        "decoy_id": row["id"],
+        "name": row["name"],
+        "decoy_type": "mimic",
+        "connect_host": "192.0.2.200",
+        # The listener's backend port behind port forwarding, not the
+        # advertised one: a local probe does not cross the forwarding rules.
+        "connect_port": 50000,
+        "advertised_host": "192.0.2.200",
+        "advertised_port": 8080,
+        "state": "ready",
+        "reason": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_self_test_targets_report_restarting_while_lifecycle_is_busy(mimic_setup):
+    assert await mimic_setup.orchestrator.evaluate_and_deploy() == 1
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_lifecycle():
+        async with mimic_setup.orchestrator._lifecycle_lock:
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_lifecycle())
+    await entered.wait()
+    try:
+        [target] = await mimic_setup.orchestrator.self_test_targets()
+    finally:
+        release.set()
+        await holder
+    assert (target["state"], target["reason"]) == ("restarting", "decoy restarting")

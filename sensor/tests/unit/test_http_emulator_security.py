@@ -504,3 +504,247 @@ def test_partial_body_credential_survives_absolute_deadline(monkeypatch) -> None
     assert len(events) == 1
     assert events[0].request_path == "/login"
     assert events[0].credential_used == "admin:planted-secret"
+
+
+# -- Node transport (the dev server) ------------------------------------------
+#
+# Node's own limits replace the stdlib ones here (431 past 16 KiB of head, no
+# 413 for a large body), so each guarantee is checked against them instead.
+
+
+def _node_emulator(on_request=None) -> Emulator:
+    from clownpeanuts.services.http.express import ExpressApp, Route
+
+    return Emulator(
+        app=ExpressApp(routes=[Route("/login", "POST", 200, [("Content-Length", "2")], b"ok")]),
+        on_request=on_request,
+    )
+
+
+def test_node_slow_drip_cannot_renew_its_deadline(monkeypatch) -> None:
+    """Dripping header bytes cannot hold a Node-transport handler open."""
+    from clownpeanuts.services.http import node_transport
+
+    monkeypatch.setattr("clownpeanuts.services.http.emulator.REQUEST_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(node_transport, "NODE_HEADERS_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(node_transport, "NODE_CHECK_INTERVAL_SECONDS", 0.2)
+    callbacks: list[tuple[Any, ...]] = []
+    emulator = _node_emulator(lambda *args: callbacks.append(args))
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(b"GET / HTTP/1.1\r\nX-Slow: ")
+            started = time.monotonic()
+            closed = False
+            while time.monotonic() - started < 3:
+                try:
+                    connection.sendall(b"a")
+                except OSError:
+                    closed = True
+                    break
+                time.sleep(0.02)
+            assert closed
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert callbacks[0][1:3] == ("GET", "/")
+
+
+def test_node_oversized_head_is_bounded_and_recorded() -> None:
+    callbacks: list[tuple[Any, ...]] = []
+    callback_received = threading.Event()
+
+    def record(*args: object) -> None:
+        callbacks.append(args)
+        callback_received.set()
+
+    emulator = _node_emulator(record)
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(
+                b"POST /login HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer planted-secret\r\n"
+                + b"X-Pad: " + b"a" * 40_000 + b"\r\n\r\n"
+            )
+            assert connection.recv(65536).startswith(b"HTTP/1.1 431 ")
+        assert callback_received.wait(timeout=2)
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert callbacks[0][3]["Authorization"] == "Bearer planted-secret"
+    assert "X-Pad" not in callbacks[0][3]
+
+
+def test_node_body_beyond_the_prefix_is_read_but_not_kept() -> None:
+    callbacks: list[tuple[Any, ...]] = []
+    emulator = _node_emulator(lambda *args: callbacks.append(args))
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            size = MAX_REQUEST_BODY_BYTES * 3
+            connection.sendall(
+                b"POST /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                b"Content-Length: %d\r\n\r\n" % size + b"a" * size
+            )
+            data = b""
+            while chunk := connection.recv(65536):
+                data += chunk
+            assert data.startswith(b"HTTP/1.1 200 OK\r\n")
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert len(callbacks[0][4]) == MAX_REQUEST_BODY_BYTES
+
+
+def test_node_malformed_absolute_target_cannot_suppress_a_trip() -> None:
+    callbacks: list[tuple[Any, ...]] = []
+    callback_received = threading.Event()
+
+    def record(*args: object) -> None:
+        callbacks.append(args)
+        callback_received.set()
+
+    emulator = _node_emulator(record)
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(b"GET http://[::1/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            data = b""
+            while chunk := connection.recv(65536):
+                data += chunk
+            assert data.startswith(b"HTTP/1.1 404 Not Found\r\n")
+            assert b"<pre>Cannot GET resource</pre>" in data
+        assert callback_received.wait(timeout=2)
+    finally:
+        emulator.stop()
+    assert len(callbacks) == 1
+    assert callbacks[0][1:3] == ("GET", "http://[::1/x")
+
+
+def test_node_admission_drop_still_records_connection(monkeypatch) -> None:
+    from clownpeanuts.services.http import node_transport
+
+    monkeypatch.setattr(node_transport, "NODE_MAX_CONNECTIONS", 1)
+    callbacks: list[tuple[Any, ...]] = []
+    emulator = _node_emulator(lambda *args: callbacks.append(args))
+    emulator.start()
+    first = socket.create_connection(("127.0.0.1", emulator.port), timeout=5)
+    second: socket.socket | None = None
+    try:
+        first.sendall(b"GET / HTTP/1.1\r\nX-Hold: ")
+        deadline = time.monotonic() + 1
+        while (
+            getattr(emulator._server._request_slots, "_value", 1) != 0
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        second = socket.create_connection(("127.0.0.1", emulator.port), timeout=5)
+        second_port = second.getsockname()[1]
+        deadline = time.monotonic() + 1
+        while not any(call[0][1] == second_port for call in callbacks) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert any(call[0][1] == second_port and call[1] == "UNKNOWN" for call in callbacks)
+    finally:
+        first.close()
+        if second is not None:
+            second.close()
+        emulator.stop()
+
+
+def test_node_emulator_rebinds_immediately_after_restart() -> None:
+    first = _node_emulator()
+    first.start()
+    port = first.port
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+            connection.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert connection.recv(65536).startswith(b"HTTP/1.1 404 ")
+    finally:
+        first.stop()
+    replacement = Emulator(port=port, app=first._node_app)
+    try:
+        replacement.start()
+        assert replacement.is_alive()
+    finally:
+        replacement.stop()
+
+
+def test_node_transport_outlasts_the_stdlib_ceiling() -> None:
+    """Idle connections that would fill the stdlib transport leave the dev server serving."""
+    from clownpeanuts.services.http import emulator as emulator_module
+    from clownpeanuts.services.http import node_transport
+
+    held_count = emulator_module.MAX_CONCURRENT_REQUESTS * 3
+    assert held_count < node_transport.NODE_MAX_CONNECTIONS
+    emulator = _node_emulator()
+    emulator.start()
+    held = [
+        socket.create_connection(("127.0.0.1", emulator.port), timeout=5) for _ in range(held_count)
+    ]
+    try:
+        for connection in held:
+            connection.sendall(b"GET / HTTP/1.1\r\nX-Hold: ")
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            connection.sendall(
+                b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            assert connection.recv(65536).startswith(b"HTTP/1.1 200 OK\r\n")
+        # The worker frees its slot after the response is sent, so wait for it.
+        expected = node_transport.NODE_MAX_CONNECTIONS - held_count
+        deadline = time.monotonic() + 5
+        while emulator._server._request_slots._value != expected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert emulator._server._request_slots._value == expected
+    finally:
+        for connection in held:
+            connection.close()
+        emulator.stop()
+
+
+def test_stdlib_transport_keeps_its_ceiling() -> None:
+    from clownpeanuts.services.http import emulator as emulator_module
+
+    emulator = Emulator(routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}])
+    emulator.start()
+    try:
+        assert emulator._server._request_slots._value == emulator_module.MAX_CONCURRENT_REQUESTS
+        assert emulator._server.request_queue_size == emulator_module.MAX_CONCURRENT_REQUESTS
+    finally:
+        emulator.stop()
+
+
+@pytest.mark.parametrize("node", [False, True], ids=["stdlib", "node"])
+def test_a_connection_that_cannot_get_a_worker_is_still_recorded(
+    monkeypatch: pytest.MonkeyPatch, node: bool
+) -> None:
+    """A thread that will not start must not lose the contact that needed it."""
+    import socketserver
+
+    def no_thread(self: Any, request: Any, client_address: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request", no_thread)
+    callbacks: list[tuple[Any, ...]] = []
+    arrived = threading.Event()
+
+    def record(*args: object) -> None:
+        callbacks.append(args)
+        arrived.set()
+
+    if node:
+        emulator = _node_emulator(record)
+    else:
+        emulator = Emulator(
+            routes=[{"path": "/", "method": "GET", "status": 200, "body": "ok"}],
+            on_request=record,
+        )
+    emulator.start()
+    try:
+        with socket.create_connection(("127.0.0.1", emulator.port), timeout=5) as connection:
+            port = connection.getsockname()[1]
+            assert arrived.wait(timeout=2)
+        assert [(call[0][1], call[1]) for call in callbacks] == [(port, "UNKNOWN")]
+        assert emulator._server._request_slots._value == emulator._server._request_slots._initial_value
+    finally:
+        emulator.stop()

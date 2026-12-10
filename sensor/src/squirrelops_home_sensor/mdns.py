@@ -200,6 +200,10 @@ class ServiceAdvertiser:
         Human-readable sensor name (e.g. ``"SquirrelOps Sensor"``).
     port:
         TCP port the sensor API is listening on.
+    address:
+        The LAN address the API listens on. When given, exactly this address
+        is advertised; the interface heuristics below are only for an API
+        that listens on every address.
     """
 
     service_type = "_squirrelops._tcp.local."
@@ -210,17 +214,19 @@ class ServiceAdvertiser:
         port: int,
         *,
         preferred_ip: str | None = None,
+        address: str | None = None,
     ) -> None:
         self.name = name
         self.port = port
         self.preferred_ip = preferred_ip
+        self.address = address
         self._zeroconf: AsyncZeroconf | None = None
         self._info: ServiceInfo | None = None
         self._helper = None
 
     async def start(self) -> None:
         """Register the service on the local network."""
-        ip = _get_local_ip(self.preferred_ip)
+        ip = self.address or _get_local_ip(self.preferred_ip)
         server = _get_mdns_hostname()
         helper_socket = os.environ.get("SQUIRRELOPS_NETWORK_HELPER_SOCKET", "")
         if helper_socket:
@@ -253,7 +259,11 @@ class ServiceAdvertiser:
             type_=self.service_type,
             name=f"{self.name}.{self.service_type}",
             server=server,
-            addresses=[socket.inet_aton(ip)],
+            addresses=[
+                socket.inet_pton(
+                    socket.AF_INET6 if ":" in ip else socket.AF_INET, ip
+                )
+            ],
             port=self.port,
             properties={"name": self.name},
         )
@@ -288,3 +298,20 @@ class ServiceAdvertiser:
         await self._zeroconf.async_unregister_service(self._info)
         await self._zeroconf.async_close()
         logger.info("mDNS: stopped advertising")
+
+
+class NoAdvertisement:
+    """Stands in for the advertiser when the API has no LAN address to offer.
+
+    Advertising an address the API does not listen on would send every
+    discovering app to a refused connection.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    async def start(self) -> None:
+        logger.info("mDNS: not advertising the sensor: %s", self.reason)
+
+    async def stop(self) -> None:
+        return None

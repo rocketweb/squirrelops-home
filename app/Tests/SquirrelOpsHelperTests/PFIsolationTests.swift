@@ -47,7 +47,7 @@ struct PFIsolationTests {
         )
         #expect(
             rules.last
-                == "block drop in quick inet from any to 192.168.1.200"
+                == "block drop in quick on ! lo0 inet from any to 192.168.1.200"
         )
 
         // A direct scan has no translation tag and must hit the final block.
@@ -73,7 +73,7 @@ struct PFIsolationTests {
         #expect(rules[3].hasPrefix("block drop in quick"))
     }
 
-    @Test("Default deny covers every ingress interface")
+    @Test("Default deny covers every ingress interface except loopback")
     func defaultDenyIsNotInterfaceScoped() throws {
         let rules = try buildPFRules(
             forwardingRules: [forwardingRule],
@@ -85,13 +85,20 @@ struct PFIsolationTests {
         )
 
         #expect(
-            rules.contains("block drop in quick inet from any to 192.168.1.200")
+            rules.contains("block drop in quick on ! lo0 inet from any to 192.168.1.200")
         )
         #expect(
             !rules.contains(
                 "block drop in quick on en0 inet from any to 192.168.1.200"
             )
         )
+        // A packet arrives on lo0 only from this Mac. The sensor's detection
+        // self-test reaches each decoy that way; dropping it there failed
+        // every probe and changed nothing a LAN peer can reach.
+        #expect(
+            !rules.contains("block drop in quick inet from any to 192.168.1.200")
+        )
+        #expect(!rules.contains { $0.hasPrefix("pass ") && $0.contains("lo0") })
     }
 
     @Test("Merges duplicate protected endpoint entries before blocking")
@@ -562,7 +569,7 @@ struct PFIsolationTests {
                 #expect(!text.contains("rdr pass"))
                 #expect(
                     text.contains(
-                        "block drop in quick inet from any to 192.168.1.200"
+                        "block drop in quick on ! lo0 inet from any to 192.168.1.200"
                     )
                 )
                 return CommandResult(status: 0, stdout: "", stderr: "")

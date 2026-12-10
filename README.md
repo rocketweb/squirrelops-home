@@ -2,38 +2,47 @@
 
 **Local-first home network security with high-signal deception.**
 
-This README describes the Home 2.2 feature set. The Home package, macOS app,
+This README describes the Home 2.3 feature set. The Home package, macOS app,
 and sensor have independent versions. For published packages and their exact
 component versions, use [Home releases](https://github.com/rocketweb/squirrelops-home/releases)
 and the attested `RELEASE-VERIFICATION.md` attached to the selected release.
 
 - **Network-aware honeypots:** automatically selects HTTP file-directory, development-server, and Home Assistant-style decoys from discovered service ports, with a file-directory fallback
 - **Squirrel Scouts:** probes discovered services and builds fake hosts with one service decoy per observed port, sharing a virtual IP and hostname. HTTP samples and protocol banners provide partial service emulation.
-- **Studio Build Mac:** a macOS-shaped target with real OpenSSH and Samba in a disposable Linux guest with no network adapter or host file access, plus synthetic Ollama, OpenAI-compatible, and MCP endpoints. An SSH or SMB login with its planted password is a credential trip, attributed to the exact LAN peer.
-- **Decoy alerts:** unexpected decoy activity produces High alerts, titled and graded by what the visitor did; write activity or ransomware intent on the Studio Build Mac is Critical. Recognized planted-credential use, by HTTP submission or Studio login, produces Critical alerts. Automatic printer discovery is retained as evidence without an intrusion alert.
-- **Device alerts:** a new or unverified device raises a Medium alert until you approve it, and a MAC address change on a known device raises a High alert
+- **Studio Build Mac:** a macOS-shaped target with real OpenSSH and Samba in a disposable Linux guest with no network adapter or host file access, plus synthetic Ollama, OpenAI-compatible, and MCP endpoints. An SSH or SMB login with its planted password is a credential trip, attributed to the LAN peer that made it. If the runtime cannot resolve the peer, the alert still fires with the source shown as unknown.
+- **Decoy alerts:** unexpected decoy activity produces High alerts, titled and graded by what the visitor did; a write request (PUT, PATCH, or DELETE) to the Studio Build Mac's model or MCP endpoints is graded as write activity and is Critical. File changes made over SSH or SMB are not observed. Recognized planted-credential use, by HTTP submission or Studio login, produces Critical alerts. Automatic printer discovery is retained as evidence without an intrusion alert.
+- **Device alerts:** a device you have not approved raises a Medium alert the first time it appears, once per device, and another when the fingerprint matcher is unsure it is the device it matched. Approving a device stops both for it and leaves any alert already raised in place. A MAC address change on a known device raises a High alert
+- **New services on known devices:** the sensor learns what each approved device normally offers and alerts when it starts offering something new, for example a camera that starts accepting SSH (High for remote access, file, and database services). Closed ports and changed banners are recorded in the device's port history without an alert.
 - **Trusted scanners:** mark your own scanning device so its decoy connections are kept as evidence without raising Decoy Trip alerts. Credential trips stay Critical for every device.
 - **Per-install decoy presentation:** classic decoy server versions, directory listings, and login page details, and the Studio Build Mac's project story, are drawn per install from the encrypted deployment secret, so the public source does not reveal what any install presents
 - **Device fingerprinting:** discovers reachable devices on the selected IPv4 LAN using ARP, MAC OUI, TCP port probes, and mDNS/SSDP or optional Home Assistant enrichment, with optional AI classification for unresolved devices
 - **Believable decoy naming:** fake hosts use ordinary home and business names by default, with optional AI suggestions informed by observed hostname patterns
-- **Security insights:** flags risky exposed services and ARP identity conflicts (an IP answering from several MAC addresses, or a MAC answering at several IPs), naming the known device behind each address, with affected devices grouped by issue
+- **Security insights:** flags risky exposed services, with affected devices grouped by issue, and ARP identity conflicts (an IP answering from several MAC addresses, or a MAC answering at several IPs), collected in one alert that names the known device behind each address. The port scan covers every port an insight refers to, including FTP, Telnet, MySQL, and PostgreSQL.
+- **Router Guard:** pins the network's own router, DHCP server, DNS resolvers, and IPv6 routers, and raises an alert when any of them changes from what you accepted (Critical for a router impersonation). Values pinned on first use wait on the dashboard until you confirm them. An intended change, such as a replaced router, is one **This was me** click. It observes only and never blocks.
+- **Internet exposure audit:** every 30 minutes the macOS sensor asks your router which ports it forwards from the internet and names the device behind each one. It only reads, and only from a router Router Guard vouches for. A forward you set up on purpose is one **Expected** click.
+- **Name-poisoning tripwire:** optional and off by default. When turned on in Settings, the sensor makes a few name lookups of its own each day, and a device that answers lookups for names no device owns raises a Critical Name Poisoning alert. Answering such lookups is a common first step in capturing credentials on a home network.
+- **Honey names:** the Dev Server decoy's bait names a host that exists nowhere on your network. A device that looks that name up raises a High Bait Followed alert, because whoever fetched the bait is now using it.
 - **Credential bait:** plants synthetic passwords, SSH keys, tokens, and .env files that may contain AWS keys, database URIs, and GitHub PATs. Supported requests that submit recognized bait trigger Critical alerts; downloading a bait file alone produces ordinary decoy activity.
+- **Detection self-test:** the sensor proves on a schedule that each decoy still turns a connection into an alert, and raises a High alert when one does not. **Test from this Mac** checks the network path to one fake host from a second Mac. Classic listeners that stop answering are restarted by a scheduled health check.
 - **Local by default:** inventory and alerts stay in local SQLite; configuration stays in local YAML and an encrypted secret store. Cloud AI and external alert delivery require explicit configuration.
 - **macOS notifications:** native Notification Center alerts, menu-bar status, and High/Critical prompts in the paired Mac app, with optional Slack delivery from the sensor. If the sensor stops answering for five minutes, the app raises a Sensor Disconnected alert and sends it to Slack itself.
+- **Retried delivery:** alerts for Slack, the Automation Webhook, Home Assistant Events, and push wait in a queue on the sensor until the method accepts them, across restarts, for up to 24 hours. A method that keeps failing raises an Alert Delivery Failed alert through your other methods.
+- **App lock:** optional. The Mac app can require Touch ID or a USB FIDO2 security key at every launch and after the Mac sleeps or locks. While locked it shows nothing about your network, and monitoring continues.
 - **Response contract:** optional Automation Webhook (JSON, HMAC-SHA256 signed when a signing secret is set) and Home Assistant Events methods deliver one documented event per alert, `squirrelops.alert/1`, for your own router or Home Assistant automation. The sensor itself never blocks a device. See the [alert webhook reference](docs/ALERT_WEBHOOK.md).
 - **Home Assistant integration:** matches HA registry devices by MAC address to enrich names, areas, manufacturers, and models, and can fire `squirrelops_alert` events for automations
 
-Passive DHCP capture and automatic connection-baseline learning are not active in
-this runtime. APNs sender and relay code exists, but app token registration and an
-iPhone client are not implemented. See the [claim verification record](docs/testing/2026-10-02-documentation-claims.md).
+Passive DHCP fingerprinting of devices and automatic connection-baseline
+learning are not active in this runtime. APNs sender and relay code exists, but app token registration and an
+iPhone client are not implemented.
 
 ## How It Works
 
-SquirrelOps Home runs a sensor on your network that does three things:
+SquirrelOps Home runs a sensor on your network that does four things:
 
 1. **Discovers and fingerprints** reachable devices on the selected IPv4 LAN using ARP scanning, TCP port probing, discovery metadata, and IEEE OUI lookups
 2. **Deploys decoy services** on available host ports or checked virtual IPs, using HTTP presentations, service samples, and Studio's real SSH/SMB guest
-3. **Records decoy activity and raises alerts** for unexpected interactions, recognized credential use, and security findings from scans
+3. **Watches the network's own infrastructure:** the router, DHCP server, DNS resolvers, and IPv6 routers, and the ports the router forwards from the internet
+4. **Records decoy activity and raises alerts** for unexpected interactions, recognized credential use, bait that was followed, and security findings from scans
 
 The macOS app is your control plane: pair it with the sensor, view your device inventory, manage decoys, configure alerts, and respond to incidents.
 
@@ -70,24 +79,26 @@ The documented trust boundaries and intentional exceptions are in the
 | Type | What It Mimics | Credential Behavior |
 |------|---------------|---------------------|
 | File Share | Python-served HTTP directory listing with an nginx-style banner; no SMB or AFP server | `passwords.txt` and a generated RSA private key |
-| Dev Server | Static React-style page, `/api/health` JSON, and `/.env`, with Express-style headers | A synthetic `.env` file |
+| Dev Server | A JavaScript web framework's development server behind a custom server: its development error and 404 pages, `/api/health` JSON, and `/.env` served as a static file, reproduced from captured responses of the real software | A synthetic `.env` file whose database host is a honey name |
 | Home Assistant | Static login form, `/api/` authentication error, and `/auth/token` rejection; no running HA instance | A generated HA-style token recognized if submitted |
 | Mimic | Observed HTTP samples, banners, local TLS identity, and mDNS records grouped by source device; partial protocol emulation | Generated bait files on one supported HTTP service per host |
 | Studio Build Mac | Real SSH/SFTP and Samba shares in a disposable Linux guest with macOS-shaped content; synthetic model/MCP APIs run in the sensor | Install-specific guest login, API, and source tokens; an SSH or SMB login with the planted password is a credential trip |
 
-The classic decoys do not run nginx, Express, Next.js, or Home Assistant.
+The classic decoys do not run nginx, the web frameworks they imitate, or Home Assistant.
 Mimic SSH banners do not provide SSH negotiation or a shell. Studio's SSH and
 SMB services implement those real protocols. Its Time Machine share advertises
 Samba's Apple extensions; a complete Time Machine backup/restore is unverified.
 Studio's model and MCP APIs return synthetic data and do not run inference or execute tools.
 Studio's guest reports SSH and SMB logins to the host over a fixed log channel,
-so a login maps to one LAN peer; shell commands and file operations inside the
-guest are not observed.
+so a login maps to one LAN peer, or is reported with an unknown source when the
+runtime cannot resolve it; shell commands and file operations inside the guest
+are not observed.
 
 Each install draws its classic decoys' server versions, directory listings, and
 login page details, and the Studio Build Mac's project, repository, model, and
 tool names, from its encrypted deployment secret. A restart presents the same
-values, and the repository contains no install's drawn values. The guest image
+values, except the Dev Server's uptime, which counts from the decoy's start as a
+running server's does. The repository contains no install's drawn values. The guest image
 still fixes the Studio Build Mac's hostname, user name, organization, and share
 names.
 
@@ -245,11 +256,11 @@ docs/         User guide and documentation
 
 ```
 sensor/src/squirrelops_home_sensor/
-├── alerts/        Alert dispatch (Slack, webhook, HA events), decoy/device handlers, incident grouping, retention
+├── alerts/        Alert dispatch (Slack, webhook, HA events) with a durable delivery queue, decoy/device handlers, incident grouping, retention
 ├── api/           FastAPI HTTP routers, WebSocket, dependency injection
 ├── config/        YAML config with env var overrides
-├── db/            SQLite schema (v13), migrations
-├── decoys/        Classic, mimic, and isolated deep-decoy orchestration
+├── db/            SQLite schema (v26), migrations
+├── decoys/        Classic, mimic, and isolated deep-decoy orchestration, honey-name listener
 ├── devices/       Device manager, classifier, signatures, OUI
 ├── events/        Pub/sub event bus with audit log
 ├── fingerprint/   Multi-signal compositor and matcher
@@ -259,13 +270,14 @@ sensor/src/squirrelops_home_sensor/
 ├── scanner/       ARP/port/mDNS/SSDP scanning
 ├── scouts/        Scout engine, scheduler, mimic orchestrator, templates, mDNS
 ├── secrets/       Keychain, encrypted file storage
-└── security/      Port risk analysis, security insights
+├── security/      Port risks, security insights, known-device drift, Router Guard, internet exposure audit, name-poisoning tripwire
+└── selftest/      Detection self-test
 ```
 
 ## Design Principles
 
-- **Detection:** scans and decoys help investigate activity without blocking real devices. The sensor never blocks a device or changes a router; the optional response contract hands that decision to your own automation.
-- **Bounded observation:** no passive inspection of unrelated traffic; Scout probes read service samples and decoys inspect requests sent to them
+- **Detection:** scans and decoys help investigate activity without blocking real devices. The sensor never blocks a device or changes a router, and the internet exposure audit only reads the router's forwards; the optional response contract hands any block to your own automation.
+- **Bounded observation:** no inspection of unrelated traffic. Scout probes read service samples and decoys inspect requests sent to them. The honey-name listener reads only the question in multicast DNS lookups every host on the subnet receives, and on Linux Router Guard reads DHCP server answers and IPv6 router advertisements that reach the sensor host.
 - **Local storage:** SQLite inventory and evidence, YAML configuration, and encrypted configuration secrets
 - **Scoped listeners:** classic decoys use available host ports; fake hosts publish mDNS services on isolated virtual addresses
 - **Conflict handling:** virtual addresses are checked before allocation, excluded from inventory, and evacuated when an active real device claims them. Reserve the pool outside DHCP; sleeping devices can still conflict.

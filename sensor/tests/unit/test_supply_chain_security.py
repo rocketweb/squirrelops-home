@@ -394,6 +394,22 @@ def test_sensor_postinstall_fails_when_launchd_handoff_is_not_stable() -> None:
     assert "exit 1" in sensor_postinstall[handoff_guard:]
 
 
+def test_sensor_postinstall_fails_on_the_sensors_schema_failure_report() -> None:
+    from squirrelops_home_sensor.__main__ import SCHEMA_FAILURE_FILE
+
+    sensor_postinstall = (REPO_ROOT / "scripts/pkg/postinstall").read_text()
+
+    assert f'SCHEMA_FAILURE_FILE="$DATA_DIR/{SCHEMA_FAILURE_FILE}"' in sensor_postinstall
+    # A report the replaced build left is cleared before the new sensor starts.
+    cleared = sensor_postinstall.index('/bin/rm -f "$SCHEMA_FAILURE_FILE"')
+    assert cleared < sensor_postinstall.index('launchctl bootstrap system "$PLIST_DEST"')
+    # The handoff fails on a report, read as the sensor account, not root.
+    handoff = sensor_postinstall[sensor_postinstall.index("wait_for_sensor_handoff() {") :]
+    check = handoff.index('if [ -e "$SCHEMA_FAILURE_FILE" ]')
+    assert handoff.index("return 1", check) < handoff.index("capture_sensor_service_snapshot")
+    assert '/usr/bin/sudo -n -u "$SENSOR_USER" /usr/bin/head -c 512' in handoff
+
+
 def test_component_versions_are_independently_authoritative() -> None:
     distribution_version = (REPO_ROOT / "VERSION").read_text().strip()
     app_version = (REPO_ROOT / "APP_VERSION").read_text().strip()

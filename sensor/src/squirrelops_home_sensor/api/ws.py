@@ -23,11 +23,41 @@ PING_INTERVAL_SECONDS = 30
 MAX_MISSED_PONGS = 3
 AUTH_TIMEOUT_SECONDS = 10
 
+# Live events held for one client while it replays. Past this, the held
+# events are dropped and the replay reads them from the event log instead.
+_MAX_HELD_EVENTS = 1000
+# Replay passes over the log before a client whose held events keep
+# overflowing is closed, to reconnect and replay from its cursor.
+_MAX_REPLAY_PASSES = 3
+# How long a new client's live events wait for it to ask for replay. The app
+# asks at once; a client that never asks goes live after this, or at its
+# first other message.
+_REPLAY_REQUEST_GRACE_SECONDS = 5.0
+# Close code for a client that could not catch up: 1013, "try again later".
+_CLOSE_RESYNC = 1013
+
 logger = logging.getLogger(__name__)
 
 
+class _ResyncRequiredError(Exception):
+    """The client's held live events overflowed and could not be recovered."""
+
+
+class _ClientGoneError(Exception):
+    """A send to the client failed: the connection is gone."""
+
+
 class WebSocketClient:
-    """Represents a connected, authenticated WebSocket client."""
+    """Represents a connected, authenticated WebSocket client.
+
+    A client never receives a live event before an older event its replay
+    still has to send. From registration until its replay completes (or it
+    shows it will not replay), live events are held, not sent; afterwards
+    only those above what the replay sent are sent, in sequence order.
+    Held events are bounded by ``_MAX_HELD_EVENTS``: an overflow drops them,
+    and the replay reads them from the event log, where every broadcast
+    event was committed before it was broadcast.
+    """
 
     def __init__(self, ws: WebSocket, client_name: str, fingerprint: str):
         self.ws = ws
@@ -35,6 +65,60 @@ class WebSocketClient:
         self.fingerprint = fingerprint
         self.last_pong: float = time.time()
         self.missed_pongs: int = 0
+        # Held from registration: the app asks for replay right after
+        # ``auth_ok``, and an event committed in between would otherwise
+        # arrive before the older events the replay sends.
+        self._holding = True
+        self._held: list[tuple[int, str, dict]] = []
+        self._overflowed = False
+
+    @property
+    def holding(self) -> bool:
+        return self._holding
+
+    def hold(self) -> None:
+        """Hold live events from now on (a replay is starting)."""
+        self._holding = True
+
+    def take_overflow(self) -> bool:
+        """Whether held events were dropped since the last call."""
+        overflowed, self._overflowed = self._overflowed, False
+        return overflowed
+
+    async def deliver(self, seq: int, event_type: str, payload: dict) -> bool:
+        """Deliver one live event: send it, or hold it while replaying.
+
+        Returns False only if a send failed.
+        """
+        if self._holding:
+            if len(self._held) >= _MAX_HELD_EVENTS:
+                self._held.clear()
+                self._overflowed = True
+            if not self._overflowed:
+                self._held.append((seq, event_type, payload))
+            return True
+        return await self.send_event(seq, event_type, payload)
+
+    async def release(self, sent_through: int) -> bool:
+        """Send the held events above ``sent_through`` in order, then go live.
+
+        Events broadcast while this runs are held and sent by it, so nothing
+        overtakes them. Returns False if a send failed. Raises
+        ``_ResyncRequiredError`` if the held events overflowed meanwhile.
+        """
+        while self._held:
+            if self._overflowed:
+                raise _ResyncRequiredError
+            seq, event_type, payload = self._held.pop(0)
+            if seq <= sent_through:
+                continue
+            if not await self.send_event(seq, event_type, payload):
+                return False
+            sent_through = seq
+        if self._overflowed:
+            raise _ResyncRequiredError
+        self._holding = False
+        return True
 
     async def send_event(self, seq: int, event_type: str, payload: dict) -> bool:
         """Send an event to the client. Returns False if send fails."""
@@ -58,7 +142,7 @@ async def broadcast_event(seq: int, event_type: str, payload: dict) -> None:
     """Broadcast an event to all connected WebSocket clients."""
     disconnected = []
     for client in list(_connected_clients):
-        success = await client.send_event(seq, event_type, payload)
+        success = await client.deliver(seq, event_type, payload)
         if not success:
             disconnected.append(client)
     for client in disconnected:
@@ -162,24 +246,66 @@ _REPLAY_BATCH_SIZE = 500
 
 
 async def _replay_events(
-    ws: WebSocket, db: aiosqlite.Connection, since_seq: int
-) -> None:
+    ws: WebSocket,
+    db: aiosqlite.Connection,
+    since_seq: int,
+    client: WebSocketClient | None = None,
+) -> int:
     """Replay events with seq > since_seq, then send replay_complete.
 
-    Uses batched fetching to bound memory usage when the event log is large.
-    """
-    cursor = await db.execute(
-        "SELECT seq, event_type, payload, created_at FROM events WHERE seq > ? ORDER BY seq",
-        (since_seq,),
-    )
+    Every read here is a committed read (the shared connection sends reads
+    from outside the write transaction to its read pool), so replay never
+    sends an event whose transaction could still roll back. The log is read
+    in pages of ``_REPLAY_BATCH_SIZE`` up to the highest sequence committed
+    when the pass began. One writer commits at a time, in sequence order, so
+    no lower sequence can commit after a higher one is read.
 
-    # Columns: seq(0), event_type(1), payload(2), created_at(3)
+    With ``client`` (a registered client), its live events are held for the
+    whole replay, and sent after ``replay_complete`` if above the replay's
+    last sequence. If the held events overflow, another pass reads them from
+    the log; after ``_MAX_REPLAY_PASSES`` overflowing passes this raises
+    ``_ResyncRequiredError``. Returns the last sequence replayed.
+    """
+    if client is not None:
+        client.hold()
+    last_seq = await _replay_pass(ws, db, since_seq)
+    if client is not None:
+        passes = 1
+        while client.take_overflow():
+            if passes >= _MAX_REPLAY_PASSES:
+                raise _ResyncRequiredError
+            passes += 1
+            last_seq = await _replay_pass(ws, db, last_seq)
+
+    await ws.send_json({
+        "type": "replay_complete",
+        "last_seq": last_seq,
+    })
+    if client is not None and not await client.release(last_seq):
+        raise _ClientGoneError
+    return last_seq
+
+
+async def _replay_pass(ws: WebSocket, db: aiosqlite.Connection, since_seq: int) -> int:
+    """Send the logged events above ``since_seq`` up to the highest committed
+    when the pass began. Returns the last sequence sent (or, on an empty
+    replay from zero, that highest sequence)."""
+    cursor = await db.execute("SELECT COALESCE(MAX(seq), 0) FROM events")
+    row = await cursor.fetchone()
+    through = int(row[0]) if row else 0
+
     last_seq = since_seq
     total_sent = 0
-    while True:
-        rows = await cursor.fetchmany(_REPLAY_BATCH_SIZE)
+    while last_seq < through:
+        cursor = await db.execute(
+            "SELECT seq, event_type, payload FROM events "
+            "WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+            (last_seq, through, _REPLAY_BATCH_SIZE),
+        )
+        rows = await cursor.fetchall()
         if not rows:
             break
+        # Columns: seq(0), event_type(1), payload(2)
         for row in rows:
             payload = row[2]
             if isinstance(payload, str):
@@ -198,16 +324,8 @@ async def _replay_events(
             total_sent += 1
 
     if total_sent == 0 and since_seq == 0:
-        # Check if there are any events at all
-        cursor = await db.execute("SELECT MAX(seq) FROM events")
-        max_row = await cursor.fetchone()
-        if max_row and max_row[0] is not None:
-            last_seq = max_row[0]
-
-    await ws.send_json({
-        "type": "replay_complete",
-        "last_seq": last_seq,
-    })
+        last_seq = through
+    return last_seq
 
 
 async def _keepalive_loop(client: WebSocketClient) -> None:
@@ -224,6 +342,19 @@ async def _keepalive_loop(client: WebSocketClient) -> None:
             return
 
 
+async def _close_for_resync(ws: WebSocket) -> None:
+    """Close a client that fell too far behind; it reconnects and replays."""
+    logger.warning(
+        "WebSocket client fell more than %d events behind during replay; "
+        "closing it to reconnect and replay from its cursor",
+        _MAX_HELD_EVENTS,
+    )
+    try:
+        await ws.close(code=_CLOSE_RESYNC, reason="Event backlog; reconnect and replay.")
+    except (OSError, RuntimeError, WebSocketDisconnect):
+        logger.warning("Failed to close a lagging WebSocket cleanly", exc_info=True)
+
+
 @router.websocket("/ws/events")
 async def ws_events(ws: WebSocket):
     """WebSocket endpoint for real-time event streaming.
@@ -234,7 +365,11 @@ async def ws_events(ws: WebSocket):
     3. Server validates -> auth_ok or auth_error+close
     4. Client optionally sends: {"type":"replay","since_seq":N}
     5. Server replays missed events -> replay_complete
-    6. Live event streaming begins
+    6. Live event streaming begins. Live events committed from step 3 on
+       are held until replay completes and then sent if newer than the
+       replay; a client whose first message is not a replay request, or
+       that sends none within ``_REPLAY_REQUEST_GRACE_SECONDS``, gets them
+       then. A client that falls too far behind is closed with 1013.
     7. Keepalive: server pings every 30s, client pongs, 3 missed = close
     """
     await ws.accept()
@@ -283,8 +418,24 @@ async def ws_events(ws: WebSocket):
             # Step 2: Listen for client messages (replay requests, pongs)
             while True:
                 try:
-                    raw = await ws.receive_json()
+                    if client.holding:
+                        # Waiting for a first replay request. Without one in
+                        # the grace period, release the held events and go
+                        # live.
+                        try:
+                            raw = await asyncio.wait_for(
+                                ws.receive_json(), timeout=_REPLAY_REQUEST_GRACE_SECONDS
+                            )
+                        except TimeoutError:
+                            if not await client.release(0):
+                                break
+                            continue
+                    else:
+                        raw = await ws.receive_json()
                 except WebSocketDisconnect:
+                    break
+                except _ResyncRequiredError:
+                    await _close_for_resync(ws)
                     break
                 except (json.JSONDecodeError, UnicodeDecodeError, KeyError):
                     await ws.close(code=1007, reason="Invalid JSON message.")
@@ -301,9 +452,25 @@ async def ws_events(ws: WebSocket):
                     if type(since_seq) is not int or not 0 <= since_seq <= 2**63 - 1:
                         await ws.close(code=1008, reason="Invalid replay sequence.")
                         break
-                    await _replay_events(ws, db, since_seq)
+                    try:
+                        await _replay_events(ws, db, since_seq, client)
+                    except _ResyncRequiredError:
+                        await _close_for_resync(ws)
+                        break
+                    except _ClientGoneError:
+                        break
+                    continue
 
-                elif msg_type == "pong":
+                if client.holding:
+                    # Any other first message: this client does not replay.
+                    try:
+                        if not await client.release(0):
+                            break
+                    except _ResyncRequiredError:
+                        await _close_for_resync(ws)
+                        break
+
+                if msg_type == "pong":
                     client.missed_pongs = 0
                     client.last_pong = time.time()
 

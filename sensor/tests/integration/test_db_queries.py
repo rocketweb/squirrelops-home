@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.db.migrations import apply_migrations
 from squirrelops_home_sensor.db.queries import (
     close_incident,
@@ -69,7 +70,7 @@ async def db() -> AsyncGenerator[aiosqlite.Connection, None]:
     Foreign keys are OFF because the schema references Pingting's ``devices``
     table which does not exist in isolation.
     """
-    conn = await aiosqlite.connect(":memory:")
+    conn = await connect_database(":memory:")
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys = OFF")
     await apply_migrations(conn)

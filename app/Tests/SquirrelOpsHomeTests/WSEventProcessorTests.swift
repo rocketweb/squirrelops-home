@@ -235,6 +235,107 @@ struct WSEventProcessorTests {
         #expect(state.alerts[0].title == "New device detected")
     }
 
+    private func deviceAlert(
+        title: String, renamed: Bool = false, readAt: String? = nil
+    ) -> [String: AnyCodableValue] {
+        var payload: [String: AnyCodableValue] = [
+            "id": .int(71),
+            "alert_type": .string("device.new"),
+            "severity": .string("medium"),
+            "title": .string(title),
+            "source_ip": .string("192.0.2.77"),
+            "created_at": .string("2026-12-05T10:00:00Z"),
+            "read_at": readAt.map(AnyCodableValue.string) ?? .null,
+        ]
+        if renamed { payload["update_kind"] = .string("renamed") }
+        return payload
+    }
+
+    @Test("A renamed device alert takes the device's name without a notification")
+    func renamedDeviceAlertIsShownWithoutNotification() {
+        let state = AppState()
+        var requested: [AlertSummary] = []
+        state.onAlertNotificationsRequested = { requested.append(contentsOf: $0) }
+        WSEventProcessor.process(
+            .event(seq: 1, eventType: "alert.new",
+                   payload: deviceAlert(title: "New device: 00:00:5e:00:53:01 (192.0.2.77)")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        requested.removeAll()
+
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.title) == ["New device: den-printer (192.0.2.77)"])
+        #expect(requested.isEmpty)
+    }
+
+    @Test("A rename of an alert the app has not loaded adds no row")
+    func renameOfUnloadedAlertAddsNothing() {
+        let state = AppState()
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.isEmpty)
+    }
+
+    @Test("A rename in the same flush as its alert names the new alert and its notification")
+    func renameInSameFlushNamesTheNewAlert() {
+        let state = AppState()
+        var requested: [AlertSummary] = []
+        state.onAlertNotificationsRequested = { requested.append(contentsOf: $0) }
+        WSEventProcessor.process(
+            .event(seq: 1, eventType: "alert.new",
+                   payload: deviceAlert(title: "New device: 00:00:5e:00:53:01 (192.0.2.77)")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.title) == ["New device: den-printer (192.0.2.77)"])
+        #expect(requested.map(\.title) == ["New device: den-printer (192.0.2.77)"])
+    }
+
+    @Test("A later dismissal in the same flush wins over an earlier rename")
+    func laterDismissalWinsOverEarlierRename() {
+        let state = AppState()
+        WSEventProcessor.process(
+            .event(seq: 1, eventType: "alert.new",
+                   payload: deviceAlert(title: "New device: 00:00:5e:00:53:01 (192.0.2.77)")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        WSEventProcessor.process(
+            .event(seq: 2, eventType: "alert.updated",
+                   payload: deviceAlert(title: "New device: den-printer (192.0.2.77)", renamed: true)),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 3, eventType: "alert.updated",
+                   payload: deviceAlert(
+                       title: "New device: den-printer (192.0.2.77)",
+                       readAt: "2026-12-05T10:05:00Z"
+                   )),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.first?.readAt == "2026-12-05T10:05:00Z")
+    }
+
     @Test("Folded decoy update replaces the visible activity summary")
     func foldedDecoyUpdateReplacesActivitySummary() {
         let state = AppState()
@@ -333,6 +434,113 @@ struct WSEventProcessorTests {
         WSEventProcessor.flushPendingUpdates(into: state)
 
         #expect(state.alerts.map(\.id) == [2])
+    }
+
+    private func alertPayload(
+        id: Int,
+        severity: String,
+        title: String = "Decoy tripped"
+    ) -> [String: AnyCodableValue] {
+        [
+            "id": .int(id),
+            "alert_type": .string("decoy.trip"),
+            "severity": .string(severity),
+            "title": .string(title),
+            "created_at": .string("2026-12-05T10:00:00Z"),
+        ]
+    }
+
+    @Test("An older replayed update in the same flush never overwrites a live Critical")
+    func olderReplayedUpdateInSameFlushIsSkipped() {
+        // Fifth release review, High 3: the sensor sent 502 Critical (live)
+        // before 501 High (replay page two). Applied in arrival order, the
+        // dashboard and the notification both ended at High.
+        let state = AppState()
+        var notified: [[AlertSummary]] = []
+        state.onAlertNotificationsRequested = { notified.append($0) }
+        WSEventProcessor.process(
+            .event(seq: 500, eventType: "alert.new", payload: alertPayload(id: 1, severity: "medium")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        notified.removeAll()
+
+        WSEventProcessor.process(
+            .event(seq: 502, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "critical")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 501, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.severity) == ["critical"])
+        #expect(notified.map { $0.map(\.severity) } == [["critical"]])
+    }
+
+    @Test("An older replayed update in a later flush changes nothing")
+    func olderReplayedUpdateInLaterFlushIsSkipped() {
+        let state = AppState()
+        var notified: [[AlertSummary]] = []
+        state.onAlertNotificationsRequested = { notified.append($0) }
+        WSEventProcessor.process(
+            .event(seq: 502, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "critical")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+        WSEventProcessor.process(
+            .event(seq: 501, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 502, eventType: "alert.updated", payload: alertPayload(id: 1, severity: "critical")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.severity) == ["critical"])
+        #expect(notified.map { $0.map(\.severity) } == [["critical"]])
+    }
+
+    @Test("A newer update in the same flush as its alert.new is what is shown")
+    func newerUpdateWinsOverItsAlertNewInOneFlush() {
+        let state = AppState()
+        var notified: [[AlertSummary]] = []
+        state.onAlertNotificationsRequested = { notified.append($0) }
+        WSEventProcessor.process(
+            .event(seq: 10, eventType: "alert.new", payload: alertPayload(id: 7, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(
+                seq: 11,
+                eventType: "alert.updated",
+                payload: alertPayload(id: 7, severity: "critical", title: "Write activity")
+            ),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(state.alerts.map(\.severity) == ["critical"])
+        #expect(state.alerts.map(\.title) == ["Write activity"])
+        #expect(notified.map { $0.map(\.severity) } == [["critical"]])
+    }
+
+    @Test("Other alerts are not held back by one alert's sequence")
+    func sequenceGuardIsPerAlert() {
+        let state = AppState()
+        WSEventProcessor.process(
+            .event(seq: 20, eventType: "alert.new", payload: alertPayload(id: 1, severity: "high")),
+            into: state
+        )
+        WSEventProcessor.process(
+            .event(seq: 19, eventType: "alert.new", payload: alertPayload(id: 2, severity: "low")),
+            into: state
+        )
+        WSEventProcessor.flushPendingUpdates(into: state)
+
+        #expect(Set(state.alerts.map(\.id)) == [1, 2])
     }
 
     @Test("system.status_changed event updates system status")

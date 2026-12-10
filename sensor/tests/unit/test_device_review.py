@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import aiosqlite
 import pytest
 
+from squirrelops_home_sensor.db.coordinator import connect_database
 from squirrelops_home_sensor.devices.review import DeviceReviewService
 
 
@@ -15,7 +16,7 @@ def _iso(dt: datetime) -> str:
 
 @pytest.fixture
 async def db():
-    async with aiosqlite.connect(":memory:") as conn:
+    async with connect_database(":memory:") as conn:
         conn.row_factory = aiosqlite.Row
         await conn.executescript(
             """

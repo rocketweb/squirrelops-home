@@ -13,7 +13,7 @@ struct GuestAuthenticationEvent: Equatable, Sendable {
 /// Recognizes the two auth log lines the guest emits and nothing else.
 ///
 /// This reads the guest's own syslog records; it does not parse SSH or SMB.
-/// The relay contract in `DECEPTION_DEPTH_2_1.md` is unchanged: protocol bytes
+/// The deep decoy's relay contract is unchanged: protocol bytes
 /// stay opaque, and only `sshd` and `smbd` ever interpret them.
 ///
 /// Formats were captured from OpenSSH 10.3 and Samba 4.23.8 in the pinned
