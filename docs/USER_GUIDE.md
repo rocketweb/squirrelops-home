@@ -1157,7 +1157,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | Type | Severity | Meaning |
 |------|----------|---------|
 | Credential Trip | Critical | A supported HTTP decoy recognized submitted planted credentials, or the Studio Build Mac guest's `sshd`/`smbd` accepted a login with the planted password |
-| Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity is reached (a PUT, PATCH, or DELETE request to a model or MCP endpoint; file changes made over SSH or SMB are not observed) and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert |
+| Decoy Trip | High, Critical on write activity | Unexpected decoy activity. On the Studio Build Mac the title names what the campaign has shown so far (credential hunting, AI agent probing, write activity), the alert escalates to Critical when write activity is reached (a PUT, PATCH, or DELETE request to a model or MCP endpoint; file changes made over SSH or SMB are not observed) and never steps back down, and Slack and push messages carry the intent and stage. Automatic printer discovery and activity from devices you marked as trusted scanners are retained as evidence without an alert. Later trips from the same device update its unread alert; a different device at the same address raises its own |
 | Bait Followed | High | A device looked up a host name that exists only in a decoy's bait (see [Honey names](#honey-names)), so whoever took the bait is now acting on it. One alert per device and bait; later lookups update it and bring it back if you had read it. Opening the alert shows the name, the planted file and decoy it came from, how many lookups were seen, and, when the same address fetched that file from the decoy earlier, how long after the fetch the lookup came. Lookups from devices marked as trusted scanners are recorded on the sensor without an alert |
 | Security Insight | Medium or High | A risky port or service is open on one or more devices (e.g., SSH, VNC, unencrypted admin interfaces) |
 | ARP Identity Conflict | High | The scan cannot establish a unique IP/MAC owner: one IP answered from several MAC addresses, or one MAC answered at several IPs. Those addresses stay out of inventory and port scanning until a clean scan resolves the alert. Opening the alert lists each conflict with its addresses and the known device behind each one, along with common benign causes (Wi-Fi extenders or mesh nodes answering for their clients, DHCP reassignment, private Wi-Fi address rotation) and spoofing. A conflict that involves the default gateway's address is raised as Router Impersonation instead |
@@ -1841,7 +1841,9 @@ a device starts answering.
 
 On the macOS sensor the lookups use NetBIOS, the protocol the Mac's own
 file-sharing clients use, and only when the sensor knows its subnet; without
-one it sends nothing. A Linux sensor uses only the protocols its host's resolver
+one it sends nothing. When the Mac has more than one address on that subnet,
+for example Ethernet and Wi-Fi on the same network, each lookup goes out from
+each of those addresses in turn, as the Mac's own clients send it. A Linux sensor uses only the protocols its host's resolver
 uses, which can be none. It cannot catch a device that only listens, a device
 that answers only particular names or particular devices, answers over a
 protocol the sensor does not use (on macOS, a device that answers only

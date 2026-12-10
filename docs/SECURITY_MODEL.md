@@ -361,7 +361,9 @@ default, and changing it is a paired-client action behind mutual TLS
 (`PUT /config`).
 
 On macOS, and on a Linux sensor that runs on the host network, the sensor
-process sends the lookups itself. In the constrained Linux deployment the
+process sends the lookups itself. On macOS it sends each lookup from each of
+the host's addresses on the configured LAN in turn, as the Mac's own clients
+do, and from no address outside it. In the constrained Linux deployment the
 network helper sends them, through methods reported together as the optional
 `name_probe` capability: one reports the protocols the host's resolver uses,
 the other performs a lookup. The helper validates every request against its

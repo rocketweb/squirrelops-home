@@ -101,6 +101,9 @@ queue survives a sensor restart. Delivery is at least once, within limits:
 - Exactly-once is not promised: a crash between a successful send and recording
   it sends that event again on restart. Deduplicate on `alert.id` plus
   `alert.title` if that matters to your automation.
+- Since 2.3.0 an `alert.id` is never reused, even after Clear History or the
+  90-day retention purge, so an id your automation holds names one alert for
+  good. Ids continue past the highest one you have seen.
 
 The method's state is shown in the app (a banner when a method has been failing
 for more than ten minutes, and a Delivery card on each alert) and in
@@ -316,7 +319,11 @@ The sensor is the witness, not the enforcer. A typical response chain:
 5. Keep the event. It is the record of what the decoy saw.
 
 A device you have marked as a **trusted scanner** does not raise decoy-trip
-alerts and therefore produces no event; credential trips still do.
+alerts and therefore produces no event; credential trips still do. Devices are
+told apart by hardware address, not IP address: a device that takes over a
+trusted scanner's address still raises alerts, and a `decoy.trip` alert is
+updated only by later trips from the same device, so its `source.mac` names
+the device that tripped it.
 
 ## Secrets and privacy
 

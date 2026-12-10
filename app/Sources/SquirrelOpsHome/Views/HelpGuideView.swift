@@ -427,7 +427,7 @@ enum HelpGuideContent {
             blocks: [
                 .init(
                     "Sensor disconnected",
-                    "Confirm the sensor is running, the Mac is on the correct network, and firewalls allow the sensor connection. If Authentication Failed appears, use Repair Pairing and verify the new pairing code rather than bypassing certificate checks."
+                    "Confirm the sensor is running, the Mac is on the correct network, and firewalls allow the sensor connection. The sensor listens only on its Mac's LAN address and on that Mac itself, not over a VPN or tailnet. If Authentication Failed appears, use Repair Pairing and verify the new pairing code rather than bypassing certificate checks."
                 ),
                 .init(
                     "Dashboard or menu issues",

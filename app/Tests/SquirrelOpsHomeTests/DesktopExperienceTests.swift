@@ -135,6 +135,7 @@ struct DesktopExperienceTests {
             "Reset This Mac",
             "Automation Webhook",
             "Home Assistant Events",
+            "not over a VPN or tailnet",
         ] {
             #expect(text.contains(phrase), "Help is missing \(phrase)")
         }
