@@ -12,6 +12,7 @@ struct RouterGuardSettingsSection: View {
 
     private enum LoadState: Equatable {
         case loading
+        case waitingForSensor
         case loaded([NetworkPinPresentation])
         case unsupported
         case notRunning
@@ -48,7 +49,13 @@ struct RouterGuardSettingsSection: View {
         .padding(Spacing.md)
         .background(Theme.backgroundSecondary(colorScheme))
         .cornerRadius(Spacing.radiusLg)
-        .task { await load() }
+        .task(id: appState.connectionState.isUsable) {
+            guard appState.connectionState.isUsable else {
+                state = .waitingForSensor
+                return
+            }
+            await load()
+        }
         .confirmationDialog(
             confirming?.confirmPrompt ?? "",
             isPresented: Binding(
@@ -72,6 +79,8 @@ struct RouterGuardSettingsSection: View {
         switch state {
         case .loading:
             ProgressView().controlSize(.small)
+        case .waitingForSensor:
+            note("Router Guard's pins appear when the sensor answers.")
         case .unsupported:
             note("This sensor version does not include Router Guard.")
         case .notRunning:

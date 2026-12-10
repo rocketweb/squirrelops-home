@@ -95,6 +95,15 @@ retries the local sensor every three seconds and connects automatically when
 restoration finishes. It shows exact elapsed time instead of inventing a
 remaining-time estimate for network conflict checks.
 
+An app that is already paired, the usual case after an upgrade, shows **The
+sensor is starting** with how long it has waited, in place of the dashboard's
+sections, until the sensor answers. Settings stays open under a status line for
+its local sections, such as appearance and the app lock. The app retries a
+sensor on the same Mac every three seconds and one on another Mac every 30
+seconds. A sensor on the same Mac that has not answered after 20 minutes is
+reported as not responding. A start that takes more than five minutes still
+raises a Sensor Disconnected alert, as any outage that long does.
+
 Download the versioned `.pkg` and its checksum from a pinned release, then
 verify both the checksum and Apple signature before opening it:
 

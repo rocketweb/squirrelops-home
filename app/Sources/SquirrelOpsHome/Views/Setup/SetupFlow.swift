@@ -444,7 +444,7 @@ struct LocalSensorSetupView: View {
         if startupElapsedSeconds == 0 {
             return "Detecting the local sensor on this device..."
         }
-        return "The sensor is restoring protection after the upgrade. This can take several minutes when decoys are present. This screen retries automatically."
+        return "The sensor is starting. Before it accepts connections it sets up or updates its database and starts its decoys, and after an update it also restores its fake hosts. This can take several minutes, longer with many fake hosts or a long alert history. This screen retries automatically."
     }
 
     private var formattedStartupElapsed: String {

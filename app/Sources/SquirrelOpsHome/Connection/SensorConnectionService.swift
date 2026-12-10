@@ -122,6 +122,17 @@ public final class SensorConnectionService: @unchecked Sendable {
         } catch {
             guard !Task.isCancelled else { return }
             if await localSensorProbe() {
+                // A sensor that starts listening between the failed request
+                // and the probe answers the probe too. Ask again with the
+                // pairing before deciding it does not match.
+                do {
+                    let retried: HealthResponse = try await sensorClient.request(.health)
+                    try Task.checkCancellation()
+                    await continueConnecting(health: retried, certFingerprint: certFingerprint)
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                }
                 state = .authFailed
                 lastError = "Stored pairing does not match the local sensor"
                 await syncStateAsync()
@@ -133,6 +144,11 @@ public final class SensorConnectionService: @unchecked Sendable {
             scheduleReconnect()
             return
         }
+        await continueConnecting(health: health, certFingerprint: certFingerprint)
+    }
+
+    /// The rest of `connect` once the paired health check has answered.
+    private func continueConnecting(health: HealthResponse, certFingerprint: String) async {
         state = .connected
         await syncStateAsync()
 
@@ -462,6 +478,14 @@ public final class SensorConnectionService: @unchecked Sendable {
     }
 
     private func reconnectDelay() -> Int {
-        30
+        baseURL.map(Self.reconnectDelaySeconds(for:)) ?? 30
+    }
+
+    /// A sensor on this Mac is retried every few seconds, so the app connects
+    /// soon after a starting sensor listens; a remote one every 30 seconds.
+    static func reconnectDelaySeconds(for baseURL: URL) -> Int {
+        SensorWaitStatus.isLocal(baseURL)
+            ? Int(LocalSensorStartupPolicy.retryInterval.components.seconds)
+            : 30
     }
 }

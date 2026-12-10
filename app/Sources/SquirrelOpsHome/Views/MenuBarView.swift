@@ -115,7 +115,7 @@ public struct MenuBarView: View {
         case .criticalAlert:
             return "Critical Alert Active"
         case .disconnected:
-            return "Sensor Disconnected"
+            return appState.sensorWaitStatus(now: Date())?.menuBarText ?? "Sensor Disconnected"
         }
     }
 

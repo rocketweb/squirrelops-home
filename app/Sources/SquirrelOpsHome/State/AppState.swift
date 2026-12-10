@@ -35,7 +35,17 @@ public enum SettingsAnchor: Hashable, Sendable {
 @Observable
 public final class AppState {
 
-    public var connectionState: ConnectionState = .disconnected
+    public var connectionState: ConnectionState = .disconnected {
+        didSet {
+            updateSensorWait()
+        }
+    }
+    /// When the current outage's first attempt failed; nil while the sensor
+    /// answers or before any attempt failed. Reconnect attempts keep it.
+    public private(set) var sensorWaitStartedAt: Date?
+    /// Clock for `sensorWaitStartedAt`; replaced in tests.
+    @ObservationIgnored
+    var waitClock: () -> Date = { Date() }
     public var sensorInfo: HealthResponse?
     public var devices: [DeviceSummary] = []
     public var alerts: [AlertSummary] = [] {
@@ -136,6 +146,34 @@ public final class AppState {
     /// Called for newly inserted or materially revised live alerts. Initial
     /// REST synchronization intentionally does not call this hook.
     public var onAlertNotificationsRequested: (([AlertSummary]) -> Void)?
+
+    /// True when the paired sensor runs on this Mac.
+    public var isLocalSensor: Bool {
+        pairedSensor.map { SensorWaitStatus.isLocal($0.baseURL) } ?? false
+    }
+
+    /// The waiting panel to show now, or nil when the sensor answered.
+    public func sensorWaitStatus(now: Date) -> SensorWaitStatus? {
+        SensorWaitStatus.make(
+            state: connectionState,
+            waitStartedAt: sensorWaitStartedAt,
+            now: now,
+            isLocalSensor: isLocalSensor
+        )
+    }
+
+    private func updateSensorWait() {
+        switch connectionState {
+        case .disconnected:
+            if sensorWaitStartedAt == nil {
+                sensorWaitStartedAt = waitClock()
+            }
+        case .connecting:
+            break
+        case .connected, .syncing, .live, .authFailed, .incompatible:
+            sensorWaitStartedAt = nil
+        }
+    }
 
     public var menuBarStatus: MenuBarStatus {
         switch connectionState {

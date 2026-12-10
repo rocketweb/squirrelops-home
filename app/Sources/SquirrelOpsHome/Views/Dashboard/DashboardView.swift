@@ -87,6 +87,27 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var detailView: some View {
+        switch appState.connectionState {
+        case .disconnected, .connecting:
+            // Sections load from the sensor when they appear; until it
+            // answers, say what is happening instead of failing each load.
+            // Settings stays open for its local sections (appearance, app
+            // lock, macOS notifications) under a slim status banner.
+            if appState.selectedDashboardSection == .settings {
+                VStack(spacing: 0) {
+                    SensorWaitBanner(appState: appState)
+                    sectionView
+                }
+            } else {
+                SensorWaitView(appState: appState)
+            }
+        case .connected, .syncing, .live, .authFailed, .incompatible:
+            sectionView
+        }
+    }
+
+    @ViewBuilder
+    private var sectionView: some View {
         switch appState.selectedDashboardSection {
         case .dashboard:
             DashboardHome(appState: appState)

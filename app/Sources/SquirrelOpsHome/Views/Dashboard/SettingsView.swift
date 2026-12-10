@@ -69,7 +69,14 @@ struct SettingsView: View {
             settingsBody
                 // Reveal a requested section after the config loads: the
                 // sections above it change height once their values arrive.
-                .task {
+                // Loads when the sensor answers, and again if it comes back:
+                // while it is starting, the local sections still work and
+                // the dashboard's banner says what is happening.
+                .task(id: appState.connectionState.isUsable) {
+                    guard appState.connectionState.isUsable else {
+                        isLoading = false
+                        return
+                    }
                     await loadConfig()
                     revealPendingSection(proxy)
                 }
