@@ -690,9 +690,12 @@ def test_node_transport_outlasts_the_stdlib_ceiling() -> None:
                 b"Connection: close\r\n\r\n"
             )
             assert connection.recv(65536).startswith(b"HTTP/1.1 200 OK\r\n")
-        assert emulator._server._request_slots._value == (
-            node_transport.NODE_MAX_CONNECTIONS - held_count
-        )
+        # The worker frees its slot after the response is sent, so wait for it.
+        expected = node_transport.NODE_MAX_CONNECTIONS - held_count
+        deadline = time.monotonic() + 5
+        while emulator._server._request_slots._value != expected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert emulator._server._request_slots._value == expected
     finally:
         for connection in held:
             connection.close()

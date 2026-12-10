@@ -31,6 +31,7 @@ from tests.integration.outbox_harness import (
     raise_alert,
     recover,
     settle,
+    settle_since,
     update_alert,
 )
 from tests.integration.outbox_harness import rows as _rows
@@ -68,6 +69,7 @@ async def _publish_update(db, event_bus, alert_id: int, *, severity: str, title:
     ``update_alert`` cannot be used inside a handler: its settle() would wait
     for the drain that is waiting on this handler.
     """
+    before = asyncio.all_tasks()
     async with event_bus.transaction(db) as events:
         await db.execute(
             "UPDATE home_alerts SET severity = ?, title = ? WHERE id = ?",
@@ -76,9 +78,9 @@ async def _publish_update(db, event_bus, alert_id: int, *, severity: str, title:
         await events.publish(
             "alert.updated", {**_payload(alert_id, severity, title, "decoy.trip"), **extra}
         )
-    # Let the dispatcher's event bus callback run its enqueue.
-    for _ in range(50):
-        await asyncio.sleep(0)
+    # Let the dispatcher's event bus callback run its enqueue while this send
+    # is still in flight.
+    await settle_since(before)
 
 
 # ---------------------------------------------------------------------------

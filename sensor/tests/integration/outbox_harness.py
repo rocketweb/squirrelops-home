@@ -7,6 +7,7 @@ through the real event bus, as the producers do.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Set
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -53,10 +54,21 @@ class Digest:
 
 async def settle() -> None:
     """Wait for every event bus callback (and any they schedule) to finish."""
+    await settle_since(frozenset())
+
+
+async def settle_since(before: Set[asyncio.Task[Any]]) -> None:
+    """Wait for the tasks started since ``before`` (and any they start) to finish.
+
+    Event bus callbacks reach the database through its thread, so a fixed
+    number of event loop turns is not enough on a slow machine. Pass the
+    tasks running before an action to wait inside a handler: the task
+    running the handler, and the drain waiting on it, are left alone.
+    """
     for _ in range(20):
         pending = [
             task for task in asyncio.all_tasks()
-            if task is not asyncio.current_task() and not task.done()
+            if task is not asyncio.current_task() and task not in before and not task.done()
         ]
         if not pending:
             return

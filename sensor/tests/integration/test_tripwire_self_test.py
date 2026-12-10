@@ -255,6 +255,8 @@ async def test_unregistered_connection_from_sensor_address_still_alerts(
 
     await asyncio.to_thread(_raw_request, decoy.bind_address, decoy.port, None)
     await _wait_for(db, "SELECT 1 FROM home_alerts WHERE alert_type = 'decoy.trip'")
+    # The connection row and its count commit in their own transaction.
+    await _wait_for(db, "SELECT 1 FROM decoy_connections WHERE self_test = 0")
 
     [alert] = await _rows(db, "SELECT * FROM home_alerts WHERE alert_type = 'decoy.trip'")
     assert alert["source_ip"] == "127.0.0.1"

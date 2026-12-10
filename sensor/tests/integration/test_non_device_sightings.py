@@ -9,7 +9,6 @@ Addresses are documentation ranges only (RFC 5737, RFC 7042).
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import pathlib
 from unittest.mock import AsyncMock
@@ -30,6 +29,7 @@ from squirrelops_home_sensor.scanner.loop import ScanLoop
 from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
 from squirrelops_home_sensor.scanner.ssdp_scanner import SSDPScanner
+from tests.integration.outbox_harness import settle
 
 SENSOR_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SIGNATURES_PATH = SENSOR_ROOT / "signatures" / "device_signatures.json"
@@ -70,8 +70,7 @@ def manager(db: aiosqlite.Connection, event_bus: EventBus) -> DeviceManager:
 
 async def _settle() -> None:
     # The event bus delivers committed events to subscribers as tasks.
-    for _ in range(20):
-        await asyncio.sleep(0)
+    await settle()
 
 
 async def _device_ips(db: aiosqlite.Connection) -> list[str]:

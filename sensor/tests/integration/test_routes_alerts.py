@@ -11,7 +11,11 @@ import pytest
 from squirrelops_home_sensor.alerts.decoy_handler import DecoyAlertHandler
 from squirrelops_home_sensor.alerts.history import clear_alert_history
 from squirrelops_home_sensor.alerts.incidents import IncidentGrouper
-from squirrelops_home_sensor.db.coordinator import TransactionObserver, connect_database
+from squirrelops_home_sensor.db.coordinator import (
+    TransactionObserver,
+    connect_database,
+    transaction,
+)
 from squirrelops_home_sensor.db.schema import create_all_tables
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.log import EventLog
@@ -313,13 +317,14 @@ class TestDeleteAlertHistory:
             writer_started = asyncio.Event()
 
             async def pending_writer() -> None:
-                await db.execute(
-                    "INSERT INTO events (event_type, payload) "
-                    "VALUES ('device.updated', '{}')"
-                )
-                writer_started.set()
-                await asyncio.sleep(0.05)
-                await db.commit()
+                # Hold an open write transaction so the clear has to wait for it.
+                async with transaction(db):
+                    await db.execute(
+                        "INSERT INTO events (event_type, payload) "
+                        "VALUES ('device.updated', '{}')"
+                    )
+                    writer_started.set()
+                    await asyncio.sleep(0.05)
 
             writer = asyncio.create_task(pending_writer())
             await writer_started.wait()
