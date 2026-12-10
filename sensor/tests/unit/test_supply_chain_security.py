@@ -2272,7 +2272,7 @@ def test_required_supply_chain_ci_always_runs_and_validates_controls() -> None:
     assert "Run macOS package lifecycle security tests" in workflow
     assert "bash -n" in workflow
     assert "json.tool .github/release-policy.json" in workflow
-    assert ("actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294") in workflow
+    assert ("actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec") in workflow
     assert "if: github.event_name == 'pull_request'" in workflow
     assert "fail-on-severity: moderate" in workflow
     assert "fail-on-scopes: runtime, development" in workflow
