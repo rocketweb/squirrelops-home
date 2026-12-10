@@ -4,8 +4,11 @@ import Foundation
 @testable import SquirrelOpsHome
 
 /// A pairing identity backed by a software P-256 key.
+///
+/// Holds the key's raw bytes: the macOS 15 SDK does not mark
+/// `P256.Signing.PrivateKey` as `Sendable`, and `AppLockIdentity` requires it.
 struct SoftwareIdentity: AppLockIdentity {
-    let key: P256.Signing.PrivateKey
+    private let keyBytes: Data
     let certificateSHA256: Data
     let caCertificateSHA256: Data
     let certificateNotBefore: Date?
@@ -16,10 +19,15 @@ struct SoftwareIdentity: AppLockIdentity {
         caCertificateSHA256: Data = Data(repeating: 0xCA, count: 32),
         certificateNotBefore: Date? = Date(timeIntervalSince1970: 1_800_000_000)
     ) {
-        self.key = key
+        self.keyBytes = key.rawRepresentation
         self.certificateSHA256 = certificateSHA256
         self.caCertificateSHA256 = caCertificateSHA256
         self.certificateNotBefore = certificateNotBefore
+    }
+
+    var key: P256.Signing.PrivateKey {
+        // The bytes came from a valid key, so this cannot fail.
+        try! P256.Signing.PrivateKey(rawRepresentation: keyBytes)
     }
 
     func sign(_ message: Data) throws -> Data {

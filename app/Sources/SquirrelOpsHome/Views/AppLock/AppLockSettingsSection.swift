@@ -21,7 +21,8 @@ struct AppLockSettingsSection: View {
     /// The removal confirmation's message. It says only what the app does:
     /// it deletes this Mac's record of the method. It cannot see what a
     /// security key keeps, so it makes no claim about the key's storage.
-    static func removalMessage(for change: Change) -> String {
+    /// Plain text with no view state, so it is callable off the main actor.
+    nonisolated static func removalMessage(for change: Change) -> String {
         switch change {
         case .removeTouchID:
             return "Touch ID will no longer unlock SquirrelOps Home on this Mac. You can set it up again later."
