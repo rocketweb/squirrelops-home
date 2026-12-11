@@ -193,6 +193,23 @@ struct AlertDetailView: View {
                     }
                 }
 
+                if let note = routerGuard.smartHomeHubNote {
+                    Divider()
+                    Label {
+                        Text(note.message)
+                            .font(Typography.caption)
+                            .foregroundStyle(Theme.textSecondary(colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: note.kind == .likely ? "homekit" : "exclamationmark.triangle")
+                            .foregroundStyle(
+                                note.kind == .likely
+                                    ? Theme.textSecondary(colorScheme)
+                                    : Theme.statusError(colorScheme)
+                            )
+                    }
+                }
+
                 if routerGuard.isContested && !routerGuard.isResolved {
                     Divider()
                     Text(routerGuard.contestedExplanation)

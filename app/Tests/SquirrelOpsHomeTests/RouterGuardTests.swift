@@ -186,6 +186,118 @@ struct RouterGuardTests {
         ])])) == ["192.0.2.1", "fe80::66"])
         #expect(NetworkIdentityKind.dhcpServer.lines(.null) == [])
     }
+
+    // MARK: - Smart-home hub hint
+
+    private static let hubMAC = "00:00:5E:00:53:0A"
+
+    /// A rogue_ipv6_router alert as the sensor sends it, with the hub hint.
+    private static func hubAlertJSON(
+        likely: Bool = true,
+        withdrawn: String? = nil,
+        resolvedAt: String? = nil,
+        deviceCount: Int = 1
+    ) -> Data {
+        let withdrawnField = withdrawn.map { ", \"smart_home_hub_withdrawn\": \"\($0)\"" } ?? ""
+        let resolvedField = resolvedAt.map { ", \"resolved_at\": \"\($0)\"" } ?? ""
+        return Data("""
+        {
+            "id": 12, "incident_id": null, "alert_type": "security.rogue_ipv6_router",
+            "severity": "high",
+            "title": "IPv6 router fe80::53:a appeared on a network that had none",
+            "detail": {
+                "kind": "ipv6_router", "issue_key": "netid:ipv6-router",
+                "pinned": {"routers": []}, "pinned_at": "2026-11-01T00:00:00.000000Z",
+                "pinned_by_operator": true,
+                "observed": {"routers": [{"address": "fe80::53:a", "mac": "\(hubMAC)"}]},
+                "new_entries": ["fe80::53:a"],
+                "claimants": [{"ip": "fe80::53:a", "mac": "\(hubMAC)", "known_devices": []}],
+                "claimant_macs": ["\(hubMAC)"], "acceptable": true,
+                "changed_at": "2026-12-01T10:00:00.000000Z",
+                "likely_smart_home_hub": \(likely),
+                "router_advertisements": [{
+                    "address": "fe80::53:a",
+                    "prefixes": ["fd00:db8:a::/64"],
+                    "routes": ["fd00:db8:b::/64"],
+                    "default_route": false, "rdnss": null,
+                    "likely_smart_home_hub": true
+                }]\(withdrawnField)\(resolvedField)
+            },
+            "source_ip": "fe80::53:a", "source_mac": "\(hubMAC)",
+            "device_id": null, "decoy_id": null, "read_at": null, "actioned_at": null,
+            "action_note": null, "created_at": "2026-12-01T10:00:00.000000Z",
+            "issue_key": "netid:ipv6-router", "device_count": \(deviceCount),
+            "risk_description": "A device you have not accepted is advertising itself as an IPv6 router.",
+            "remediation": "If you enabled IPv6 or added a router, choose This was me."
+        }
+        """.utf8)
+    }
+
+    @Test("A likely smart-home hub is explained, and This was me still accepts only the router")
+    func smartHomeHubHint() throws {
+        let alert = try JSONDecoder().decode(AlertDetail.self, from: Self.hubAlertJSON())
+        let routerGuard = try #require(RouterGuardAlertPresentation(alert))
+
+        let note = try #require(routerGuard.smartHomeHubNote)
+        #expect(note.kind == .likely)
+        #expect(note.message.contains("smart-home hub (Matter/Thread border router)"))
+        #expect(note.message.contains("Echo, Apple TV, HomePod or Nest hub"))
+        #expect(note.message.contains("If you just added one, choose This was me."))
+        #expect(!note.message.contains("\u{2014}"))
+
+        let prefixes = try #require(routerGuard.rows.first { $0.label == "ULA Prefixes" })
+        #expect(prefixes.value == "fd00:db8:a::/64 · on-link\nfd00:db8:b::/64 · route")
+        #expect(prefixes.mono)
+
+        #expect(routerGuard.acceptRequest == NetworkPinAcceptRequest(
+            kind: "ipv6_router",
+            value: .object(["routers": .array([
+                .object(["address": .string("fe80::53:a"), "mac": .string(Self.hubMAC)]),
+            ])])
+        ))
+        #expect(alert.severity == "high")
+    }
+
+    @Test("No hint when the sensor does not call it a hub")
+    func noSmartHomeHubHint() throws {
+        let alert = try JSONDecoder().decode(AlertDetail.self, from: Self.hubAlertJSON(likely: false))
+        let routerGuard = try #require(RouterGuardAlertPresentation(alert))
+
+        #expect(routerGuard.smartHomeHubNote == nil)
+        #expect(!routerGuard.rows.contains { $0.label == "ULA Prefixes" })
+
+        // Alerts from a sensor that predates the hint have neither field.
+        let older = try #require(RouterGuardAlertPresentation(Self.alert(
+            type: "security.rogue_ipv6_router", detail: Self.gatewayChange
+        )))
+        #expect(older.smartHomeHubNote == nil)
+    }
+
+    @Test("A withdrawn hint warns instead of reassuring")
+    func withdrawnSmartHomeHubHint() throws {
+        let alert = try JSONDecoder().decode(
+            AlertDetail.self, from: Self.hubAlertJSON(likely: false, withdrawn: "dns_resolver")
+        )
+        let routerGuard = try #require(RouterGuardAlertPresentation(alert))
+
+        let note = try #require(routerGuard.smartHomeHubNote)
+        #expect(note.kind == .withdrawn)
+        #expect(note.message.contains("DNS"))
+        #expect(!note.message.contains("choose This was me"))
+        #expect(!routerGuard.rows.contains { $0.label == "ULA Prefixes" })
+    }
+
+    @Test("A resolved alert drops the hint")
+    func resolvedSmartHomeHubHint() throws {
+        let alert = try JSONDecoder().decode(
+            AlertDetail.self,
+            from: Self.hubAlertJSON(resolvedAt: "2026-12-01T11:00:00Z", deviceCount: 0)
+        )
+        let routerGuard = try #require(RouterGuardAlertPresentation(alert))
+
+        #expect(routerGuard.smartHomeHubNote == nil)
+        #expect(routerGuard.rows.contains { $0.label == "ULA Prefixes" })
+    }
 }
 
 /// The dashboard prompt that asks the operator to check what Router Guard
