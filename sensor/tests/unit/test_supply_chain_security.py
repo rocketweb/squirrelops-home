@@ -543,7 +543,7 @@ def test_release_package_builder_fails_closed_on_all_trust_gates() -> None:
     notary_end = package_builder.index("# Check if notarization was accepted")
     assert "|| true" not in package_builder[notary_start:notary_end]
     assert "Release notarization was not accepted" in package_builder
-    assert 'xcrun stapler validate "$OUTPUT_DIR/$PKG_NAME"' in package_builder
+    assert 'validate-stapled-ticket.sh" "$OUTPUT_DIR/$PKG_NAME"' in package_builder
     assert 'pkgutil --check-signature "$OUTPUT_DIR/$PKG_NAME"' in package_builder
     assert 'spctl --assess --type install --verbose=2 "$OUTPUT_DIR/$PKG_NAME"' in package_builder
     assert 'codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"' in (package_builder)
@@ -727,7 +727,7 @@ def test_release_workflow_requires_credentials_and_verifies_before_upload() -> N
     verification_step = workflow[verification:upload]
     assert "codesign --verify --deep --strict --verbose=2" in verification_step
     assert "pkgutil --check-signature" in verification_step
-    assert "xcrun stapler validate" in verification_step
+    assert "scripts/validate-stapled-ticket.sh" in verification_step
     assert "spctl --assess --type install --verbose=2" in verification_step
 
     preparer = (REPO_ROOT / "scripts/prepare-release-assets.py").read_text(encoding="utf-8")
@@ -2342,3 +2342,89 @@ def test_every_workflow_uses_the_release_uv_version() -> None:
                     f"{path.name}: setup-uv must pin version {release_uv!r}, found {pinned!r}"
                 )
     assert setup_uv_steps >= 3, "expected setup-uv in sensor CI, supply chain CI, and release"
+
+
+STAPLE_VALIDATOR = REPO_ROOT / "scripts/validate-stapled-ticket.sh"
+NETWORK_LOSS = (
+    'Could not validate ticket for /tmp/x.pkg: Error Domain=NSURLErrorDomain '
+    'Code=-1005 "The network connection was lost."'
+)
+
+
+def _run_staple_validator(tmp_path: Path, outcomes: list[tuple[int, str]]) -> tuple[int, int, str]:
+    """Run the validator against a fake xcrun that answers with ``outcomes`` in order."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script_dir = tmp_path / "outcomes"
+    script_dir.mkdir()
+    for index, (code, text) in enumerate(outcomes, start=1):
+        (script_dir / f"{index}.txt").write_text(text, encoding="utf-8")
+        (script_dir / f"{index}.code").write_text(str(code), encoding="utf-8")
+    calls = tmp_path / "calls"
+    fake = bin_dir / "xcrun"
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        'n=$(( $(cat "$CALLS" 2>/dev/null || echo 0) + 1 ))\n'
+        'echo "$n" > "$CALLS"\n'
+        '[ "$1 $2" = "stapler validate" ] || exit 99\n'
+        'cat "$OUTCOMES/$n.txt"\n'
+        'exit "$(cat "$OUTCOMES/$n.code")"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "CALLS": str(calls),
+        "OUTCOMES": str(script_dir),
+        "STAPLER_VALIDATE_RETRY_DELAY": "0",
+    }
+    result = subprocess.run(
+        ["bash", str(STAPLE_VALIDATOR), "/tmp/x.pkg"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    count = int(calls.read_text()) if calls.exists() else 0
+    return result.returncode, count, result.stdout + result.stderr
+
+
+def test_staple_validation_passes_on_the_first_success(tmp_path: Path) -> None:
+    code, calls, _ = _run_staple_validator(tmp_path, [(0, "The validate action worked!")])
+    assert (code, calls) == (0, 1)
+
+
+def test_staple_validation_retries_a_lost_connection(tmp_path: Path) -> None:
+    code, calls, output = _run_staple_validator(
+        tmp_path, [(68, NETWORK_LOSS), (0, "The validate action worked!")]
+    )
+    assert (code, calls) == (0, 2)
+    assert "retrying" in output
+
+
+def test_staple_validation_gives_up_after_three_network_failures(tmp_path: Path) -> None:
+    code, calls, _ = _run_staple_validator(tmp_path, [(68, NETWORK_LOSS)] * 4)
+    assert code != 0
+    assert calls == 3
+
+
+def test_staple_validation_fails_a_bad_ticket_at_once(tmp_path: Path) -> None:
+    code, calls, output = _run_staple_validator(
+        tmp_path, [(65, "/tmp/x.pkg does not have a ticket stapled to it."), (0, "")]
+    )
+    assert code != 0
+    assert calls == 1
+    assert "does not have a ticket" in output
+
+
+def test_release_paths_validate_the_staple_through_the_retrying_script() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text()
+    verification = workflow.index("- name: Verify signed and notarized installer")
+    upload = workflow.index("- name: Upload .pkg artifact")
+    assert 'bash scripts/validate-stapled-ticket.sh "$PKG"' in workflow[verification:upload]
+    assert "xcrun stapler validate" not in workflow
+
+    package_builder = (REPO_ROOT / "scripts/build-pkg.sh").read_text()
+    assert package_builder.count('validate-stapled-ticket.sh" "$OUTPUT_DIR/$PKG_NAME"') == 2
+    assert "xcrun stapler validate" not in package_builder
