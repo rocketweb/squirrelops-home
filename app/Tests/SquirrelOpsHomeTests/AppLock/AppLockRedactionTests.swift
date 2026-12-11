@@ -130,3 +130,31 @@ struct SecurityKeyPromptModelTests {
         model.cancel()
     }
 }
+
+/// Withdrawing detailed notifications runs when the app locks, including at
+/// launch. The selection must not depend on the main actor: 2.3.0 crashed on
+/// launch when Notification Center answered on its own queue.
+@Suite("Detailed notification withdrawal")
+struct DetailedNotificationWithdrawalTests {
+    @Test("Only detailed alert notifications are withdrawn")
+    func selectsDetailedOnly() {
+        let delivered = [
+            "squirrelops.alert.812.3",
+            "squirrelops.alert.locked",
+            "squirrelops.alert.9.1",
+            "com.example.other",
+        ]
+        #expect(MacNotificationContent.detailedIdentifiers(in: delivered) == [
+            "squirrelops.alert.812.3",
+            "squirrelops.alert.9.1",
+        ])
+    }
+
+    @Test("The selection runs off the main actor")
+    func selectsOffMainActor() async {
+        let selected = await Task.detached {
+            MacNotificationContent.detailedIdentifiers(in: ["squirrelops.alert.1.1"])
+        }.value
+        #expect(selected == ["squirrelops.alert.1.1"])
+    }
+}

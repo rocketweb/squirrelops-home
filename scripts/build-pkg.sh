@@ -577,7 +577,7 @@ if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PA
         && grep -Fq "status: Accepted" "$NOTARY_OUTPUT"; then
         info "Notarization accepted. Stapling ticket..."
         xcrun stapler staple "$OUTPUT_DIR/$PKG_NAME"
-        xcrun stapler validate "$OUTPUT_DIR/$PKG_NAME"
+        bash "$SCRIPT_DIR/validate-stapled-ticket.sh" "$OUTPUT_DIR/$PKG_NAME"
         info "Notarization complete."
     else
         warn "Notarization was not accepted (likely 'Invalid')."
@@ -615,7 +615,7 @@ step "Step 9: Verify Release Artifact"
 if [ "$RELEASE_BUILD" = "1" ]; then
     codesign --verify --deep --strict --verbose=2 "$STAGED_APP_BUNDLE"
     pkgutil --check-signature "$OUTPUT_DIR/$PKG_NAME"
-    xcrun stapler validate "$OUTPUT_DIR/$PKG_NAME"
+    bash "$SCRIPT_DIR/validate-stapled-ticket.sh" "$OUTPUT_DIR/$PKG_NAME"
     spctl --assess --type install --verbose=2 "$OUTPUT_DIR/$PKG_NAME"
     info "Release signature, notarization ticket, and Gatekeeper checks passed."
 else

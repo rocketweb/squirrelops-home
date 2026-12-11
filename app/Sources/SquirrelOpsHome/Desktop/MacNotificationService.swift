@@ -125,24 +125,30 @@ final class MacNotificationService {
             )
             try? await center.add(request)
             if !lockedNow && isLocked() {
-                removeDetailedAlertNotifications()
+                await removeDetailedAlertNotifications()
             }
         }
     }
 
     /// Withdraw delivered alert notifications that carry alert detail, so
     /// Notification Center does not keep showing them after the app locks.
-    func removeDetailedAlertNotifications() {
-        center.getDeliveredNotifications { [center] notifications in
-            let identifiers = notifications
-                .map(\.request.identifier)
-                .filter {
-                    $0.hasPrefix(MacNotificationContent.detailedIdentifierPrefix)
-                        && $0 != MacNotificationContent.lockedIdentifier
-                }
-            guard !identifiers.isEmpty else { return }
-            center.removeDeliveredNotifications(withIdentifiers: identifiers)
-        }
+    ///
+    /// This uses the async form of the delivered-notifications query, which
+    /// resumes on the main actor. The completion-handler form calls back on
+    /// Notification Center's own queue, and a closure written here is
+    /// main-actor isolated when built with Swift 6.0 (Xcode 16.2), so 2.3.0
+    /// trapped in that callback.
+    func removeDetailedAlertNotifications() async {
+        let delivered = await Self.deliveredIdentifiers(in: center)
+        let identifiers = MacNotificationContent.detailedIdentifiers(in: delivered)
+        guard !identifiers.isEmpty else { return }
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    private nonisolated static func deliveredIdentifiers(
+        in center: UNUserNotificationCenter
+    ) async -> [String] {
+        await center.deliveredNotifications().map(\.request.identifier)
     }
 }
 
@@ -150,6 +156,12 @@ final class MacNotificationService {
 struct MacNotificationContent {
     static let detailedIdentifierPrefix = "squirrelops.alert."
     static let lockedIdentifier = "squirrelops.alert.locked"
+
+    /// The delivered notifications that carry alert detail: every alert
+    /// notification except the fixed locked notice.
+    nonisolated static func detailedIdentifiers(in delivered: [String]) -> [String] {
+        delivered.filter { $0.hasPrefix(detailedIdentifierPrefix) && $0 != lockedIdentifier }
+    }
 
     let identifier: String
     let title: String

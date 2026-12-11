@@ -99,6 +99,12 @@ Sensor (Python):
 
 App and helper (Swift):
 
+- CI and the release workflow build the app with Xcode 16.2 (Swift 6.0); a current local Xcode
+  does not reproduce this. Under Swift 6.0 a closure written in `@MainActor` code and passed to an
+  Objective-C completion handler (for example `getDeliveredNotifications`) is main-actor isolated
+  and traps when the framework calls it on its own queue. Swift 6.2 and later import those
+  handlers as `@Sendable`, so local builds and tests pass. Use the `async` form, which resumes on
+  the caller's actor. Home 2.3.0 shipped this crash.
 - `SquirrelOpsHelper` is single-threaded RPC over a Unix socket, so a long operation blocks every
   call queued behind it.
 - WebSocket event payloads must match the Swift Codable model shapes exactly (for example `id`, not

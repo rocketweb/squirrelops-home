@@ -384,7 +384,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 \
             "app/.build/$(uname -m)-apple-macosx/release/SquirrelOpsHome.app"
           pkgutil --check-signature "$PKG"
-          xcrun stapler validate "$PKG"
+          bash scripts/validate-stapled-ticket.sh "$PKG"
           spctl --assess --type install --verbose=2 "$PKG"
 
       - name: Upload .pkg artifact
