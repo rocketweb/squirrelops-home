@@ -112,7 +112,7 @@ struct SquirrelOpsHomeApp: App {
 
     private func installAppLockHandlers() {
         lockController.onLocked = { [notificationService] in
-            notificationService.removeDetailedAlertNotifications()
+            Task { await notificationService.removeDetailedAlertNotifications() }
             LockSurfaceSweeper.dismissTransientSurfaces()
         }
         lockController.onReset = { [connectionOwner, appState] in
@@ -125,7 +125,7 @@ struct SquirrelOpsHomeApp: App {
         // Notification Center may still hold detailed notifications from
         // the last unlocked session.
         if !lockController.contentVisible {
-            notificationService.removeDetailedAlertNotifications()
+            Task { await notificationService.removeDetailedAlertNotifications() }
         }
     }
 
