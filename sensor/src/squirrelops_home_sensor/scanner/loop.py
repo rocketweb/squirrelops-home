@@ -284,6 +284,7 @@ class ScanLoop:
         self._scan_ports = scan_ports or DEFAULT_SCAN_PORTS
         self._port_scanner = port_scanner or PortScanner()
         self._mdns_browser = mdns_browser or MDNSBrowser()
+        self.bonjour_names: tuple[str, ...] = ()
         self._ssdp_scanner = ssdp_scanner or SSDPScanner()
         self._ha_client = ha_client
         self._ha_config = ha_config or {}
@@ -841,6 +842,11 @@ class ScanLoop:
             if isinstance(mdns_results, BaseException):
                 logger.warning("mDNS browse failed: %s", mdns_results)
                 mdns_results = []
+            else:
+                self.bonjour_names = tuple(dict.fromkeys(
+                    item.hostname for item in mdns_results
+                    if isinstance(item.hostname, str) and 0 < len(item.hostname) <= 255
+                ))[:512]
             if isinstance(ssdp_results, BaseException):
                 logger.warning("SSDP scan failed: %s", ssdp_results)
                 ssdp_results = []

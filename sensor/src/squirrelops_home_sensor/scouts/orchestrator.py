@@ -201,6 +201,7 @@ class MimicOrchestrator:
         backend_bind_address_for: Callable[[str], str] | None = None,
         hostname_advisor: Any | None = None,
         hardware_sighting: HardwareLookup | None = None,
+        installation_id: str = "",
     ) -> None:
         # Which hardware a recent ARP sweep saw at a connecting address,
         # recorded with each trip as the connection arrives.
@@ -223,6 +224,8 @@ class MimicOrchestrator:
         self._mdns = mdns_advertiser
         self._port_fwd = port_forward_manager
         self._sensor_hostnames = frozenset(sensor_hostnames or ())
+        self._installation_id = installation_id
+        self.bonjour_names: Callable[[], tuple[str, ...]] = tuple
         self._hostname_advisor = hostname_advisor
         self._network_ready = True
         self._backend_bind_address_for = backend_bind_address_for or (lambda ip: ip)
@@ -1225,12 +1228,17 @@ class MimicOrchestrator:
                        WHERE retired_at IS NULL"""
                 )
                 existing_hostnames = await self._observed_real_hostnames()
+                # Bonjour can see virtual hosts that share an ARP identity
+                # and never enter inventory. Reserve their labels locally,
+                # without adding them to the optional advisor's input.
+                existing_hostnames.extend(self.bonjour_names())
                 existing_hostnames.extend(
                     str(row["hostname"])
                     for row in await existing_cursor.fetchall()
                 )
                 mdns_hostname = generate_mimic_hostname(
                     mdns_name=hostname or template.mdns_name,
+                    installation_id=self._installation_id,
                     device_category=template.device_category,
                     virtual_ip=virtual_ip,
                     existing_hostnames=existing_hostnames,

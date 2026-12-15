@@ -625,6 +625,8 @@ class _ScanLoopWrapper:
     def set_hostname_advisor_target(self, orchestrator: Any) -> None:
         """Share the live optional AI client with fake-host naming."""
         self._hostname_advisor_target = orchestrator
+        if hasattr(orchestrator, "bonjour_names"):
+            orchestrator.bonjour_names = lambda: self._loop.bonjour_names
         setter = getattr(orchestrator, "set_hostname_advisor", None)
         if callable(setter):
             setter(self._llm)
@@ -1046,6 +1048,7 @@ def create_scouts_subsystem(
         sensor_ip=sensor_ip,
         range_start=scouts_cfg.get("virtual_ip_range_start", 200),
         range_end=scouts_cfg.get("virtual_ip_range_end", 250),
+        installation_id=str(config.get("sensor_id") or ""),
     )
 
     # Build virtual IP manager
@@ -1097,6 +1100,7 @@ def create_scouts_subsystem(
         mdns_advertiser=mimic_mdns,
         port_forward_manager=port_fwd,
         sensor_hostnames=sensor_hostnames,
+        installation_id=str(config.get("sensor_id") or ""),
         backend_bind_address_for=priv_ops.listener_bind_address,
         hardware_sighting=hardware_sighting,
     )

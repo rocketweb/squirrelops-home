@@ -19,6 +19,7 @@ import ssl
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import format_datetime
+from http import HTTPStatus
 from urllib.parse import parse_qsl
 
 from squirrelops_home_sensor.decoys.tls_identity import server_ssl_context
@@ -427,9 +428,19 @@ class _MimicEndpoint:
             )
 
             # Match route
-            route = self.routes.get(path) or self.routes.get("/")
-            if route:
+            route = self.routes.get(path) or self.routes.get(path.partition("?")[0])
+            method = parts[0]
+            if route and method in ("GET", "HEAD") and (
+                method == "HEAD" or "if-none-match" in headers
+            ):
+                await self._send_response(
+                    writer, route, head_only=method == "HEAD",
+                    if_none_match=headers.get("if-none-match"),
+                )
+            elif route:
                 await self._send_response(writer, route)
+            elif "/" in self.routes:
+                await self._send_response(writer, self.routes["/"], head_only=method == "HEAD")
             else:
                 await self._send_404(writer)
 
@@ -633,6 +644,7 @@ class _MimicEndpoint:
 
     async def _send_response(
         self, writer: asyncio.StreamWriter, route: dict,
+        *, head_only: bool = False, if_none_match: str | None = None,
     ) -> None:
         """Send an HTTP response based on a route configuration."""
         status = route.get("status", 200)
@@ -665,13 +677,28 @@ class _MimicEndpoint:
         for key in list(resp_headers):
             if key.lower() == "content-length":
                 resp_headers.pop(key)
-        resp_headers["Content-Length"] = str(len(body_bytes))
+        if status == 200 and if_none_match is not None:
+            tag = next((v for k, v in resp_headers.items() if k.lower() == "etag"), None)
+            if _matches_validator(if_none_match, tag):
+                status = 304
+        if status == 304:
+            resp_headers = {
+                k: v for k, v in resp_headers.items()
+                if k.lower() in {
+                    "date", "etag", "last-modified", "vary", "server",
+                    "cache-control", "expires", "content-location",
+                }
+            }
+        elif status != 204:
+            resp_headers["Content-Length"] = str(len(body_bytes))
+        if head_only or status in (204, 304):
+            body_bytes = b""
         for key in list(resp_headers):
             if key.lower() == "connection":
                 resp_headers.pop(key)
         resp_headers["Connection"] = "close"
 
-        status_text = _STATUS_TEXTS.get(status, "OK")
+        status_text = _STATUS_TEXTS.get(status, "")
         lines = [f"HTTP/1.1 {status} {status_text}"]
         for key, value in resp_headers.items():
             lines.append(f"{key}: {value}")
@@ -1070,16 +1097,35 @@ class MimicDecoy(BaseDecoy):
         )
 
 
-# Common HTTP status texts
-_STATUS_TEXTS = {
-    200: "OK",
-    301: "Moved Permanently",
-    302: "Found",
-    304: "Not Modified",
-    400: "Bad Request",
-    401: "Unauthorized",
-    403: "Forbidden",
-    404: "Not Found",
-    500: "Internal Server Error",
-    503: "Service Unavailable",
-}
+def _matches_validator(value: str, tag: str | None) -> bool:
+    """Weak comparison for a bounded If-None-Match field on a known resource."""
+    if value.strip() == "*":
+        return True
+    if not tag:
+        return False
+    expected = tag.removeprefix("W/")
+    # Quoted opaque tags can contain commas. Never split inside a tag.
+    index = 0
+    while index < len(value):
+        if value[index] in ", \t\n":
+            index += 1
+            continue
+        if value.startswith("W/", index):
+            index += 2
+        if not value.startswith('"', index):
+            return False
+        end = value.find('"', index + 1)
+        if end < 0:
+            return False
+        match = value[index:end + 1] == expected
+        index = end + 1
+        while index < len(value) and value[index] in " \t":
+            index += 1
+        if index < len(value) and value[index] not in ",\n":
+            return False
+        if match:
+            return True
+    return False
+
+
+_STATUS_TEXTS = {status.value: status.phrase for status in HTTPStatus}

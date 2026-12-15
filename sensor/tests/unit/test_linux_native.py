@@ -384,3 +384,38 @@ async def test_clean_restart_confirms_absence_but_preserves_foreign_addresses(
     with pytest.raises(RuntimeError, match="verify"):
         await server.dispatch("remove_ip_alias", request)
     ops.remove_ip_alias.assert_not_awaited()
+
+
+async def test_bonjour_names_without_inventory_are_reserved_locally():
+    from types import SimpleNamespace
+
+    from squirrelops_home_sensor.scanner.loop import ScanLoop
+
+    loop = ScanLoop.__new__(ScanLoop)
+    record = SimpleNamespace(ip="192.0.2.50", hostname="office.local.")
+    loop._mdns_browser = AsyncMock()
+    loop._mdns_browser.browse.return_value = [record, record]
+    loop._ssdp_scanner = AsyncMock()
+    loop._ssdp_scanner.scan.return_value = []
+    await loop._run_mdns_ssdp_enrichment({})
+    assert loop.bonjour_names == ("office.local.",)
+    loop._mdns_browser.browse.side_effect = OSError()
+    await loop._run_mdns_ssdp_enrichment({})
+    assert loop.bonjour_names == ("office.local.",)
+
+
+def test_seeded_placement_is_stable_only_among_eligible_addresses():
+    from squirrelops_home_sensor.network.virtual_ip import IPAllocator
+
+    def allocate(seed):
+        allocator = IPAllocator(
+            "192.0.2.0/24", "192.0.2.201", "192.0.2.202", 200, 211, installation_id=seed
+        )
+        allocator.set_active_ips([("192.0.2.203", "")])
+        allocator.mark_allocated("192.0.2.204")
+        return allocator.allocate(2) + allocator.allocate(20)
+
+    expected = {f"192.0.2.{i}" for i in [200, *range(205, 212)]}
+    assert set(allocate("alpha")) == set(allocate("beta")) == expected
+    assert allocate("alpha") == allocate("alpha")
+    assert allocate("alpha") != allocate("beta")

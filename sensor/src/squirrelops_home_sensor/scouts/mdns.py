@@ -112,6 +112,7 @@ def generate_mimic_hostname(
     existing_hostnames: Iterable[str] = (),
     suggested_names: Iterable[str] = (),
     allow_identifiers: bool | None = None,
+    installation_id: str = "",
 ) -> str:
     """Generate a deterministic, plausible, collision-free hostname.
 
@@ -128,7 +129,9 @@ def generate_mimic_hostname(
     device_category:
         Device type category for prefix selection.
     virtual_ip:
-        The virtual IP address (used as deterministic seed).
+        The virtual IP address.
+    installation_id:
+        Stable local identifier for independent ordering on different sensors.
     """
     stable_token = hashlib.blake2s(
         virtual_ip.encode("utf-8"),
@@ -141,7 +144,7 @@ def generate_mimic_hostname(
         observed.append(str(mdns_name))
     existing = {
         label
-        for value in existing_hostnames
+        for value in observed
         if (label := _normalize_hostname_label(value)) is not None
     }
     if allow_identifiers is None:
@@ -155,9 +158,18 @@ def generate_mimic_hostname(
     ordered_category = (
         category_choices[category_offset:] + category_choices[:category_offset]
     )
-    deterministic = list(
-        dict.fromkeys(ordered_category + _GENERAL_HOSTNAME_CHOICES)
-    )
+    general = _GENERAL_HOSTNAME_CHOICES
+    if installation_id:
+        def rank(label: str) -> bytes:
+            return hashlib.blake2s(
+                f"{installation_id}\0{virtual_ip}\0{label}".encode(),
+                digest_size=16,
+                usedforsecurity=False,
+            ).digest()
+
+        ordered_category = sorted(category_choices, key=rank)
+        general = sorted(general, key=rank)
+    deterministic = list(dict.fromkeys(ordered_category + general))
 
     compounds = [
         f"{modifier}-{base}"

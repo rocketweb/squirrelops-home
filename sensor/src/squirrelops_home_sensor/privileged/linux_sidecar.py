@@ -1622,9 +1622,12 @@ class LinuxNetworkHelperServer:
                 }, separators=(",", ":")).encode("utf-8") + b"\n"
             writer.write(encoded)
             await writer.drain()
+        except ConnectionError:
+            logger.debug("Network helper client disconnected before reply")
         finally:
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
 
     async def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
