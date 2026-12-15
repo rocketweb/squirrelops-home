@@ -28,6 +28,7 @@ from cryptography.x509.oid import NameOID
 
 from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.decoys.profile import derive_key
+from squirrelops_home_sensor.decoys.tls_shape import TLS_SHAPE, describe
 from squirrelops_home_sensor.scouts import captures
 from squirrelops_home_sensor.scouts.assets import page_bundle, reuse_connection
 from squirrelops_home_sensor.scouts.replay import http_sample
@@ -125,6 +126,7 @@ class ScoutEngine:
             raise ValueError("probe_deadline must be finite and between 0 and 60 seconds")
         self._db = db
         self._deployment_secret = deployment_secret
+        self.pending_targets: frozenset[captures.Target] = frozenset()
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._http_timeout = float(http_timeout)
         self._probe_deadline = float(probe_deadline)
@@ -160,12 +162,26 @@ class ScoutEngine:
         count = 0
         all_tasks = []
         inventory_keys: set[tuple[int, int, str]] = set()
-        due = await captures.due_targets(self._db, seed=self._deployment_secret)
+        due = await captures.due_targets(
+            self._db, seed=self._deployment_secret, pending=self.pending_targets,
+        )
+        # Prefer a positive protocol observation over guessing from a port
+        # number. Only select the handler for an existing inventory task.
+        http_targets = set()
+        if due:
+            rows = await self._db.execute_fetchall(
+                """SELECT p.device_id,d.ip_address,p.port FROM device_open_ports p
+                   JOIN devices d ON d.id=p.device_id
+                   WHERE p.protocol='tcp' AND p.banner GLOB 'HTTP/1.[01] [1-5][0-9][0-9]*'"""
+            )
+            http_targets = {captures.Target(*row) for row in rows}
         for (device_id, ip), ports in device_ports.items():
             for port in ports:
                 inventory_keys.add((device_id, port, "tcp"))
-                if captures.Target(device_id, ip, port) in due:
-                    all_tasks.append(self._scout_port(device_id, ip, port, capture=True))
+                target = captures.Target(device_id, ip, port)
+                if target in due:
+                    options = {"observed_http": True} if target in http_targets else {}
+                    all_tasks.append(self._scout_port(device_id, ip, port, capture=True, **options))
                 else:
                     all_tasks.append(self._scout_port(device_id, ip, port))
 
@@ -363,7 +379,7 @@ class ScoutEngine:
     # ------------------------------------------------------------------
 
     async def _scout_port(
-        self, device_id: int, ip: str, port: int, *, capture: bool = False,
+        self, device_id: int, ip: str, port: int, *, capture: bool = False, observed_http: bool = False,
     ) -> ServiceProfile:
         """Probe a single port with all applicable probes."""
         async with self._semaphore:
@@ -376,13 +392,13 @@ class ScoutEngine:
             )
 
             # Determine which probes to run
-            is_http = port in _HTTP_PORTS
+            is_http = observed_http or port in _HTTP_PORTS
             if capture:
                 profile._samples = (
                     {captures.ROOT: None, captures.ICON: None} if is_http
                     else {captures.GREETING: None}
                 )
-            is_tls = port in _TLS_PORTS
+            is_tls = not observed_http and port in _TLS_PORTS
             is_proto = port in _PROTOCOL_PORTS
 
             probes: list[tuple[str, Callable[[], Awaitable[None]]]] = []
@@ -577,6 +593,10 @@ class ScoutEngine:
                     cert_der = ssl_obj.getpeercert(binary_form=True)
                     if cert_der:
                         cert = x509.load_der_x509_certificate(cert_der)
+                        if profile._samples is not None and ssl_obj.cipher():
+                            profile._samples[TLS_SHAPE] = describe(
+                                cert, ssl_obj.version(), ssl_obj.cipher()[0],
+                            )
                         common_names = cert.subject.get_attributes_for_oid(
                             NameOID.COMMON_NAME
                         )

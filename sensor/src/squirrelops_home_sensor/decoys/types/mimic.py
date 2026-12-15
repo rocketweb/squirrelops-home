@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl
 
 from squirrelops_home_sensor.decoys.session import Meter, Session
 from squirrelops_home_sensor.decoys.tls_identity import server_ssl_context
+from squirrelops_home_sensor.decoys.tls_shape import TLS_SHAPE, Shape, describe
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
 from squirrelops_home_sensor.scouts import responders
 from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND
@@ -70,9 +71,8 @@ class _MimicEndpoint:
     port:
         Advertised port (the one attackers think they're connecting to).
     bind_port:
-        Actual port to bind to.  Defaults to ``port`` for non-privileged
-        ports.  For privileged ports (< 1024), the caller sets this to
-        a high port (port + 10000) and uses pfctl/iptables to redirect.
+        Actual port to bind. Live fake hosts pass zero to request an
+        OS-assigned backend for every advertised port.
     """
 
     def __init__(
@@ -324,6 +324,8 @@ class _MimicEndpoint:
             if isinstance(writer, Meter):
                 writer.session.http(parts[0], {}, self.bind_ip, self.advertised_hostname)
 
+            if isinstance(writer, Meter):
+                writer.session.http(parts[0], {}, self.bind_ip, self.advertised_hostname)
             # Read headers
             headers = parsed_headers
             body_text = ""
@@ -358,7 +360,9 @@ class _MimicEndpoint:
                         )
                     else:
                         headers[normalized_key] = normalized_value
-                    if isinstance(writer, Meter) and normalized_key in ("user-agent", "host"):
+                    if isinstance(writer, Meter) and normalized_key in (
+                        "user-agent", "host", "authorization",
+                    ):
                         writer.session.http(parts[0], headers, self.bind_ip, self.advertised_hostname)
                     if normalized_key == "authorization":
                         parsed_header_credential = self._check_credentials(
@@ -699,8 +703,13 @@ class _MimicEndpoint:
                 logger.debug("Mimic banner connection cleanup failed", exc_info=True)
 
     def _resource_for(self, method: str, path: str, route: dict | None) -> Resource | None:
-        if method not in ("GET", "HEAD") or not self.resources:
+        if not self.resources:
             return None
+        if method not in ("GET", "HEAD"):
+            # A protected path cannot fall through to an unprotected
+            # summary route. Never consume a supplied value to authorize it.
+            protected = self.resources.get("http:GET " + path.partition("?")[0])
+            return protected if protected and protected.basic_challenge else None
         for key in (path, path.partition("?")[0]):
             if method == "HEAD":
                 metadata = self.resources.get(f"http:HEAD {key}")
@@ -1009,6 +1018,8 @@ class MimicDecoy(BaseDecoy):
             raise ValueError(
                 "TLS mimic endpoints require a persisted certificate and key"
             )
+        self._tls_material = (tls_cert_pem, tls_key_pem)
+        self._port_contexts: dict[int, tuple[bytes, ssl.SSLContext]] = {}
         self._ssl_context = (
             server_ssl_context(tls_cert_pem, tls_key_pem)
             if tls_required and tls_cert_pem and tls_key_pem
@@ -1046,11 +1057,33 @@ class MimicDecoy(BaseDecoy):
             endpoint.server_header = config.get("server_header") or server_header
         self.replace_resources(resources)
 
+    def _context_for(self, port: int) -> ssl.SSLContext | None:
+        from cryptography import x509
+
+        cert, key = self._tls_material
+        item = self._resources.get(port, {}).get(TLS_SHAPE)
+        if not cert or not key or not item:
+            return self._ssl_context
+        if port in self._port_contexts and self._port_contexts[port][0] == item.data:
+            return self._port_contexts[port][1]
+        shape = Shape.read(item.data)
+        if not shape or shape.version != "TLSv1.2":
+            return self._ssl_context
+        leaf = x509.load_pem_x509_certificate(cert.encode("ascii"))
+        if describe(leaf, shape.version, shape.cipher) != item.data:
+            return self._ssl_context
+        context = server_ssl_context(cert, key)
+        shape.configure(context)
+        self._port_contexts[port] = (item.data, context)
+        return context
+
     def replace_resources(self, resources: dict[int, dict[str, Resource]]) -> None:
         """Swap complete response tables between requests, leaving sockets bound."""
         self._resources = resources
         for endpoint in self._endpoints:
             endpoint.resources = resources.get(endpoint.port, {})
+            if endpoint.ssl_context is not None:
+                endpoint.ssl_context = self._context_for(endpoint.port)
 
     def replace_tls_identity(
         self,
@@ -1059,10 +1092,12 @@ class MimicDecoy(BaseDecoy):
     ) -> None:
         """Use a newly persisted host certificate for future handshakes."""
         context = server_ssl_context(cert_pem, key_pem)
+        self._tls_material = (cert_pem, key_pem)
+        self._port_contexts.clear()
         self._ssl_context = context
         for endpoint in self._endpoints:
             if endpoint.ssl_context is not None:
-                endpoint.ssl_context = context
+                endpoint.ssl_context = self._context_for(endpoint.port)
 
     def rename_identity(
         self,
@@ -1133,7 +1168,7 @@ class MimicDecoy(BaseDecoy):
                         if self._credentials_scoped
                         else self._credential_values,
                         ssl_context=(
-                            self._ssl_context if config.get("tls") else None
+                            self._context_for(advertised_port) if config.get("tls") else None
                         ),
                         advertised_hostname=self.name,
                     )

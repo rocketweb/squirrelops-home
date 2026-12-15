@@ -27,7 +27,12 @@ import aiosqlite
 
 from squirrelops_home_sensor.db.coordinator import execute_script, transaction
 from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
-from squirrelops_home_sensor.db.versions import CAPTURES_VERSION, DEPTH_VERSION
+from squirrelops_home_sensor.db.versions import (
+    ATTEMPT_VERSION,
+    CAPTURES_VERSION,
+    DEPTH_VERSION,
+    POLICY_VERSION,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3627,6 +3632,38 @@ async def _apply_service_fields(db: aiosqlite.Connection) -> None:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+async def _probe_attempt(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "decoy_connections", ("http_auth_present",))
+
+
+@_migration(
+    version=ATTEMPT_VERSION,
+    name="local_http_attempt" if ATTEMPT_VERSION >= 9000 else "http_attempt",
+    probe=_probe_attempt,
+)
+async def _apply_attempt(db: aiosqlite.Connection) -> None:
+    if not await _column_exists(db, "decoy_connections", "http_auth_present"):
+        await db.execute(
+            "ALTER TABLE decoy_connections ADD COLUMN http_auth_present "
+            "INTEGER CHECK(http_auth_present IN (0,1))"
+        )
+
+
+async def _probe_policy(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "host_observations", ("policy_ip", "policy_checked"))
+
+
+@_migration(
+    version=POLICY_VERSION,
+    name="local_host_policy" if POLICY_VERSION >= 9000 else "host_policy",
+    probe=_probe_policy,
+)
+async def _apply_policy(db: aiosqlite.Connection) -> None:
+    for field in ("policy_ip", "policy_checked"):
+        if not await _column_exists(db, "host_observations", field):
+            await db.execute(f"ALTER TABLE host_observations ADD COLUMN {field} TEXT")
+
+
 async def _probe_captures(db: aiosqlite.Connection) -> list[str]:
     missing = await _need_columns(db, "service_captures", (
         "id", "device_id", "source_ip", "port", "transport", "probe", "sample",
@@ -3709,6 +3746,8 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (27, _apply_v27),
     (CAPTURES_VERSION, _apply_captures),
     (DEPTH_VERSION, _apply_service_fields),
+    (POLICY_VERSION, _apply_policy),
+    (ATTEMPT_VERSION, _apply_attempt),
 ]
 
 

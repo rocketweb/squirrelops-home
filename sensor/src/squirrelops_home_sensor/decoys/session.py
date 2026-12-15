@@ -20,6 +20,7 @@ class Session:
     bytes_in: int = 0
     bytes_out: int = 0
     method: str | None = None
+    auth_present: bool | None = None
     agent: str | None = None
     host: str | None = None
     _row: tuple | None = field(default=None, repr=False)
@@ -37,6 +38,7 @@ class Session:
             "TRACE",
         }:
             self.method = method
+        self.auth_present = bool(headers.get("authorization", "").strip())
         # Retain only a recognized product family and numeric version.
         agent = re.match(
             r"(?i)(?:mozilla|wget|curl|python-requests|httpx|go-http-client|okhttp)/[0-9.]{1,24}(?=\s|$)",
@@ -71,10 +73,11 @@ class Session:
         try:
             async with transaction(db):
                 await db.execute(
-                    """UPDATE decoy_connections SET http_method=?,user_agent=?,host_header=?,
+                    """UPDATE decoy_connections SET http_method=?,http_auth_present=?,user_agent=?,host_header=?,
                        duration_ms=?,bytes_in=?,bytes_out=? WHERE id=? AND timestamp=? AND self_test=0""",
                     (
                         self.method,
+                        self.auth_present,
                         self.agent,
                         self.host,
                         self.duration_ms,

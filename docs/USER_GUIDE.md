@@ -1000,11 +1000,11 @@ Click a decoy card to open its detail sheet:
 
 ## Squirrel Scouts
 
-Squirrel Scouts is an advanced reconnaissance and deception subsystem that makes your network defenses significantly more convincing. It's available on **Standard** and **Full** profiles.
+Squirrel Scouts creates fake hosts from services it observes on your network. It's available on **Standard** and **Full** profiles.
 
 ### How Squirrel Scouts Works
 
-1. The **Scout Engine** probes open ports on discovered devices to collect bounded HTTP samples, TLS certificate metadata, protocol banners, and mDNS service types
+1. The **Scout Engine** collects bounded HTTP samples, TLS certificate metadata and protocol greetings. The sensor also listens for Bonjour announcements.
 2. **Fake-host templates** group the services observed on one source device under one virtual IP and hostname. Every port remains a separate service-decoy record with its own behavior and evidence.
 3. **Virtual IPs** are allocated from verified-free addresses in your subnet and published with proxy ARP. On macOS, the privileged helper independently limits candidates to offsets 200 through 250 from the observed network base. Custom sensor ranges outside that root-enforced pool fail closed.
 
@@ -1074,10 +1074,28 @@ Shows all deployed fake hosts in a card grid. Each card displays:
 - **Name:** An ordinary generated hostname, such as `automation.local`, with optional validated AI naming for some new hosts
 - **Status badge**: Active, Stopped, or Degraded
 - **Virtual IP**: The allocated IP address on your subnet
-- **Services**: Every observed port and protocol advertised by the fake host
+- **Services** shows which ports the host offers and why Scouts left any out.
 - **Hits**: Connection count (highlighted in yellow when > 0, meaning something probed the mimic)
 - **Category**: Device type being mimicked (Smart Home, Camera, NAS, Media, Printer, Router, Dev Server)
 - **Hostname**: The persistent, editable hostname used by all services in the group
+
+On the native Linux test build, expand a host to see how each service responds.
+
+| Service label | What to expect |
+|---|---|
+| Not copied | The sensor has no supported response or its local comparison failed. There is no listener on this port. |
+| Listening | A connection can trigger an alert. The service may still be waiting for matching observations. |
+| Replays first response | The sensor checked the first reply against saved observations. |
+| Holds a conversation | The sensor checked a supported exchange, such as an HTTP challenge and a second denial. |
+
+For example, a host with four services can show three copied. The fourth
+stays in the list with its reason. You can still see past activity on that
+service. A new host waits for at least one verified response before it takes
+an address. Running Scouts twice in a row won't shorten the daily interval
+between observations.
+
+On Wi-Fi, the fake hosts share the sensor's hardware address. This Linux
+build also shares the sensor's hardware address on Ethernet.
 
 Each card has host-level **Remove** and, for stopped or degraded hosts,
 **Restart** buttons. A scheduled restart can fail partway, for example when a
@@ -1091,9 +1109,8 @@ persists across sensor restarts. A hostname can be a bare label such as
 exactly. Bonjour still advertises the corresponding single label under
 `.local`, because mDNS does not advertise the `.localdomain` namespace.
 
-The **Fill Capacity** button deploys one fake host for each eligible source that
-is not represented yet, up to the active profile ceiling. It does not create
-repeated clones of already represented sources simply to fill every slot.
+**Fill Capacity** selects up to one fake host per eligible source. The count
+can stay below the profile limit while Scouts checks the services.
 
 #### Service Profiles
 
@@ -1108,23 +1125,15 @@ Lists all collected service fingerprints in a scrollable table:
 
 ### Fake-host credential routes
 
-The mimic system adds synthetic bait files to one observed HTTP service per
-host. Without a supported HTTP route, no credential bait is planted. A generic
-mimic's SSH banner does not implement SSH negotiation or authentication, and
-its FTP banner does not implement FTP login. A source whose FTP greeting spans
-several lines gets no FTP service on its mimic. The Studio Build Mac's separate
-guest provides real SSH/SFTP and SMB.
+For new fake hosts, Scouts can add synthetic files to one HTTP service
+on a file share or development server. A file share can have a password
+file and a synthetic SSH key. A development server can have a `.env`
+file. Existing hosts keep their saved paths. Scouts leaves the device's
+login form alone.
 
-| Category | Credential Strategy |
-|----------|-------------------|
-| Smart Home | HA-style token at the generated token's bait-file path |
-| NAS / File Share | `passwords.txt` and `/.ssh/id_rsa` bait routes |
-| Dev Server | `.env` files with API keys |
-| Camera | Password pairs in `passwords.txt`; recognized when submitted through supported authentication requests |
-| Generic, Media, Printer, Router | Password pairs in `passwords.txt` on a supported HTTP service |
+A greeting on a fake host doesn't give you an SSH session or an FTP login.
+The Studio Build Mac has its own guest for SSH, SFTP and SMB.
 
-These are added text-file routes; the runtime does not insert secrets into the
-copied source page's login form, camera configuration, or JSON error response.
 Classic `.env` detection compares the generated credential value, which is
 the whole file; reuse of an individual key from that file is not guaranteed
 to be recognized. Use the exact supported bait/request format when testing.
@@ -1278,8 +1287,8 @@ PostgreSQL), so FTP, Telnet, MySQL, and PostgreSQL security insights can now
 fire. After upgrading, expect a first round of those insights on devices that
 already offered them. New-service alerts stay quiet for ports the sensor had
 not scanned before: those are learned silently. Of the newly
-scanned ports, Squirrel Scouts copies only FTP onto mimic decoys, so a mimic of
-a device that offers FTP now offers FTP too. Telnet, MySQL, PostgreSQL, and
+scanned ports, only FTP is eligible for copying. The service still has to
+pass the checks for that host. Telnet, MySQL, PostgreSQL, and
 Android Debug Bridge are not copied.
 
 Once MySQL (port 3306) is found open on a device, the sensor checks that port

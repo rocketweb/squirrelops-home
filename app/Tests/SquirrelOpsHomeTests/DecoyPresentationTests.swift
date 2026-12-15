@@ -27,6 +27,15 @@ struct DecoyPresentationTests {
         let verified = try read()
         #expect(verified.responseLabel == "Replays first response")
         #expect(verified.gateReason == nil)
+        payload["id"] = 8
+        payload["port"] = 1234
+        payload["depth"] = 0
+        payload["status"] = "withheld"
+        let withheld = try read()
+        let groups = MimicHostGroup.operationalGrouping([verified, withheld])
+        #expect(groups.first?.services.count == 2)
+        #expect(groups.first?.copiedCount == 1)
+        #expect(MimicHostGroup.operationalGrouping([withheld]).isEmpty)
     }
 
     @Test("Connection evidence distinguishes guest admission from rejected attempts")

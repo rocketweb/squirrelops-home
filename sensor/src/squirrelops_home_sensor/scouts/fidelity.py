@@ -18,6 +18,7 @@ class Assessment:
     depth: int
     tier: str | None
     reason: str | None
+    waiting: bool = False
 
 
 async def _round_trip(port: int, request: bytes) -> bytes:
@@ -102,7 +103,7 @@ async def check(
         responders.select({k: v.data for k, v in resources.items()}) if not http else None
     )
     if key not in resources and not conversation:
-        return Assessment(1, None, "Waiting for matching observations")
+        return Assessment(1, None, "Waiting for matching observations", waiting=True)
     endpoint = _MimicEndpoint(
         bind_ip="127.0.0.1",
         port=config["port"],
@@ -149,6 +150,19 @@ async def check(
                         resources.get("http:GET " + path),
                     ):
                         return failed
+                if resources[ROOT].basic_challenge:
+                    # An opaque, deliberately invalid field exercises denial on
+                    # loopback only. The comparison includes the exact challenge.
+                    reply = await request(
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: invalid\r\n\r\n"
+                    )
+                    if not _matches_http(
+                        ROOT, resources[ROOT], reply,
+                        lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),
+                        None,
+                    ):
+                        return failed
+                    return Assessment(3, "client", None)
             elif key in resources:
                 if await request(b"") != endpoint._rewrite_resource(resources[key].data, {}):
                     return failed

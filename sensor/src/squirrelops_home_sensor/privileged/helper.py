@@ -24,6 +24,7 @@ from typing import Any
 
 import defusedxml.ElementTree as ET
 
+from squirrelops_home_sensor.network.host_policy import HostPolicy
 from squirrelops_home_sensor.subprocess_security import (
     UntrustedExecutableError,
     trusted_executable,
@@ -631,10 +632,22 @@ class LinuxPrivilegedOps(PrivilegedOperations):
                     f"-A {_MIMIC_CHAIN} -p tcp -d {endpoint_ip} "
                     f"--dport {port} -j ACCEPT"
                 )
-            filter_rules.append(
-                f"-A {_MIMIC_CHAIN} -p icmp -d {endpoint_ip} "
-                "--icmp-type echo-request -j ACCEPT"
-            )
+            policy = HostPolicy.parse(endpoint["policy"]) if "policy" in endpoint else HostPolicy()
+            if policy.echo:
+                filter_rules.append(
+                    f"-A {_MIMIC_CHAIN} -p icmp -d {endpoint_ip} "
+                    "--icmp-type echo-request -j ACCEPT"
+                )
+            if policy.tcp == "reset":
+                filter_rules.append(
+                    f"-A {_MIMIC_CHAIN} -p tcp -d {endpoint_ip} "
+                    "-j REJECT --reject-with tcp-reset"
+                )
+            if policy.udp == "unreachable":
+                filter_rules.append(
+                    f"-A {_MIMIC_CHAIN} -p udp -d {endpoint_ip} "
+                    "-j REJECT --reject-with icmp-port-unreachable"
+                )
             filter_rules.append(
                 f"-A {_MIMIC_CHAIN} -d {endpoint_ip} -j DROP"
             )

@@ -633,6 +633,8 @@ class ScanLoop:
                         results,
                         device_id=observed_device_by_ip[ip],
                         inconclusive_ports=inconclusive,
+                        **({"refused_ports": scanned_ports - inconclusive - {r.port for r in results}}
+                           if hasattr(port_results, "inconclusive_ports") else {}),
                     )
                     port_observations.append(
                         DevicePortObservation(

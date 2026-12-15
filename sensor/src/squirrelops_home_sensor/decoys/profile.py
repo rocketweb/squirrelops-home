@@ -220,13 +220,24 @@ def _compile_project_root(key, host_platform: str) -> str:
     return f"{home}/{user}/{parent}/{app}"
 
 
+_SSH_DIRECTORY = ".ssh/"
+SHARE_KEY_LOCATION = _SSH_DIRECTORY + "id_rsa"
+
+
+def mimic_file(credential_type: str, location: str) -> tuple[str, str]:
+    """Use the file-share layout for newly provisioned keys. Keep old routes stable."""
+    if credential_type == "ssh_key" and location == SHARE_KEY_LOCATION:
+        return "/" + location, "application/octet-stream"
+    return "/" + location.lstrip("/"), "text/plain; charset=utf-8"
+
+
 def _compile_listing(key, password_filename: str) -> tuple[ListingEntry, ...]:
     """Draw a directory listing: the bait is always present, the rest varies."""
     listing = _corpus("listing")
     files = [name for name in listing["files"] if name != password_filename]
     directories = [name for name in listing["directories"]]
 
-    names: list[str] = [password_filename, ".ssh/"]
+    names: list[str] = [password_filename, _SSH_DIRECTORY]
     extra = 1 + _uniform(key("listing", "count"), 5)  # 3 to 7 entries in total
     pool = files + directories
     for index in range(extra):

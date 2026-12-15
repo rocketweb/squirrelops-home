@@ -213,3 +213,49 @@ async def test_gate_rejects_a_renderer_that_changes_headers(monkeypatch):
         Resource, "http_reply", lambda *args, **kwargs: sample.replace(b"X-Test: A\r\n", b"")
     )
     assert (await check(config, table, None, "test")).depth == 1
+
+
+async def test_challenge_stays_protected():
+    from squirrelops_home_sensor.scouts.captures import ROOT
+    from squirrelops_home_sensor.scouts.fidelity import check
+    from squirrelops_home_sensor.scouts.replay import Resource
+
+    raw = (
+        b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="fixture"\r\n'
+        b"Content-Length: 0\r\n\r\n"
+    )
+    sample = Resource(raw, ())
+    assert sample.basic_challenge
+    assert not Resource(raw.replace(b"401", b"200"), ()).basic_challenge
+    assert not Resource(raw.replace(b"Basic", b"Digest"), ()).basic_challenge
+    assert not Resource(
+        raw.replace(b"Content-Length", b"WWW-Authenticate: Basic\r\nContent-Length"), ()
+    ).basic_challenge
+    routes = [{"path": "/", "status": 200, "body": "fallback"}]
+    verdict = await check({"port": 8080, "routes": routes}, {ROOT: sample}, None, "fixture")
+    assert (verdict.depth, verdict.tier) == (3, "client")
+    events = []
+    endpoint = make_endpoint(events)
+    endpoint.routes = {"/": routes[0]}
+    endpoint.resources = {ROOT: sample}
+    await endpoint.start()
+    try:
+        async with asyncio.timeout(4):
+            for method, field in [
+                (b"GET", b""),
+                (b"GET", b"Authorization: invalid\r\n"),
+                (b"POST", b"Authorization: invalid\r\n"),
+                (b"HEAD", b""),
+            ]:
+                reader, writer = await asyncio.open_connection("127.0.0.1", endpoint.bind_port)
+                writer.write(method + b" / HTTP/1.1\r\nHost: localhost\r\n" + field + b"\r\n")
+                await writer.drain()
+                result = await reader.read()
+                writer.close()
+                await writer.wait_closed()
+                assert result == raw
+                assert events[-1].session.auth_present == bool(field)
+                assert "invalid" not in repr(events[-1])
+            assert len(events) == 4
+    finally:
+        await endpoint.stop()

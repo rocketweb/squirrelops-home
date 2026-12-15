@@ -13,6 +13,7 @@ from email.utils import formatdate
 
 import httpx
 
+from squirrelops_home_sensor.decoys.tls_shape import TLS_SHAPE, Shape
 from squirrelops_home_sensor.scouts.captures import GREETING, ICON, MAX_RESOURCE_BYTES
 
 Span = tuple[int, int, str]
@@ -147,6 +148,8 @@ def _parse(data: bytes, *, head_only: bool = False) -> tuple[list[bytes], bytes]
 
 def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
     """Approve a stable response or a bounded set of explainable variations."""
+    if probe == TLS_SHAPE:
+        return [] if a == b and Shape.read(a) else None
     if probe == GREETING:
         return [] if a == b and 0 < len(a) <= 512 else None
     if probe.startswith(("ftp:", "rtsp:")):
@@ -246,6 +249,23 @@ class Resource:
         for start, end, shape in self.spans:
             output[start:end] = _fresh(self.data[start:end], shape)
         return bytes(output)
+
+    @property
+    def basic_challenge(self) -> bool:
+        """Only an observed, unambiguous challenge can authorize the client check."""
+        head = self.data.partition(b"\r\n\r\n")[0]
+        if self.head_only or head[9:12] != b"401":
+            return False
+        challenges = [
+            line.partition(b": ")[2]
+            for line in head.split(b"\r\n")[1:]
+            if line.lower().startswith(b"www-authenticate:")
+        ]
+        return len(challenges) == 1 and bool(
+            re.fullmatch(
+                rb'(?i)Basic +realm="[^"\\\r\n]{1,256}"(?:, *charset="UTF-8")?', challenges[0]
+            )
+        )
 
     def http_reply(
         self,

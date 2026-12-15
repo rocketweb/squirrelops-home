@@ -561,8 +561,7 @@ struct SquirrelScoutsView: View {
 
             HStack {
                 Text(
-                    "\(group.services.count) "
-                    + (group.services.count == 1 ? "SERVICE" : "SERVICES")
+                    "\(group.copiedCount) OF \(group.services.count) SERVICES COPIED"
                 )
                 .font(Typography.caption)
                 .tracking(Typography.captionTracking)
@@ -611,7 +610,7 @@ struct SquirrelScoutsView: View {
                     .lineLimit(1)
                 Spacer()
                 StatusBadge(
-                    label: mimic.status,
+                    label: mimic.depth == 0 ? "Not copied" : mimic.status,
                     style: mimicStatusStyle(mimic.status)
                 )
             }
@@ -977,7 +976,7 @@ struct SquirrelScoutsView: View {
     }
 
     private func mimicGroupStatus(_ group: MimicHostGroup) -> String {
-        let statuses = Set(group.services.map(\.status))
+        let statuses = Set(group.services.filter { $0.depth != 0 }.map(\.status))
         if statuses == ["active"] {
             return "active"
         }

@@ -123,7 +123,7 @@ async def get_scout_status(
         """SELECT COUNT(*)
            FROM decoys
            WHERE decoy_type = 'mimic'
-             AND status = 'active'
+             AND status = 'active' AND coalesce(depth, 1) > 0
              AND retired_at IS NULL"""
     )
     service_row = await service_cursor.fetchone()
@@ -284,6 +284,7 @@ async def list_mimics(
             bind_address=row["bind_address"],
             port=row["port"],
             status=(
+                "withheld" if row["depth"] == 0 and row["status"] == "active" else
                 orchestrator.effective_mimic_status(
                     row["id"],
                     row["status"],

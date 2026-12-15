@@ -12,8 +12,8 @@ Run from the repository root with Docker Buildx and target architecture
 support. Use a different Debian revision for each build you intend to compare.
 
 ~~~sh
-REVISION=1~test14 scripts/build-linux-deb.sh arm64
-REVISION=1~test14 scripts/build-linux-deb.sh amd64
+REVISION=1~test18 scripts/build-linux-deb.sh arm64
+REVISION=1~test18 scripts/build-linux-deb.sh amd64
 cd sensor/dist/linux
 shasum -a 256 *.deb > SHA256SUMS
 ~~~
@@ -39,7 +39,7 @@ transfer. They do not authenticate a release.
 ~~~sh
 arch=$(dpkg --print-architecture)
 sha256sum --check --ignore-missing SHA256SUMS &&
-    sudo apt install "./squirrelops-sensor_2.3.0-1~test14_${arch}.deb"
+    sudo apt install "./squirrelops-sensor_2.3.0-1~test18_${arch}.deb"
 squirrelops status
 squirrelops doctor
 sudo squirrelops setup-key
@@ -83,6 +83,37 @@ On DHCP changes within the same subnet the sensor should rebind automatically.
 A router change still requires checking Router Guard. Mixed legacy and nft
 iptables rules require resolving the host firewall configuration. Never flush
 the host firewall as a troubleshooting step.
+
+## Check fake hosts after startup
+
+On a host with Scouts enabled, record the number of copied services on the
+Scouts cards. Exclude services marked **Not copied**. Let startup finish,
+then restart the sensor and check again after the address ownership check.
+A healthy API alone doesn't establish that the service ports came back.
+
+For a local check, run the following as root on the test host. It prints
+counts only. Compare the published count to Scouts. With no active fake
+hosts, zero is expected and this check doesn't exercise recovery.
+
+~~~sh
+python3 - <<'CHECK'
+import json
+import pathlib
+import subprocess
+
+state = json.loads(pathlib.Path("/run/squirrelops-helper/network-helper-state.json").read_bytes())
+rules = state["mimic_rules"]
+listeners = subprocess.check_output(["ss", "-lntH"], text=True)
+bound = {line.split()[3] for line in listeners.splitlines()}
+ready = sum(f"{rule['to_ip']}:{rule['to_port']}" in bound for rule in rules)
+print(f"{len(rules)} published, {ready} listening")
+if ready != len(rules):
+    raise SystemExit(1)
+CHECK
+~~~
+
+The command checks local listeners. It does not verify access from a
+second device. Keep helper state private.
 
 ## Upgrade, rollback and removal
 

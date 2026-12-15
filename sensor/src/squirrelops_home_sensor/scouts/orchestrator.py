@@ -35,20 +35,27 @@ from squirrelops_home_sensor.decoys.identity import (
     mdns_label,
 )
 from squirrelops_home_sensor.decoys.markers import MarkerIndex
-from squirrelops_home_sensor.decoys.profile import derive_key
+from squirrelops_home_sensor.decoys.profile import (
+    SHARE_KEY_LOCATION,
+    compile_env_template,
+    derive_key,
+    mimic_file,
+)
 from squirrelops_home_sensor.decoys.session import TripPayload
 from squirrelops_home_sensor.decoys.tls_identity import generate_host_tls_identity
+from squirrelops_home_sensor.decoys.tls_shape import TLS_SHAPE, Shape
 from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
 from squirrelops_home_sensor.decoys.types.mimic import MimicDecoy
 from squirrelops_home_sensor.events.attribution import HardwareLookup, source_hardware
 from squirrelops_home_sensor.events.bus import EventBus
+from squirrelops_home_sensor.network.host_policy import policy_for
 from squirrelops_home_sensor.network.port_forward import PortForwardManager
 from squirrelops_home_sensor.network.virtual_ip import VirtualIPManager
 from squirrelops_home_sensor.scanner.bonjour import ServiceRecord
 from squirrelops_home_sensor.scanner.service_names import get_service_name
-from squirrelops_home_sensor.scouts.captures import approved
+from squirrelops_home_sensor.scouts.captures import Target, approved
 from squirrelops_home_sensor.scouts.engine import ScoutEngine
-from squirrelops_home_sensor.scouts.fidelity import check
+from squirrelops_home_sensor.scouts.fidelity import Assessment, check
 from squirrelops_home_sensor.scouts.identity import HostIdentity
 from squirrelops_home_sensor.scouts.mdns import (
     MimicMDNSAdvertiser,
@@ -224,6 +231,8 @@ class MimicOrchestrator:
         hostname_advisor: Any | None = None,
         hardware_sighting: HardwareLookup | None = None,
         marker_index: MarkerIndex | None = None,
+        native_host: bool = False,
+        credential_filename: str | None = None,
         installation_id: str = "",
         deployment_secret: bytes | None = None,
     ) -> None:
@@ -231,6 +240,7 @@ class MimicOrchestrator:
         # recorded with each trip as the connection arrives.
         self._hardware_sighting = hardware_sighting
         self._marker_index = marker_index
+        self._native_host = native_host
         self.campaigns: NarrativeStore | None = None
         self._deployment_secret = deployment_secret
         self._engine = scout_engine
@@ -247,7 +257,13 @@ class MimicOrchestrator:
         self._published_records: dict[int, list[Registration]] = {}
         self._pending_content: dict[tuple[int, int, str], tuple[bytes, str]] = {}
         self._pending_ports: dict[int, tuple[frozenset[tuple[int, str]], str]] = {}
+        options = {}
+        if isinstance(credential_filename, str) and re.fullmatch(
+            r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}", credential_filename,
+        ):
+            options["password_filename"] = credential_filename
         self._cred_gen = CredentialGenerator(
+            **options,
             canary_enabled=canary_enabled,
             canary_domain=canary_domain,
         )
@@ -310,7 +326,7 @@ class MimicOrchestrator:
                     FROM decoys
                     WHERE id IN ({placeholders})
                       AND decoy_type = 'mimic'
-                      AND status = 'active'
+                      AND status = 'active' AND coalesce(depth, 1) > 0
                     ORDER BY id""",
                 ids,
             )
@@ -555,6 +571,8 @@ class MimicOrchestrator:
             )
 
         reconciled = await self._reconcile_existing_mimic_services()
+        if self._native_host and self._deployment_secret:
+            self._engine.pending_targets = frozenset()
         slots = self._max_mimics - len(self._active_mimics)
         if slots <= 0:
             logger.info(
@@ -591,6 +609,13 @@ class MimicOrchestrator:
             logger.info("Every eligible source device already has an active mimic")
             return 0
 
+        if self._native_host and self._deployment_secret:
+            # Select only sources for free slots. The normal inventory cycle
+            # supplies their observations before we reserve addresses.
+            self._engine.pending_targets = frozenset(
+                Target(device_id, p.ip_address, p.port)
+                for device_id, profiles in ordered_profiles[:slots] for p in profiles
+            )
         batch_size = min(slots, len(ordered_profiles))
         real_hostnames = await self._observed_real_hostnames()
         allow_identifiers = network_uses_host_identifiers(real_hostnames)
@@ -629,6 +654,7 @@ class MimicOrchestrator:
         )
 
         deployed = 0
+        waiting = 0
         batch_ips: set[str] = set()
         for index, (device_id, profiles) in enumerate(ordered_profiles[:slots]):
             try:
@@ -644,7 +670,9 @@ class MimicOrchestrator:
                     ),
                     allow_identifiers=allow_identifiers,
                 )
-                if ok:
+                if ok is None:
+                    waiting += 1
+                elif ok:
                     deployed += 1
                     batch_ips.update(
                         mimic.bind_address
@@ -659,7 +687,7 @@ class MimicOrchestrator:
         if deployed > 0:
             verification_error: Exception | None = None
             try:
-                conflicts = await self._ip_manager.verify_batch_ownership(batch_ips)
+                conflicts = await self._verify_publication(batch_ips)
             except Exception as exc:
                 verification_error = exc
                 conflicts = {
@@ -680,6 +708,8 @@ class MimicOrchestrator:
                     "Mimic post-deployment ownership verification failed"
                 ) from verification_error
 
+        if waiting == batch_size:
+            return 0
         if deployed > 0:
             logger.info("Deployed %d new mimic decoys", deployed)
         else:
@@ -849,7 +879,13 @@ class MimicOrchestrator:
                 fresh.clear()
                 fresh.update(saved)
 
-        _, credentials_by_port = self._plant_http_credentials(credentials, fresh_configs)
+        # A withheld sibling can be first in inventory. Keep the chosen
+        # HTTP owner across refreshes while its route still exists.
+        previous_owners = {r["decoy_id"] for r in credential_rows}
+        owner_ports = {r["port"] for r in existing_rows if r["id"] in previous_owners}
+        _, credentials_by_port = self._plant_http_credentials(
+            credentials, sorted(fresh_configs, key=lambda c: c["port"] not in owner_ports),
+        )
         # Hold changes per service. One volatile sibling cannot prevent
         # another port's stable update. A reused inventory is one observation.
         observed = {(p.port, (p.protocol or "tcp").lower()): p.scouted_at for p in profiles}
@@ -1052,6 +1088,48 @@ class MimicOrchestrator:
 
         active = self._active_mimics.get(primary_id)
         if active is not None:
+            resources = await self._verified_resources(
+                primary_id, hostname, fresh_configs, device_id, template.source_ip,
+            )
+            if not fresh_configs:
+                if not await self._deactivate_failed_mimic(
+                    decoy_id=primary_id, bind_address=bind_address, mimic=active,
+                ):
+                    raise MimicCleanupError("Could not withdraw a host without usable services")
+                await self._publish_group_status(primary_id, "stopped")
+                return True
+            if self._native_host and not primary_removed:
+                ports = {c["port"] for c in fresh_configs}
+                policy = await policy_for(self._db, primary_id)
+                if ports and (ports != active.port_remaps.keys() or tls_identity is not None):
+                    replacement = MimicDecoy(
+                        decoy_id=primary_id, name=active.name,
+                        bind_address=bind_address, port_configs=fresh_configs,
+                        identity=await self._identity_for(primary_id),
+                        server_header=template.server_header,
+                        credentials_by_port=credentials_by_port,
+                        planted_credentials=credentials,
+                        port_remaps=self._compute_port_remaps(fresh_configs),
+                        tls_cert_pem=tls_identity[0] if tls_identity else primary["tls_cert_pem"],
+                        tls_key_pem=tls_identity[1] if tls_identity else primary["tls_key_pem"],
+                        **self._backend_bind_kwargs(bind_address),
+                    )
+                    replacement.replace_resources(resources)
+                    replacement.on_connection = active.on_connection
+                    replacement.marker_index = self._marker_index
+                    await self._replace_live(primary_id, active, replacement, policy)
+                    active = replacement
+                    await self._refresh_service_mapping(primary_id)
+                    if retired_service_rows:
+                        await self._publish_group_status(primary_id, "removed", rows=retired_service_rows)
+                    await self._publish_group_status(primary_id, "active")
+                    live_keys = proposed
+                    changed = False
+                elif ports and self._port_fwd and self._port_fwd.policy_changed(primary_id, policy):
+                    if not await self._port_fwd.add_forwards(
+                        primary_id, bind_address, active.port_remaps, exposed_ports=ports, policy=policy,
+                    ):
+                        raise MimicDeploymentError("Could not refresh native isolation")
             if self._mdns and self._deployment_secret and live_keys == proposed:
                 records = await self._registrations_for(
                     decoy_id=primary_id, virtual_ip=bind_address, port_configs=fresh_configs,
@@ -1065,9 +1143,6 @@ class MimicOrchestrator:
                     else:
                         self._published_records.pop(primary_id, None)
                         self._mdns_degraded.add(primary_id)
-            resources = await self._verified_resources(
-                primary_id, hostname, fresh_configs, device_id, template.source_ip,
-            )
             if not changed:
                 active.replace_resources(resources)
                 return False
@@ -1182,7 +1257,7 @@ class MimicOrchestrator:
                     "port": int(row["port"]),
                     "protocol": row["protocol"] or "tcp",
                     "service_name": row["service_name"],
-                    "status": status,
+                    "status": "stopped" if status == "active" and row["depth"] == 0 else status,
                     "connection_count": int(row["connection_count"] or 0),
                     "credential_trip_count": int(
                         row["credential_trip_count"] or 0
@@ -1191,6 +1266,32 @@ class MimicOrchestrator:
                     "updated_at": updated_at,
                 },
             )
+
+    async def _verify_publication(self, ips: set[str]) -> dict[str, str]:
+        """Restore native forwarding after the ownership check withdraws aliases.
+
+        Removal invalidates privileged rules, even when the same address is
+        added back moments later. Reload the complete listener map in one
+        transaction. The helper rechecks ownership and each bound socket.
+        """
+        conflicts = await self._ip_manager.verify_batch_ownership(ips)
+        if self._native_host:
+            if self._port_fwd is None:
+                raise MimicDeploymentError("Native forwarding is unavailable")
+            rejected = {
+                owner: mimic.bind_address
+                for owner, mimic in self._active_mimics.items()
+                if mimic.bind_address in conflicts
+            }
+            # Quarantine also reloads all the remaining verified endpoints.
+            restored = (
+                await self._port_fwd.quarantine_endpoints(rejected)
+                if rejected else await self._port_fwd.republish()
+            )
+            if not restored:
+                # Both callers evacuate the batch on any verification error.
+                raise MimicDeploymentError("Could not restore verified listeners")
+        return conflicts
 
     async def _evacuate_verified_conflicts(
         self,
@@ -1275,8 +1376,8 @@ class MimicOrchestrator:
         arp_results: list[tuple[str, str]] | None = None,
         suggested_hostname: str | None = None,
         allow_identifiers: bool = False,
-    ) -> bool:
-        """Deploy a mimic decoy for a specific device."""
+    ) -> bool | None:
+        """Return None while awaiting evidence, False for a failed deployment."""
         # Look up device info
         cursor = await self._db.execute(
             "SELECT device_type, hostname FROM devices WHERE id = ?",
@@ -1296,6 +1397,32 @@ class MimicOrchestrator:
             logger.info("No HTTP routes or banners for device %d, skipping mimic", device_id)
             return False
 
+        shape = prepared_key = None
+        eligible_http: set[int] | None = None
+        if self._native_host and self._deployment_secret:
+            observations = await approved(self._db, device_id, template.source_ip)
+            ready = False
+            eligible_http = set()
+            shapes = set()
+            for candidate in self._build_port_configs(profiles, template):
+                material = observations.get(int(candidate["port"]))
+                if not material or (await check(candidate, material, None, "")).depth < 2:
+                    continue
+                ready = True
+                if candidate.get("routes"):
+                    eligible_http.add(int(candidate["port"]))
+                if candidate.get("tls"):
+                    item = material.get(TLS_SHAPE)
+                    shapes.add(Shape.read(item.data) if item else None)
+            if not ready:
+                return None
+            # One persisted certificate per host. Never let one conflicting
+            # service override a sibling or rotate a working identity.
+            if len(shapes) == 1:
+                shape = shapes.pop()
+                if shape:
+                    prepared_key = await asyncio.to_thread(shape.make_key)
+
         # Verify ownership directly on the LAN before aliasing. Database-only
         # exclusions can hide conflicts because virtual IP rows are filtered
         # from normal device discovery.
@@ -1312,8 +1439,8 @@ class MimicOrchestrator:
             logger.warning("No usable ports for mimic device %d", device_id)
             return False
         credentials, credentials_by_port = self._plant_http_credentials(
-            self._generate_credentials(template.credential_types),
-            port_configs,
+            self._generate_credentials(template.credential_types, device_id),
+            [c for c in port_configs if eligible_http is None or c["port"] in eligible_http],
         )
 
         # Persist template to DB
@@ -1387,6 +1514,8 @@ class MimicOrchestrator:
                     tls_cert_pem, tls_key_pem = generate_host_tls_identity(
                         mimic_name,
                         virtual_ip,
+                        shape=shape,
+                        prepared_key=prepared_key,
                     )
                 host_cursor = await self._db.execute(
                     """INSERT INTO decoy_hosts
@@ -1485,7 +1614,18 @@ class MimicOrchestrator:
             self._ip_manager.release_reservation(virtual_ip)
             raise RuntimeError("Mimic provisioning completed without durable IDs")
 
+        provisioned_configs = list(port_configs)
         # Request a private backend for every advertised port.
+        resources = await self._verified_resources(
+            decoy_id, mimic_name, port_configs, device_id, template.source_ip, new_host=True,
+        )
+        if not port_configs:
+            self._ip_manager.release_reservation(virtual_ip)
+            await self._delete_mimic_records(
+                decoy_id=decoy_id, template_id=template_id, virtual_ip=virtual_ip,
+                retirement_reason="provisioning_failed",
+            )
+            return False
         port_remaps = self._compute_port_remaps(port_configs)
 
         # Create and start the mimic decoy
@@ -1503,9 +1643,7 @@ class MimicOrchestrator:
             credentials_by_port=credentials_by_port,
             **self._backend_bind_kwargs(virtual_ip),
         )
-        mimic.replace_resources(await self._verified_resources(
-            decoy_id, mimic_name, port_configs, device_id, template.source_ip,
-        ))
+        mimic.replace_resources(resources)
         if self._marker_index:
             await self._marker_index.refresh(self._db)
             mimic.marker_index = self._marker_index
@@ -1576,6 +1714,7 @@ class MimicOrchestrator:
                 virtual_ip,
                 mimic.port_remaps,
                 exposed_ports=exposed_ports,
+                **(await self._policy_kwargs(decoy_id)),
             )
             if not isolated:
                 raise RuntimeError(
@@ -1629,7 +1768,7 @@ class MimicOrchestrator:
             else:
                 self._mdns_degraded.add(decoy_id)
 
-        for service_id, port_config in zip(service_ids, port_configs, strict=True):
+        for service_id, port_config in zip(service_ids, provisioned_configs, strict=True):
             try:
                 await self._event_bus.publish(
                     "decoy.status_changed",
@@ -1643,7 +1782,7 @@ class MimicOrchestrator:
                         "port": int(port_config["port"]),
                         "protocol": port_config.get("protocol", "tcp"),
                         "service_name": port_config.get("service_name"),
-                        "status": self.effective_mimic_status(
+                        "status": "stopped" if port_config not in port_configs else self.effective_mimic_status(
                             service_id,
                             "active",
                         ),
@@ -2432,6 +2571,8 @@ class MimicOrchestrator:
         )
         configured_type = primary_row["mdns_service_type"]
         active_mimic = self._active_mimics.get(primary_id)
+        if self._native_host and active_mimic is not None:
+            port_configs = [c for c in port_configs if int(c["port"]) in active_mimic.port_remaps]
         tls_cert_pem: str | None = None
         tls_key_pem: str | None = None
         if any(bool(config.get("tls")) for config in port_configs):
@@ -2880,22 +3021,73 @@ class MimicOrchestrator:
                 )
             return cert_pem, key_pem
 
+    async def _replace_live(self, primary_id, active, replacement, policy) -> None:
+        """Bind privately and atomically switch ownership before closing the old sockets."""
+        try:
+            await replacement.start()
+            if not self._port_fwd or not await self._port_fwd.add_forwards(
+                primary_id, active.bind_address, replacement.port_remaps,
+                exposed_ports=set(replacement.port_remaps), policy=policy,
+            ):
+                raise MimicDeploymentError("Could not publish updated native services")
+        except BaseException:
+            await replacement.stop()
+            raise
+        self._active_mimics[primary_id] = replacement
+        await active.stop()
+
+    async def _policy_kwargs(self, decoy_id: int) -> dict:
+        if not self._native_host:
+            return {}
+        return {"policy": await policy_for(self._db, decoy_id)}
+
     async def _verified_resources(
         self, decoy_id: int, hostname: str, configs: list[dict],
-        device_id: int | None, source_ip: str,
+        device_id: int | None, source_ip: str, *, new_host: bool = False,
     ) -> dict:
         resources = await approved(self._db, device_id, source_ip)
         if not self._deployment_secret:
             return resources
         identity = await self._identity_for(decoy_id)
         changes = []
+        withheld = set()
+        # Existing deployments may still be collecting their second sample.
+        # Never use this transitional state to create a new listening host.
+        waiting_ports = set()
+        has_response = False
         for config in configs:
             port = int(config["port"])
             result = await check(config, resources.get(port, {}), identity, hostname)
             if result.depth < 2:
                 resources.pop(port, None)
+                if self._native_host:
+                    silent = not config.get("routes") and not config.get("protocol_banner")
+                    if silent and port in (445, 3389):
+                        result = Assessment(1, None, "Connection alerts only")
+                    elif silent:
+                        result = Assessment(0, None, "No supported response observed")
+                    elif result.waiting:
+                        waiting_ports.add(port)
+                    else:
+                        result = Assessment(0, None, result.reason)
+            else:
+                has_response = True
+            if result.depth == 0:
+                withheld.add(port)
             changes.append((result.depth, result.tier, result.reason,
                             datetime.now(UTC).isoformat(), decoy_id, port))
+        if self._native_host:
+            if new_host or has_response:
+                withheld.update(waiting_ports)
+            if not has_response and (new_host or not waiting_ports):
+                withheld.update(int(c["port"]) for c in configs)
+            changes = [
+                (0, None, reason, stamp, owner, port) if port in withheld
+                else (depth, tier, reason, stamp, owner, port)
+                for depth, tier, reason, stamp, owner, port in changes
+            ]
+        if withheld:
+            configs[:] = [c for c in configs if int(c["port"]) not in withheld]
         async with transaction(self._db):
             await self._db.executemany(
                 """UPDATE decoys SET depth=?, fidelity_tier=?, gate_reason=?, fidelity_checked=?
@@ -2918,16 +3110,26 @@ class MimicOrchestrator:
         host_id, mac = rows[0]
         return HostIdentity(derive_key(self._deployment_secret, "host", str(host_id)), mac)
 
-    def _generate_credentials(self, credential_types: list[str]) -> list[GeneratedCredential]:
-        """Generate credentials based on template strategy."""
+    def _generate_credentials(
+        self, credential_types: list[str], device_id: int,
+    ) -> list[GeneratedCredential]:
+        """Compile presentation for a new source. Existing hosts keep their stored files."""
+        seed = self._deployment_secret
         creds: list[GeneratedCredential] = []
         for cred_type in credential_types:
             if cred_type == "ha_token":
                 creds.append(self._cred_gen.generate_ha_token())
             elif cred_type == "ssh_key":
-                creds.append(self._cred_gen.generate_ssh_key())
+                key = self._cred_gen.generate_ssh_key()
+                if seed:
+                    key = replace(key, planted_location=SHARE_KEY_LOCATION)
+                creds.append(key)
             elif cred_type == "env_file":
-                creds.append(self._cred_gen.generate_env_file())
+                template = (
+                    compile_env_template(seed, decoy_type="mimic", decoy_id=device_id)
+                    if seed else None
+                )
+                creds.append(self._cred_gen.generate_env_file(template=template))
             elif cred_type == "password":
                 creds.extend(self._cred_gen.generate_passwords_file())
         return creds
@@ -2967,7 +3169,7 @@ class MimicOrchestrator:
             if isinstance(route, dict)
         }
         for location, planted in by_location.items():
-            path = "/" + location.lstrip("/")
+            path, content_type = mimic_file(planted[0].credential_type, location)
             if path in existing_paths:
                 continue
             routes.append(
@@ -2976,7 +3178,7 @@ class MimicOrchestrator:
                     "method": "GET",
                     "status": 200,
                     "headers": {
-                        "Content-Type": "text/plain; charset=utf-8",
+                        "Content-Type": content_type,
                     },
                     "body": "\n".join(
                         credential.credential_value
@@ -3392,6 +3594,15 @@ class MimicOrchestrator:
                     port_configs=port_configs,
                 )
             )
+            resources = await self._verified_resources(
+                decoy_id, mimic_name, port_configs, tmpl_row["source_device_id"], tmpl_row["source_ip"],
+            )
+            if not port_configs:
+                if not await self._deactivate_failed_mimic(
+                    decoy_id=decoy_id, bind_address=bind_address, mimic=None,
+                ):
+                    raise MimicCleanupError("Could not withdraw a host without usable services")
+                return False
             port_remaps = self._compute_port_remaps(port_configs)
 
             mimic = MimicDecoy(
@@ -3408,9 +3619,7 @@ class MimicOrchestrator:
                 credentials_by_port=credentials_by_port,
                 **self._backend_bind_kwargs(bind_address),
             )
-            mimic.replace_resources(await self._verified_resources(
-                decoy_id, mimic_name, port_configs, tmpl_row["source_device_id"], tmpl_row["source_ip"],
-            ))
+            mimic.replace_resources(resources)
             if self._marker_index:
                 await self._marker_index.refresh(self._db)
                 mimic.marker_index = self._marker_index
@@ -3454,6 +3663,7 @@ class MimicOrchestrator:
                 bind_address,
                 mimic.port_remaps,
                 exposed_ports=exposed_ports,
+                **(await self._policy_kwargs(decoy_id)),
             )
             if not isolated:
                 logger.error(
@@ -4199,6 +4409,15 @@ class MimicOrchestrator:
                         port_configs=port_configs,
                     )
                 )
+                resources = await self._verified_resources(
+                    decoy_id, mimic_name, port_configs, tmpl_row["source_device_id"], tmpl_row["source_ip"],
+                )
+                if not port_configs:
+                    if not await self._deactivate_failed_mimic(
+                        decoy_id=decoy_id, bind_address=bind_address, mimic=None,
+                    ):
+                        raise MimicCleanupError("Could not withdraw a host without usable services")
+                    continue
                 port_remaps = self._compute_port_remaps(port_configs)
 
                 mimic = MimicDecoy(
@@ -4215,9 +4434,7 @@ class MimicOrchestrator:
                     credentials_by_port=credentials_by_port,
                     **self._backend_bind_kwargs(bind_address),
                 )
-                mimic.replace_resources(await self._verified_resources(
-                    decoy_id, mimic_name, port_configs, tmpl_row["source_device_id"], tmpl_row["source_ip"],
-                ))
+                mimic.replace_resources(resources)
                 if self._marker_index:
                     await self._marker_index.refresh(self._db)
                     mimic.marker_index = self._marker_index
@@ -4262,6 +4479,7 @@ class MimicOrchestrator:
                     bind_address,
                     mimic.port_remaps,
                     exposed_ports=exposed_ports,
+                    **(await self._policy_kwargs(decoy_id)),
                 )
                 if not isolated:
                     logger.error(
@@ -4340,7 +4558,7 @@ class MimicOrchestrator:
         if resumed_ips:
             verification_error: Exception | None = None
             try:
-                conflicts = await self._ip_manager.verify_batch_ownership(
+                conflicts = await self._verify_publication(
                     resumed_ips
                 )
             except Exception as exc:

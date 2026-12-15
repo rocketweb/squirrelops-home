@@ -1040,6 +1040,7 @@ class DeviceManager:
         *,
         device_id: int | None = None,
         inconclusive_ports: Collection[int] = frozenset(),
+        refused_ports: Collection[int] = (),
     ) -> None:
         """Enrich a known device with open port data from a port scan.
 
@@ -1091,6 +1092,25 @@ class DeviceManager:
             open_ports=port_numbers,
             detected_services=detected_services,
         )
+        if len(set(refused_ports).difference(inconclusive_ports, port_numbers)) >= 2:
+            # Reuse authoritative refusals from this inventory pass. Never
+            # promote skipped, timed-out, or otherwise inconclusive results.
+            now = datetime.now(UTC).isoformat()
+            async with transaction(self._db):
+                await self._db.execute(
+                    """INSERT INTO host_observations
+                       (device_id, observed_at, policy_ip, policy_checked, closed_tcp)
+                       SELECT id, ?, ip_address, ?, 'reset' FROM devices
+                       WHERE id=? AND ip_address=? AND EXISTS (
+                         SELECT 1 FROM decoy_hosts h
+                         WHERE h.source_device_id=devices.id AND h.retired_at IS NULL
+                       )
+                       ON CONFLICT(device_id) DO UPDATE SET
+                         closed_udp=NULL, answers_echo=NULL,
+                         policy_ip=excluded.policy_ip, policy_checked=excluded.policy_checked,
+                         closed_tcp=excluded.closed_tcp""",
+                    (now, now, tracked.device_id, ip_address),
+                )
         preserved_ports = tracked.open_ports.intersection(inconclusive_ports)
         ports_set = frozenset(port_numbers).union(preserved_ports)
         if ports_set == tracked.open_ports:

@@ -36,6 +36,7 @@ class Target:
 
 async def due_targets(
     db: aiosqlite.Connection, *, seed: bytes | None = None, now: datetime | None = None,
+    pending: frozenset[Target] = frozenset(),
 ) -> set[Target]:
     """Reuse ordinary discovery only for a selected host and its active services."""
     if not await db.execute_fetchall(
@@ -45,19 +46,23 @@ async def due_targets(
     now = now or datetime.now(UTC)
     before = (now - timedelta(days=1)).isoformat()
     rows = await db.execute_fetchall(
-        """SELECT DISTINCT h.source_device_id, d.ip_address, s.port,
-              (SELECT max(c.attempted_at) FROM service_captures c WHERE c.device_id=d.id
-               AND c.source_ip=d.ip_address AND c.port=s.port AND c.transport='tcp')
-           FROM decoy_hosts h JOIN devices d ON d.id=h.source_device_id
-           JOIN decoys s ON s.host_id=h.id
-           WHERE h.retired_at IS NULL AND s.retired_at IS NULL AND s.status='active'
-             AND s.decoy_type='mimic' AND d.is_online=1
-             AND NOT EXISTS (
-                 SELECT 1 FROM service_captures c WHERE c.device_id=d.id
-                 AND c.source_ip=d.ip_address AND c.port=s.port
-                 AND c.transport='tcp' AND c.attempted_at>?
-             ) ORDER BY 1, 3""",
-        (before,),
+        """WITH selected(device_id, ip, port) AS (
+             SELECT h.source_device_id, d.ip_address, s.port
+             FROM decoy_hosts h JOIN devices d ON d.id=h.source_device_id
+             JOIN decoys s ON s.host_id=h.id
+             WHERE h.retired_at IS NULL AND s.retired_at IS NULL AND s.status='active'
+               AND s.decoy_type='mimic' AND d.is_online=1
+             UNION
+             SELECT d.id,d.ip_address,json_extract(t.value,'$[2]')
+             FROM json_each(?) t JOIN devices d ON d.id=json_extract(t.value,'$[0]')
+             WHERE d.is_online=1 AND d.ip_address=json_extract(t.value,'$[1]')
+           )
+           SELECT s.device_id,s.ip,s.port,max(c.attempted_at)
+           FROM selected s LEFT JOIN service_captures c ON c.device_id=s.device_id
+             AND c.source_ip=s.ip AND c.port=s.port AND c.transport='tcp'
+           GROUP BY s.device_id,s.ip,s.port
+           HAVING max(c.attempted_at) IS NULL OR max(c.attempted_at)<=?""",
+        (json.dumps([(t.device_id,t.ip,t.port) for t in pending if t.transport=="tcp"]), before),
     )
     targets = set()
     for device, ip, port, last in rows:

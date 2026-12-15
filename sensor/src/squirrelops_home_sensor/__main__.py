@@ -1096,6 +1096,8 @@ def create_scouts_subsystem(
         socket.getfqdn(),
     }
     mimic_orchestrator = MimicOrchestrator(
+        native_host=getattr(priv_ops, "native", False) is True,
+        credential_filename=config.get("credential_filename"),
         marker_index=marker_index,
         deployment_secret=deployment_secret,
         scout_engine=scout_engine,

@@ -2385,6 +2385,10 @@ public struct MimicHostGroup: Sendable, Identifiable, Equatable, Hashable {
         services.reduce(into: 0) { $0 += $1.connectionCount }
     }
 
+    public var copiedCount: Int {
+        services.filter { $0.depth != 0 }.count
+    }
+
     public static func grouping(_ mimics: [MimicDecoySummary]) -> [MimicHostGroup] {
         let buckets = Dictionary(grouping: mimics, by: groupingKey)
         return buckets.map { addressKey, unsortedServices in
@@ -2412,9 +2416,9 @@ public struct MimicHostGroup: Sendable, Identifiable, Equatable, Hashable {
     ) -> [MimicHostGroup] {
         grouping(
             mimics.filter {
-                $0.status == "active" || $0.status == "degraded"
+                $0.status == "active" || $0.status == "degraded" || $0.status == "withheld"
             }
-        )
+        ).filter { $0.copiedCount > 0 }
     }
 
     private static func groupingKey(_ mimic: MimicDecoySummary) -> String {

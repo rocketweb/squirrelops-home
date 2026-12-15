@@ -50,6 +50,7 @@ from squirrelops_home_sensor.decoys.name_listener import (
     QueryCollector,
 )
 from squirrelops_home_sensor.netvalidation import is_valid_ipv4
+from squirrelops_home_sensor.network.host_policy import HostPolicy
 from squirrelops_home_sensor.privileged.helper import (
     DNSQuery,
     LinuxPrivilegedOps,
@@ -816,6 +817,9 @@ class LinuxNetworkHelperServer:
                 self._owned_aliases.discard(ip)
                 if self.native:
                     self._mimic_rules = [r for r in self._mimic_rules if r["from_ip"] != ip]
+                    for endpoint in self._protected_endpoints:
+                        if endpoint["ip"] == ip:
+                            endpoint.pop("policy", None)
                     await self._sync_forwards()
                 self._persist_state()
             return {"success": success}
@@ -939,8 +943,15 @@ class LinuxNetworkHelperServer:
 
         validated_endpoints: list[dict[str, Any]] = []
         for endpoint in endpoints:
-            if not isinstance(endpoint, dict) or set(endpoint) != {"ip", "direct_ports"}:
+            if not isinstance(endpoint, dict) or set(endpoint) not in (
+                {"ip", "direct_ports"}, {"ip", "direct_ports", "policy"}
+            ):
                 raise ValueError("invalid protected endpoint")
+            settings = {}
+            if "policy" in endpoint:
+                if not self.native or endpoint["ip"] not in self._owned_aliases:
+                    raise ValueError("Policy requires an owned native alias")
+                settings = HostPolicy.parse(endpoint["policy"]).fields()
             direct_ports = endpoint["direct_ports"]
             if self.native and (direct_ports or not self._safe_alias(endpoint["ip"])):
                 raise ValueError("Native endpoints require alias isolation")
@@ -949,6 +960,7 @@ class LinuxNetworkHelperServer:
             validated_endpoints.append(
                 {
                     "ip": self._lan_ip(endpoint["ip"], "protected endpoint"),
+                    **settings,
                     "direct_ports": [
                         self._port(port, "direct port") for port in direct_ports
                     ],
@@ -1188,8 +1200,15 @@ class LinuxNetworkHelperServer:
             )
         validated_endpoints: list[dict[str, Any]] = []
         for endpoint in endpoints:
-            if not isinstance(endpoint, dict) or set(endpoint) != {"ip", "direct_ports"}:
+            if not isinstance(endpoint, dict) or set(endpoint) not in (
+                {"ip", "direct_ports"}, {"ip", "direct_ports", "policy"}
+            ):
                 raise RuntimeError("network-helper protected endpoint is invalid")
+            settings = {}
+            if "policy" in endpoint:
+                if not self.native or endpoint["ip"] not in self._owned_aliases:
+                    raise ValueError("Policy requires an owned native alias")
+                settings = HostPolicy.parse(endpoint["policy"]).fields()
             direct_ports = endpoint["direct_ports"]
             if self.native and (direct_ports or not self._safe_alias(endpoint["ip"])):
                 raise ValueError("Native endpoints require alias isolation")
@@ -1198,6 +1217,7 @@ class LinuxNetworkHelperServer:
             validated_endpoints.append(
                 {
                     "ip": self._lan_ip(endpoint["ip"], "protected endpoint"),
+                    **settings,
                     "direct_ports": [
                         self._port(port, "direct port") for port in direct_ports
                     ],
