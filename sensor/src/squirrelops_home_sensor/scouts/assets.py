@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Mapping
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from squirrelops_home_sensor.scouts import captures as cap
-from squirrelops_home_sensor.scouts.replay import http_sample
+from squirrelops_home_sensor.scouts.replay import Resource, decoded_entity, http_sample
 
 # Only automatic browser loads. Links, forms, base URLs and redirects never
 # authorize a fetch. Keep query strings limited to cache version syntax.
@@ -98,6 +99,38 @@ def references(origin: str, page: str, body: bytes, *, css: bool = False) -> lis
     return list(paths)
 
 
+def dependencies(origin: str, path: str, raw: bytes) -> list[str]:
+    """Use the same bounded reference rules for acquisition and admission."""
+    fields, _, body = raw.partition(b"\r\n\r\n")
+    if path == "/":
+        if not raw.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 ")):
+            return []
+        if re.search(rb"(?im)^content-type: text/html(?:[;\s]|$)", fields):
+            return references(origin, path, decoded_entity(fields, body))
+    elif path.split("?")[0].lower().endswith(".css") and re.search(
+        rb"(?im)^content-type: text/css(?:[;\s]|$)", fields
+    ):
+        return [
+            item
+            for item in references(origin, path, decoded_entity(fields, body), css=True)
+            if not item.split("?")[0].lower().endswith(".css")
+        ]
+    return []
+
+
+def complete_page(origin: str, resources: Mapping[str, Resource]) -> bool:
+    """Every supported automatic load needs an approved reply, including CSS assets."""
+    linked = dependencies(origin, "/", resources[cap.ROOT].data)
+    for path in linked:
+        resource = resources.get("http:GET " + path)
+        if resource is None:
+            return False
+        for child in dependencies(origin, path, resource.data):
+            if "http:GET " + child not in resources:
+                return False
+    return True
+
+
 async def reuse_connection(event: str, _info: dict) -> None:
     if event.endswith("connect_tcp.started"):
         raise httpx.ConnectError("Source closed the original connection")
@@ -118,7 +151,7 @@ async def page_bundle(
         return
     if not re.fullmatch(r"/[a-f0-9]{24}", missing_path):
         raise ValueError("invalid missing resource path")
-    pending = deque(references(origin, "/", body))
+    pending = deque(dependencies(origin, "/", root))
     seen = {"/", "/favicon.ico"}
     remaining = cap.MAX_HOST_BYTES - sum(len(v) for v in samples.values() if v)
     requests = cap.MAX_HOST_RESOURCES - len(samples)
@@ -173,13 +206,4 @@ async def page_bundle(
         if raw is None:
             continue
         await load("HEAD", path, "http:HEAD " + path)
-        headers, _, content = raw.partition(b"\r\n\r\n")
-        if path.split("?")[0].lower().endswith(".css") and re.search(
-            rb"(?im)^content-type: text/css(?:[;\s]|$)", headers
-        ):
-            # Only resources used by a directly referenced stylesheet.
-            pending.extend(
-                item
-                for item in references(origin, path, content, css=True)
-                if not item.split("?")[0].lower().endswith(".css")
-            )
+        pending.extend(dependencies(origin, path, raw))

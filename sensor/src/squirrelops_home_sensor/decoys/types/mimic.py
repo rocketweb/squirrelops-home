@@ -91,6 +91,7 @@ class _MimicEndpoint:
         self.marker_index = None
         self.identity: HostIdentity | None = None
         self.resources: dict[str, Resource] = {}
+        self.mqtt = False
         self.bind_ip = bind_ip
         self.port = port
         self.bind_port = bind_port if bind_port is not None else port
@@ -213,6 +214,7 @@ class _MimicEndpoint:
                     protocol="tcp",
                     timestamp=datetime.now(UTC),
                     session=writer.session if isinstance(writer, Meter) else None,
+                    interaction_type=writer.session.operation if isinstance(writer, Meter) else None,
                     request_path=request_path,
                     credential_used=credential_used,
                 )
@@ -321,9 +323,6 @@ class _MimicEndpoint:
             parts = request_text.split(" ")
             path = parts[1] if len(parts) >= 2 else "/"
             parsed_request_path = path
-            if isinstance(writer, Meter):
-                writer.session.http(parts[0], {}, self.bind_ip, self.advertised_hostname)
-
             if isinstance(writer, Meter):
                 writer.session.http(parts[0], {}, self.bind_ip, self.advertised_hostname)
             # Read headers
@@ -648,18 +647,20 @@ class _MimicEndpoint:
                 for key, value in self.resources.items()
                 if key == GREETING or key.startswith(("ftp:", "rtsp:"))
             }
-            responder = responders.select(samples)
+            responder = responders.MQTT() if self.mqtt else responders.select(samples)
             if responder:
                 state = responders.State()
                 async with asyncio.timeout(10):
-                    if GREETING in samples:
+                    if not self.mqtt and GREETING in samples:
                         writer.write(samples[GREETING])
                         await writer.drain()
                     while not state.closed:
                         data = await reader.read(1024)
                         if not data:
                             break
-                        state, reply, _events = responder.step(state, data)
+                        state, reply, operations = responder.step(state, data)
+                        if operations and isinstance(writer, Meter) and not writer.session.operation:
+                            writer.session.operation = operations[0].replace(":", ".").lower()
                         if reply:
                             writer.write(reply)
                             await writer.drain()
@@ -676,9 +677,11 @@ class _MimicEndpoint:
                 writer.write(banner.encode("utf-8"))
             await writer.drain()
 
-            # Read whatever the client sends (for logging)
+            # Classify a recognized identification line without storing the prefix.
             try:
                 data = await asyncio.wait_for(reader.read(512), timeout=5.0)
+                if isinstance(writer, Meter):
+                    writer.session.identification(data)
                 body_text = data.decode("utf-8", errors="replace") if data else ""
             except TimeoutError:
                 body_text = ""
@@ -1172,6 +1175,7 @@ class MimicDecoy(BaseDecoy):
                         ),
                         advertised_hostname=self.name,
                     )
+                    endpoint.mqtt = config.get("mqtt") is True and advertised_port == 1883
                     endpoint.marker_index = self.marker_index
                     endpoint.identity = self._identity
                     endpoint.resources = self._resources.get(advertised_port, {})

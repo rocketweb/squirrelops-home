@@ -785,6 +785,8 @@ class DecoyAlertHandler:
         decoy_name = payload.get("decoy_name")
         if isinstance(decoy_name, str) and decoy_name:
             evidence["decoy_name"] = decoy_name[:128]
+        if isinstance(payload, TripPayload) and payload.session and payload.session.reported_client:
+            evidence["reported_client"] = payload.session.reported_client
         interaction_type = payload.get("interaction_type")
         if isinstance(interaction_type, str) and interaction_type:
             evidence["interaction_type"] = interaction_type[:64]
@@ -1015,6 +1017,8 @@ class DecoyAlertHandler:
                     ],
                 }
             )
+        if isinstance(payload, TripPayload) and payload.session and payload.session.reported_client:
+            detail_obj["reported_client"] = payload.session.reported_client
         if payload.get("request_path"):
             detail_obj["request_path"] = payload["request_path"]
         if payload.get("credential_used"):

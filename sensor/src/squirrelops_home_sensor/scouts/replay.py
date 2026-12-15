@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import string
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import formatdate
@@ -83,9 +84,6 @@ def http_sample(response: httpx.Response, body: bytes, *, head: bool = False) ->
     """Keep the status, raw field order and complete entity, never a partial read."""
     if response.http_version not in ("HTTP/1.0", "HTTP/1.1"):
         return None
-    if response.headers.get("content-encoding", "identity").lower() != "identity":
-        # Never inflate untrusted compressed input or publish unexamined encoded identifiers.
-        return None
     status = f"{response.http_version} {response.status_code} ".encode("ascii")
     reason = response.extensions.get(
         "reason_phrase", response.reason_phrase.encode("ascii", "replace")
@@ -108,6 +106,55 @@ def http_sample(response: httpx.Response, body: bytes, *, head: bool = False) ->
     if len(raw) > MAX_RESOURCE_BYTES or _parse(raw, head_only=head) is None:
         return None
     return raw
+
+
+def _encoding(fields: bytes) -> bytes:
+    encodings = [
+        line.partition(b":")[2].strip().lower()
+        for line in fields.split(b"\r\n")
+        if line.lower().startswith(b"content-encoding:")
+    ]
+    if not encodings:
+        return b"identity"
+    if len(encodings) != 1 or encodings[0] not in (b"identity", b"gzip", b"deflate"):
+        raise ValueError("Unsupported content encoding")
+    return encodings[0]
+
+
+def decoded_entity(fields: bytes, body: bytes) -> bytes:
+    """Require a single complete stream with a hard limit on expanded bytes."""
+    encoding = _encoding(fields)
+    if encoding == b"identity":
+        return body
+    decoder = zlib.decompressobj(31 if encoding == b"gzip" else 15)
+    try:
+        plain = decoder.decompress(body, MAX_RESOURCE_BYTES + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid encoded entity") from exc
+    if (
+        not decoder.eof
+        or decoder.unused_data
+        or decoder.unconsumed_tail
+        or len(plain) > MAX_RESOURCE_BYTES
+    ):
+        raise ValueError("Incomplete or over-budget encoded entity")
+    return plain
+
+
+def rewritten_entity(fields: bytes, body: bytes, rewrite: Callable[[bytes], bytes]) -> bytes:
+    if not body:
+        return body
+    plain = decoded_entity(fields, body)
+    updated = rewrite(plain)
+    if updated == plain:
+        return body
+    if len(updated) > MAX_RESOURCE_BYTES:
+        raise ValueError("Rewritten entity too large")
+    encoding = _encoding(fields)
+    if encoding == b"identity":
+        return updated
+    encoder = zlib.compressobj(wbits=31 if encoding == b"gzip" else 15)
+    return encoder.compress(updated) + encoder.flush()
 
 
 def _parse(data: bytes, *, head_only: bool = False) -> tuple[list[bytes], bytes] | None:
@@ -143,6 +190,13 @@ def _parse(data: bytes, *, head_only: bool = False) -> tuple[list[bytes], bytes]
         return None
     if lines[0][9:12] in (b"204", b"304") and body:
         return None
+    try:
+        if head_only or lines[0][9:12] in (b"204", b"304"):
+            _encoding(head)
+        else:
+            decoded_entity(head, body)
+    except ValueError:
+        return None
     return lines, body
 
 
@@ -151,7 +205,9 @@ def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
     if probe == TLS_SHAPE:
         return [] if a == b and Shape.read(a) else None
     if probe == GREETING:
-        return [] if a == b and 0 < len(a) <= 512 else None
+        from squirrelops_home_sensor.scouts.responders import complete_greeting
+
+        return [] if a == b and complete_greeting(a) else None
     if probe.startswith(("ftp:", "rtsp:")):
         from squirrelops_home_sensor.scouts.responders import valid_sample
 
@@ -200,6 +256,10 @@ def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
                 return None
             spans.extend(delta)
     if body != other_body:
+        # Volatility offsets refer to the stored bytes. Never patch an
+        # opaque compressed bitstream using offsets from the plaintext.
+        if _encoding(b"\r\n".join(lines)) != b"identity":
+            return None
         if probe == ICON or not any(
             line.lower().startswith((b"content-type: text/", b"content-type: application/json"))
             for line in lines
@@ -292,7 +352,7 @@ class Resource:
             )
             for name, _, value in fields
         ):
-            body = rewrite(body)
+            body = rewritten_entity(b"\r\n".join(lines), body, rewrite)
         status = lines[0]
         tag = next((v for k, _, v in fields if k.lower() == b"etag"), None)
         cached = status[9:12] == b"200" and matches(tag.decode("latin1") if tag else None)

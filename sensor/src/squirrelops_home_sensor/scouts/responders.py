@@ -55,6 +55,30 @@ def _ftp(data: bytes, code: bytes) -> bool:
     )
 
 
+def complete_greeting(data: bytes) -> bool:
+    """A continued 220 must include its terminator, even when TCP fragments it."""
+    if data.startswith((b"220-", b"220 ")):
+        return _ftp(data, b"220")
+    return 0 < len(data) <= 512
+
+
+async def greeting(reader, *, ftp: bool) -> bytes:
+    """Read at most one greeting from an existing stream. Send nothing."""
+    if not ftp:
+        return await reader.read(512)
+    data = bytearray()
+    while len(data) < MAX_REPLY:
+        piece = await reader.read(min(512, MAX_REPLY - len(data)))
+        if not piece:
+            break
+        data.extend(piece)
+        if b"\r\n" in data:
+            if not data.startswith(b"220-") or b"\r\n220 " in data:
+                if data.endswith(b"\r\n"):
+                    break
+    return bytes(data)
+
+
 def _headers(data: bytes) -> dict[bytes, bytes] | None:
     if not data.endswith(b"\r\n\r\n") or len(data) > MAX_REPLY:
         return None
@@ -156,3 +180,55 @@ def select(captures: Mapping[str, bytes]) -> Exchange | None:
     else:
         exchange = Exchange("rtsp", (OPTIONS, DESCRIBE), captures)
     return exchange if exchange.gate(captures).accepted else None
+
+
+@dataclass(frozen=True)
+class MQTT:
+    """A CONNECT-only endpoint. Never buffer or inspect the client payload."""
+
+    protocol: str = "mqtt"
+    required_probes: tuple[str, ...] = ()
+
+    def gate(self, captures: Mapping[str, bytes]) -> GateResult:
+        return GateResult(not captures, "No greeting expected")
+
+    def step(self, state: State, data: bytes) -> tuple[State, bytes, list[str]]:
+        consumed = state.consumed + len(data)
+        closed = State(consumed=min(consumed, MAX_INPUT), steps=1, closed=True)
+        if state.closed or consumed > MAX_INPUT:
+            return closed, b"", []
+        # Only the fixed header, protocol name, level and flags survive
+        # fragmentation. Remaining Length fits two bytes within the budget.
+        header = state.pending + data[: max(0, 11 - len(state.pending))]
+        incomplete = State(pending=header, consumed=consumed)
+        if not header:
+            return incomplete, b"", []
+        if header[0] != 0x10:
+            return closed, b"", []
+        if len(header) < 2:
+            return incomplete, b"", []
+        length = header[1] & 127
+        start = 2
+        if header[1] & 128:
+            if len(header) < 3:
+                return incomplete, b"", []
+            if not 1 <= header[2] < 128:
+                return closed, b"", []
+            length += header[2] * 128
+            start = 3
+        if length < 12 or start + length > MAX_INPUT or consumed > start + length:
+            return closed, b"", []
+        if len(header) < start + 8:
+            return incomplete, b"", []
+        if header[start : start + 6] != b"\x00\x04MQTT":
+            return closed, b"", []
+        level, flags = header[start + 6 : start + 8]
+        if level not in (4, 5) or flags & 1 or (level == 5 and length < 13):
+            return closed, b"", []
+        if (flags & 0x18) == 0x18 or (not flags & 4 and flags & 0x38):
+            return closed, b"", []
+        if consumed < start + length:
+            return incomplete, b"", []
+        # MQTT 3.1.1 and 5.0, section 3.2. A refusal never creates a session.
+        reply = b"\x20\x02\x00\x05" if level == 4 else b"\x20\x03\x00\x87\x00"
+        return closed, reply, ["mqtt:CONNECT"]

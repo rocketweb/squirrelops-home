@@ -788,6 +788,7 @@ class MimicOrchestrator:
             device["hostname"],
         )
         fresh_configs = self._build_port_configs(profiles, template)
+        await self._add_advertised_broker(device_id, template.source_ip, fresh_configs)
         if not fresh_configs:
             return False
 
@@ -875,7 +876,8 @@ class MimicOrchestrator:
             if not isinstance(saved, dict) or saved.get("port") != key[0]:
                 continue
             prior[key] = saved
-            if not fresh.get("routes") and not fresh.get("protocol_banner"):
+            if (not fresh.get("routes") and not fresh.get("protocol_banner")
+                    and not fresh.get("mqtt") and not fresh.get("requires_continuation")):
                 fresh.clear()
                 fresh.update(saved)
 
@@ -912,7 +914,11 @@ class MimicOrchestrator:
             str(primary["protocol"] or "tcp").lower(),
         )
         primary_removed = primary_key not in fresh_by_key
-        if primary_removed:
+        transfer = (
+            primary_removed and self._native_host and self._port_fwd is not None
+            and primary_id in self._active_mimics
+        )
+        if primary_removed and not transfer:
             active_mimic = self._active_mimics.get(primary_id)
             if active_mimic is not None:
                 deactivated = await self._deactivate_failed_mimic(
@@ -930,7 +936,7 @@ class MimicOrchestrator:
         active_ids_by_port: dict[int, int] = {}
         active_ids_by_key: dict[tuple[int, str], int] = {}
         retired_service_rows: list[Any] = []
-        service_status = "stopped" if primary_removed else "active"
+        service_status = "stopped" if primary_removed and not transfer else "active"
 
         # The TLS identity, if the host needs one, is generated before the
         # write transaction opens. The reads above run under the lifecycle
@@ -1059,6 +1065,16 @@ class MimicOrchestrator:
                     "UPDATE virtual_ips SET decoy_id = ? WHERE decoy_id = ?",
                     (restart_id, primary_id),
                 )
+                # Campaigns belong to the host. Keep them with its current
+                # owner, preserving any pre-existing history on a reactivated row.
+                await self._db.execute(
+                    """UPDATE deception_campaigns AS prior SET decoy_id = ?
+                       WHERE prior.decoy_id = ? AND prior.persona_id = 'mimic'
+                         AND NOT EXISTS (SELECT 1 FROM deception_campaigns current
+                                         WHERE current.decoy_id = ?
+                                         AND current.source_ip = prior.source_ip)""",
+                    (restart_id, primary_id, restart_id),
+                )
                 changed = True
 
             for credential_row in credential_rows:
@@ -1086,6 +1102,35 @@ class MimicOrchestrator:
                 )
                 changed = True
 
+        if transfer:
+            # Ownership is a service ID in the database, but the helper
+            # protects the address. Keep that protection through the change.
+            if self._port_fwd is None:
+                raise MimicDeploymentError("Native forwarding is unavailable")
+            await self._port_fwd.transfer_owner(primary_id, restart_id, bind_address)
+            old_owner = primary_id
+            primary_id = restart_id
+            runtime = self._active_mimics.pop(old_owner)
+            self._active_mimics[primary_id] = runtime
+            runtime.decoy_id = primary_id
+            runtime.on_connection = lambda event, owner=primary_id: self._handle_connection(
+                event, decoy_id=owner,
+            )
+            self._service_to_primary = {
+                service: owner for service, owner in self._service_to_primary.items()
+                if owner != old_owner
+            }
+            await self._refresh_service_mapping(primary_id)
+            self._published_records.pop(old_owner, None)
+            self._mdns_degraded.discard(old_owner)
+            if self._mdns:
+                try:
+                    await self._mdns.unregister(old_owner)
+                except Exception:
+                    logger.exception("Could not remove retired service announcements")
+
+        switched = False
+        inventory_changed = live_keys != proposed
         active = self._active_mimics.get(primary_id)
         if active is not None:
             resources = await self._verified_resources(
@@ -1098,10 +1143,18 @@ class MimicOrchestrator:
                     raise MimicCleanupError("Could not withdraw a host without usable services")
                 await self._publish_group_status(primary_id, "stopped")
                 return True
-            if self._native_host and not primary_removed:
+            if self._native_host:
                 ports = {c["port"] for c in fresh_configs}
                 policy = await policy_for(self._db, primary_id)
-                if ports and (ports != active.port_remaps.keys() or tls_identity is not None):
+                switch = (
+                    transfer or ports != active.port_remaps.keys()
+                    or tls_identity is not None
+                    or any(
+                        key in prior and not _same_listener(prior[key], fresh_by_key[key])
+                        for key in proposed if key[0] in ports
+                    )
+                )
+                if switch:
                     replacement = MimicDecoy(
                         decoy_id=primary_id, name=active.name,
                         bind_address=bind_address, port_configs=fresh_configs,
@@ -1117,15 +1170,35 @@ class MimicOrchestrator:
                     replacement.replace_resources(resources)
                     replacement.on_connection = active.on_connection
                     replacement.marker_index = self._marker_index
-                    await self._replace_live(primary_id, active, replacement, policy)
+                    try:
+                        await self._replace_live(primary_id, active, replacement, policy)
+                    except Exception:
+                        if transfer:
+                            # The previous service has already retired. Never
+                            # leave it published under a new service identity.
+                            if not await self._deactivate_failed_mimic(
+                                decoy_id=primary_id, bind_address=bind_address, mimic=active,
+                            ):
+                                raise MimicCleanupError("Could not isolate retired primary")
+                        raise
                     active = replacement
+                    switched = True
                     await self._refresh_service_mapping(primary_id)
                     if retired_service_rows:
                         await self._publish_group_status(primary_id, "removed", rows=retired_service_rows)
                     await self._publish_group_status(primary_id, "active")
                     live_keys = proposed
                     changed = False
-                elif ports and self._port_fwd and self._port_fwd.policy_changed(primary_id, policy):
+                elif live_keys != proposed:
+                    # Only withheld siblings changed. Keep the live bindings.
+                    await self._refresh_service_mapping(primary_id)
+                    if retired_service_rows:
+                        await self._publish_group_status(primary_id, "removed", rows=retired_service_rows)
+                    await self._publish_group_status(primary_id, "active")
+                    active.replace_responses(fresh_configs, template.server_header, resources)
+                    live_keys = proposed
+                    changed = False
+                if not switch and self._port_fwd and self._port_fwd.policy_changed(primary_id, policy):
                     if not await self._port_fwd.add_forwards(
                         primary_id, bind_address, active.port_remaps, exposed_ports=ports, policy=policy,
                     ):
@@ -1145,7 +1218,7 @@ class MimicOrchestrator:
                         self._mdns_degraded.add(primary_id)
             if not changed:
                 active.replace_resources(resources)
-                return False
+                return inventory_changed or switched
             owner = active_ids_by_port.get(next(iter(credentials_by_port), None))
             if (
                 live_keys == proposed == prior.keys()
@@ -1406,7 +1479,9 @@ class MimicOrchestrator:
             shapes = set()
             for candidate in self._build_port_configs(profiles, template):
                 material = observations.get(int(candidate["port"]))
-                if not material or (await check(candidate, material, None, "")).depth < 2:
+                if not material or (await check(
+                    candidate, material, None, "", source_ip=template.source_ip,
+                )).depth < 2:
                     continue
                 ready = True
                 if candidate.get("routes"):
@@ -1434,6 +1509,7 @@ class MimicOrchestrator:
 
         # Build port configs for the mimic decoy
         port_configs = self._build_port_configs(profiles, template)
+        await self._add_advertised_broker(device_id, template.source_ip, port_configs)
         if not port_configs:
             self._ip_manager.release_reservation(virtual_ip)
             logger.warning("No usable ports for mimic device %d", device_id)
@@ -2708,16 +2784,50 @@ class MimicOrchestrator:
             "decoy_ids": decoy_ids,
         }
 
+    async def _broker_observed(self, device_id: int | None, ip: str) -> bool:
+        """Require fresh, unambiguous service metadata for this source."""
+        if not self._native_host or not self._deployment_secret or device_id is None:
+            return False
+        rows = await self._db.execute_fetchall(
+            """SELECT o.mdns_records_json FROM host_observations o JOIN devices d ON d.id=o.device_id
+               WHERE d.id=? AND d.ip_address=? AND d.is_online=1
+                 AND julianday(o.observed_at) BETWEEN julianday('now','-2 days') AND julianday('now')""",
+            (device_id, ip),
+        )
+        if not rows or not rows[0][0]:
+            return False
+        try:
+            data = json.loads(rows[0][0])
+        except (TypeError, ValueError, RecursionError):
+            return False
+        if not isinstance(data, dict) or data.get("ip") != ip:
+            return False
+        kinds = {r.kind for r in ServiceRecord.unpack(data.get("records")) if r.port == 1883}
+        return kinds == {"_mqtt._tcp"}
+
+    async def _add_advertised_broker(self, device_id: int, ip: str, configs: list[dict]) -> None:
+        """Add only a sibling of an eligible host, without contacting the broker."""
+        if configs and not any(c["port"] == 1883 for c in configs):
+            if await self._broker_observed(device_id, ip):
+                configs.append({
+                    "port": 1883, "protocol": "tcp", "service_name": get_service_name(1883),
+                    "mqtt": True, "protocol_banner": "",
+                })
+
     def _build_port_configs(
         self, profiles: list, template: MimicTemplate,
     ) -> list[dict]:
         """Build port configs for MimicDecoy from profiles and template."""
-        return self._port_configs_for_profiles(profiles, template.routes)
+        return self._port_configs_for_profiles(
+            profiles, template.routes,
+            allow_paired_ftp=self._native_host and bool(self._deployment_secret),
+        )
 
     @staticmethod
     def _port_configs_for_profiles(
         profiles: list,
         routes: list,
+        *, allow_paired_ftp: bool = False,
     ) -> list[dict[str, Any]]:
         """Build one TCP listener configuration per advertised port."""
         configs: list[dict] = []
@@ -2753,7 +2863,7 @@ class MimicOrchestrator:
             }
             if profile.http_server_header:
                 config["server_header"] = profile.http_server_header
-            if profile.tls_cn or port in {443, 8443, 993, 995, 8883}:
+            if profile.tls_cn or profile.tls_not_after or port in {443, 8443, 993, 995, 8883}:
                 config["tls"] = True
 
             if port in routes_by_port:
@@ -2767,6 +2877,15 @@ class MimicOrchestrator:
                     "body": profile.http_body_snippet or "",
                 }]
             elif profile.protocol_version:
+                if (
+                    allow_paired_ftp and port == 21 and profile.protocol_version.startswith("220-")
+                ):
+                    # The summary is only a first line. Withhold this row
+                    # unless the gate can verify the entire greeting.
+                    config["protocol_banner"] = ""
+                    config["requires_continuation"] = True
+                    configs.append(config)
+                    continue
                 if _CONTINUATION_REPLY.match(profile.protocol_version):
                     logger.debug(
                         "Skipping mimic listener for port %d: multi-line greeting",
@@ -2831,6 +2950,10 @@ class MimicOrchestrator:
                 ]
                 if valid_routes:
                     config["routes"] = valid_routes
+            if port == 1883 and raw_config.get("mqtt") is True:
+                config["mqtt"] = True
+            if port == 21 and raw_config.get("requires_continuation") is True:
+                config["requires_continuation"] = True
             banner = raw_config.get("protocol_banner")
             if "routes" not in config and isinstance(banner, str):
                 config["protocol_banner"] = banner
@@ -3057,20 +3180,27 @@ class MimicOrchestrator:
         has_response = False
         for config in configs:
             port = int(config["port"])
-            result = await check(config, resources.get(port, {}), identity, hostname)
+            if config.get("mqtt") and not await self._broker_observed(device_id, source_ip):
+                result = Assessment(0, None, "No current broker announcement")
+            else:
+                result = await check(
+                    config, resources.get(port, {}), identity, hostname,
+                    source_ip=source_ip if self._native_host else None,
+                )
             if result.depth < 2:
                 resources.pop(port, None)
                 if self._native_host:
                     silent = not config.get("routes") and not config.get("protocol_banner")
                     if silent and port in (445, 3389):
                         result = Assessment(1, None, "Connection alerts only")
-                    elif silent:
+                    elif silent and result.waiting:
                         result = Assessment(0, None, "No supported response observed")
                     elif result.waiting:
                         waiting_ports.add(port)
                     else:
                         result = Assessment(0, None, result.reason)
-            else:
+            elif not config.get("mqtt"):
+                # A companion service cannot qualify the primary host on its own.
                 has_response = True
             if result.depth == 0:
                 withheld.add(port)

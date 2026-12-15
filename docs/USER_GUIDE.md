@@ -1092,7 +1092,15 @@ For example, a host with four services can show three copied. The fourth
 stays in the list with its reason. You can still see past activity on that
 service. A new host waits for at least one verified response before it takes
 an address. Running Scouts twice in a row won't shorten the daily interval
-between observations.
+between observations. Allow at least 24 hours and the next scheduled
+check while the source device and sensor are both awake.
+
+A saved web page can depend on other files. If a supported image or style
+sheet is missing, the service shows **Not copied** until the sensor can
+verify those files. An incomplete multi-line FTP greeting also keeps that
+service offline. An MQTT service can join a verified host when the source
+advertises it on Bonjour. It refuses connections and provides no messaging
+or subscriptions.
 
 On Wi-Fi, the fake hosts share the sensor's hardware address. This Linux
 build also shares the sensor's hardware address on Ethernet.

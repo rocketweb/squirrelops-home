@@ -43,7 +43,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -218,6 +218,7 @@ class HostSnapshot:
     dhcp: Observation
     dns: Observation
     ipv6: Observation
+    host_replies: list = field(default_factory=list, repr=False, compare=False)
 
     @classmethod
     def unknown(cls, reason: str, gateway_ip: str | None = None) -> HostSnapshot:
@@ -838,7 +839,10 @@ class SidecarHostObserver:
         except Exception as exc:
             logger.warning("Network identity observation failed: %s", type(exc).__name__)
             return HostSnapshot.unknown("network helper call failed")
-        return snapshot_from_sidecar(raw, neighbors)
+        snapshot = snapshot_from_sidecar(raw, neighbors)
+        if isinstance(raw, dict) and isinstance(raw.get("host_replies"), list):
+            snapshot = replace(snapshot, host_replies=raw["host_replies"])
+        return snapshot
 
 
 def snapshot_from_sidecar(raw: Any, neighbors: Mapping[str, str]) -> HostSnapshot:
@@ -1115,6 +1119,13 @@ class NetworkIdentityMonitor:
                 await self.evaluate(observation, scan_interval=scan_interval)
             except Exception:
                 logger.exception("Network identity evaluation failed for %s", observation.kind)
+        if arp_trusted and snapshot.host_replies:
+            from squirrelops_home_sensor.network.host_policy import record_replies
+
+            try:
+                await record_replies(self._db, snapshot.host_replies, neighbors)
+            except Exception:
+                logger.exception("Could not store host reply observations")
         return others
 
     async def _observe_host(self, neighbors: Mapping[str, str]) -> HostSnapshot:

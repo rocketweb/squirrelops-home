@@ -23,7 +23,24 @@ class Session:
     auth_present: bool | None = None
     agent: str | None = None
     host: str | None = None
+    reported_client: str | None = None
+    operation: str | None = None
     _row: tuple | None = field(default=None, repr=False)
+
+    def identification(self, data: bytes) -> None:
+        """Only keep a recognized family from a complete SSH identification line."""
+        line, end, _ = data[:255].partition(b"\n")
+        if end and re.fullmatch(rb"SSH-(?:2\.0|1\.99)-[!-~]+(?: [ -~]*)?\r?", line):
+            self.operation = "ssh.identification"
+            family = re.split(rb"[_/ -]", line.split(b"-", 2)[2], maxsplit=1)[0]
+            self.reported_client = {
+                b"openssh": "OpenSSH",
+                b"paramiko": "Paramiko",
+                b"libssh": "libssh",
+                b"libssh2": "libssh2",
+                b"putty": "PuTTY",
+                b"asyncssh": "AsyncSSH",
+            }.get(family.lower())
 
     def http(self, method: str, headers: dict[str, str], address: str, hostname: str | None):
         if method in {
@@ -39,13 +56,32 @@ class Session:
         }:
             self.method = method
         self.auth_present = bool(headers.get("authorization", "").strip())
+        # Client claims are untrusted. Only fixed labels may reach an alert.
+        self.agent = self.reported_client = None
+        value = headers.get("user-agent", "")
+        if "\n" in value or "\r" in value:
+            value = ""
         # Retain only a recognized product family and numeric version.
         agent = re.match(
             r"(?i)(?:mozilla|wget|curl|python-requests|httpx|go-http-client|okhttp)/[0-9.]{1,24}(?=\s|$)",
-            headers.get("user-agent", ""),
+            value,
         )
         if agent:
             self.agent = agent[0]
+            self.reported_client = {
+                "mozilla": "Browser-like",
+                "curl": "curl",
+                "wget": "Wget",
+                "python-requests": "Requests",
+                "httpx": "HTTPX",
+                "go-http-client": "Go HTTP client",
+                "okhttp": "OkHttp",
+            }.get(agent[0].partition("/")[0].lower())
+        for product in ("Nmap", "masscan", "ZGrab"):
+            if re.search(r"(?i)(?:^|[ (])" + product + r"(?=[ /);]|$)", value[:256]):
+                self.agent = self.reported_client = product
+                break
+        self.host = None
         host = headers.get("host", "")
         name = host.partition(":")[0].lower().rstrip(".")
         allowed = {address}

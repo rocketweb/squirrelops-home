@@ -32,6 +32,7 @@ from squirrelops_home_sensor.db.versions import (
     CAPTURES_VERSION,
     DEPTH_VERSION,
     POLICY_VERSION,
+    REPLIES_VERSION,
 )
 
 logger = logging.getLogger(__name__)
@@ -3632,6 +3633,24 @@ async def _apply_service_fields(db: aiosqlite.Connection) -> None:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+_REPLY_COLUMNS = ("reply_ip", "reply_mac", "udp_checked", "echo_checked")
+
+
+async def _probe_replies(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "host_observations", _REPLY_COLUMNS)
+
+
+@_migration(
+    version=REPLIES_VERSION,
+    name="local_host_replies" if REPLIES_VERSION >= 9000 else "host_replies",
+    probe=_probe_replies,
+)
+async def _apply_replies(db: aiosqlite.Connection) -> None:
+    for field in _REPLY_COLUMNS:
+        if not await _column_exists(db, "host_observations", field):
+            await db.execute(f"ALTER TABLE host_observations ADD COLUMN {field} TEXT")
+
+
 async def _probe_attempt(db: aiosqlite.Connection) -> list[str]:
     return await _need_columns(db, "decoy_connections", ("http_auth_present",))
 
@@ -3748,6 +3767,7 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (DEPTH_VERSION, _apply_service_fields),
     (POLICY_VERSION, _apply_policy),
     (ATTEMPT_VERSION, _apply_attempt),
+    (REPLIES_VERSION, _apply_replies),
 ]
 
 

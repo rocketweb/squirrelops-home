@@ -8,9 +8,10 @@ from dataclasses import dataclass
 
 from squirrelops_home_sensor.decoys.types.mimic import _MimicEndpoint
 from squirrelops_home_sensor.scouts import responders
+from squirrelops_home_sensor.scouts.assets import complete_page
 from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND, ROOT
 from squirrelops_home_sensor.scouts.identity import HostIdentity
-from squirrelops_home_sensor.scouts.replay import Resource, compare
+from squirrelops_home_sensor.scouts.replay import Resource, compare, rewritten_entity
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ def _matches_http(
 
     def entity(fields, raw):
         if re.search(rb"(?im)^content-type: (text/|application/(?:json|xml|javascript))", fields):
-            return rewrite(raw)
+            return rewritten_entity(fields, raw, rewrite)
         return raw
 
     body = entity(source, body)
@@ -94,7 +95,12 @@ def _matches_http(
 
 
 async def check(
-    config: dict, resources: dict[str, Resource], identity: HostIdentity | None, hostname: str
+    config: dict,
+    resources: dict[str, Resource],
+    identity: HostIdentity | None,
+    hostname: str,
+    *,
+    source_ip: str | None = None,
 ) -> Assessment:
     """Exercise a fresh, unadvertised instance of the same endpoint implementation."""
     http = bool(config.get("routes"))
@@ -102,8 +108,26 @@ async def check(
     conversation = (
         responders.select({k: v.data for k, v in resources.items()}) if not http else None
     )
+    mqtt = config.get("mqtt") is True and config["port"] == 1883
+    if mqtt:
+        conversation = responders.MQTT()
+        if http or not conversation.gate(resources).accepted:
+            return Assessment(0, None, "Conflicting broker service evidence")
+    if config.get("requires_continuation") and (
+        key not in resources
+        or not resources[key].data.startswith(b"220-")
+        or not responders.complete_greeting(resources[key].data)
+    ):
+        return Assessment(0, None, "Waiting for a complete multi-line greeting")
     if key not in resources and not conversation:
         return Assessment(1, None, "Waiting for matching observations", waiting=True)
+    if http and source_ip:
+        scheme = "https" if config.get("tls") else "http"
+        try:
+            if not complete_page(f"{scheme}://{source_ip}:{config['port']}", resources):
+                return Assessment(0, None, "Missing a matching page resource")
+        except ValueError:
+            return Assessment(0, None, "Could not verify page resources")
     endpoint = _MimicEndpoint(
         bind_ip="127.0.0.1",
         port=config["port"],
@@ -116,6 +140,7 @@ async def check(
         advertised_hostname=hostname,
     )
     endpoint.resources = resources
+    endpoint.mqtt = mqtt
     endpoint.identity = identity
     failed = Assessment(1, None, "The saved response did not match in a local check")
     try:
@@ -125,6 +150,16 @@ async def check(
             async def request(data: bytes) -> bytes:
                 return await _round_trip(endpoint.bind_port, data)
 
+            if mqtt:
+                # Local clean sessions with empty client IDs. No packet
+                # from this check ever goes to a source broker.
+                for example, expected in (
+                    (b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x00\x00\x00", b"\x20\x02\x00\x05"),
+                    (b"\x10\x0d\x00\x04MQTT\x05\x02\x00\x00\x00\x00\x00", b"\x20\x03\x00\x87\x00"),
+                ):
+                    if await request(example) != expected:
+                        return failed
+                return Assessment(3, "client", "Broker refusals verified locally")
             if http:
                 for probe, resource in resources.items():
                     if probe == NOT_FOUND:
@@ -157,7 +192,9 @@ async def check(
                         b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: invalid\r\n\r\n"
                     )
                     if not _matches_http(
-                        ROOT, resources[ROOT], reply,
+                        ROOT,
+                        resources[ROOT],
+                        reply,
                         lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),
                         None,
                     ):

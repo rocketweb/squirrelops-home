@@ -78,16 +78,18 @@ async def test_policy_follows_current_source_only(mimic_setup, db):
     assert await orch.evaluate_and_deploy() == 1
     (key,) = orch._active_mimics
     assert await policy_for(db, key) == HostPolicy()
+    await db.execute("UPDATE devices SET mac_address='00:00:5e:00:53:08' WHERE id=1")
     now = datetime.now(UTC)
     await db.execute(
         """INSERT INTO host_observations
-       (device_id,observed_at,policy_ip,policy_checked,closed_tcp,closed_udp,answers_echo)
-       SELECT id,?,ip_address,?,'reset','unreachable',0 FROM devices WHERE id=1""",
-        (now.isoformat(), now.isoformat()),
+       (device_id,observed_at,policy_ip,policy_checked,closed_tcp,closed_udp,answers_echo,reply_ip,reply_mac,udp_checked,echo_checked)
+       SELECT id,?,ip_address,?,'reset','unreachable',0,ip_address,mac_address,?,? FROM devices WHERE id=1""",
+        (now.isoformat(),) * 4,
     )
     assert await policy_for(db, key) == HostPolicy("reset", "unreachable", False)
     await db.execute(
-        "UPDATE host_observations SET policy_checked=?", ((now - timedelta(days=3)).isoformat(),)
+        "UPDATE host_observations SET policy_checked=?,udp_checked=?,echo_checked=?",
+        ((now - timedelta(days=3)).isoformat(),) * 3,
     )
     assert await policy_for(db, key) == HostPolicy()
     await db.execute(
@@ -270,3 +272,225 @@ async def test_every_response_failing_removes_alias_but_retains_record(
         )
     )[0]
     assert tuple(status) == ("stopped", 0, "Comparison failed", None)
+
+
+async def test_reply_evidence_is_bound_to_source_and_expires_separately(mimic_setup, db):
+    from squirrelops_home_sensor.network.host_policy import record_replies
+
+    lab = mimic_setup
+    assert await lab.orchestrator.evaluate_and_deploy() == 1
+    (key,) = lab.orchestrator._active_mimics
+    source = lab.engine.get_profiles_for_device.return_value[0].ip_address
+    mac = "00:00:5e:00:53:08"
+    await db.execute("UPDATE devices SET mac_address=? WHERE id=1", (mac,))
+    udp = {"ip": source, "mac": mac, "kind": "udp"}
+    echo = udp | {"kind": "echo"}
+    await record_replies(db, [udp], {source: "00:00:5e:00:53:09"})
+    assert await policy_for(db, key) == HostPolicy()
+    await record_replies(db, [udp, echo], {source: mac})
+    assert await policy_for(db, key) == HostPolicy(udp="unreachable")
+    assert tuple(
+        (await db.execute_fetchall("SELECT closed_udp,answers_echo FROM host_observations"))[0]
+    ) == ("unreachable", 1)
+    await db.execute("UPDATE host_observations SET udp_checked='2001-01-01'")
+    await record_replies(db, [echo], {source: mac})
+    assert await policy_for(db, key) == HostPolicy()
+    await record_replies(db, [udp], {source: mac})
+    await db.execute("UPDATE devices SET mac_address='00:00:5e:00:53:09'")
+    assert await policy_for(db, key) == HostPolicy()
+
+
+def test_only_local_icmp_answers_and_no_payload():
+    import ipaddress
+
+    from scapy.all import ICMP, IP, UDP, Ether
+
+    from squirrelops_home_sensor.privileged.network_identity_probe import PassiveIdentityListener
+
+    now = [0]
+    listener = PassiveIdentityListener(clock=lambda: now[0])
+    addr = "192.0.2.50"
+    peer = "192.0.2.11"
+    mac = "00:00:5e:00:53:08"
+    net = ipaddress.ip_network("192.0.2.0/24")
+    listener.local_ipv4 = addr
+    reply = Ether(src=mac, dst="00:00:5e:00:53:02") / IP(src=peer, dst=addr)
+    echo = reply / ICMP(type=0) / b"ignored"
+    failure = reply / ICMP(type=3, code=3)
+    for packet in [
+        Ether(src=mac, dst="00:00:5e:00:53:02") / IP(src=peer, dst="192.0.2.51") / ICMP(type=0),
+        failure / IP(src=addr, dst="192.0.2.52") / UDP(),
+        failure / IP(src=peer, dst=addr) / UDP(),
+        reply / ICMP(type=8),
+    ]:
+        listener.record(packet)
+    assert listener.take_answers(net) == []
+    listener.record(echo)
+    listener.record(echo)
+    listener.record(failure / IP(src=addr, dst=peer) / UDP() / b"ignored")
+    assert listener.take_answers(net) == [dict(ip=peer, mac=mac, kind=k) for k in ("echo", "udp")]
+    assert listener.take_answers(net) == []
+    listener.record(echo)
+    now[0] = 601
+    assert listener.take_answers(net) == []
+
+
+async def test_primary_removal_keeps_address_and_rekeys_existing_sibling(mimic_setup, db):
+    from dataclasses import replace
+
+    from squirrelops_home_sensor.network.port_forward import PortForwardManager
+    from squirrelops_home_sensor.scouts.templates import MimicTemplateGenerator
+
+    lab = mimic_setup
+    orch = lab.orchestrator
+    ops = AsyncMock()
+    ops.setup_port_forwards.return_value = True
+    orch._port_fwd = PortForwardManager(ops)
+    orch._template_gen = MimicTemplateGenerator()
+    base = lab.engine.get_profiles_for_device.return_value[0]
+    other = replace(base, port=8000)
+    lab.engine.get_mimic_candidates.return_value = [base, other]
+    assert await orch.evaluate_and_deploy() == 1
+    enable(lab)
+    (owner,) = orch._active_mimics
+    before = orch._active_mimics[owner]
+    rows = await db.execute_fetchall("SELECT id,port FROM decoys WHERE id<>?", (owner,))
+    new, port = rows[0]
+    from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
+    from squirrelops_home_sensor.decoys.deep.narrative import InteractionEvidence
+
+    store = NarrativeStore(db, exclude_from_grading=lambda _, port: port == 1234)
+    evidence = InteractionEvidence(method="GET", path="/")
+
+    async def visit(decoy_id, peer_port):
+        return await store.observe_mimic(
+            decoy_id=decoy_id, source_ip="192.0.2.246", source_port=peer_port, evidence=evidence
+        )
+
+    await visit(owner, 4321)
+    survivor = replace(base, port=port, scouted_at="2026-01-02T00:00:00Z")
+    lab.engine.get_profiles_for_device.return_value = [survivor]
+    await orch.evaluate_and_deploy()
+    assert orch._active_mimics[owner] is before
+    survivor.scouted_at = "2026-01-03T00:00:00Z"
+    await orch.evaluate_and_deploy()
+    assert set(orch._active_mimics) == {new}
+    assert await store.get(owner, "192.0.2.246") is None
+    await visit(new, 1234)
+    assert (await visit(new, 4322)).observation_count == 2
+    assert orch._active_mimics[new].bind_address == before.bind_address
+    assert set(orch._active_mimics[new].port_remaps) == {port}
+    assert not before.started
+    assert {t["decoy_id"] for t in await orch.self_test_targets()} == {new}
+    lab.ip_manager.remove_alias.assert_not_called()
+    lab.ip_manager.add_alias.assert_awaited_once()
+    assert set(orch._port_fwd._rules) == {new}
+    assert set(orch._port_fwd._protected_endpoints) == {new}
+    assert [r["from_port"] for r in ops.setup_port_forwards.call_args.kwargs["rules"]] == [port]
+    retired = await db.execute_fetchall("SELECT id FROM decoys WHERE retired_at IS NOT NULL")
+    assert [r[0] for r in retired] == [owner]
+
+
+async def test_duplicate_inventory_and_overlapping_passes_cannot_approve_one_reply(
+    mimic_setup, db, monkeypatch
+):
+    import asyncio
+
+    engine = ScoutEngine(db)
+    profile = mimic_setup.engine.get_mimic_candidates.return_value[0]
+    target = cap.Target(1, profile.ip_address, profile.port)
+    engine.pending_targets = frozenset([target])
+    attempts = []
+
+    async def http(p, *args, **kwargs):
+        if p._samples is not None:
+            attempts.append(p.port)
+            p._samples[cap.ROOT] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(engine, "_probe_http", http)
+    ports = {(1, target.ip): [target.port, target.port]}
+    await asyncio.gather(engine.scout_all(ports), engine.scout_all(ports))
+    assert attempts == [target.port]
+    assert not await cap.approved(db, 1, target.ip)
+
+
+async def announce(db, ip, port, *kinds, stale=False):
+    import json
+
+    records = [{"kind": kind, "port": port, "properties": {}} for kind in kinds]
+    await db.execute(
+        """INSERT INTO host_observations(device_id,observed_at,mdns_records_json)
+        VALUES(1,datetime('now',?),?) ON CONFLICT(device_id) DO UPDATE SET
+        mdns_records_json=excluded.mdns_records_json, observed_at=excluded.observed_at""",
+        ("-3 days" if stale else "-1 minute", json.dumps({"ip": ip, "records": records})),
+    )
+
+
+async def test_broker_requires_qualified_host_and_current_announcement(mimic_setup, db):
+    lab = mimic_setup
+    orch = enable(lab)
+    ip = lab.engine.get_profiles_for_device.return_value[0].ip_address
+    assert not await orch._broker_observed(1, ip)
+    for wrong, kinds, stale in [
+        ("192.0.2.172", ["_mqtt._tcp"], False),
+        (ip, ["_mqtt._tcp", "_http._tcp"], False),
+        (ip, ["_mqtt._tcp"], True),
+    ]:
+        await announce(db, wrong, 1883, *kinds, stale=stale)
+        assert not await orch._broker_observed(1, ip)
+    await announce(db, ip, 1883, "_mqtt._tcp")
+    assert await orch._broker_observed(1, ip)
+    assert await orch.evaluate_and_deploy() == 0
+    lab.ip_manager.allocate_verified.assert_not_called()
+    target = cap.Target(1, ip, 8080)
+    for _ in range(2):
+        await cap.observe(db, target, cap.ROOT, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest")
+    assert await orch.evaluate_and_deploy() == 1
+    (owner,) = orch._active_mimics
+    assert set(orch._active_mimics[owner].port_remaps) == {8080, 1883}
+    await orch.stop_all()
+    await announce(db, ip, 1883, "_mqtt._tcp", stale=True)
+    assert await orch.resume_active() == 1
+    assert set(orch._active_mimics[owner].port_remaps) == {8080}
+    assert {t["advertised_port"] for t in await orch.self_test_targets()} == {8080}
+
+
+@pytest.mark.parametrize(
+    "kind,stale,https",
+    [("_https._tcp", False, True), ("_http._tcp", False, False), ("_http._tcp", True, None)],
+)
+async def test_announced_web_service_reuses_one_inventory_connection(
+    mimic_setup, db, monkeypatch, kind, stale, https
+):
+    engine = ScoutEngine(db)
+    ip = mimic_setup.engine.get_profiles_for_device.return_value[0].ip_address
+    engine.pending_targets = frozenset([cap.Target(1, ip, 631)])
+    await announce(db, ip, 631, kind, stale=stale)
+    http, tls, banner = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(engine, "_probe_http", http)
+    monkeypatch.setattr(engine, "_probe_tls", tls)
+    monkeypatch.setattr(engine, "_probe_protocol", banner)
+    await engine.scout_all({(1, ip): [631]})
+    tls.assert_not_called()
+    if https is None:
+        http.assert_not_called()
+    else:
+        http.assert_awaited_once()
+        assert http.await_args.kwargs["use_tls"] is https
+        banner.assert_not_called()
+
+
+async def test_silent_refresh_keeps_last_success_only_on_same_address(mimic_setup, db):
+    from dataclasses import replace
+
+    engine = ScoutEngine(db, deployment_secret=b"x" * 32)
+    base = replace(mimic_setup.engine.get_profiles_for_device.return_value[0], port=631)
+    await engine._persist_profile(base)
+    silent = replace(base, http_status=None, http_headers=None, scouted_at="2026-01-02T00:00:00Z")
+    await engine._persist_profile(silent)
+    (current,) = await engine.get_profiles_for_device(1)
+    assert current.http_status == base.http_status and current.scouted_at == base.scouted_at
+    await engine._persist_profile(replace(silent, ip_address="192.0.2.164"))
+    (current,) = await engine.get_profiles_for_device(1)
+    assert current.http_status is None

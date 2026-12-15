@@ -38,7 +38,7 @@ async def due_targets(
     db: aiosqlite.Connection, *, seed: bytes | None = None, now: datetime | None = None,
     pending: frozenset[Target] = frozenset(),
 ) -> set[Target]:
-    """Reuse ordinary discovery only for a selected host and its active services."""
+    """Select active TCP services. The daily allowance belongs to the whole source."""
     if not await db.execute_fetchall(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_captures'"
     ):
@@ -59,7 +59,7 @@ async def due_targets(
            )
            SELECT s.device_id,s.ip,s.port,max(c.attempted_at)
            FROM selected s LEFT JOIN service_captures c ON c.device_id=s.device_id
-             AND c.source_ip=s.ip AND c.port=s.port AND c.transport='tcp'
+             AND c.source_ip=s.ip AND c.transport='tcp'
            GROUP BY s.device_id,s.ip,s.port
            HAVING max(c.attempted_at) IS NULL OR max(c.attempted_at)<=?""",
         (json.dumps([(t.device_id,t.ip,t.port) for t in pending if t.transport=="tcp"]), before),
@@ -85,6 +85,7 @@ async def record_sample(
     *,
     sample: int = 1,
     spans: str | None = None,
+    captured_at: str | None = None,
 ) -> bool:
     """A failed or oversized observation cannot displace a complete sample."""
     if sample not in (1, 2) or not 1 <= len(probe) <= 2048:
@@ -154,8 +155,8 @@ async def record_sample(
             (
                 *key,
                 target.ip,
-                now,
-                now,
+                captured_at or now,
+                captured_at or now,
                 request,
                 response,
                 hashlib.sha256(response).hexdigest(),
@@ -185,18 +186,30 @@ async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: byt
     from squirrelops_home_sensor.scouts.replay import compare
 
     async with transaction(db, label="compare service samples"):
-        prior = (await samples_for(db, target)).get(probe, {})
         if not raw or len(raw) > MAX_RESOURCE_BYTES:
             await record_sample(db, target, probe, None, sample=2)
             return
-        reference = prior.get(2, prior.get(1))
-        spans = compare(probe, reference, raw) if reference else None
+        # Preserve when the reference was actually observed. Promotion
+        # must not turn the older sample into a new observation.
+        rows = await db.execute_fetchall(
+            """SELECT response_bytes,response_sha256,captured_at FROM service_captures
+               WHERE device_id=? AND source_ip=? AND port=? AND transport=?
+                 AND probe=? AND sample=2 AND response_bytes IS NOT NULL""",
+            (target.device_id,target.ip,target.port,target.transport,probe),
+        )
+        spans = None
+        if rows:
+            reference, digest, observed_at = rows[0]
+            if observed_at and hashlib.sha256(reference).hexdigest() == digest:
+                spans = compare(probe, reference, raw)
         if not await record_sample(db, target, probe, raw, sample=2):
             return
-        if spans is not None and reference is not None:
+        if spans is not None:
             # Retain the distinct inputs. Span offsets are identical in both
             # observations, and sample 1 remains the verified replay base.
-            await record_sample(db, target, probe, reference, spans=json.dumps(spans))
+            await record_sample(
+                db, target, probe, reference, spans=json.dumps(spans), captured_at=observed_at,
+            )
 
 
 async def approved(

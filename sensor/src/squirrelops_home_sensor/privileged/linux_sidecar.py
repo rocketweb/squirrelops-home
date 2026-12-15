@@ -885,6 +885,8 @@ class LinuxNetworkHelperServer:
             if params:
                 raise ValueError("observe_network_identity does not accept parameters")
             interface = self._effective_interface(None)
+            if self.native and self._verified and isinstance(self.network_identity, NetworkIdentityProbe):
+                self.network_identity.limit_replies_to(self._verified["sensor_ip"])
             return await self.network_identity.observe(interface, self.allowed_subnet)
         if method == "mdns_browse":
             return await self._mdns_browse(params)

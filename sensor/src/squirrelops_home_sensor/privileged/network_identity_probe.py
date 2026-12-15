@@ -199,6 +199,9 @@ class PassiveIdentityListener:
         self._clock = clock
         self._dhcp = _SightingTable(MAX_DHCP_SERVERS)
         self._routers = _SightingTable(MAX_ROUTERS)
+        self.local_ipv4: str | None = None
+        self._answers: OrderedDict[tuple[str,str,str],float] = OrderedDict()
+        self._lock = threading.Lock()
 
     def record(self, packet: Any) -> None:
         try:
@@ -208,6 +211,8 @@ class PassiveIdentityListener:
 
     def _record(self, packet: Any) -> None:
         now = self._clock()
+        if self.local_ipv4 and self._record_answer(packet, now):
+            return
         answer = dhcp_server_answer(packet)
         if answer is not None:
             server, mac = answer
@@ -217,6 +222,46 @@ class PassiveIdentityListener:
         if advertisement is not None:
             address, mac, lifetime = advertisement
             self._routers.record(address, mac, now + _router_retention(lifetime))
+
+    def _record_answer(self, packet: Any, now: float) -> bool:
+        """Only replies to this sensor. Never retain payloads or quoted datagrams."""
+        from scapy.all import ICMP, IP, Ether
+
+        if Ether not in packet or IP not in packet:
+            return False
+        outer = packet[IP]
+        reply = outer.payload
+        if not isinstance(reply, ICMP) or outer.dst != self.local_ipv4:
+            return False
+        if (reply.type, reply.code) == (0, 0):
+            kind = "echo"
+        elif (reply.type, reply.code) == (3, 3):
+            # Ignore gateway errors and messages about unrelated traffic.
+            inner = reply.payload
+            if not isinstance(inner, IP) or (
+                inner.src != self.local_ipv4 or inner.dst != outer.src or inner.proto != 17
+            ):
+                return False
+            kind = "udp"
+        else:
+            return False
+        key = (str(outer.src), str(packet[Ether].src).lower(), kind)
+        with self._lock:
+            self._answers[key] = now
+            self._answers.move_to_end(key)
+            if len(self._answers) > 128:
+                self._answers.popitem(last=False)
+        return True
+
+    def take_answers(self, subnet: ipaddress.IPv4Network) -> list[dict[str, str]]:
+        with self._lock:
+            answers, self._answers = self._answers, OrderedDict()
+        cutoff = self._clock() - 600
+        return [
+            {"ip": ip, "mac": mac, "kind": kind}
+            for (ip, mac, kind), stamp in answers.items()
+            if stamp >= cutoff and ipaddress.IPv4Address(ip) in subnet and ip != self.local_ipv4
+        ]
 
     def dhcp_servers(self) -> list[dict[str, str | None]]:
         current = self._dhcp.current(self._clock())
@@ -322,6 +367,10 @@ class NetworkIdentityProbe:
         self._listening_since: float | None = None
         self._solicited = False
 
+    def limit_replies_to(self, address: str) -> None:
+        # The helper supplies only its own verified primary interface IP.
+        self._listener.local_ipv4 = str(ipaddress.IPv4Address(address))
+
     async def observe(
         self, interface: str, allowed_subnet: ipaddress.IPv4Network
     ) -> dict[str, Any]:
@@ -350,6 +399,8 @@ class NetworkIdentityProbe:
             "gateway_ip": gateway,
             "resolvers": resolvers,
             "ipv6_routers": self._listener.routers(),
+            **({"host_replies": self._listener.take_answers(allowed_subnet)}
+               if self._listener.local_ipv4 else {}),
             "ipv6_listening_seconds": max(0.0, self._clock() - self._listening_since),
             "dhcp": {"servers": servers},
         }
@@ -376,9 +427,15 @@ class NetworkIdentityProbe:
         loop = asyncio.get_running_loop()
         started = threading.Event()
         try:
+            expression = LISTENER_FILTER
+            if self._listener.local_ipv4:
+                expression += (
+                    f" or (icmp and dst host {self._listener.local_ipv4}"
+                    " and (icmp[0] == 0 or (icmp[0] == 3 and icmp[1] == 3)))"
+                )
             sniffer = self._sniffer_factory(
                 iface=interface,
-                filter=LISTENER_FILTER,
+                filter=expression,
                 prn=self._listener.record,
                 store=False,
                 promisc=False,

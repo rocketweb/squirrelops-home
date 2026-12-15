@@ -7,10 +7,10 @@ observations, and event logging.
 
 from __future__ import annotations
 
-from squirrelops_home_sensor.db.versions import ATTEMPT_VERSION
+from squirrelops_home_sensor.db.versions import REPLIES_VERSION
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = ATTEMPT_VERSION
+SCHEMA_VERSION = REPLIES_VERSION
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [

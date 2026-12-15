@@ -107,6 +107,8 @@ class MDNSBrowser:
     ) -> None:
         self._browse_timeout = browse_timeout
         self._service_types = service_types or BROWSE_SERVICE_TYPES
+        if service_types is None and os.environ.get("SQUIRRELOPS_NATIVE") == "1":
+            self._service_types = [*BROWSE_SERVICE_TYPES, "_https._tcp.local.", "_mqtt._tcp.local."]
         self._delegate_to_helper = delegate_to_helper
 
     async def browse(self) -> list[MDNSResult]:

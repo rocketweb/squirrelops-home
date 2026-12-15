@@ -151,3 +151,14 @@ async def test_dynamic_samples_are_distinct_and_rehydrate(storage):
     assert (
         await storage.execute_fetchall("SELECT request_bytes FROM service_captures WHERE sample=1")
     )[0][0] == b"GET /"
+
+
+async def test_promotion_retains_actual_observation_times(storage):
+    response=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    stamp="2026-01-01T12:00:00+00:00"
+    await cap.record_sample(storage,HOST,cap.ROOT,response,sample=2,captured_at=stamp)
+    await cap.observe(storage,HOST,cap.ROOT,response)
+    first,second=await storage.execute_fetchall("SELECT captured_at FROM service_captures ORDER BY sample")
+    assert first[0]==stamp and second[0]!=stamp
+    sibling=cap.Target(HOST.device_id,HOST.ip,8080)
+    assert not await cap.due_targets(storage,pending=frozenset({HOST,sibling}))

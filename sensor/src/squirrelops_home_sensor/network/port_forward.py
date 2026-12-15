@@ -242,6 +242,19 @@ class PortForwardManager:
         return False
 
     @_serialized_mutation
+    async def transfer_owner(self, old: int, new: int, address: str) -> None:
+        """Rekey one host without touching the verified kernel mapping."""
+        if (
+            self._protected_endpoints.get(old, {}).get("ip") != address
+            or old not in self._rules
+            or new in self._protected_endpoints
+            or new in self._rules
+        ):
+            raise ValueError("Unexpected forwarding owner during service promotion")
+        self._protected_endpoints[new] = self._protected_endpoints.pop(old)
+        self._rules[new] = self._rules.pop(old)
+
+    @_serialized_mutation
     async def republish(self) -> bool:
         """Reload all private listeners after a verified alias withdrawal."""
         return await self._sync_rules()

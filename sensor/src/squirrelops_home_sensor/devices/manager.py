@@ -1106,7 +1106,6 @@ class DeviceManager:
                          WHERE h.source_device_id=devices.id AND h.retired_at IS NULL
                        )
                        ON CONFLICT(device_id) DO UPDATE SET
-                         closed_udp=NULL, answers_echo=NULL,
                          policy_ip=excluded.policy_ip, policy_checked=excluded.policy_checked,
                          closed_tcp=excluded.closed_tcp""",
                     (now, now, tracked.device_id, ip_address),
