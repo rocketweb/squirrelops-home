@@ -48,6 +48,13 @@ class FakeMimic:
         self.tls_key_pem = tls_key_pem
         self.credentials_by_port = dict(credentials_by_port or {})
 
+    def replace_responses(self, configs, server_header, resources):
+        self.port_configs = configs
+        self.resources = resources
+
+    def replace_resources(self, resources):
+        self.resources = resources
+
     async def start(self):
         dynamic_ports = sorted(
             port for port, bind_port in self._configured_port_remaps.items()
@@ -1420,6 +1427,13 @@ async def test_rescout_reconciles_services_without_replacing_host_identity(
         ssh_profile,
     ]
 
+    # First observation, plus a repeated evaluation of the same cycle.
+    running = mimic_setup.orchestrator._active_mimics[original["id"]]
+    for _ in range(2):
+        assert await mimic_setup.orchestrator.evaluate_and_deploy() == 0
+        assert mimic_setup.orchestrator._active_mimics[original["id"]] is running
+        assert running.started
+    tls_profile.scouted_at = ssh_profile.scouted_at = "2026-01-03T00:00:00Z"
     assert await mimic_setup.orchestrator.evaluate_and_deploy() == 0
 
     rows = list(await (
@@ -2721,3 +2735,45 @@ async def test_self_test_targets_report_restarting_while_lifecycle_is_busy(mimic
         release.set()
         await holder
     assert (target["state"], target["reason"]) == ("restarting", "decoy restarting")
+
+
+
+@pytest.mark.asyncio
+async def test_approved_samples_load_in_place_then_restore_after_restart(mimic_setup, db):
+    from squirrelops_home_sensor.scouts import captures
+
+    orch = mimic_setup.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    primary, original = next(iter(orch._active_mimics.items()))
+    target = next(iter(await captures.due_targets(db)))
+    sample = b"HTTP/1.0 200 OK\r\n\r\nsynthetic extended content"
+    for _ in range(2):
+        await captures.observe(db, target, captures.ROOT, sample)
+    await orch.evaluate_and_deploy()
+    active = orch._active_mimics[primary]
+    assert active is original
+    assert active.resources[target.port][captures.ROOT].data == sample
+    assert await orch.restart_mimic(primary)
+    assert orch._active_mimics[primary].resources[target.port][captures.ROOT].data == sample
+    for table, column in (("decoys", "config"), ("mimic_templates", "routes_json")):
+        rows = await db.execute_fetchall(f"SELECT {column} FROM {table}")
+        assert rows and all("synthetic extended content" not in row[0] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_content_refresh_and_timeout_keep_live_listener(mimic_setup):
+    orch = mimic_setup.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    primary, running = next(iter(orch._active_mimics.items()))
+    template = orch._template_gen.generate()
+    template.routes[0]["body"] = "updated page"
+    await orch.evaluate_and_deploy()
+    assert orch._active_mimics[primary] is running
+    assert running.port_configs[0]["routes"][0]["body"] == "updated page"
+    template.routes.clear()
+    profile = mimic_setup.engine.get_profiles_for_device.return_value[0]
+    profile.http_status = None
+    profile.http_headers = None
+    await orch.evaluate_and_deploy()
+    assert orch._active_mimics[primary] is running
+    assert running.port_configs[0]["routes"][0]["body"] == "updated page"

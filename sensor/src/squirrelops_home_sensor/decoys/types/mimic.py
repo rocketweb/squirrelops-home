@@ -24,6 +24,8 @@ from urllib.parse import parse_qsl
 
 from squirrelops_home_sensor.decoys.tls_identity import server_ssl_context
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
+from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND
+from squirrelops_home_sensor.scouts.replay import Resource
 
 logger = logging.getLogger("squirrelops_home_sensor.decoys.mimic")
 
@@ -82,6 +84,7 @@ class _MimicEndpoint:
         ssl_context: ssl.SSLContext | None = None,
         advertised_hostname: str | None = None,
     ) -> None:
+        self.resources: dict[str, Resource] = {}
         self.bind_ip = bind_ip
         self.port = port
         self.bind_port = bind_port if bind_port is not None else port
@@ -430,7 +433,17 @@ class _MimicEndpoint:
             # Match route
             route = self.routes.get(path) or self.routes.get(path.partition("?")[0])
             method = parts[0]
-            if route and method in ("GET", "HEAD") and (
+            resource = self._resource_for(method, path, route)
+            if resource is not None:
+                root = self.routes.get("/", {})
+                condition = headers.get("if-none-match")
+                writer.write(resource.http_reply(
+                    head=method == "HEAD",
+                    rewrite=lambda data: self._rewrite_resource(data, root),
+                    matches=lambda tag: condition is not None and _matches_validator(condition, tag),
+                ))
+                await writer.drain()
+            elif route and method in ("GET", "HEAD") and (
                 method == "HEAD" or "if-none-match" in headers
             ):
                 await self._send_response(
@@ -611,10 +624,14 @@ class _MimicEndpoint:
 
         try:
             # Send banner
-            banner = self.protocol_banner or ""
-            if banner and not banner.endswith("\r\n"):
-                banner += "\r\n"
-            writer.write(banner.encode("utf-8"))
+            sample = self.resources.get(GREETING)
+            if sample is not None:
+                writer.write(sample.render())
+            else:
+                banner = self.protocol_banner or ""
+                if banner and not banner.endswith("\r\n"):
+                    banner += "\r\n"
+                writer.write(banner.encode("utf-8"))
             await writer.drain()
 
             # Read whatever the client sends (for logging)
@@ -641,6 +658,21 @@ class _MimicEndpoint:
                 await writer.wait_closed()
             except (ConnectionError, OSError, RuntimeError):
                 logger.debug("Mimic banner connection cleanup failed", exc_info=True)
+
+    def _resource_for(self, method: str, path: str, route: dict | None) -> Resource | None:
+        if method not in ("GET", "HEAD") or not self.resources:
+            return None
+        for key in (path, path.partition("?")[0]):
+            resource = self.resources.get(f"http:GET {key}")
+            if resource is not None:
+                return resource
+        # Preserve locally configured routes, including tripwire content.
+        return None if route else self.resources.get(NOT_FOUND)
+
+    def _rewrite_resource(self, data: bytes, route: dict) -> bytes:
+        # Lossless for non-UTF-8 text, including a source's chosen charset.
+        text = data.decode("utf-8", errors="surrogateescape")
+        return self._rewrite_source_identity(text, route).encode("utf-8", errors="surrogateescape")
 
     async def _send_response(
         self, writer: asyncio.StreamWriter, route: dict,
@@ -903,6 +935,7 @@ class MimicDecoy(BaseDecoy):
             bind_address=bind_address,
             decoy_type="mimic",
         )
+        self._resources: dict[int, dict[str, Resource]] = {}
         self._port_configs = port_configs
         self._backend_bind_address = backend_bind_address or bind_address
         self._server_header = server_header
@@ -944,6 +977,27 @@ class MimicDecoy(BaseDecoy):
     def backend_bind_address(self) -> str:
         """Address the listeners actually bind (the advertised IP off Linux)."""
         return self._backend_bind_address
+
+    def replace_responses(
+        self, configs: list[dict], server_header: str | None,
+        resources: dict[int, dict[str, Resource]],
+    ) -> None:
+        """Publish a content-only refresh in a single event-loop turn."""
+        by_port = {config["port"]: config for config in configs}
+        self._port_configs = configs
+        self._server_header = server_header
+        for endpoint in self._endpoints:
+            config = by_port[endpoint.port]
+            endpoint.routes = {r.get("path", "/"): r for r in config.get("routes", [])}
+            endpoint.protocol_banner = config.get("protocol_banner")
+            endpoint.server_header = config.get("server_header") or server_header
+        self.replace_resources(resources)
+
+    def replace_resources(self, resources: dict[int, dict[str, Resource]]) -> None:
+        """Swap complete response tables between requests, leaving sockets bound."""
+        self._resources = resources
+        for endpoint in self._endpoints:
+            endpoint.resources = resources.get(endpoint.port, {})
 
     def replace_tls_identity(
         self,
@@ -1030,6 +1084,7 @@ class MimicDecoy(BaseDecoy):
                         ),
                         advertised_hostname=self.name,
                     )
+                    endpoint.resources = self._resources.get(advertised_port, {})
                     await endpoint.start()
                     backend_port = endpoint.bind_port
                     if (

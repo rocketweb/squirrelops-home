@@ -130,7 +130,8 @@ class TestFreshDatabase:
         ):
             assert table in names
         assert {"coverage_gaps", "coverage_checkpoint"} <= set(names)
-        assert len(names) == 39
+        assert {"service_captures", "host_observations"} <= set(names)
+        assert len(names) == 41
 
     @pytest.mark.asyncio
     async def test_idempotent_migration(self) -> None:

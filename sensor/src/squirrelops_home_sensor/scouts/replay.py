@@ -1,0 +1,303 @@
+"""Bounded response rendering. No socket or client request can reach the source."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import secrets
+import string
+from collections.abc import Callable
+from dataclasses import dataclass
+from email.utils import formatdate
+
+import httpx
+
+from squirrelops_home_sensor.scouts.captures import GREETING, ICON, MAX_RESOURCE_BYTES
+
+Span = tuple[int, int, str]
+_DATE = rb"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT"
+_WORD = re.compile(_DATE + rb"|[A-Za-z0-9+/]+={0,2}")
+_FIELD = re.compile(rb"[!#$%&'*+.^_" + bytes([96]) + rb"|~a-zA-Z0-9-]+")
+_STATUS = re.compile(rb"HTTP/1\.[01] ([2-5][0-9]{2}) [^\x00-\x1f\x7f]*")
+_MAX_SPANS = 64
+_ALPHABETS = {
+    "hex": string.digits + "abcdef",
+    "HEX": string.digits + "ABCDEF",
+    "digits": string.digits,
+}
+
+
+def _shape(token: bytes) -> str | None:
+    if re.fullmatch(_DATE, token):
+        return "date"
+    if not 8 <= len(token) <= 256:
+        return None
+    if token.isdigit():
+        return "digits"
+    if re.fullmatch(rb"[a-f0-9]+", token):
+        return "hex"
+    if re.fullmatch(rb"[A-F0-9]+", token):
+        return "HEX"
+    if len(token) >= 16 and len(token) % 4 == 0 and not token.isalpha():
+        try:
+            if base64.b64encode(base64.b64decode(token, validate=True)) == token:
+                return "base64"
+        except ValueError:
+            pass
+    return None
+
+
+def _fresh(token: bytes, shape: str) -> bytes:
+    if shape == "date":
+        return formatdate(usegmt=True).encode("ascii")
+    if shape == "base64":
+        return base64.b64encode(secrets.token_bytes(len(base64.b64decode(token, validate=True))))
+    alphabet = _ALPHABETS[shape]
+    return "".join(secrets.choice(alphabet) for _ in token).encode("ascii")
+
+
+def _differences(a: bytes, b: bytes, offset: int) -> list[Span] | None:
+    if a == b:
+        return []
+    if len(a) != len(b):
+        return None
+    spans = []
+    end = 0
+    for match in _WORD.finditer(a):
+        left, right = match.span()
+        if a[end:left] != b[end:left]:
+            return None
+        end = right
+        if a[left:right] == b[left:right]:
+            continue
+        shape = _shape(match.group())
+        if not shape or shape != _shape(b[left:right]) or len(spans) >= _MAX_SPANS:
+            return None
+        spans.append((offset + left, offset + right, shape))
+    return spans if a[end:] == b[end:] else None
+
+
+def http_sample(response: httpx.Response, body: bytes) -> bytes | None:
+    """Keep the status, raw field order and complete entity, never a partial read."""
+    if response.http_version not in ("HTTP/1.0", "HTTP/1.1"):
+        return None
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        # Never inflate untrusted compressed input or publish unexamined encoded identifiers.
+        return None
+    status = f"{response.http_version} {response.status_code} ".encode("ascii")
+    reason = response.extensions.get(
+        "reason_phrase", response.reason_phrase.encode("ascii", "replace")
+    )
+    lines = [status + reason]
+    for key, value in response.headers.raw:
+        field = key.lower()
+        if field in (b"authorization", b"proxy-authorization", b"authentication-info", b"cookie"):
+            return None
+        if field == b"set-cookie":
+            # Preserve cookie structure only. Never retain a device's session value.
+            pair, semi, attributes = value.partition(b";")
+            name, equals, secret = pair.partition(b"=")
+            shape = _shape(secret)
+            if not equals or shape not in ("hex", "HEX", "base64", "digits"):
+                return None
+            value = name + equals + _fresh(secret, shape) + semi + attributes
+        lines.append(key + b": " + value)
+    raw = b"\r\n".join(lines) + b"\r\n\r\n" + body
+    if len(raw) > MAX_RESOURCE_BYTES or _parse(raw) is None:
+        return None
+    return raw
+
+
+def _parse(data: bytes) -> tuple[list[bytes], bytes] | None:
+    head, separator, body = data.partition(b"\r\n\r\n")
+    if not separator or len(head) > 32768 or len(data) > MAX_RESOURCE_BYTES:
+        return None
+    lines = head.split(b"\r\n")
+    if len(lines) > 128 or not _STATUS.fullmatch(lines[0]):
+        return None
+    seen_length = chunked = False
+    for line in lines[1:]:
+        name, sep, value = line.partition(b": ")
+        if not sep or not _FIELD.fullmatch(name) or re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", value):
+            return None
+        key = name.lower()
+        if key == b"content-length":
+            if seen_length or value != str(len(body)).encode():
+                return None
+            seen_length = True
+        if key == b"transfer-encoding":
+            if chunked or value.lower() != b"chunked":
+                return None
+            chunked = True
+        if key in (b"trailer", b"upgrade"):
+            return None
+    if chunked and seen_length:
+        return None
+    if lines[0][9:12] in (b"204", b"304") and body:
+        return None
+    return lines, body
+
+
+def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
+    """Approve a stable response or a bounded set of explainable variations."""
+    if probe == GREETING:
+        return [] if a == b and 0 < len(a) <= 512 else None
+    first, second = _parse(a), _parse(b)
+    if not first or not second:
+        return None
+    lines, body = first
+    other, other_body = second
+    if len(lines) != len(other) or lines[0] != other[0]:
+        return None
+    spans: list[Span] = []
+    offset = len(lines[0]) + 2
+    for left, right in zip(lines[1:], other[1:], strict=True):
+        key, _, value = left.partition(b": ")
+        start = offset + len(key) + 2
+        offset += len(left) + 2
+        if key.lower() == b"date" and re.fullmatch(_DATE, value):
+            if not right.startswith(key + b": ") or not re.fullmatch(_DATE, right[len(key) + 2 :]):
+                return None
+            spans.append((start, start + len(value), "date"))
+            continue
+        if key.lower() == b"set-cookie":
+            pair, _, suffix = value.partition(b";")
+            name, _, token = pair.partition(b"=")
+            prefix = key + b": " + name + b"="
+            peer, _, peer_suffix = right.partition(b";")
+            shape = _shape(token)
+            if (
+                shape is None
+                or not peer.startswith(prefix)
+                or suffix != peer_suffix
+                or len(left) != len(right)
+                or _shape(peer[len(prefix) :]) != shape
+            ):
+                return None
+            spans.append((start + len(name) + 1, start + len(pair), shape))
+        elif left != right:
+            if key.lower() not in (b"date", b"x-request-id", b"x-correlation-id"):
+                return None
+            if not right.startswith(key + b": "):
+                return None
+            delta = _differences(value, right[len(key) + 2 :], start)
+            if delta is None:
+                return None
+            spans.extend(delta)
+    if body != other_body:
+        if probe == ICON or not any(
+            line.lower().startswith((b"content-type: text/", b"content-type: application/json"))
+            for line in lines
+        ):
+            return None
+        delta = _differences(body, other_body, offset + 2)
+        if delta is None:
+            return None
+        spans.extend(delta)
+    return spans if len(spans) <= _MAX_SPANS else None
+
+
+@dataclass(frozen=True)
+class Resource:
+    data: bytes
+    spans: tuple[Span, ...]
+
+    @classmethod
+    def restore(cls, probe: str, data: bytes, metadata: str) -> Resource | None:
+        try:
+            spans = tuple(tuple(span) for span in json.loads(metadata))
+            required = compare(probe, data, data)
+            if (
+                required is None
+                or len(spans) > _MAX_SPANS
+                or not all(span in spans for span in required)
+            ):
+                return None
+            previous = 0
+            for start, end, kind in spans:
+                if not (
+                    isinstance(kind, str)
+                    and previous <= start < end <= len(data)
+                    and _shape(data[start:end]) == kind
+                ):
+                    return None
+                previous = end
+            return cls(data, spans)
+        except (ValueError, TypeError, RecursionError):
+            return None
+
+    def render(self) -> bytes:
+        if not self.spans:
+            return self.data
+        output = bytearray(self.data)
+        for start, end, shape in self.spans:
+            output[start:end] = _fresh(self.data[start:end], shape)
+        return bytes(output)
+
+    def http_reply(
+        self,
+        *,
+        head: bool,
+        rewrite: Callable[[bytes], bytes],
+        matches: Callable[[str | None], bool],
+    ) -> bytes:
+        parsed = _parse(self.render())
+        if parsed is None:
+            raise ValueError("Invalid local representation")
+        lines, body = parsed
+        fields = [line.partition(b": ") for line in lines[1:]]
+        if any(
+            name.lower() == b"content-type"
+            and value.lower().startswith(
+                (
+                    b"text/",
+                    b"application/json",
+                    b"application/xml",
+                    b"application/javascript",
+                )
+            )
+            for name, _, value in fields
+        ):
+            body = rewrite(body)
+        status = lines[0]
+        tag = next((v for k, _, v in fields if k.lower() == b"etag"), None)
+        cached = status[9:12] == b"200" and matches(tag.decode("latin1") if tag else None)
+        if cached:
+            status = status[:9] + b"304 Not Modified"
+        output = [status]
+        chunked = False
+        for name, sep, value in fields:
+            key = name.lower()
+            if cached and key not in (
+                b"cache-control",
+                b"content-location",
+                b"date",
+                b"etag",
+                b"expires",
+                b"last-modified",
+                b"vary",
+                b"server",
+                b"connection",
+            ):
+                continue
+            if key == b"content-length":
+                value = str(len(body)).encode()
+            elif key == b"transfer-encoding":
+                chunked = True
+            elif key == b"connection":
+                value = b"close"
+            elif key in (
+                b"location",
+                b"content-location",
+                b"refresh",
+                b"link",
+                b"www-authenticate",
+            ):
+                value = rewrite(value)
+            output.append(name + sep + value)
+        if cached or head or status[9:12] in (b"204", b"304"):
+            body = b""
+        elif chunked:
+            body = (b"%x\r\n" % len(body) + body + b"\r\n" if body else b"") + b"0\r\n\r\n"
+        return b"\r\n".join(output) + b"\r\n\r\n" + body

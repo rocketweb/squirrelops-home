@@ -27,6 +27,7 @@ import aiosqlite
 
 from squirrelops_home_sensor.db.coordinator import execute_script, transaction
 from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
+from squirrelops_home_sensor.db.versions import CAPTURES_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -3589,6 +3590,57 @@ async def _apply_v27(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _probe_captures(db: aiosqlite.Connection) -> list[str]:
+    missing = await _need_columns(db, "service_captures", (
+        "id", "device_id", "source_ip", "port", "transport", "probe", "sample",
+        "request_bytes", "response_bytes", "response_sha256", "volatile_spans",
+        "ok", "captured_at", "attempted_at",
+    ))
+    missing += await _need_columns(db, "host_observations", (
+        "device_id", "closed_tcp", "closed_udp", "answers_echo", "ttl",
+        "rtt_ms_p50", "rtt_ms_p95", "mdns_records_json", "observed_at",
+    ))
+    for table in ("service_captures", "host_observations"):
+        keys = await db.execute_fetchall(f"PRAGMA foreign_key_list({table})")
+        if not any(k[2:5] == ("devices", "device_id", "id") and k[6] == "CASCADE" for k in keys):
+            missing.append(f"cascade {table}.device_id")
+    missing += await _need_indexes(db, "idx_capture_sample")
+    return missing
+
+
+@_migration(
+    version=CAPTURES_VERSION,
+    name="local_service_captures" if CAPTURES_VERSION >= 9000 else "service_captures",
+    probe=_probe_captures,
+)
+async def _apply_captures(db: aiosqlite.Connection) -> None:
+    await execute_script(db, """
+        CREATE TABLE IF NOT EXISTS service_captures (
+            id INTEGER PRIMARY KEY,
+            device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            source_ip TEXT NOT NULL,
+            port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+            transport TEXT NOT NULL CHECK(transport IN ('tcp','udp')),
+            probe TEXT NOT NULL CHECK(length(probe) BETWEEN 1 AND 2048),
+            sample INTEGER NOT NULL CHECK(sample IN (1,2)),
+            request_bytes BLOB,
+            response_bytes BLOB CHECK(length(response_bytes) <= 262144),
+            response_sha256 TEXT,
+            volatile_spans TEXT,
+            ok INTEGER NOT NULL CHECK(ok IN (0,1)),
+            captured_at TEXT,
+            attempted_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_capture_sample
+            ON service_captures(device_id,port,transport,probe,sample);
+        CREATE TABLE IF NOT EXISTS host_observations (
+            device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+            closed_tcp TEXT, closed_udp TEXT, answers_echo INTEGER, ttl INTEGER,
+            rtt_ms_p50 REAL, rtt_ms_p95 REAL, mdns_records_json TEXT, observed_at TEXT NOT NULL
+        );
+    """)
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _apply_v1),
@@ -3618,6 +3670,7 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (25, _apply_v25),
     (26, _apply_v26),
     (27, _apply_v27),
+    (CAPTURES_VERSION, _apply_captures),
 ]
 
 

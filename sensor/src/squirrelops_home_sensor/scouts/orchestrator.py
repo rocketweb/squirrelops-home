@@ -39,6 +39,7 @@ from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.network.port_forward import PortForwardManager
 from squirrelops_home_sensor.network.virtual_ip import VirtualIPManager
 from squirrelops_home_sensor.scanner.service_names import get_service_name
+from squirrelops_home_sensor.scouts.captures import approved
 from squirrelops_home_sensor.scouts.engine import ScoutEngine
 from squirrelops_home_sensor.scouts.mdns import (
     MimicMDNSAdvertiser,
@@ -166,6 +167,16 @@ class _MimicRemovalTarget:
     runtime: MimicDecoy | None
 
 
+def _same_listener(old: dict, new: dict) -> bool:
+    """Only response content may change without re-verifying publication."""
+    fields = {"routes", "protocol_banner", "server_header"}
+    return (
+        bool(old.get("routes")) == bool(new.get("routes"))
+        and {k: v for k, v in old.items() if k not in fields}
+        == {k: v for k, v in new.items() if k not in fields}
+    )
+
+
 class MimicOrchestrator:
     """Manages the full mimic lifecycle: scout -> template -> deploy.
 
@@ -217,6 +228,7 @@ class MimicOrchestrator:
         # map stable service IDs to that primary/runtime-owner decoy ID.
         self._service_to_primary: dict[int, int] = {}
         self._mdns_degraded: set[int] = set()
+        self._pending_ports: dict[int, tuple[frozenset[tuple[int, str]], str]] = {}
         self._cred_gen = CredentialGenerator(
             canary_enabled=canary_enabled,
             canary_domain=canary_domain,
@@ -669,16 +681,25 @@ class MimicOrchestrator:
                  ON primary_row.host_id = host.id
                 AND primary_row.is_primary = 1
                WHERE host.retired_at IS NULL
-                 AND host.source_device_id IS NOT NULL
                  AND primary_row.status = 'active'
                ORDER BY primary_row.id"""
         )
         existing_hosts = list(await cursor.fetchall())
         changed_hosts = 0
+        owners = {int(row["id"]) for row in existing_hosts}
+        for primary_id in self._pending_ports.keys() - owners:
+            self._pending_ports.pop(primary_id)
         for host_row in existing_hosts:
+            primary_id = int(host_row["id"])
+            if host_row["source_device_id"] is None:
+                active = self._active_mimics.get(primary_id)
+                if active is not None:
+                    active.replace_resources({})
+                continue
             device_id = int(host_row["source_device_id"])
             profiles = await self._engine.get_profiles_for_device(device_id)
             if not profiles:
+                self._pending_ports.pop(primary_id, None)
                 # Do not erase a whole host on one empty/transient scout. Port
                 # removal is reconciled whenever at least one authoritative
                 # service remains for the source.
@@ -753,11 +774,6 @@ class MimicOrchestrator:
             )
             for row in credential_rows
         ]
-        _, credentials_by_port = self._plant_http_credentials(
-            credentials,
-            fresh_configs,
-        )
-
         service_cursor = await self._db.execute(
             """SELECT * FROM decoys
                WHERE host_id = ?
@@ -779,6 +795,38 @@ class MimicOrchestrator:
             ): config
             for config in fresh_configs
         }
+        live_keys = {key for key, row in existing_by_key.items() if row["retired_at"] is None}
+        proposed = frozenset(fresh_by_key)
+        if live_keys != proposed:
+            # Re-evaluating a single scan (including an ARP update) is not
+            # independent evidence of a service appearing or disappearing.
+            seen = max((p.scouted_at for p in profiles), default="")
+            pending = self._pending_ports.get(primary_id)
+            if not pending or pending[0] != proposed:
+                self._pending_ports[primary_id] = (proposed, seen)
+                return False
+            if not seen or seen <= pending[1]:
+                return False
+        self._pending_ports.pop(primary_id, None)
+
+        # A service still in inventory may have failed to answer this time.
+        # Preserve its last working representation, not a silent placeholder.
+        prior: dict[tuple[int, str], dict] = {}
+        for key, fresh in fresh_by_key.items():
+            if key not in live_keys:
+                continue
+            try:
+                saved = json.loads(existing_by_key[key]["config"])["port_configs"][0]
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if not isinstance(saved, dict) or saved.get("port") != key[0]:
+                continue
+            prior[key] = saved
+            if not fresh.get("routes") and not fresh.get("protocol_banner"):
+                fresh.clear()
+                fresh.update(saved)
+
+        _, credentials_by_port = self._plant_http_credentials(credentials, fresh_configs)
         primary_key = (
             int(primary["port"]),
             str(primary["protocol"] or "tcp").lower(),
@@ -958,6 +1006,21 @@ class MimicOrchestrator:
                 )
                 changed = True
 
+        active = self._active_mimics.get(primary_id)
+        if active is not None:
+            resources = await approved(self._db, device_id, template.source_ip)
+            if not changed:
+                active.replace_resources(resources)
+                return False
+            owner = active_ids_by_port.get(next(iter(credentials_by_port), None))
+            if (
+                live_keys == proposed == prior.keys()
+                and tls_identity is None
+                and all(_same_listener(prior[k], fresh_by_key[k]) for k in proposed)
+                and all(row["decoy_id"] == owner for row in credential_rows)
+            ):
+                active.replace_responses(fresh_configs, template.server_header, resources)
+                return True
         if not changed:
             return False
         restarted = await self.restart_mimic(restart_id)
@@ -1174,6 +1237,8 @@ class MimicOrchestrator:
             logger.info("No HTTP routes or banners for device %d, skipping mimic", device_id)
             return False
 
+        resources = await approved(self._db, device_id, template.source_ip)
+
         # Verify ownership directly on the LAN before aliasing. Database-only
         # exclusions can hide conflicts because virtual IP rows are filtered
         # from normal device discovery.
@@ -1380,6 +1445,7 @@ class MimicOrchestrator:
             credentials_by_port=credentials_by_port,
             **self._backend_bind_kwargs(virtual_ip),
         )
+        mimic.replace_resources(resources)
         mimic.on_connection = lambda event, _did=decoy_id: self._handle_connection(
             event,
             decoy_id=_did,
@@ -3196,6 +3262,9 @@ class MimicOrchestrator:
                 credentials_by_port=credentials_by_port,
                 **self._backend_bind_kwargs(bind_address),
             )
+            mimic.replace_resources(await approved(
+                self._db, tmpl_row["source_device_id"], tmpl_row["source_ip"],
+            ))
             mimic.on_connection = lambda event, _did=decoy_id: self._handle_connection(
                 event,
                 decoy_id=_did,
@@ -3996,6 +4065,9 @@ class MimicOrchestrator:
                     credentials_by_port=credentials_by_port,
                     **self._backend_bind_kwargs(bind_address),
                 )
+                mimic.replace_resources(await approved(
+                    self._db, tmpl_row["source_device_id"], tmpl_row["source_ip"],
+                ))
                 mimic.on_connection = lambda event, _did=decoy_id: self._handle_connection(
                     event,
                     decoy_id=_did,

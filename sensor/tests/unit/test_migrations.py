@@ -2590,7 +2590,7 @@ class TestMigrationV26:
             cursor = await db.execute("PRAGMA foreign_keys")
             assert (await cursor.fetchone())[0] == 1
             cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-            assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 27
+            assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 28
         finally:
             await db.close()
 

@@ -17,7 +17,7 @@ import logging
 import math
 import ssl
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
 
@@ -27,6 +27,8 @@ from cryptography import x509
 from cryptography.x509.oid import NameOID
 
 from squirrelops_home_sensor.db.coordinator import transaction
+from squirrelops_home_sensor.scouts import captures
+from squirrelops_home_sensor.scouts.replay import http_sample
 
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
 
@@ -84,6 +86,7 @@ class ServiceProfile:
     protocol_version: str | None = None
 
     scouted_at: str = ""
+    _samples: dict[str, bytes | None] | None = field(default=None, repr=False, compare=False)
 
 
 class ScoutEngine:
@@ -152,10 +155,14 @@ class ScoutEngine:
         count = 0
         all_tasks = []
         inventory_keys: set[tuple[int, int, str]] = set()
+        due = await captures.due_targets(self._db)
         for (device_id, ip), ports in device_ports.items():
             for port in ports:
                 inventory_keys.add((device_id, port, "tcp"))
-                all_tasks.append(self._scout_port(device_id, ip, port))
+                if captures.Target(device_id, ip, port) in due:
+                    all_tasks.append(self._scout_port(device_id, ip, port, capture=True))
+                else:
+                    all_tasks.append(self._scout_port(device_id, ip, port))
 
         results = await asyncio.gather(*all_tasks, return_exceptions=True)
         # The probes are done before the write transaction opens: it holds
@@ -165,6 +172,11 @@ class ScoutEngine:
             for r in results:
                 if isinstance(r, ServiceProfile):
                     await self._persist_profile(r)
+                    if r._samples:
+                        target = captures.Target(r.device_id, r.ip_address, r.port)
+                        for probe, raw in r._samples.items():
+                            await captures.observe(self._db, target, probe, raw)
+                        r._samples.clear()
                     count += 1
                 elif isinstance(r, Exception):
                     logger.debug("Scout probe failed: %s", r)
@@ -336,7 +348,7 @@ class ScoutEngine:
     # ------------------------------------------------------------------
 
     async def _scout_port(
-        self, device_id: int, ip: str, port: int,
+        self, device_id: int, ip: str, port: int, *, capture: bool = False,
     ) -> ServiceProfile:
         """Probe a single port with all applicable probes."""
         async with self._semaphore:
@@ -350,6 +362,11 @@ class ScoutEngine:
 
             # Determine which probes to run
             is_http = port in _HTTP_PORTS
+            if capture:
+                profile._samples = (
+                    {captures.ROOT: None, captures.ICON: None} if is_http
+                    else {captures.GREETING: None}
+                )
             is_tls = port in _TLS_PORTS
             is_proto = port in _PROTOCOL_PORTS
 
@@ -435,20 +452,27 @@ class ScoutEngine:
                 async with asyncio.timeout(self._http_timeout):
                     async with client.stream("GET", f"{base_url}/") as resp:
                         profile.http_status = resp.status_code
-                        profile.http_headers = dict(resp.headers)
+                        profile.http_headers = {
+                            key: value for key, value in resp.headers.items()
+                            if key.lower() not in (
+                                "authorization", "proxy-authorization", "cookie",
+                                "set-cookie", "authentication-info",
+                            )
+                        }
                         profile.http_server_header = resp.headers.get("server")
 
+                        # Continue only the already requested response for a
+                        # selected source. Never decompress network content.
+                        limit = (captures.MAX_RESOURCE_BYTES + 1
+                                 if profile._samples is not None else _MAX_BODY_SIZE)
                         payload = bytearray()
-                        # Read the wire representation. A hostile device can
-                        # ignore Accept-Encoding: identity and advertise a tiny
-                        # compressed body that expands far beyond this cap.
-                        async for chunk in resp.aiter_raw(
-                            chunk_size=_MAX_BODY_SIZE
-                        ):
-                            remaining = _MAX_BODY_SIZE - len(payload)
-                            payload.extend(chunk[:remaining])
-                            if len(payload) >= _MAX_BODY_SIZE:
+                        async for chunk in resp.aiter_raw(chunk_size=_MAX_BODY_SIZE):
+                            payload.extend(chunk[:limit - len(payload)])
+                            if len(payload) >= limit:
                                 break
+                        if profile._samples is not None and len(payload) < limit:
+                            profile._samples[captures.ROOT] = http_sample(resp, bytes(payload))
+                        del payload[_MAX_BODY_SIZE:]
                         if payload:
                             encoding = resp.encoding or "utf-8"
                             try:
@@ -466,6 +490,8 @@ class ScoutEngine:
                 return
 
             # GET /favicon.ico
+            # Never carry a source session into a second request.
+            client.cookies.clear()
             try:
                 async with asyncio.timeout(self._http_timeout):
                     async with client.stream(
@@ -481,14 +507,16 @@ class ScoutEngine:
                             and content_encoding in ("", "identity")
                         ):
                             payload = bytearray()
-                            async for chunk in favicon_resp.aiter_raw(
-                                chunk_size=8192
-                            ):
-                                if len(payload) + len(chunk) > _MAX_FAVICON_SIZE:
+                            limit = (captures.MAX_RESOURCE_BYTES if profile._samples is not None
+                                     else _MAX_FAVICON_SIZE)
+                            async for chunk in favicon_resp.aiter_raw(chunk_size=8192):
+                                if len(payload) + len(chunk) > limit:
                                     payload.clear()
                                     break
                                 payload.extend(chunk)
-                            if payload:
+                            if payload and profile._samples is not None:
+                                profile._samples[captures.ICON] = http_sample(favicon_resp, bytes(payload))
+                            if payload and len(payload) <= _MAX_FAVICON_SIZE:
                                 favicon_body = bytes(payload)
                                 profile.favicon_body = favicon_body
                                 profile.favicon_hash = hashlib.md5(
@@ -556,6 +584,8 @@ class ScoutEngine:
             try:
                 data = await asyncio.wait_for(reader.read(512), timeout=3.0)
                 if data:
+                    if profile._samples is not None and len(data) < 512:
+                        profile._samples[captures.GREETING] = data
                     text = data.decode("utf-8", errors="replace").strip()
                     # Limit to first line for version string
                     first_line = text.split("\n")[0].strip()
