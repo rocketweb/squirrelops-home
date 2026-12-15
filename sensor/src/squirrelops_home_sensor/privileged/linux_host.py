@@ -123,6 +123,14 @@ def firewall_backend() -> str:
     return f"iptables-{selected}"
 
 
+def address_absent(address: str) -> bool:
+    """Prove absence across all interfaces and prefix lengths, even after restart."""
+    links = json.loads(output("ip", "-j", "-4", "addr", "show"))
+    if not isinstance(links, list) or not links:
+        raise RuntimeError("Could not verify host IPv4 addresses")
+    return all(addr["local"] != address for link in links for addr in link["addr_info"])
+
+
 def alias_present(interface: str, address: str) -> bool:
     links = json.loads(output("ip", "-j", "-4", "addr", "show", "dev", interface))
     return any(

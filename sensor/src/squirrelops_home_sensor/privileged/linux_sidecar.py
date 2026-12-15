@@ -57,6 +57,7 @@ from squirrelops_home_sensor.privileged.helper import (
     ServiceResult,
 )
 from squirrelops_home_sensor.privileged.linux_host import (
+    address_absent,
     alias_present,
     discover_lan,
     firewall_backend,
@@ -115,6 +116,20 @@ _WATCH_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class SidecarProtocolError(RuntimeError):
     """The helper request or response violated the constrained protocol."""
+
+
+def _reply_limit(method: str) -> int:
+    """Allow a full bounded SSDP batch without enlarging requests or other RPCs."""
+    if method == "ssdp_msearch":
+        from squirrelops_home_sensor.scanner.ssdp_scanner import (
+            MAX_SSDP_DATAGRAM,
+            MAX_SSDP_RESPONSES,
+        )
+
+        # JSON can expand each input byte into a six-byte escape. Reserve
+        # space for each IPv4 address, field names and the RPC envelope.
+        return MAX_REQUEST_BYTES + MAX_SSDP_RESPONSES * (6 * MAX_SSDP_DATAGRAM + 64)
+    return MAX_REQUEST_BYTES
 
 
 def _strict_json_loads(raw: bytes) -> dict[str, Any]:
@@ -189,12 +204,13 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             raise ValueError("network-helper request is too large")
 
         async def exchange() -> Any:
-            reader, writer = await asyncio.open_unix_connection(self._socket_path)
+            limit = _reply_limit(method)
+            reader, writer = await asyncio.open_unix_connection(self._socket_path, limit=limit)
             try:
                 writer.write(payload)
                 await writer.drain()
                 response_line = await reader.readline()
-                if not response_line or len(response_line) > MAX_REQUEST_BYTES:
+                if not response_line.endswith(b"\n") or len(response_line) > limit:
                     raise SidecarProtocolError("invalid network-helper response size")
                 response = _strict_json_loads(response_line)
                 if (
@@ -786,10 +802,16 @@ class LinuxNetworkHelperServer:
             return {"success": success}
         if method == "remove_ip_alias":
             ip = self._lan_ip(params.get("ip"), "ip")
+            # A clean stop withdraws the OS address while the database
+            # retains the host identity for resume. Never delete an unknown
+            # address, even if it is in the verified subnet.
+            absent = self._verified is not None and await asyncio.to_thread(address_absent, ip)
             if ip not in self._owned_aliases:
+                if absent:
+                    return {"success": True}
                 raise ValueError("cannot remove an alias not owned by this helper")
             interface = self._effective_interface(params.get("interface"))
-            success = await self.operations.remove_ip_alias(ip, interface)
+            success = absent or await self.operations.remove_ip_alias(ip, interface)
             if success:
                 self._owned_aliases.discard(ip)
                 if self.native:
@@ -1488,19 +1510,32 @@ class LinuxNetworkHelperServer:
         spec: dict[str, Any],
     ) -> None:
         if self._zeroconf is None:
-            self._zeroconf = AsyncZeroconf()
+            self._zeroconf = (
+                AsyncZeroconf(interfaces=[self._verified["sensor_ip"]])
+                if self._verified else AsyncZeroconf()
+            )
         existing = self._mdns_services.pop(registration_id, None)
         if existing is not None:
             await self._zeroconf.async_unregister_service(existing)
+        sensor = registration_id == "sensor" and spec["service_type"] == "_squirrelops._tcp.local."
+        instance = spec["instance_name"]
+        # Two default installations can coalesce in a browser's cache even
+        # when no conflict was detected during probing. The host label is
+        # already public in the SRV record. Keep custom and mimic names.
+        if self.native and sensor and instance == "SquirrelOps Home Sensor":
+            instance = f"{instance} - {spec['hostname']}"[:63]
+        service_name = f"{instance}.{spec['service_type']}"
         info = ServiceInfo(
             type_=spec["service_type"],
-            name=f"{spec['instance_name']}.{spec['service_type']}",
+            name=service_name,
             addresses=[socket.inet_aton(spec["virtual_ip"])],
             port=spec["port"],
             server=f"{spec['hostname']}.local.",
             properties=spec["properties"],
         )
-        await self._zeroconf.async_register_service(info)
+        await self._zeroconf.async_register_service(info, allow_name_change=sensor)
+        if sensor and info.name != service_name:
+            logger.info("Resolved a Bonjour name conflict for sensor discovery")
         self._mdns_services[registration_id] = info
 
     async def _register_mdns(self, params: dict[str, Any]) -> dict[str, bool]:
@@ -1534,6 +1569,7 @@ class LinuxNetworkHelperServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         request_id: Any = None
+        limit = MAX_REQUEST_BYTES
         try:
             peer_uid = self._peer_uid(writer)
             raw = await asyncio.wait_for(
@@ -1561,13 +1597,15 @@ class LinuxNetworkHelperServer:
                 raise PermissionError("unauthorized network-helper peer")
             async with self._dispatch_lock:
                 result = await self.dispatch(request["method"], params)
+            limit = _reply_limit(request["method"])
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
         except Exception as exc:
-            logger.warning("Rejected network-helper request: %s", exc)
+            reason = str(exc) or type(exc).__name__
+            logger.warning("Rejected network-helper request: %s", reason)
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "error": {"code": -32602, "message": str(exc)},
+                "error": {"code": -32602, "message": reason},
             }
         try:
             encoded = json.dumps(
@@ -1575,7 +1613,14 @@ class LinuxNetworkHelperServer:
                 allow_nan=False,
                 separators=(",", ":"),
             ).encode("utf-8") + b"\n"
-            writer.write(encoded[:MAX_REQUEST_BYTES])
+            if len(encoded) > limit:
+                # Never leave the client with a partial JSON document.
+                encoded = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request_id if isinstance(request_id, int) else None,
+                    "error": {"code": -32603, "message": "network-helper reply too large"},
+                }, separators=(",", ":")).encode("utf-8") + b"\n"
+            writer.write(encoded)
             await writer.drain()
         finally:
             writer.close()

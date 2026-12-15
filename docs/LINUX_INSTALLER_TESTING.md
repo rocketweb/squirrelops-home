@@ -12,8 +12,8 @@ Run from the repository root with Docker Buildx and target architecture
 support. Use a different Debian revision for each build you intend to compare.
 
 ~~~sh
-REVISION=1~test3 scripts/build-linux-deb.sh arm64
-REVISION=1~test3 scripts/build-linux-deb.sh amd64
+REVISION=1~test6 scripts/build-linux-deb.sh arm64
+REVISION=1~test6 scripts/build-linux-deb.sh amd64
 cd sensor/dist/linux
 shasum -a 256 *.deb > SHA256SUMS
 ~~~
@@ -39,7 +39,7 @@ transfer. They do not authenticate a release.
 ~~~sh
 arch=$(dpkg --print-architecture)
 sha256sum --check --ignore-missing SHA256SUMS &&
-    sudo apt install "./squirrelops-sensor_2.3.0-1~test3_${arch}.deb"
+    sudo apt install "./squirrelops-sensor_2.3.0-1~test6_${arch}.deb"
 squirrelops status
 squirrelops doctor
 sudo squirrelops setup-key
@@ -53,7 +53,8 @@ Actual recorded sleep and coverage gaps appear separately in System Health.
 A large wall-clock correction can resemble sleep.
 
 Open SquirrelOps Home on a second Mac on the LAN. Choose **Connect to Another Sensor**,
-select the discovered sensor and enter the key. The key
+select the discovered sensor and enter the key. With the default sensor name,
+the native Linux entry includes its hostname to distinguish it from other sensors. The key
 expires after ten minutes or one use. Allow up to 30 seconds for rotation.
 Keep it out of logs and screenshots. Check System Health and run the local
 self-test, then use Test from this Mac to check the network path separately.

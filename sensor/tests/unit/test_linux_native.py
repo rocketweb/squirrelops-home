@@ -275,3 +275,112 @@ def test_mac_readiness_on_battery(monkeypatch):
     assert result["verdict"] == "laptop on battery"
     assert result["connection"] == "Wi-Fi" and result["lid_closed"]
     assert result["autorestart"] == 1 and result["sleep"] == 0
+
+
+async def test_native_default_sensor_advertises_on_pinned_lan_with_host_label(tmp_path, monkeypatch):
+    server = LinuxNetworkHelperServer(
+        socket_path=str(tmp_path / "helper"), allowed_subnet=LAN["subnet"], native=True
+    )
+    server._verified = LAN
+    zc = AsyncMock()
+    def create(*, interfaces):
+        assert interfaces == [LAN["sensor_ip"]]
+        return zc
+
+    monkeypatch.setattr(
+        "squirrelops_home_sensor.privileged.linux_sidecar.AsyncZeroconf", create
+    )
+    spec = dict(
+        service_type="_squirrelops._tcp.local.", instance_name="SquirrelOps Home Sensor",
+        virtual_ip=LAN["sensor_ip"], hostname="office", port=8443, properties={},
+    )
+    await server._publish_mdns("sensor", spec)
+    info = zc.async_register_service.await_args.args[0]
+    assert info.name == "SquirrelOps Home Sensor - office._squirrelops._tcp.local."
+    assert info.parsed_addresses() == [LAN["sensor_ip"]]
+    assert spec["instance_name"] == "SquirrelOps Home Sensor"
+    await server._publish_mdns("sensor", dict(spec, instance_name="Custom"))
+    assert zc.async_register_service.await_args.args[0].name == "Custom._squirrelops._tcp.local."
+
+
+@pytest.mark.parametrize("registration_id,allow_change", [("sensor", True), ("mimic:1:22", False)])
+async def test_mdns_conflict_resolution_for_sensor_only(tmp_path, registration_id, allow_change):
+    server = LinuxNetworkHelperServer(
+        socket_path=str(tmp_path / "helper"), allowed_subnet=LAN["subnet"]
+    )
+    server._zeroconf = AsyncMock()
+    spec = dict(
+        service_type="_squirrelops._tcp.local." if allow_change else "_ssh._tcp.local.",
+        instance_name="Test Sensor",
+        virtual_ip=LAN["sensor_ip"],
+        hostname="test",
+        port=8443,
+        properties={},
+    )
+    await server._publish_mdns(registration_id, spec)
+    assert (
+        server._zeroconf.async_register_service.await_args.kwargs["allow_name_change"]
+        is allow_change
+    )
+
+
+async def test_full_ssdp_batch_round_trips_without_truncated_json(tmp_path, monkeypatch):
+    from squirrelops_home_sensor.privileged.linux_sidecar import (
+        MAX_REQUEST_BYTES,
+        SidecarProtocolError,
+    )
+    from squirrelops_home_sensor.scanner.ssdp_scanner import MAX_SSDP_DATAGRAM, MAX_SSDP_RESPONSES
+
+    monkeypatch.chdir(tmp_path)  # Keep the Unix socket path below the macOS limit.
+    path = "helper.sock"
+    server = LinuxNetworkHelperServer(socket_path=path, allowed_subnet=LAN["subnet"])
+    monkeypatch.setattr(server, "_peer_uid", lambda writer: server.allowed_uid)
+    batch = [
+        {"raw": "\x00" * MAX_SSDP_DATAGRAM, "source_ip": LAN["sensor_ip"]}
+    ] * MAX_SSDP_RESPONSES
+    monkeypatch.setattr(server, "_ssdp_msearch", AsyncMock(return_value=batch))
+    monkeypatch.setattr(server, "_mdns_browse", AsyncMock(return_value=["x" * MAX_REQUEST_BYTES]))
+    client = LinuxNetworkHelperClient(path)
+    await server.start()
+    try:
+        results = await client.ssdp_msearch(2)
+        assert len(results) == MAX_SSDP_RESPONSES
+        assert results[-1][0] == batch[-1]["raw"]
+        with pytest.raises(SidecarProtocolError, match="reply too large"):
+            await client._call("mdns_browse")
+        with pytest.raises(ValueError, match="request is too large"):
+            await client._call("ssdp_msearch", {"invalid": "x" * MAX_REQUEST_BYTES})
+    finally:
+        await server.stop()
+
+
+async def test_clean_restart_confirms_absence_but_preserves_foreign_addresses(
+    tmp_path, monkeypatch
+):
+    ops = AsyncMock(spec=LinuxPrivilegedOps)
+    server = LinuxNetworkHelperServer(
+        native=True,
+        socket_path=str(tmp_path / "helper"),
+        interface="eth0",
+        allowed_subnet=LAN["subnet"],
+        operations=ops,
+    )
+    server._verified = LAN
+    local = [{"local": LAN["sensor_ip"], "prefixlen": 24}]
+    other = []
+    monkeypatch.setattr(
+        linux_host,
+        "output",
+        lambda *args: json.dumps(
+            [{"ifname": "eth0", "addr_info": local}, {"ifname": "eth1", "addr_info": other}]
+        ),
+    )
+    request = {"ip": "192.168.2.203"}
+    assert await server.dispatch("remove_ip_alias", request) == {"success": True}
+    other.append({"local": request["ip"], "prefixlen": 24})
+    with pytest.raises(ValueError, match="not owned"):
+        await server.dispatch("remove_ip_alias", request)
+    monkeypatch.setattr(linux_host, "output", lambda *args: "[]")
+    with pytest.raises(RuntimeError, match="verify"):
+        await server.dispatch("remove_ip_alias", request)
+    ops.remove_ip_alias.assert_not_awaited()
