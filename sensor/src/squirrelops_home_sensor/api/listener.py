@@ -121,6 +121,10 @@ def plan_listen_addresses(
             )
         return ListenPlan((LOOPBACK_V4,), "development", None)
 
+    if "_bridge" in config:
+        # Both Linux installations use the helper pin. A persisted wildcard
+        # cannot override it. Only the bridge address exists in Compose.
+        configured = ()
     if configured:
         addresses = _unique(configured)
         plan = ListenPlan(addresses, "operator", _first_lan_address(addresses))
@@ -134,7 +138,7 @@ def plan_listen_addresses(
         return plan
 
     context = config.get("_lan_context") or {}
-    if context.get("sensor_ip"):
+    if context.get("sensor_ip") and not config.get("_bridge"):
         lan = str(ipaddress.ip_address(context["sensor_ip"]))
         return ListenPlan(_unique((lan, LOOPBACK_V4)), "verified-lan", lan)
 

@@ -1,0 +1,126 @@
+# Native Linux installer testing
+
+These unsigned Debian packages are for a disposable test host on an authorized
+private LAN. Linux publication remains blocked. No Docker daemon or host
+Python installation is needed on the sensor. The Mac app pairs remotely with a
+one-time key. Studio Build Mac and local signed-app enrollment are unavailable
+on Linux. The installer leaves power settings alone.
+
+## Build on a development machine
+
+Run from the repository root with Docker Buildx and target architecture
+support. Use a different Debian revision for each build you intend to compare.
+
+~~~sh
+REVISION=1~test3 scripts/build-linux-deb.sh arm64
+REVISION=1~test3 scripts/build-linux-deb.sh amd64
+cd sensor/dist/linux
+shasum -a 256 *.deb > SHA256SUMS
+~~~
+
+The version before the hyphen follows the sensor component in
+`sensor/pyproject.toml`. Home 2.3.1 includes sensor 2.3.0. The builder uses
+the pinned uv distribution manifest for standalone CPython 3.12.12. It
+requires hashes for the wheel-only runtime and build dependencies exported
+from the lock. The sensor wheel is built locally. The private runtime lives
+at `/opt/squirrelops/python`.
+
+## Install and pair
+
+Start with 64-bit Debian, Raspberry Pi OS or Ubuntu with systemd, one active
+IPv4 default route on a directly connected private /22 through /30 network
+and TCP 8443 free. Start wired. Test Wi-Fi separately. Use a fresh host
+without a Compose installation or an existing squirrelops account.
+
+Copy the package for the output of `dpkg --print-architecture` and its
+trusted checksum file to a clean directory. The checksums verify the local
+transfer. They do not authenticate a release.
+
+~~~sh
+arch=$(dpkg --print-architecture)
+sha256sum --check --ignore-missing SHA256SUMS &&
+    sudo apt install "./squirrelops-sensor_2.3.0-1~test3_${arch}.deb"
+squirrelops status
+squirrelops doctor
+sudo squirrelops setup-key
+~~~
+
+Stop on a checksum mismatch. Installation starts the helper and waits for the
+sensor's local TLS health check. Status shows the interface, LAN address,
+subnet, gateway, readiness and firewall repairs. Doctor reports the current
+route and sleep target masks. An unmasked target means sleep is possible.
+Actual recorded sleep and coverage gaps appear separately in System Health.
+A large wall-clock correction can resemble sleep.
+
+Open SquirrelOps Home on a second Mac on the LAN. Choose **Connect to Another Sensor**,
+select the discovered sensor and enter the key. The key
+expires after ten minutes or one use. Allow up to 30 seconds for rotation.
+Keep it out of logs and screenshots. Check System Health and run the local
+self-test, then use Test from this Mac to check the network path separately.
+A local pass alone proves only the local listener path.
+
+## Troubleshooting and recovery
+
+~~~sh
+systemctl status squirrelops-sensor squirrelops-helper
+sudo journalctl -u squirrelops-sensor -u squirrelops-helper -b --no-pager
+sudo cat /etc/squirrelops/lan.conf
+~~~
+
+An ambiguous route fails closed. For multiple default routes, identify the
+intended LAN yourself, then put the two lines below in the root-owned
+`/etc/squirrelops/lan.conf` with the actual device and subnet.
+
+~~~text
+SQUIRRELOPS_NETWORK_INTERFACE=eth0
+SQUIRRELOPS_LAN_SUBNET=192.168.1.0/24
+~~~
+
+Run `sudo dpkg --configure squirrelops-sensor` if installation was interrupted.
+For an installed host, run `sudo systemctl restart squirrelops-sensor` after correcting the pin.
+On DHCP changes within the same subnet the sensor should rebind automatically.
+A router change still requires checking Router Guard. Mixed legacy and nft
+iptables rules require resolving the host firewall configuration. Never flush
+the host firewall as a troubleshooting step.
+
+## Upgrade, rollback and removal
+
+Run `sudo systemctl stop squirrelops-sensor squirrelops-helper` before taking an
+encrypted backup of the entire private
+`/var/lib/squirrelops` directory and `/etc/squirrelops/lan.conf`. Preserve
+ownership and permissions. For a separate database snapshot use the SQLite
+backup API. A lone database file can miss committed WAL changes. Include the hidden `.secret_passphrase`, encrypted
+`secrets.enc`, database and TLS identity. Losing the passphrase can make the
+secret store unreadable. Anyone with both files can recover the secrets.
+
+Keep the old verified package. Install the new local file with
+`sudo apt install ./new-package.deb`. Check health and confirm the Mac
+reconnects without pairing again. For rollback stop the service and use
+`sudo apt install --allow-downgrades ./old-package.deb` with the exact saved
+filename. Only downgrade in place between schema-compatible builds.
+Otherwise quarantine the new state and restore the pre-upgrade backup before
+starting the old runtime. Do not overwrite newer operator data.
+
+`sudo apt remove squirrelops-sensor` stops both units and removes the
+runtime. Verify that the virtual addresses and SquirrelOps-owned chains
+are gone. Private state and the service account remain for recovery.
+Purging removes the LAN pin and still retains private sensor data.
+
+## Compose installations
+
+The separate Compose installer writes `/opt/squirrelops/squirrelops`. Use
+`sudo /opt/squirrelops/squirrelops status`, `doctor` or `setup-key`. These
+commands execute inside the sensor container. The helper can report an
+unknown readiness verdict when it cannot inspect the host's sleep settings.
+The Compose API port is pinned to the installed LAN address. A changed
+address requires regenerating the Compose configuration. Never install
+both layouts in the same prefix.
+
+## Acceptance still required
+
+Run the functional test plan on a physical Raspberry Pi 4 or 5 and a Debian
+or Ubuntu amd64 box. Check reboot, wireless discovery, real visitor address,
+Router Guard pins, UPnP, LAN self-test, firewall reload, DHCP renumbering,
+router replacement and cleanup. Exercise Docker restart separately for
+Compose. Keep lab captures private. Record the cross-platform deception
+review and independent privilege review before considering a release.

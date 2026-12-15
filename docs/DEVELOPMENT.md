@@ -598,6 +598,10 @@ tags, socket-owner UID checks, failed quarantine writes, state-cleanup retries,
 and UID changes. The native CLT test runner needs an absolute test-bundle path
 for app resource lookup. Live PF acceptance is a separate release gate.
 
+**For the native Linux test package**, see [Linux installer testing](LINUX_INSTALLER_TESTING.md).
+The Debian package bundles a standalone CPython 3.12 runtime and locked wheels.
+The target only needs systemd and the package's declared dependencies.
+
 **On Linux/Docker**, the source Compose configuration runs the sensor as an
 unprivileged UID on a private bridge with all capabilities dropped. Only the
 constrained `network-helper` sidecar uses host networking and
@@ -886,12 +890,12 @@ the boundary without sleeping. The view must retain the remote-sensor path
 while local recovery is in progress.
 
 The source Linux Compose file deliberately has no guessed LAN. Set the directly
-connected private CIDR explicitly before using it. Replace the documentation
-range below with your LAN:
+connected private CIDR and host IPv4 address explicitly. Replace both example
+values with the ones for your host.
 
 ```bash
 cd sensor
-SQUIRRELOPS_SUBNET=192.0.2.0/24 docker compose up
+SQUIRRELOPS_LAN_IP=192.168.1.12 SQUIRRELOPS_SUBNET=192.168.1.0/24 docker compose up --build
 ```
 
 ### Release workflow

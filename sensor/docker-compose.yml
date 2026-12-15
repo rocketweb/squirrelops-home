@@ -30,6 +30,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     environment:
+      SQUIRRELOPS_LAN_IP: ${SQUIRRELOPS_LAN_IP:?Set the directly connected host IPv4 address}
       SQUIRRELOPS_NETWORK_HELPER_SOCKET: /run/squirrelops/network-helper.sock
       SQUIRRELOPS_SENSOR_UID: "10001"
       SQUIRRELOPS_SENSOR_BRIDGE_IP: 172.30.0.2
@@ -69,7 +70,7 @@ services:
       - no-new-privileges:true
     read_only: true
     ports:
-      - "8443:8443"
+      - "${SQUIRRELOPS_LAN_IP:?Set the directly connected host IPv4 address}:8443:8443"
     volumes:
       - sensor_data:/app/data
       - helper_socket:/run/squirrelops:ro
@@ -79,6 +80,7 @@ services:
       SQUIRRELOPS_DATA_DIR: /app/data
       SQUIRRELOPS_PORT: "8443"
       SQUIRRELOPS_SUBNET: ${SQUIRRELOPS_SUBNET:?Set SQUIRRELOPS_SUBNET to the directly connected private CIDR}
+      SQUIRRELOPS_LAN_IP: ${SQUIRRELOPS_LAN_IP:?Set the directly connected host IPv4 address}
       SQUIRRELOPS_NETWORK_HELPER_SOCKET: /run/squirrelops/network-helper.sock
       SQUIRRELOPS_SENSOR_BRIDGE_IP: 172.30.0.2
     depends_on:

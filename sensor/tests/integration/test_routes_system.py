@@ -33,6 +33,23 @@ class TestHealthEndpoint:
         assert data["uptime_seconds"] >= 0
 
 
+def test_coverage_requires_authentication(client, app):
+    from squirrelops_home_sensor.api.deps import verify_client_cert
+
+    app.dependency_overrides.pop(verify_client_cert)
+    assert client.get("/system/coverage").status_code in (401, 403)
+
+
+def test_coverage_is_available_with_authenticated_status(client, db):
+    response = client.get("/system/coverage")
+    assert response.status_code == 200
+    assert response.json()["gaps"] == []
+    status = client.get("/system/status").json()
+    assert status["coverage"] == {"days": 7, "gap_seconds": 0, "sleep_seconds": 0, "gap_count": 0}
+    assert "local_tripwire" in status["host"]["capabilities"]
+    assert "host" not in client.get("/system/health").json()
+
+
 class TestStatusEndpoint:
     """GET /system/status -- requires auth."""
 

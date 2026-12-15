@@ -1,6 +1,7 @@
 """System routes: health, status, profile switching, learning progress."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import sys
@@ -27,6 +28,7 @@ from squirrelops_home_sensor.api.routes_scouts import (
 from squirrelops_home_sensor.api.routes_self_test import get_self_test_service
 from squirrelops_home_sensor.compatibility import SENSOR_API_PROTOCOL_VERSION
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER
+from squirrelops_home_sensor.host import coverage_report, host_info, readiness
 from squirrelops_home_sensor.profiles import (
     PROFILE_SETTINGS,
     ResourceProfile,
@@ -109,6 +111,8 @@ class StatusResponse(BaseModel):
     deep_decoy: DeepDecoyStatus | None = None
     alert_delivery: list[AlertDeliveryStatus] = []
     tripwire: TripwireStatus | None = None
+    host: dict = {}
+    coverage: dict = {}
 
 
 class ProfileResponse(BaseModel):
@@ -136,6 +140,14 @@ async def health(request: Request):
     start_time = getattr(request.app.state, "start_time", time.time())
     uptime = time.time() - start_time
     return HealthResponse(status="ok", uptime_seconds=round(uptime, 2))
+
+
+@router.get("/coverage")
+async def coverage(
+    db: aiosqlite.Connection = Depends(get_db),
+    _auth: dict = Depends(verify_client_cert),
+):
+    return await coverage_report(db, details=True)
 
 
 @router.get("/status", response_model=StatusResponse)
@@ -194,7 +206,12 @@ async def status(
     row = await cursor.fetchone()
     event_seq = row[0] if row else 0
 
+    host = host_info(config)
+    if sys.platform == "darwin" and config.get("_lan_context"):
+        host["readiness"] = await asyncio.to_thread(readiness, config["_lan_context"]["interface"])
     return StatusResponse(
+        host=host,
+        coverage=await coverage_report(db),
         version=__version__,
         api_protocol_version=SENSOR_API_PROTOCOL_VERSION,
         profile=config.get("profile", "standard"),

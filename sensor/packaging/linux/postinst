@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+[ "$1" = configure ] || exit 0
+if ! getent passwd squirrelops >/dev/null; then
+    adduser --system --group --no-create-home --home /var/lib/squirrelops \
+        --shell /usr/sbin/nologin squirrelops
+fi
+[ "$(id -u squirrelops)" -gt 0 ] && [ "$(id -gn squirrelops)" = squirrelops ] &&
+    [ "$(getent passwd squirrelops | cut -d: -f6,7)" = /var/lib/squirrelops:/usr/sbin/nologin ] ||
+    { echo "Conflicting squirrelops service account" >&2; exit 1; }
+install -d -m 755 /etc/squirrelops
+if [ ! -e /etc/squirrelops/lan.conf ]; then
+    tmp=$(mktemp /etc/squirrelops/lan.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli detect-lan >"$tmp"
+    mv "$tmp" /etc/squirrelops/lan.conf
+fi
+systemd-tmpfiles --create squirrelops.conf
+systemctl daemon-reload
+systemctl enable squirrelops-sensor.service
+systemctl restart squirrelops-sensor.service
+echo "Open SquirrelOps Home on another Mac on this LAN. Run sudo squirrelops setup-key and enter the key."

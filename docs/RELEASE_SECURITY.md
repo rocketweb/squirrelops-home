@@ -15,14 +15,23 @@ a signed `sensor-v*` component tag, does not change that scope.
 
 ## Current Linux release block
 
-Linux publication is explicitly blocked. The current tree gives the sensor a
+Linux publication is explicitly blocked. The Compose installation gives the sensor a
 fixed private bridge address, a fixed non-root identity, a read-only root
 filesystem, `no-new-privileges`, and a drop-all capability set. Host networking
 plus `NET_RAW` and `NET_ADMIN` now exist only in the `network-helper`
 companion.
 
+The native Debian test package shares the host network namespace. The sensor
+runs under a system account with an empty capability bounding set. Its helper
+checks the account UID on the socket and holds only NET_RAW and NET_ADMIN.
+Native forwarding must use a protected alias and an exact listener owned by the
+sensor UID. The helper monitors its own rules and withdraws its state at stop.
+Native startup, the service sandbox, listener ownership over time, cleanup and
+recovery need independent review alongside the Compose boundary. Local unsigned
+test builds do not create an apt repository or authorize publication.
+
 The helper exposes a bounded Unix-socket JSON RPC authenticated with Linux peer
-credentials. It allows only ARP and multicast discovery, mDNS advertising,
+credentials. It allows LAN and host status, ARP and multicast discovery, mDNS advertising,
 owned virtual addresses, exact sensor-bound listener publication, and
 SquirrelOps-owned packet-filter state. It rejects out-of-subnet addresses,
 caller-selected forwarding destinations, arbitrary commands, oversized

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove|purge) systemctl daemon-reload ;;
+esac
+if [ "$1" = purge ]; then
+    rm -f /etc/squirrelops/lan.conf
+    rmdir /etc/squirrelops 2>/dev/null || true
+    echo "Private sensor data retained in /var/lib/squirrelops."
+fi

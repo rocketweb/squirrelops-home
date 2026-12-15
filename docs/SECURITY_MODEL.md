@@ -32,10 +32,15 @@ logs one critical line and exits with code 78 without publishing anything. When
 the verified LAN address later changes, the sensor stops in order and exits
 with code 75 so launchd starts it on the new address.
 
-The constrained Linux deployment listens on the sensor's private bridge address
-and loopback inside its container; Docker's port publication on the host
-decides which host addresses forward to it. An operator can replace the
-automatic addresses with `sensor.bind_addresses` in the configuration file or
+Linux test builds ask the helper for the routed interface, gateway, subnet
+and host address before binding. The native service binds that address and
+loopback. The container binds the bridge address and loopback, and Docker
+publishes only on the host IPv4 address checked by the helper. A pin mismatch
+stops startup. The sensor rechecks the route every 30 seconds and exits for
+restart on a change or two consecutive verification failures.
+
+Outside managed Linux installs an operator can replace the automatic addresses
+with `sensor.bind_addresses` in the configuration file or
 `SQUIRRELOPS_SENSOR__BIND_ADDRESSES`. A paired client can neither change nor
 persist that setting through `PUT /config`. `--no-tls` development runs listen
 on `127.0.0.1` only, whatever the setting says.
@@ -384,8 +389,10 @@ On its own schedule (every 30 minutes by default, independent of Squirrel
 Scouts) the sensor reads the gateway's UPnP port mapping table. It is control surface and read only. The only SOAP action the
 client can build is `GetGenericPortMappingEntry`; it cannot send
 `AddPortMapping`, `DeletePortMapping`, or `GetExternalIPAddress`. The gateway
-is the address the privileged helper verified (`lan_context`); without one, as
-on the Linux deployment today, the audit sends nothing. Only SSDP answers from
+is the address the privileged helper verified (`lan_context`). Without one
+the audit sends nothing. On Linux the helper performs SSDP discovery and the
+unprivileged sensor sends the read-only gateway requests. Router Guard must
+still confirm the gateway. Only SSDP answers from
 the gateway address are used, each description is fetched from that same
 address, and a control URL whose host is not the gateway's IPv4 literal is
 refused before any request. The M-SEARCH is sent from the verified LAN

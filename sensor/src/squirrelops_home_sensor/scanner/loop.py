@@ -25,6 +25,7 @@ from squirrelops_home_sensor.events.attribution import HardwareSighting, Sightin
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
+from squirrelops_home_sensor.host import Coverage
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
 from squirrelops_home_sensor.scanner.port_scanner import PROBE_COOLDOWNS, PortScanner
@@ -270,6 +271,7 @@ class ScanLoop:
     ) -> None:
         if scan_interval <= 0:
             raise ValueError("Scan interval must be greater than zero")
+        self.coverage: Coverage | None = None
         self._manager = device_manager
         self._bus = event_bus
         self._ops = privileged_ops
@@ -445,6 +447,11 @@ class ScanLoop:
         )
 
         while not shutdown_event.is_set():
+            if self.coverage is not None:
+                try:
+                    await self.coverage.tick(self._scan_interval)
+                except Exception:
+                    logger.exception("Could not record sensor coverage")
             try:
                 await self.run_single_scan()
             except Exception:

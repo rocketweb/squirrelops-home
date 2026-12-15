@@ -25,6 +25,9 @@ dependencies = [
     "defusedxml>=0.7.1",
 ]
 
+[project.scripts]
+squirrelops = "squirrelops_home_sensor.cli:main"
+
 [dependency-groups]
 build = [
     "hatchling==1.31.0",

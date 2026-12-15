@@ -184,6 +184,26 @@ struct SystemHealthView: View {
                                 .foregroundStyle(Theme.textPrimary(colorScheme))
                         }
                     }
+
+                    if let host = appState.systemStatus?.host {
+                        Text("\(host.platform) · \(host.architecture)")
+                        if let readiness = host.readiness {
+                            Text("Host readiness · \(readiness.verdict) · \(readiness.connection)")
+                        }
+                        if let coverage = appState.systemStatus?.coverage {
+                            Text(coverage.summary)
+                        }
+                        if host.firewallOK == false {
+                            Text("The sensor cannot verify its firewall rules.")
+                                .foregroundStyle(Theme.statusWarning(colorScheme))
+                        } else if let repairs = host.firewallRepairs, repairs > 0 {
+                            Text("Firewall rules restored \(repairs) time(s) since helper startup.")
+                        }
+                        if let command = host.upgradeCommand {
+                            Text("To upgrade, download and verify the installer for this host, then run on the host")
+                            Text(command).font(Typography.mono).textSelection(.enabled)
+                        }
+                    }
                 }
                 .padding(Spacing.md)
                 .background(Theme.backgroundSecondary(colorScheme))

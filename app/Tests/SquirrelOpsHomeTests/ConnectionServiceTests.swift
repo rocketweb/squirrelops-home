@@ -301,9 +301,9 @@ struct ConnectionServiceTests {
         #expect(service.lastError != nil)
     }
 
-    @Test("Failed health check with reachable local sensor requires re-pair")
+    @Test("A reachable local sensor cannot invalidate a remote pairing")
     @MainActor
-    func failedHealthCheckWithLocalSensorRequiresRepair() async {
+    func remoteHealthFailureKeepsPairing() async {
         let client = MockSensorClient()
         client.shouldFail = true
         let appState = AppState()
@@ -320,9 +320,10 @@ struct ConnectionServiceTests {
             certFingerprint: "sha256:stale"
         )
 
-        #expect(service.state == .authFailed)
-        #expect(appState.connectionState == .authFailed)
-        #expect(service.lastError == "Stored pairing does not match the local sensor")
+        defer { service.disconnect() }
+        #expect(service.state == .disconnected)
+        #expect(appState.connectionState == .disconnected)
+        #expect(client.requestedEndpoints.filter { $0 == "/system/health" }.count == 1)
     }
 
     @Test("A sensor that starts listening during the local probe is not a pairing mismatch")

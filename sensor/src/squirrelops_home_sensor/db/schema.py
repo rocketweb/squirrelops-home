@@ -8,10 +8,12 @@ observations, and event logging.
 from __future__ import annotations
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
+    "coverage_gaps",
+    "coverage_checkpoint",
     "events",
     "devices",
     "device_fingerprints",

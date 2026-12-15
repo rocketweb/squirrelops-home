@@ -881,6 +881,19 @@ def test_linux_installer_detects_the_host_lan_without_a_guessed_default(
     assert 'SQUIRRELOPS_SUBNET: "10.23.4.0/24"' in compose
     assert "192.168.1.0/24" not in compose
     assert "Using LAN subnet 10.23.4.0/24" in result.stdout
+    assert '"10.23.4.19:8443:8443"' in compose
+    assert "exec -T sensor" in (install_dir / "squirrelops").read_text()
+
+
+def test_linux_installer_refuses_mismatched_lan(tmp_path: Path) -> None:
+    script, install_dir, env = _linux_installer_fixture(tmp_path)
+    result = subprocess.run(
+        ["bash", str(script), "--subnet", "10.55.8.0/24"],
+        capture_output=True, text=True, env=env,
+    )
+    assert result.returncode != 0
+    assert "does not match" in result.stderr
+    assert not (install_dir / "docker-compose.yml").exists()
 
 
 def test_linux_upgrade_migrates_legacy_privileges_and_preserves_settings(
@@ -901,7 +914,7 @@ def test_linux_upgrade_migrates_legacy_privileges_and_preserves_settings(
     environment:
       SQUIRRELOPS_DATA_DIR: /app/data
       SQUIRRELOPS_PORT: "9443"
-      SQUIRRELOPS_SUBNET: "10.55.8.19/24"
+      SQUIRRELOPS_SUBNET: "10.23.4.19/24"
       SQUIRRELOPS_PROFILE: "full"
 """,
         encoding="utf-8",
@@ -931,10 +944,10 @@ def test_linux_upgrade_migrates_legacy_privileges_and_preserves_settings(
     assert "NET_RAW" in helper_block
     assert "NET_ADMIN" in helper_block
     assert 'SQUIRRELOPS_PORT: "9443"' in compose
-    assert 'SQUIRRELOPS_SUBNET: "10.55.8.0/24"' in compose
-    assert 'SQUIRRELOPS_LAN_SUBNET: "10.55.8.0/24"' in compose
+    assert 'SQUIRRELOPS_SUBNET: "10.23.4.0/24"' in compose
+    assert 'SQUIRRELOPS_LAN_SUBNET: "10.23.4.0/24"' in compose
     assert 'SQUIRRELOPS_PROFILE: "full"' in compose
-    assert '"9443:9443"' in compose
+    assert '"10.23.4.19:9443:9443"' in compose
     assert "Migrating the legacy root/host-network sensor" in result.stdout
     assert not list(install_dir.glob(".docker-compose.previous.*"))
 
@@ -954,7 +967,7 @@ def test_linux_upgrade_restores_legacy_compose_after_failed_health_check(
       - NET_ADMIN
     environment:
       SQUIRRELOPS_PORT: "8443"
-      SQUIRRELOPS_SUBNET: "10.55.8.0/24"
+      SQUIRRELOPS_SUBNET: "10.23.4.0/24"
 """
     compose_path.write_text(legacy_compose, encoding="utf-8")
     fake_curl = Path(env["PATH"].split(":", 1)[0]) / "curl"

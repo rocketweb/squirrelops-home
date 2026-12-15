@@ -263,6 +263,8 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 _ENV_PREFIX = "SQUIRRELOPS_"
 _INTERNAL_RUNTIME_ENV = {
+    "SQUIRRELOPS_NATIVE",
+    "SQUIRRELOPS_LAN_IP",
     "SQUIRRELOPS_LAN_SUBNET",
     "SQUIRRELOPS_NETWORK_HELPER_SOCKET",
     "SQUIRRELOPS_NETWORK_INTERFACE",

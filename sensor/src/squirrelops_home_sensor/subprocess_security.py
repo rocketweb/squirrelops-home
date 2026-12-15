@@ -36,6 +36,11 @@ _TRUSTED_EXECUTABLE_PATHS: dict[str, tuple[str, ...]] = {
     "ndp": ("/usr/sbin/ndp",),
     "route": ("/sbin/route",),
     "iptables-restore": ("/usr/sbin/iptables-restore", "/sbin/iptables-restore"),
+    **{
+        tool: (f"/usr/sbin/{tool}", f"/sbin/{tool}")
+        for tool in ("iptables", "iptables-legacy", "iptables-nft", "iptables-nft-save",
+                     "iptables-legacy-save", "iptables-nft-restore", "iptables-legacy-restore")
+    },
     "iptables-save": ("/usr/sbin/iptables-save", "/sbin/iptables-save"),
     # nmap is the Linux service-scan path only; macOS uses the Swift helper's
     # TCP/banner probes. The Homebrew prefixes that used to be listed here are

@@ -3561,6 +3561,34 @@ async def _apply_v25(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _probe_v27(db: aiosqlite.Connection) -> list[str]:
+    missing = []
+    for table, required in (
+        ("coverage_gaps", {"started", "ended", "cause"}),
+        ("coverage_checkpoint", {"id", "seen", "clean"}),
+    ):
+        cursor = await db.execute(f"PRAGMA table_info({table})")
+        columns = {row[1] for row in await cursor.fetchall()}
+        missing.extend(f"column {table}.{name}" for name in sorted(required - columns))
+    return missing
+
+
+@_migration(version=27, name="host_coverage", probe=_probe_v27)
+async def _apply_v27(db: aiosqlite.Connection) -> None:
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS coverage_gaps ("
+        "started REAL NOT NULL, ended REAL NOT NULL, cause TEXT NOT NULL)"
+    )
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS coverage_checkpoint ("
+        "id INTEGER PRIMARY KEY CHECK(id=1), seen REAL NOT NULL, clean INTEGER NOT NULL)"
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (27, datetime.now(UTC).isoformat()),
+    )
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _apply_v1),
@@ -3589,6 +3617,7 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (24, _apply_v24),
     (25, _apply_v25),
     (26, _apply_v26),
+    (27, _apply_v27),
 ]
 
 

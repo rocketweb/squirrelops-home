@@ -141,7 +141,7 @@ PORT="$((10#$PORT))"
 # -----------------------------------------------------------------------
 health_check() {
     local port="${1:-$PORT}"
-    local url="https://localhost:${port}/system/health"
+    local url="https://${LAN_IP}:${port}/system/health"
     local max_attempts=15
     local attempt=0
 
@@ -167,6 +167,8 @@ health_check() {
 preflight() {
     # Must be root
     [ "$(id -u)" -eq 0 ] || error "This script must be run as root (use sudo)"
+
+    [ ! -e "$INSTALL_DIR/python/bin/python3" ] || error "Native sensor package is installed. Use apt to manage it."
 
     # Docker installed?
     command -v docker >/dev/null 2>&1 || error "Docker is not installed. Install Docker first: https://docs.docker.com/get-docker/"
@@ -316,15 +318,36 @@ detect_lan_subnet() {
                 }
             '
     )" || return 1
-    normalize_private_subnet "$candidate"
+    normalize_private_subnet "$candidate" >/dev/null || return 1
+    printf '%s\n' "$candidate"
 }
 
-resolve_lan_subnet() {
-    if [ -n "$SUBNET" ] && [ "$SUBNET" != "auto" ]; then
-        normalize_private_subnet "$SUBNET"
-        return
+resolve_lan() {
+    local address requested
+    address="$(detect_lan_subnet)" || error "Could not safely resolve one private LAN address."
+    LAN_IP="${address%/*}"
+    LAN_SUBNET="$(normalize_private_subnet "$address")" || error "Invalid LAN address."
+    if [ -n "$SUBNET" ] && [ "$SUBNET" != auto ]; then
+        requested="$(normalize_private_subnet "$SUBNET")" || error "Invalid LAN subnet."
+        [ "$requested" = "$LAN_SUBNET" ] || error "Configured subnet does not match the directly connected LAN."
     fi
-    detect_lan_subnet
+}
+
+install_cli() {
+    local tmp
+    tmp="$(mktemp "$INSTALL_DIR/.squirrelops.XXXXXX")"
+    cat >"$tmp" <<'CLI'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    setup-key|doctor|status) ;;
+    *) echo "usage: squirrelops setup-key|doctor|status" >&2; exit 2 ;;
+esac
+exec docker compose -f "$(dirname "$0")/docker-compose.yml" exec -T sensor /app/.venv/bin/squirrelops "$1"
+CLI
+    chmod 755 "$tmp"
+    mv "$tmp" "$INSTALL_DIR/squirrelops"
+    info "Open SquirrelOps Home on another Mac on this LAN. Run sudo $INSTALL_DIR/squirrelops setup-key to pair."
 }
 
 read_compose_setting() {
@@ -444,6 +467,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     environment:
+      SQUIRRELOPS_LAN_IP: "${LAN_IP}"
       SQUIRRELOPS_NETWORK_HELPER_SOCKET: /run/squirrelops/network-helper.sock
       SQUIRRELOPS_SENSOR_UID: "10001"
       SQUIRRELOPS_SENSOR_BRIDGE_IP: 172.30.0.2
@@ -471,7 +495,7 @@ services:
       - no-new-privileges:true
     read_only: true
     ports:
-      - "${PORT}:${PORT}"
+      - "${LAN_IP}:${PORT}:${PORT}"
     volumes:
       - sensor_data:/app/data
       - helper_socket:/run/squirrelops:ro
@@ -479,6 +503,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     environment:
 $(echo -e "$env_block")
+      SQUIRRELOPS_LAN_IP: "${LAN_IP}"
       SQUIRRELOPS_NETWORK_HELPER_SOCKET: /run/squirrelops/network-helper.sock
       SQUIRRELOPS_SENSOR_BRIDGE_IP: 172.30.0.2
     depends_on:
@@ -559,9 +584,7 @@ do_upgrade() {
 
     detect_platform
     load_existing_configuration
-    if ! LAN_SUBNET="$(resolve_lan_subnet)"; then
-        error "Could not safely resolve the LAN subnet. Pass --subnet with the directly connected private CIDR."
-    fi
+    resolve_lan
     info "Using LAN subnet ${LAN_SUBNET}"
 
     if ! grep -qx '  network-helper:' "$COMPOSE_FILE"; then
@@ -602,6 +625,7 @@ do_upgrade() {
     rm -f "$previous_compose"
 
     echo ""
+    install_cli
     info "Upgrade to v${SQUIRRELOPS_SENSOR_VERSION} complete."
 }
 
@@ -621,9 +645,7 @@ do_install() {
     # -------------------------------------------------------------------
     detect_platform
     info "Detected architecture: $ARCH ($PLATFORM)"
-    if ! LAN_SUBNET="$(resolve_lan_subnet)"; then
-        error "Could not safely auto-detect the LAN subnet. Pass --subnet with the directly connected private CIDR."
-    fi
+    resolve_lan
     info "Using LAN subnet ${LAN_SUBNET}"
 
     # -------------------------------------------------------------------
@@ -668,6 +690,7 @@ do_install() {
     # Health check
     # -------------------------------------------------------------------
     health_check "$PORT"
+    install_cli
 
     # -------------------------------------------------------------------
     # Summary
