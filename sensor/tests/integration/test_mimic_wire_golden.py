@@ -425,28 +425,29 @@ MDNS_SERVICES = [
 ]
 
 
-def test_bonjour_records_match_golden() -> None:
+async def test_bonjour_records_match_golden() -> None:
+    from unittest.mock import AsyncMock
+
     records = []
+    advertiser = MimicMDNSAdvertiser()
+    advertiser._helper = AsyncMock()
     for port, service_name, configured_type in MDNS_SERVICES:
         service_type = mdns_service_type_for(
             port=port,
             service_name=service_name,
             configured_type=configured_type,
         )
+        txt = None
+        if service_type:
+            await advertiser.register(1, "192.0.2.1", port, service_type, "files")
+            txt = advertiser._helper.register_mdns.await_args.kwargs["properties"]
         records.append(
             {
                 "port": port,
                 "service_name": service_name,
                 "configured_type": configured_type,
                 "service_type": service_type,
-                "txt": (
-                    MimicMDNSAdvertiser._properties_for(
-                        service_type=service_type,
-                        hostname="files",
-                    )
-                    if service_type
-                    else None
-                ),
+                "txt": txt,
             }
         )
     _check("bonjour_records.json", (json.dumps(records, indent=2) + "\n").encode())

@@ -18,18 +18,14 @@
     "service_name": "http",
     "configured_type": null,
     "service_type": "_http._tcp",
-    "txt": {
-      "path": "/"
-    }
+    "txt": {}
   },
   {
     "port": 443,
     "service_name": "https",
     "configured_type": null,
     "service_type": "_https._tcp",
-    "txt": {
-      "path": "/"
-    }
+    "txt": {}
   },
   {
     "port": 445,
@@ -64,14 +60,7 @@
     "service_name": "ipp",
     "configured_type": "_ipp._tcp",
     "service_type": "_ipp._tcp",
-    "txt": {
-      "txtvers": "1",
-      "qtotal": "1",
-      "rp": "ipp/print",
-      "ty": "Network Printer",
-      "product": "(Network Printer)",
-      "pdl": "application/pdf,image/urf"
-    }
+    "txt": {}
   },
   {
     "port": 5900,
@@ -85,9 +74,7 @@
     "service_name": "http-alt",
     "configured_type": null,
     "service_type": "_http._tcp",
-    "txt": {
-      "path": "/"
-    }
+    "txt": {}
   },
   {
     "port": 8123,
@@ -101,20 +88,13 @@
     "service_name": "jetdirect",
     "configured_type": null,
     "service_type": "_pdl-datastream._tcp",
-    "txt": {
-      "ty": "Network Printer",
-      "product": "(Network Printer)"
-    }
+    "txt": {}
   },
   {
     "port": 32400,
     "service_name": "plex",
     "configured_type": null,
     "service_type": "_plexmediasvr._tcp",
-    "txt": {
-      "name": "files",
-      "machineIdentifier": "155a7203f73cc579",
-      "version": "1.41.0"
-    }
+    "txt": {}
   }
 ]

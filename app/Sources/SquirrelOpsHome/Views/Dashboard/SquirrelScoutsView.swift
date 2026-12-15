@@ -616,6 +616,13 @@ struct SquirrelScoutsView: View {
                 )
             }
 
+            if let label = mimic.responseLabel {
+                Text([label, mimic.gateReason].compactMap { $0 }.joined(separator: " · "))
+                    .font(Typography.caption)
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: Spacing.sm) {
                 Text(":\(mimic.port)")
                     .font(Typography.mono)

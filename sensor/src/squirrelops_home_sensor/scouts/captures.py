@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import aiosqlite
 
 from squirrelops_home_sensor.db.coordinator import transaction
+from squirrelops_home_sensor.decoys.profile import derive_key
 
 if TYPE_CHECKING:
     from squirrelops_home_sensor.scouts.replay import Resource
@@ -33,15 +34,20 @@ class Target:
     transport: str = "tcp"
 
 
-async def due_targets(db: aiosqlite.Connection) -> set[Target]:
+async def due_targets(
+    db: aiosqlite.Connection, *, seed: bytes | None = None, now: datetime | None = None,
+) -> set[Target]:
     """Reuse ordinary discovery only for a selected host and its active services."""
     if not await db.execute_fetchall(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_captures'"
     ):
         return set()
-    before = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    now = now or datetime.now(UTC)
+    before = (now - timedelta(days=1)).isoformat()
     rows = await db.execute_fetchall(
-        """SELECT DISTINCT h.source_device_id, d.ip_address, s.port
+        """SELECT DISTINCT h.source_device_id, d.ip_address, s.port,
+              (SELECT max(c.attempted_at) FROM service_captures c WHERE c.device_id=d.id
+               AND c.source_ip=d.ip_address AND c.port=s.port AND c.transport='tcp')
            FROM decoy_hosts h JOIN devices d ON d.id=h.source_device_id
            JOIN decoys s ON s.host_id=h.id
            WHERE h.retired_at IS NULL AND s.retired_at IS NULL AND s.status='active'
@@ -53,7 +59,17 @@ async def due_targets(db: aiosqlite.Connection) -> set[Target]:
              ) ORDER BY 1, 3""",
         (before,),
     )
-    return {Target(*row) for row in rows}
+    targets = set()
+    for device, ip, port, last in rows:
+        if seed and last:
+            # Initial observation is immediate. Later passes use the first
+            # ordinary scout after the per-source UTC slot, at most once a day.
+            slot = int.from_bytes(derive_key(seed, "daily", str(device), length=4), "big") % 1440
+            today = now.replace(hour=slot // 60, minute=slot % 60, second=0, microsecond=0)
+            if now < today and last >= (today - timedelta(days=2)).isoformat():
+                continue
+        targets.add(Target(device, ip, port))
+    return targets
 
 
 async def record_sample(
@@ -95,7 +111,9 @@ async def record_sample(
             if rows[0][0] >= MAX_HOST_RESOURCES:
                 return False
         # Never persist request headers, cookies, or visitor-supplied payloads.
-        request = {ROOT: b"GET /", ICON: b"GET /favicon.ico"}.get(probe)
+        request = None
+        if probe.startswith(("http:GET /", "http:HEAD /")) and probe.isascii():
+            request = probe[5:].encode("ascii")
         ok = False
         if response and len(response) <= MAX_RESOURCE_BYTES:
             size = len(response) - prior.get(sample, 0)

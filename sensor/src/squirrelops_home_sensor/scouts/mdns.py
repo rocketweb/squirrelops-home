@@ -337,6 +337,7 @@ class MimicMDNSAdvertiser:
         service_type: str | None,
         hostname: str,
         instance_name: str | None = None,
+        properties: dict[str, str] | None = None,
     ) -> bool:
         """Register an mDNS service for a mimic decoy.
 
@@ -364,10 +365,7 @@ class MimicMDNSAdvertiser:
                 service_type=service_type,
                 hostname=hostname,
                 instance_name=instance_name or hostname,
-                properties=self._properties_for(
-                    service_type=service_type,
-                    hostname=hostname,
-                ),
+                properties=properties or {},
             )
 
         if self._zeroconf is None:
@@ -386,10 +384,7 @@ class MimicMDNSAdvertiser:
             addresses=[ip_bytes],
             port=port,
             server=fqdn,
-            properties=self._properties_for(
-                service_type=service_type,
-                hostname=hostname,
-            ),
+            properties=properties or {},
         )
 
         try:
@@ -406,39 +401,6 @@ class MimicMDNSAdvertiser:
                 decoy_id, exc,
             )
             return False
-
-    @staticmethod
-    def _properties_for(
-        *,
-        service_type: str,
-        hostname: str,
-    ) -> dict[str, str]:
-        """Return a small credible TXT set for the advertised protocol."""
-        if service_type == "_ipp._tcp":
-            return {
-                "txtvers": "1",
-                "qtotal": "1",
-                "rp": "ipp/print",
-                "ty": "Network Printer",
-                "product": "(Network Printer)",
-                "pdl": "application/pdf,image/urf",
-            }
-        if service_type in {"_http._tcp", "_https._tcp"}:
-            return {"path": "/"}
-        if service_type == "_pdl-datastream._tcp":
-            return {"ty": "Network Printer", "product": "(Network Printer)"}
-        if service_type == "_plexmediasvr._tcp":
-            stable_id = hashlib.blake2s(
-                hostname.encode("utf-8"),
-                digest_size=8,
-                usedforsecurity=False,
-            ).hexdigest()
-            return {
-                "name": hostname,
-                "machineIdentifier": stable_id,
-                "version": "1.41.0",
-            }
-        return {}
 
     async def unregister(self, decoy_id: int) -> None:
         """Unregister all mDNS services for a mimic decoy."""

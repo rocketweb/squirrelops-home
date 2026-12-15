@@ -1280,15 +1280,22 @@ class LinuxNetworkHelperServer:
             service_types=validated,
             delegate_to_helper=False,
         ).browse()
-        return [
-            {
-                "ip": item.ip,
-                "hostname": item.hostname,
-                "service_types": sorted(item.service_types),
-            }
+        batch = [
+            {"ip": item.ip, "hostname": item.hostname,
+             "service_types": sorted(item.service_types)}
             for item in results
             if ipaddress.IPv4Address(item.ip) in self.allowed_subnet
         ]
+        # Preserve room for the RPC envelope and every discovery result.
+        remaining = MAX_REQUEST_BYTES - 1024 - len(json.dumps(batch))
+        for entry, item in zip(batch, (item for item in results
+                if ipaddress.IPv4Address(item.ip) in self.allowed_subnet), strict=True):
+            records = [record.as_dict() for record in item.records]
+            cost = len(json.dumps(records)) + 32
+            if records and cost <= remaining:
+                entry["records"] = records
+                remaining -= cost
+        return batch
 
     def _name_probe_protocols(self) -> frozenset[str]:
         """What this host's own resolver sends, so the probe matches it.

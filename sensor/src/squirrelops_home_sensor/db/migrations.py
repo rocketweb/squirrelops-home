@@ -27,7 +27,7 @@ import aiosqlite
 
 from squirrelops_home_sensor.db.coordinator import execute_script, transaction
 from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
-from squirrelops_home_sensor.db.versions import CAPTURES_VERSION
+from squirrelops_home_sensor.db.versions import CAPTURES_VERSION, DEPTH_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -3590,6 +3590,43 @@ async def _apply_v27(db: aiosqlite.Connection) -> None:
     )
 
 
+_SERVICE_FIELDS = {
+    "decoys": {
+        "depth": "INTEGER CHECK(depth BETWEEN 0 AND 5)",
+        "fidelity_tier": "TEXT",
+        "gate_reason": "TEXT",
+        "fidelity_checked": "TEXT",
+    },
+    "decoy_connections": {
+        "http_method": "TEXT",
+        "user_agent": "TEXT",
+        "host_header": "TEXT",
+        "duration_ms": "INTEGER",
+        "bytes_in": "INTEGER",
+        "bytes_out": "INTEGER",
+    },
+}
+
+
+async def _probe_service_fields(db: aiosqlite.Connection) -> list[str]:
+    missing = []
+    for table, columns in _SERVICE_FIELDS.items():
+        missing.extend(await _need_columns(db, table, tuple(columns)))
+    return missing
+
+
+@_migration(
+    version=DEPTH_VERSION,
+    name="local_service_details" if DEPTH_VERSION >= 9000 else "service_details",
+    probe=_probe_service_fields,
+)
+async def _apply_service_fields(db: aiosqlite.Connection) -> None:
+    for table, columns in _SERVICE_FIELDS.items():
+        for name, declaration in columns.items():
+            if not await _column_exists(db, table, name):
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+
+
 async def _probe_captures(db: aiosqlite.Connection) -> list[str]:
     missing = await _need_columns(db, "service_captures", (
         "id", "device_id", "source_ip", "port", "transport", "probe", "sample",
@@ -3671,6 +3708,7 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (26, _apply_v26),
     (27, _apply_v27),
     (CAPTURES_VERSION, _apply_captures),
+    (DEPTH_VERSION, _apply_service_fields),
 ]
 
 

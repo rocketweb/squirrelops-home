@@ -5,6 +5,30 @@ import Testing
 
 @Suite("Decoy presentation")
 struct DecoyPresentationTests {
+    @Test("Scouts preserves service details across count and hostname updates")
+    func mimicServiceDetails() throws {
+        var payload: [String: Any] = [
+            "id": 7, "name": "Test", "bind_address": "192.0.2.8", "port": 8080,
+            "status": "active", "connection_count": 0, "created_at": "2026-12-01T00:00:00Z"
+        ]
+        func read() throws -> MimicDecoySummary {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return try JSONDecoder().decode(MimicDecoySummary.self, from: data)
+        }
+        let legacy = try read()
+        #expect(legacy.responseLabel == nil)
+        payload["depth"] = 1
+        payload["gate_reason"] = "Waiting for matching observations"
+        let pending = try read().replacingConnectionCount(2).replacingHostname("test.local")
+        #expect(pending.responseLabel == "Listening")
+        #expect(pending.gateReason == "Waiting for matching observations")
+        payload["depth"] = 2
+        payload.removeValue(forKey: "gate_reason")
+        let verified = try read()
+        #expect(verified.responseLabel == "Replays first response")
+        #expect(verified.gateReason == nil)
+    }
+
     @Test("Connection evidence distinguishes guest admission from rejected attempts")
     func relayOutcomeLabels() {
         #expect(AlertSummary.relayOutcomeDescription("ssh.guest_connected") == "Guest connected")

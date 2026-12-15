@@ -1,0 +1,158 @@
+"""Bounded, transport-independent exchanges over approved local samples."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Protocol
+
+from squirrelops_home_sensor.scouts.captures import GREETING
+
+MAX_INPUT = 8192
+MAX_REPLY = 8192
+MAX_STEPS = 8
+FTP_FEAT = "ftp:FEAT"
+FTP_SYST = "ftp:SYST"
+FTP_QUIT = "ftp:QUIT"
+OPTIONS = "rtsp:OPTIONS"
+DESCRIBE = "rtsp:DESCRIBE"
+_CSEQ = re.compile(rb"(?im)^(cseq:[ \t]*)([0-9]{1,10})(?=\r$)")
+
+
+@dataclass(frozen=True)
+class State:
+    pending: bytes = b""
+    consumed: int = 0
+    steps: int = 0
+    closed: bool = False
+
+
+@dataclass(frozen=True)
+class GateResult:
+    accepted: bool
+    reason: str
+
+
+class Responder(Protocol):
+    protocol: str
+    required_probes: tuple[str, ...]
+
+    def gate(self, captures: Mapping[str, bytes]) -> GateResult: ...
+
+    def step(self, state: State, data: bytes) -> tuple[State, bytes, list[str]]: ...
+
+
+def _ftp(data: bytes, code: bytes) -> bool:
+    if not data.endswith(b"\r\n") or not 0 < len(data) <= MAX_REPLY:
+        return False
+    lines = data[:-2].split(b"\r\n")
+    return (
+        lines[-1].startswith(code + b" ")
+        and (len(lines) == 1 or lines[0].startswith(code + b"-"))
+        and not any(line.startswith(code + b" ") for line in lines[:-1])
+        and all(b"\n" not in line and b"\r" not in line and len(line) <= 510 for line in lines)
+    )
+
+
+def _headers(data: bytes) -> dict[bytes, bytes] | None:
+    if not data.endswith(b"\r\n\r\n") or len(data) > MAX_REPLY:
+        return None
+    fields = {}
+    for line in data[:-4].split(b"\r\n")[1:]:
+        key, sep, value = line.partition(b":")
+        key = key.lower()
+        if (
+            not sep
+            or key in fields
+            or not re.fullmatch(rb"[\w-]+", key)
+            or b"\n" in value
+            or b"\r" in value
+        ):
+            return None
+        fields[key] = value.strip()
+    if fields.get(b"content-length", b"0") != b"0" or b"transfer-encoding" in fields:
+        return None
+    if not re.fullmatch(rb"[0-9]{1,10}", fields.get(b"cseq", b"")):
+        return None
+    return fields
+
+
+def valid_sample(probe: str, data: bytes) -> bool:
+    if probe in (FTP_FEAT, FTP_SYST, FTP_QUIT):
+        return _ftp(data, {FTP_FEAT: b"211", FTP_SYST: b"215", FTP_QUIT: b"221"}[probe])
+    if probe not in (OPTIONS, DESCRIBE):
+        return False
+    fields = _headers(data)
+    if not fields or len(_CSEQ.findall(data)) != 1:
+        return False
+    if probe == OPTIONS:
+        return data.startswith(b"RTSP/1.0 200 ") and bool(fields.get(b"public"))
+    # A captured challenge with a nonce cannot be reused.
+    return data.startswith(b"RTSP/1.0 401 ") and bool(
+        re.fullmatch(rb'(?i)Basic realm="[^"\r\n]{1,128}"', fields.get(b"www-authenticate", b""))
+    )
+
+
+@dataclass(frozen=True)
+class Exchange:
+    protocol: str
+    required_probes: tuple[str, ...]
+    replies: Mapping[str, bytes]
+
+    def gate(self, captures: Mapping[str, bytes]) -> GateResult:
+        for key in self.required_probes:
+            raw = captures.get(key)
+            if not raw:
+                return GateResult(False, "missing sample")
+            if not (_ftp(raw, b"220") if key == GREETING else valid_sample(key, raw)):
+                return GateResult(False, "unsupported sample")
+        return GateResult(True, "matched")
+
+    def step(self, state: State, data: bytes) -> tuple[State, bytes, list[str]]:
+        if state.closed or len(data) > MAX_INPUT - state.consumed:
+            return replace(state, pending=b"", closed=True), b"", []
+        pending = state.pending + data
+        consumed = state.consumed + len(data)
+        steps = state.steps
+        output = bytearray()
+        events = []
+        end = b"\r\n" if self.protocol == "ftp" else b"\r\n\r\n"
+        while end in pending and steps < MAX_STEPS:
+            message, _, pending = pending.partition(end)
+            steps += 1
+            if self.protocol == "ftp":
+                key = {b"FEAT": FTP_FEAT, b"SYST": FTP_SYST, b"QUIT": FTP_QUIT}.get(message.upper())
+                reply = self.replies.get(key) if key else None
+            else:
+                header = _headers(message + end)
+                line = message.partition(b"\r\n")[0].split(b" ")
+                if (
+                    not header
+                    or len(line) != 3
+                    or line[2] != b"RTSP/1.0"
+                    or b"authorization" in header
+                ):
+                    break
+                key = {b"OPTIONS": OPTIONS, b"DESCRIBE": DESCRIBE}.get(line[0])
+                reply = self.replies.get(key) if key else None
+                if reply:
+                    reply = _CSEQ.sub(lambda m, seq=header[b"cseq"]: m[1] + seq, reply, count=1)
+            if not reply or not key:
+                break
+            output.extend(reply)
+            events.append(key)
+            if key == FTP_QUIT or b"\r\nconnection: close\r\n" in reply.lower():
+                break
+        else:
+            if consumed < MAX_INPUT and steps < MAX_STEPS:
+                return State(pending, consumed, steps), bytes(output), events
+        return State(b"", consumed, steps, True), bytes(output), events
+
+
+def select(captures: Mapping[str, bytes]) -> Exchange | None:
+    if GREETING in captures:
+        exchange = Exchange("ftp", (GREETING, FTP_FEAT, FTP_SYST, FTP_QUIT), captures)
+    else:
+        exchange = Exchange("rtsp", (OPTIONS, DESCRIBE), captures)
+    return exchange if exchange.gate(captures).accepted else None

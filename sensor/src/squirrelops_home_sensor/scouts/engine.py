@@ -27,7 +27,9 @@ from cryptography import x509
 from cryptography.x509.oid import NameOID
 
 from squirrelops_home_sensor.db.coordinator import transaction
+from squirrelops_home_sensor.decoys.profile import derive_key
 from squirrelops_home_sensor.scouts import captures
+from squirrelops_home_sensor.scouts.assets import page_bundle, reuse_connection
 from squirrelops_home_sensor.scouts.replay import http_sample
 
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
@@ -98,6 +100,8 @@ class ScoutEngine:
         max_concurrent: int = 20,
         http_timeout: float = _HTTP_TIMEOUT,
         probe_deadline: float = _PORT_PROBE_DEADLINE,
+        *,
+        deployment_secret: bytes | None = None,
     ) -> None:
         if (
             isinstance(max_concurrent, bool)
@@ -120,6 +124,7 @@ class ScoutEngine:
         ):
             raise ValueError("probe_deadline must be finite and between 0 and 60 seconds")
         self._db = db
+        self._deployment_secret = deployment_secret
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._http_timeout = float(http_timeout)
         self._probe_deadline = float(probe_deadline)
@@ -155,7 +160,7 @@ class ScoutEngine:
         count = 0
         all_tasks = []
         inventory_keys: set[tuple[int, int, str]] = set()
-        due = await captures.due_targets(self._db)
+        due = await captures.due_targets(self._db, seed=self._deployment_secret)
         for (device_id, ip), ports in device_ports.items():
             for port in ports:
                 inventory_keys.add((device_id, port, "tcp"))
@@ -305,6 +310,16 @@ class ScoutEngine:
                     FROM devices d
                     JOIN service_profiles sp ON sp.device_id = d.id
                     WHERE d.is_online = 1
+                    AND lower(coalesce(d.device_type, '')) NOT IN
+                        ('network', 'gateway', 'router', 'home_assistant', 'home assistant')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM service_profiles singleton
+                        WHERE singleton.device_id = d.id AND (
+                            lower(singleton.http_server_header) LIKE 'home assistant%'
+                            OR lower(singleton.http_server_header) LIKE 'homeassistant%'
+                            OR lower(singleton.http_body_snippet) LIKE '%<title>home assistant</title>%'
+                        )
+                    )
                     AND (
                         sp.http_status IS NOT NULL
                         OR sp.protocol_version IS NOT NULL
@@ -497,6 +512,8 @@ class ScoutEngine:
                     async with client.stream(
                         "GET",
                         f"{base_url}/favicon.ico",
+                        **({"extensions": {"trace": reuse_connection}}
+                           if profile._samples is not None and self._deployment_secret else {}),
                     ) as favicon_resp:
                         content_encoding = favicon_resp.headers.get(
                             "content-encoding",
@@ -523,8 +540,23 @@ class ScoutEngine:
                                     favicon_body,
                                     usedforsecurity=False,
                                 ).hexdigest()
+                        elif profile._samples is not None and self._deployment_secret:
+                            # A missing icon is common. Complete its short response
+                            # so the selected page can reuse this transport.
+                            received = 0
+                            async for chunk in favicon_resp.aiter_raw(chunk_size=8192):
+                                received += len(chunk)
+                                if received > _MAX_FAVICON_SIZE:
+                                    break
             except Exception:
                 pass  # favicon is optional
+
+            if profile._samples is not None and self._deployment_secret:
+                label = derive_key(
+                    self._deployment_secret, "missing", str(profile.device_id), str(port), length=12
+                ).hex()
+                async with asyncio.timeout(self._http_timeout):
+                    await page_bundle(client, base_url, profile._samples, "/" + label)
 
     async def _probe_tls(
         self, profile: ServiceProfile, ip: str, port: int,

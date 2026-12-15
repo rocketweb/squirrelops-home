@@ -236,6 +236,8 @@ class FileShareDecoy(BaseDecoy):
                 if cred_val in body:
                     return cred_val
 
+        if self.marker_index:
+            return self.marker_index.match(auth_values, body)
         return None
 
     def _on_request(

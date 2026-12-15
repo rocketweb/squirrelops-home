@@ -11,6 +11,7 @@ Pipeline stages:
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass, replace
@@ -1181,6 +1182,7 @@ class DeviceManager:
         upnp_model_name: str | None = None,
         upnp_server_header: str | None = None,
         *,
+        mdns_records: tuple = (),
         device_id: int | None = None,
     ) -> None:
         """Enrich a known device with mDNS/SSDP discovery data.
@@ -1222,6 +1224,16 @@ class DeviceManager:
         changed = False
         now = datetime.now(UTC)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        if mdns_records:
+            payload = json.dumps({"ip": ip_address, "records": [r.as_dict() for r in mdns_records]})
+            async with transaction(self._db):
+                await self._db.execute(
+                    """INSERT INTO host_observations(device_id,mdns_records_json,observed_at)
+                       VALUES(?,?,?) ON CONFLICT(device_id) DO UPDATE SET
+                       mdns_records_json=excluded.mdns_records_json, observed_at=excluded.observed_at""",
+                    (tracked.device_id, payload, now_iso),
+                )
 
         # Hostname: mDNS wins over UPnP friendly name
         new_hostname = mdns_hostname or upnp_friendly_name

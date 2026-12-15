@@ -955,6 +955,7 @@ def create_orchestrator(
     event_bus: Any,
     deployment_secret: bytes | None = None,
     hardware_sighting: Any | None = None,
+    marker_index: Any | None = None,
 ) -> Any:
     """Create the decoy orchestrator.
 
@@ -978,6 +979,7 @@ def create_orchestrator(
 
     return _OrchestratorWrapper(
         DecoyOrchestrator(
+            marker_index=marker_index,
             event_bus=event_bus,
             db=db,
             max_decoys=max_decoys,
@@ -1003,6 +1005,8 @@ def create_scouts_subsystem(
     event_bus: Any,
     priv_ops: Any,
     hardware_sighting: Any | None = None,
+    marker_index: Any | None = None,
+    deployment_secret: bytes | None = None,
 ) -> dict[str, Any] | None:
     """Create the Squirrel Scouts subsystem (scout engine, scheduler, IP manager, mimic orchestrator).
 
@@ -1062,6 +1066,7 @@ def create_scouts_subsystem(
     # Build scout engine
     scout_engine = ScoutEngine(
         db=db,
+        deployment_secret=deployment_secret,
         max_concurrent=scouts_cfg.get("max_concurrent_probes", 20),
     )
 
@@ -1091,6 +1096,8 @@ def create_scouts_subsystem(
         socket.getfqdn(),
     }
     mimic_orchestrator = MimicOrchestrator(
+        marker_index=marker_index,
+        deployment_secret=deployment_secret,
         scout_engine=scout_engine,
         template_generator=template_gen,
         ip_manager=ip_manager,
@@ -1822,7 +1829,11 @@ async def run_sensor(
         )
 
         deployment_secret = await load_or_create_deployment_secret(secret_store)
+        from squirrelops_home_sensor.decoys.markers import MarkerIndex
+
+        markers = MarkerIndex(deployment_secret)
         orchestrator = create_orchestrator(
+            marker_index=markers,
             config=config,
             db=db,
             event_bus=event_bus,
@@ -1835,7 +1846,9 @@ async def run_sensor(
         # manager, mimics).
         priv_ops = scan_loop.privileged_ops
         scouts = create_scouts_subsystem(
+            marker_index=markers,
             config=config,
+            deployment_secret=deployment_secret,
             db=db,
             event_bus=event_bus,
             priv_ops=priv_ops,
@@ -1858,6 +1871,12 @@ async def run_sensor(
         from squirrelops_home_sensor.selftest.registry import ProbeRegistry
 
         probe_registry = ProbeRegistry()
+        if mimic_orchestrator is not None:
+            from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
+
+            mimic_orchestrator.campaigns = NarrativeStore(
+                db, exclude_from_grading=probe_registry.expects,
+            )
         deep_orchestrator = None
         if (
             scouts is not None

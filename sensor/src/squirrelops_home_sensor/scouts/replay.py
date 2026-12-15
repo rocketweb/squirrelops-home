@@ -78,7 +78,7 @@ def _differences(a: bytes, b: bytes, offset: int) -> list[Span] | None:
     return spans if a[end:] == b[end:] else None
 
 
-def http_sample(response: httpx.Response, body: bytes) -> bytes | None:
+def http_sample(response: httpx.Response, body: bytes, *, head: bool = False) -> bytes | None:
     """Keep the status, raw field order and complete entity, never a partial read."""
     if response.http_version not in ("HTTP/1.0", "HTTP/1.1"):
         return None
@@ -104,12 +104,12 @@ def http_sample(response: httpx.Response, body: bytes) -> bytes | None:
             value = name + equals + _fresh(secret, shape) + semi + attributes
         lines.append(key + b": " + value)
     raw = b"\r\n".join(lines) + b"\r\n\r\n" + body
-    if len(raw) > MAX_RESOURCE_BYTES or _parse(raw) is None:
+    if len(raw) > MAX_RESOURCE_BYTES or _parse(raw, head_only=head) is None:
         return None
     return raw
 
 
-def _parse(data: bytes) -> tuple[list[bytes], bytes] | None:
+def _parse(data: bytes, *, head_only: bool = False) -> tuple[list[bytes], bytes] | None:
     head, separator, body = data.partition(b"\r\n\r\n")
     if not separator or len(head) > 32768 or len(data) > MAX_RESOURCE_BYTES:
         return None
@@ -123,7 +123,11 @@ def _parse(data: bytes) -> tuple[list[bytes], bytes] | None:
             return None
         key = name.lower()
         if key == b"content-length":
-            if seen_length or value != str(len(body)).encode():
+            if (
+                seen_length
+                or not re.fullmatch(rb"[0-9]{1,18}", value)
+                or (not head_only and value != str(len(body)).encode())
+            ):
                 return None
             seen_length = True
         if key == b"transfer-encoding":
@@ -132,6 +136,8 @@ def _parse(data: bytes) -> tuple[list[bytes], bytes] | None:
             chunked = True
         if key in (b"trailer", b"upgrade"):
             return None
+    if head_only and body:
+        return None
     if chunked and seen_length:
         return None
     if lines[0][9:12] in (b"204", b"304") and body:
@@ -143,7 +149,12 @@ def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
     """Approve a stable response or a bounded set of explainable variations."""
     if probe == GREETING:
         return [] if a == b and 0 < len(a) <= 512 else None
-    first, second = _parse(a), _parse(b)
+    if probe.startswith(("ftp:", "rtsp:")):
+        from squirrelops_home_sensor.scouts.responders import valid_sample
+
+        return [] if a == b and valid_sample(probe, a) else None
+    head = probe.startswith("http:HEAD ")
+    first, second = _parse(a, head_only=head), _parse(b, head_only=head)
     if not first or not second:
         return None
     lines, body = first
@@ -202,6 +213,7 @@ def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
 class Resource:
     data: bytes
     spans: tuple[Span, ...]
+    head_only: bool = False
 
     @classmethod
     def restore(cls, probe: str, data: bytes, metadata: str) -> Resource | None:
@@ -223,7 +235,7 @@ class Resource:
                 ):
                     return None
                 previous = end
-            return cls(data, spans)
+            return cls(data, spans, probe.startswith("http:HEAD "))
         except (ValueError, TypeError, RecursionError):
             return None
 
@@ -239,10 +251,11 @@ class Resource:
         self,
         *,
         head: bool,
+        representation: Resource | None = None,
         rewrite: Callable[[bytes], bytes],
         matches: Callable[[str | None], bool],
     ) -> bytes:
-        parsed = _parse(self.render())
+        parsed = _parse(self.render(), head_only=self.head_only)
         if parsed is None:
             raise ValueError("Invalid local representation")
         lines, body = parsed
@@ -281,7 +294,16 @@ class Resource:
                 b"connection",
             ):
                 continue
-            if key == b"content-length":
+            if key == b"content-length" and self.head_only and representation:
+                paired = _parse(representation.data)
+                if paired and paired[0][0] == lines[0] and value == str(len(paired[1])).encode():
+                    rendered = representation.http_reply(
+                        head=True, rewrite=rewrite, matches=lambda _: False
+                    )
+                    result = re.search(rb"(?im)^content-length: (\d+)\r$", rendered)
+                    if result:
+                        value = result[1]
+            elif key == b"content-length" and not self.head_only:
                 value = str(len(body)).encode()
             elif key == b"transfer-encoding":
                 chunked = True
@@ -296,7 +318,7 @@ class Resource:
             ):
                 value = rewrite(value)
             output.append(name + sep + value)
-        if cached or head or status[9:12] in (b"204", b"304"):
+        if cached or head or self.head_only or status[9:12] in (b"204", b"304"):
             body = b""
         elif chunked:
             body = (b"%x\r\n" % len(body) + body + b"\r\n" if body else b"") + b"0\r\n\r\n"

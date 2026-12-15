@@ -31,14 +31,8 @@ _HOP_BY_HOP_HEADERS = {
 
 # Device category → credential types to plant
 _CREDENTIAL_STRATEGY: dict[str, list[str]] = {
-    "smart_home": ["ha_token"],
-    "camera": ["password"],
     "nas": ["password", "ssh_key"],
-    "media": ["password"],
-    "printer": ["password"],
-    "router": ["password"],
     "dev_server": ["env_file"],
-    "generic": ["password"],
 }
 
 # mDNS service types by device category
@@ -99,7 +93,7 @@ class MimicTemplateGenerator:
         category = self._categorize(device_type)
         routes = self._build_routes(profiles, source_hostname=hostname)
         server_header = self._pick_server_header(profiles)
-        credential_types = _CREDENTIAL_STRATEGY.get(category, ["password"])
+        credential_types = list(_CREDENTIAL_STRATEGY.get(category, ()))
         mdns_service = _MDNS_SERVICES.get(category)
         ports = sorted({p.port for p in profiles})
 

@@ -15,6 +15,7 @@ import base64
 import binascii
 import json
 import logging
+import re
 import ssl
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -22,9 +23,12 @@ from email.utils import format_datetime
 from http import HTTPStatus
 from urllib.parse import parse_qsl
 
+from squirrelops_home_sensor.decoys.session import Meter, Session
 from squirrelops_home_sensor.decoys.tls_identity import server_ssl_context
 from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnectionEvent
+from squirrelops_home_sensor.scouts import responders
 from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND
+from squirrelops_home_sensor.scouts.identity import HostIdentity
 from squirrelops_home_sensor.scouts.replay import Resource
 
 logger = logging.getLogger("squirrelops_home_sensor.decoys.mimic")
@@ -84,6 +88,8 @@ class _MimicEndpoint:
         ssl_context: ssl.SSLContext | None = None,
         advertised_hostname: str | None = None,
     ) -> None:
+        self.marker_index = None
+        self.identity: HostIdentity | None = None
         self.resources: dict[str, Resource] = {}
         self.bind_ip = bind_ip
         self.port = port
@@ -115,7 +121,11 @@ class _MimicEndpoint:
             reader: asyncio.StreamReader,
             writer: asyncio.StreamWriter,
         ) -> None:
-            await self._handle_connection(handler, reader, writer)
+            session = Session()
+            try:
+                await self._handle_connection(handler, Meter(reader, session), Meter(writer, session))
+            finally:
+                session.finish()
 
         self._server = await asyncio.start_server(
             bounded_handler,
@@ -202,6 +212,7 @@ class _MimicEndpoint:
                     dest_port=self.port,
                     protocol="tcp",
                     timestamp=datetime.now(UTC),
+                    session=writer.session if isinstance(writer, Meter) else None,
                     request_path=request_path,
                     credential_used=credential_used,
                 )
@@ -310,6 +321,8 @@ class _MimicEndpoint:
             parts = request_text.split(" ")
             path = parts[1] if len(parts) >= 2 else "/"
             parsed_request_path = path
+            if isinstance(writer, Meter):
+                writer.session.http(parts[0], {}, self.bind_ip, self.advertised_hostname)
 
             # Read headers
             headers = parsed_headers
@@ -345,6 +358,8 @@ class _MimicEndpoint:
                         )
                     else:
                         headers[normalized_key] = normalized_value
+                    if isinstance(writer, Meter) and normalized_key in ("user-agent", "host"):
+                        writer.session.http(parts[0], headers, self.bind_ip, self.advertised_hostname)
                     if normalized_key == "authorization":
                         parsed_header_credential = self._check_credentials(
                             headers,
@@ -439,6 +454,7 @@ class _MimicEndpoint:
                 condition = headers.get("if-none-match")
                 writer.write(resource.http_reply(
                     head=method == "HEAD",
+                    representation=self._resource_for("GET", path, route) if resource.head_only else None,
                     rewrite=lambda data: self._rewrite_resource(data, root),
                     matches=lambda tag: condition is not None and _matches_validator(condition, tag),
                 ))
@@ -623,10 +639,32 @@ class _MimicEndpoint:
             self._notify_connection(writer, credential_used=credential_used)
 
         try:
+            samples = {
+                key: self._rewrite_resource(value.render(), self.routes.get("/", {}))
+                for key, value in self.resources.items()
+                if key == GREETING or key.startswith(("ftp:", "rtsp:"))
+            }
+            responder = responders.select(samples)
+            if responder:
+                state = responders.State()
+                async with asyncio.timeout(10):
+                    if GREETING in samples:
+                        writer.write(samples[GREETING])
+                        await writer.drain()
+                    while not state.closed:
+                        data = await reader.read(1024)
+                        if not data:
+                            break
+                        state, reply, _events = responder.step(state, data)
+                        if reply:
+                            writer.write(reply)
+                            await writer.drain()
+                return
+
             # Send banner
             sample = self.resources.get(GREETING)
             if sample is not None:
-                writer.write(sample.render())
+                writer.write(samples[GREETING])
             else:
                 banner = self.protocol_banner or ""
                 if banner and not banner.endswith("\r\n"):
@@ -644,7 +682,7 @@ class _MimicEndpoint:
             credential_used = self._check_credentials({}, body_text)
             notify_connection(credential_used=credential_used)
 
-        except (ConnectionResetError, BrokenPipeError):
+        except (ConnectionResetError, BrokenPipeError, TimeoutError):
             # TCP connect without completing banner exchange (e.g. nmap scan).
             notify_connection()
         except Exception:
@@ -653,6 +691,7 @@ class _MimicEndpoint:
             # takes an unexpected parser or transport path.
             notify_connection()
         finally:
+            notify_connection()
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -663,6 +702,10 @@ class _MimicEndpoint:
         if method not in ("GET", "HEAD") or not self.resources:
             return None
         for key in (path, path.partition("?")[0]):
+            if method == "HEAD":
+                metadata = self.resources.get(f"http:HEAD {key}")
+                if metadata is not None:
+                    return metadata
             resource = self.resources.get(f"http:GET {key}")
             if resource is not None:
                 return resource
@@ -742,7 +785,7 @@ class _MimicEndpoint:
         """Replace captured real-host references with the virtual identity."""
         source_ip = route.get("_source_ip")
         if isinstance(source_ip, str) and source_ip:
-            value = value.replace(source_ip, self.bind_ip)
+            value = re.sub(r"(?<![\d.])" + re.escape(source_ip) + r"(?!\d)", lambda _: self.bind_ip, value)
         source_hostname = route.get("_source_hostname")
         if (
             isinstance(source_hostname, str)
@@ -750,8 +793,11 @@ class _MimicEndpoint:
             and self.advertised_hostname
         ):
             replacement = self.advertised_hostname.rstrip(".")
-            value = value.replace(source_hostname.rstrip("."), replacement)
-        return value
+            name = source_hostname.rstrip(".")
+            if name:
+                value = re.sub(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])",
+                               lambda _: replacement, value, flags=re.IGNORECASE)
+        return self.identity.rewrite(value) if self.identity else value
 
     async def _send_404(self, writer: asyncio.StreamWriter) -> None:
         """Send a minimal 404 response."""
@@ -782,6 +828,11 @@ class _MimicEndpoint:
                 return cred_val
             if cred_val in bounded_body:
                 return cred_val
+
+        if self.marker_index:
+            marker = self.marker_index.match(auth_values, body if body_complete else None)
+            if marker:
+                return marker
 
         # HTTP Basic carries the canonical username:password value as base64.
         for auth in auth_values:
@@ -876,7 +927,7 @@ class _MimicEndpoint:
 
         if username is not None and password is not None:
             canonical = f"{username}:{password}"
-            if canonical in self.credential_values:
+            if canonical in self.credential_values or (self.marker_index and canonical in self.marker_index):
                 return canonical
         return None
 
@@ -925,6 +976,7 @@ class MimicDecoy(BaseDecoy):
         tls_key_pem: str | None = None,
         credentials_by_port: dict[int, list] | None = None,
         backend_bind_address: str | None = None,
+        identity: HostIdentity | None = None,
     ) -> None:
         # Use the first port as the primary port for the base class
         primary_port = port_configs[0]["port"] if port_configs else 0
@@ -935,6 +987,7 @@ class MimicDecoy(BaseDecoy):
             bind_address=bind_address,
             decoy_type="mimic",
         )
+        self._identity = identity
         self._resources: dict[int, dict[str, Resource]] = {}
         self._port_configs = port_configs
         self._backend_bind_address = backend_bind_address or bind_address
@@ -1084,6 +1137,8 @@ class MimicDecoy(BaseDecoy):
                         ),
                         advertised_hostname=self.name,
                     )
+                    endpoint.marker_index = self.marker_index
+                    endpoint.identity = self._identity
                     endpoint.resources = self._resources.get(advertised_port, {})
                     await endpoint.start()
                     backend_port = endpoint.bind_port

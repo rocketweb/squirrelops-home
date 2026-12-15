@@ -867,6 +867,7 @@ class ScanLoop:
                     ip_address=ip,
                     mdns_hostname=mdns.hostname if mdns else None,
                     mdns_service_types=mdns.service_types if mdns else frozenset(),
+                    **({"mdns_records": mdns.records} if mdns and getattr(mdns, "records", ()) else {}),
                     upnp_friendly_name=ssdp.friendly_name if ssdp else None,
                     upnp_manufacturer=ssdp.manufacturer if ssdp else None,
                     upnp_model_name=ssdp.model_name if ssdp else None,

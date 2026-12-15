@@ -72,6 +72,10 @@ class MimicDecoySummary(BaseModel):
     hostname: str | None = None
     protocol: str | None = None
     service_name: str | None = None
+    depth: int | None = None
+    fidelity_tier: str | None = None
+    gate_reason: str | None = None
+    fidelity_checked: str | None = None
 
 
 # ---------- Dependency stubs ----------
@@ -296,6 +300,10 @@ async def list_mimics(
             hostname=row["hostname"],
             protocol=row["protocol"],
             service_name=row["service_name"],
+            depth=row["depth"],
+            fidelity_tier=row["fidelity_tier"],
+            gate_reason=row["gate_reason"],
+            fidelity_checked=row["fidelity_checked"],
         )
         for row in rows
     ]

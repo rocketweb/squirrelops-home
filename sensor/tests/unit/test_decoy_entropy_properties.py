@@ -152,12 +152,17 @@ def _string_literals(path: Path) -> list[tuple[int, str]]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+            found.append((node.lineno, node.value.decode("latin1")))
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             found.append((node.lineno, node.value))
     return found
 
 
-@pytest.mark.parametrize("module", ["file_share.py", "dev_server.py", "home_assistant.py"])
+@pytest.mark.parametrize("module", [
+    "file_share.py", "dev_server.py", "home_assistant.py", "mimic.py",
+    *[str(path) for path in sorted((Path(decoy_types.__file__).parents[2] / "scouts").rglob("*.py"))],
+], ids=lambda module: Path(module).name)
 def test_decoy_modules_carry_no_wire_identity_literals(module: str) -> None:
     path = Path(decoy_types.__file__).parent / module
     offenders = [

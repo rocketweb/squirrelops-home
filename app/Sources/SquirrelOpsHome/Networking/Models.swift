@@ -2232,6 +2232,20 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
     public let hostname: String?
     public let serviceProtocol: String?
     public let serviceName: String?
+    public let depth: Int?
+    public let gateReason: String?
+
+    public var responseLabel: String? {
+        switch depth {
+        case 0: return "Not listening"
+        case 1: return "Listening"
+        case 2: return "Replays first response"
+        case 3: return "Holds a conversation"
+        case 4: return "Real service"
+        case 5: return "Interactive session"
+        default: return nil
+        }
+    }
 
     public init(
         id: Int,
@@ -2247,7 +2261,9 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
         hostId: Int? = nil,
         hostname: String? = nil,
         serviceProtocol: String? = nil,
-        serviceName: String? = nil
+        serviceName: String? = nil,
+        depth: Int? = nil,
+        gateReason: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -2263,6 +2279,8 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
         self.hostname = hostname
         self.serviceProtocol = serviceProtocol
         self.serviceName = serviceName
+        self.depth = depth
+        self.gateReason = gateReason
     }
 
     public var displayHostname: String? {
@@ -2308,7 +2326,9 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
             hostId: hostId,
             hostname: hostname,
             serviceProtocol: serviceProtocol,
-            serviceName: serviceName
+            serviceName: serviceName,
+            depth: depth,
+            gateReason: gateReason
         )
     }
 
@@ -2327,7 +2347,9 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
             hostId: hostId,
             hostname: hostname,
             serviceProtocol: serviceProtocol,
-            serviceName: serviceName
+            serviceName: serviceName,
+            depth: depth,
+            gateReason: gateReason
         )
     }
 
@@ -2346,6 +2368,8 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
         case hostname
         case serviceProtocol = "protocol"
         case serviceName = "service_name"
+        case depth
+        case gateReason = "gate_reason"
     }
 }
 

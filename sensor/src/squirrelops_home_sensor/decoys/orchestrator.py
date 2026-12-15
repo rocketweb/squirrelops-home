@@ -40,6 +40,7 @@ from squirrelops_home_sensor.decoys.honey_names import (
     swap_database_host,
     vouched_labels,
 )
+from squirrelops_home_sensor.decoys.markers import MarkerIndex
 from squirrelops_home_sensor.decoys.profile import (
     DecoyProfile,
     EnvTemplate,
@@ -406,10 +407,12 @@ class DecoyOrchestrator:
         restart_max_attempts: int = _RESTART_ATTEMPTS,
         restart_window_seconds: int = int(_RESTART_WINDOW.total_seconds()),
         hardware_sighting: HardwareLookup | None = None,
+        marker_index: MarkerIndex | None = None,
     ) -> None:
         # Which hardware a recent ARP sweep saw at a connecting address,
         # recorded with each trip as the connection arrives.
         self._hardware_sighting = hardware_sighting
+        self._marker_index = marker_index
         # 0 means the operator wants no automatic restarts: a dead listener
         # is marked degraded at its first failed check and held, in its row,
         # for an operator enable or restart. The hold outlives the process.
@@ -1162,6 +1165,10 @@ class DecoyOrchestrator:
         _require_classic_type(decoy.decoy_type)
         # Capture the running loop so threaded decoy callbacks can reach it.
         self._loop = asyncio.get_running_loop()
+
+        if self._marker_index:
+            await self._marker_index.refresh(self._db)
+            decoy.marker_index = self._marker_index
 
         # Register connection callback (closure captures decoy identity)
         decoy.on_connection = lambda event, _did=decoy.decoy_id, _dname=decoy.name: self._handle_connection(event, decoy_id=_did, decoy_name=_dname)

@@ -90,7 +90,7 @@ async def test_two_samples_recover_after_churn_and_failure(storage):
             assert table[80][cap.ROOT].data == expected
 
 
-async def test_active_only_and_daily_budget(storage):
+async def test_active_only_and_daily_budget(storage, monkeypatch):
     async with transaction(storage):
         await storage.execute(
             """INSERT INTO decoy_hosts
@@ -102,9 +102,18 @@ async def test_active_only_and_daily_budget(storage):
                (name,decoy_type,bind_address,port,status,host_id,created_at,updated_at)
                VALUES ('office.local','mimic','192.0.2.50',80,'active',1,'t','t')"""
         )
-    assert await cap.due_targets(storage) == {HOST}
+    from datetime import UTC, datetime
+
+    seed = b"z" * 32
+    monkeypatch.setattr(cap, "derive_key", lambda *args, **kwargs: (720).to_bytes(4, "big"))
+    assert await cap.due_targets(storage, seed=seed) == {HOST}
     await cap.observe(storage, HOST, cap.ROOT, None)
     assert not await cap.due_targets(storage)
+    async with transaction(storage):
+        await storage.execute("UPDATE service_captures SET attempted_at='2026-01-01T00:00:00+00:00'")
+    assert not await cap.due_targets(storage, seed=seed, now=datetime(2026, 1, 1, 23, 59, tzinfo=UTC))
+    assert not await cap.due_targets(storage, seed=seed, now=datetime(2026, 1, 2, 11, 59, tzinfo=UTC))
+    assert await cap.due_targets(storage, seed=seed, now=datetime(2026, 1, 2, 12, 0, tzinfo=UTC)) == {HOST}
     async with transaction(storage):
         await storage.execute("UPDATE service_captures SET attempted_at='2001-01-01'")
     assert await cap.due_targets(storage) == {HOST}

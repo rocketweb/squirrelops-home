@@ -1,0 +1,173 @@
+"""Check local service replies without publishing a trip or contacting a source."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+
+from squirrelops_home_sensor.decoys.types.mimic import _MimicEndpoint
+from squirrelops_home_sensor.scouts import responders
+from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND, ROOT
+from squirrelops_home_sensor.scouts.identity import HostIdentity
+from squirrelops_home_sensor.scouts.replay import Resource, compare
+
+
+@dataclass(frozen=True)
+class Assessment:
+    depth: int
+    tier: str | None
+    reason: str | None
+
+
+async def _round_trip(port: int, request: bytes) -> bytes:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        if request:
+            writer.write(request)
+            await writer.drain()
+        writer.write_eof()
+        return await reader.read()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def _matches_http(
+    probe: str, saved: Resource, reply: bytes, rewrite, paired: Resource | None
+) -> bool:
+    """Derive expectations from the observation, independently of the renderer."""
+    source, _, body = saved.data.partition(b"\r\n\r\n")
+    actual, separator, returned = reply.partition(b"\r\n\r\n")
+    if not separator:
+        return False
+    lines = source.split(b"\r\n")
+    observed = actual.split(b"\r\n")
+    if len(lines) != len(observed) or lines[0] != observed[0]:
+        return False
+
+    def entity(fields, raw):
+        if re.search(rb"(?im)^content-type: (text/|application/(?:json|xml|javascript))", fields):
+            return rewrite(raw)
+        return raw
+
+    body = entity(source, body)
+    if saved.head_only and returned:
+        return False
+    expected = [lines[0]]
+    for line in lines[1:]:
+        name, _, value = line.partition(b": ")
+        key = name.lower()
+        if key == b"connection":
+            value = b"close"
+        elif key == b"content-length":
+            if not saved.head_only:
+                value = str(len(body)).encode()
+            elif paired:
+                fields, _, data = paired.data.partition(b"\r\n\r\n")
+                if fields.split(b"\r\n", 1)[0] == lines[0] and value == str(len(data)).encode():
+                    value = str(len(entity(fields, data))).encode()
+        elif (
+            key == b"transfer-encoding"
+            and not saved.head_only
+            and lines[0][9:12] not in (b"204", b"304")
+        ):
+            # HTTPX stores the complete entity after transfer decoding.
+            if returned == b"0\r\n\r\n":
+                returned = b""
+            else:
+                size, _, data = returned.partition(b"\r\n")
+                if (
+                    not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size)
+                    or not data.endswith(b"\r\n0\r\n\r\n")
+                    or int(size, 16) != len(data) - 7
+                ):
+                    return False
+                returned = data[:-7]
+        elif key in (b"location", b"content-location", b"refresh", b"link", b"www-authenticate"):
+            value = rewrite(value)
+        expected.append(name + b": " + value)
+    baseline = b"\r\n".join(expected) + b"\r\n\r\n" + body
+    actual = actual + b"\r\n\r\n" + returned
+    return actual == baseline or compare(probe, baseline, actual) is not None
+
+
+async def check(
+    config: dict, resources: dict[str, Resource], identity: HostIdentity | None, hostname: str
+) -> Assessment:
+    """Exercise a fresh, unadvertised instance of the same endpoint implementation."""
+    http = bool(config.get("routes"))
+    key = ROOT if http else GREETING
+    conversation = (
+        responders.select({k: v.data for k, v in resources.items()}) if not http else None
+    )
+    if key not in resources and not conversation:
+        return Assessment(1, None, "Waiting for matching observations")
+    endpoint = _MimicEndpoint(
+        bind_ip="127.0.0.1",
+        port=config["port"],
+        bind_port=0,
+        routes=config.get("routes", []),
+        server_header=None,
+        protocol_banner=None,
+        connection_callback=None,
+        credential_values=set(),
+        advertised_hostname=hostname,
+    )
+    endpoint.resources = resources
+    endpoint.identity = identity
+    failed = Assessment(1, None, "The saved response did not match in a local check")
+    try:
+        async with asyncio.timeout(3):
+            await endpoint.start()
+
+            async def request(data: bytes) -> bytes:
+                return await _round_trip(endpoint.bind_port, data)
+
+            if http:
+                for probe, resource in resources.items():
+                    if probe == NOT_FOUND:
+                        method, path = "GET", "/__missing__"
+                    elif probe.startswith(("http:GET ", "http:HEAD ")):
+                        method, path = probe[5:].split(" ", 1)
+                    else:
+                        continue
+                    if (
+                        not path.startswith("/")
+                        or not path.isascii()
+                        or not all(33 <= ord(c) <= 126 for c in path)
+                    ):
+                        return failed
+                    reply = await request(
+                        f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii")
+                    )
+                    if not _matches_http(
+                        probe,
+                        resource,
+                        reply,
+                        lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),
+                        resources.get("http:GET " + path),
+                    ):
+                        return failed
+            elif key in resources:
+                if await request(b"") != endpoint._rewrite_resource(resources[key].data, {}):
+                    return failed
+            if conversation:
+                if conversation.protocol == "ftp":
+                    script = b"FEAT\r\nSYST\r\nQUIT\r\n"
+                else:
+                    script = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\nDESCRIBE * RTSP/1.0\r\nCSeq: 2\r\n\r\n"
+                expected = b"".join(
+                    endpoint._rewrite_resource(resources[k].data, {})
+                    for k in conversation.required_probes
+                )
+                if await request(script) != expected:
+                    return failed
+                if conversation.protocol == "rtsp":
+                    return Assessment(3, "client", None)
+                return Assessment(2, "client", "Pre-login commands verified")
+            return Assessment(2, "scanner", None)
+    except (ValueError, OSError, RuntimeError):
+        return failed
+    finally:
+        await endpoint.stop()
