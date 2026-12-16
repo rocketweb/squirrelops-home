@@ -152,6 +152,7 @@ public struct PairingView: View {
     // MARK: - Actions
 
     private func performPairing() async {
+        guard !isPairing else { return }
         isPairing = true
         errorMessage = nil
 

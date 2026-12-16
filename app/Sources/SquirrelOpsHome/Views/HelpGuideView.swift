@@ -34,6 +34,10 @@ enum HelpGuideContent {
                     "Choose Build Local Sensor for the sensor installed by the SquirrelOps Home package. The signed app enrolls automatically and stores its private key in macOS Keychain. Choose Connect to Another Sensor for a sensor elsewhere on your trusted network, then select it and enter its one-time setup key."
                 ),
                 .init(
+                    "Switch sensors",
+                    "Open the sensor menu at the bottom of the dashboard sidebar. Choose Add Sensor to pair another sensor, or select a saved one to switch. This Mac identifies the local sensor. You can switch even if the current sensor is offline. The dashboard, menu bar and Mac notifications follow your selection. Other sensors keep monitoring. The app remembers your last selection and checks each sensor’s own app lock."
+                ),
+                .init(
                     "Recover with the packaged Mac setup key",
                     "Normal local setup does not need a setup key. If automatic enrollment cannot finish, choose Use Setup Key. Open Terminal and run:\n\nsudo -u _squirrelops /Library/SquirrelOps/sensor/python/bin/python3 -m squirrelops_home_sensor --config /Library/SquirrelOps/sensor/config.yaml --show-pairing-code\n\nmacOS asks for an administrator password. The 20-character key expires after 10 minutes or after it is used. If it expired, run sudo launchctl kickstart -k system/com.squirrelops.sensor, then retrieve it again."
                 ),
@@ -408,7 +412,7 @@ enum HelpGuideContent {
                 ),
                 .init(
                     "Reset This Mac",
-                    "If you lose your key or Touch ID stops working, choose Reset This Mac on the lock screen. It removes this Mac's pairing with the sensor and its lock settings, and the app returns to pairing. A sensor on another machine needs its setup key; a sensor on this Mac pairs automatically. Nothing on the sensor is lost.",
+                    "If you lose your key or Touch ID stops working, choose Reset This Mac on the lock screen. It removes the selected pairing and its lock settings. The app opens the previous sensor or returns to setup if no pairings remain. To add a remote sensor again, use its setup key. Nothing on the sensor is lost.",
                     bullets: [
                         "The lock settings are signed with this Mac's pairing key. If they are deleted or edited, the app does not open unlocked and does not connect to the sensor. Reset This Mac, pair again, and set the lock up again.",
                     ]

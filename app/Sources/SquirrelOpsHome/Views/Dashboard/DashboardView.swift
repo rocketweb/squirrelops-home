@@ -15,6 +15,8 @@ extension DashboardSection {
 
 struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppLockController.self) private var lock: AppLockController?
+    @State private var confirmRepair = false
     @Bindable var appState: AppState
 
     var body: some View {
@@ -41,8 +43,14 @@ struct DashboardView: View {
                 .font(Typography.body)
                 .foregroundStyle(.black)
             Spacer()
-            Button("Re-pair") {
-                appState.onRepairRequested?()
+            Button("Re-pair…") { confirmRepair = true }
+            .confirmationDialog(
+                "Remove this pairing?", isPresented: $confirmRepair, titleVisibility: .visible
+            ) {
+                Button("Remove Pairing", role: .destructive) { appState.onRepairRequested?() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the selected sensor and its app lock from this Mac. If another sensor is saved, use Add Sensor to pair this one again.")
             }
             .buttonStyle(.borderedProminent)
             .tint(.black.opacity(0.2))
@@ -82,6 +90,11 @@ struct DashboardView: View {
             .badge(badgeCount(for: item))
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let lock, let current = appState.pairedSensor {
+                SensorSwitcher(lock: lock, current: current)
+            }
+        }
         .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
     }
 

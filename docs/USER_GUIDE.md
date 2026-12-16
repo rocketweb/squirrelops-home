@@ -199,6 +199,19 @@ remain separate processes with narrow permissions.
 4. The app and sensor exchange TLS certificates
 5. The setup key is invalidated and the authenticated connection opens
 
+### Switching sensors
+
+The menu at the bottom of the dashboard sidebar shows the selected sensor and
+its address. **This Mac** identifies a local sensor. Choose **Add Sensor…** to
+pair another one. If this Mac already has a local pairing, the app takes you
+straight to network discovery. Otherwise, you can choose local or remote setup.
+
+Select a saved sensor from the same menu, even when the current one is offline.
+The dashboard, menu bar and Mac notifications follow the selected sensor.
+The other sensors keep monitoring independently. The app remembers your last
+selection when you quit. Each pairing has its own app lock, so returning to a
+locked sensor requires unlocking it again.
+
 ### Finding Your Setup Key
 
 Remote pairing and local recovery use a 20-character, 100-bit setup key. The
@@ -1742,7 +1755,8 @@ adding their own finger.
 
 **If you lose your key or Touch ID stops working.** Choose **Reset This Mac** on
 the lock screen. It deletes this Mac's pairing with the sensor and its lock
-settings, and the app returns to pairing. Pairing with a sensor on another
+settings. The app opens the last other sensor you used, or returns to setup if
+there are no other pairings. Pairing with a sensor on another
 machine needs its setup key (see [Finding Your Setup Key](#finding-your-setup-key));
 pairing with a sensor on this Mac is automatic. Nothing on the sensor is lost,
 and the old pairing stays recorded there.

@@ -33,7 +33,8 @@ public struct SetupFlow: View {
                 ) {
                     pairingComplete = true
                 }
-            } else if setupPath == .connectToAnotherSensor {
+            } else if setupPath == .connectToAnotherSensor ||
+                        pairingManager.existingSensors.contains(where: { SensorWaitStatus.isLocal($0.baseURL) }) {
                 ScanningView(pairingManager: pairingManager) { sensor in
                     selectedSensor = sensor
                 }
@@ -46,7 +47,7 @@ public struct SetupFlow: View {
                     setupPath = .connectToAnotherSensor
                 }
             } else {
-                SetupChoiceView { path in
+                SetupChoiceView(adding: !pairingManager.existingSensors.isEmpty) { path in
                     setupPath = path
                 }
             }
@@ -54,10 +55,10 @@ public struct SetupFlow: View {
         .frame(minWidth: 480, minHeight: 400)
         .background(Theme.background(colorScheme))
         .overlay(alignment: .topLeading) {
-            if setupPath != nil, selectedSensor == nil, !pairingComplete {
+            if (setupPath != nil || selectedSensor != nil), !pairingComplete, !pairingManager.isPairing {
                 Button {
                     pairingManager.stopDiscovery()
-                    setupPath = nil
+                    if selectedSensor != nil { selectedSensor = nil } else { setupPath = nil }
                 } label: {
                     Label("Back", systemImage: "chevron.left")
                         .font(Typography.caption)
@@ -74,6 +75,7 @@ public struct SetupFlow: View {
 
 struct SetupChoiceView: View {
     @Environment(\.colorScheme) private var colorScheme
+    var adding = false
     let onSelect: (SetupPath) -> Void
 
     var body: some View {
@@ -85,11 +87,11 @@ struct SetupChoiceView: View {
                 .foregroundStyle(Theme.accentDefault(colorScheme))
 
             VStack(spacing: Spacing.sm) {
-                Text("Set Up SquirrelOps Home")
+                Text(adding ? "Add Sensor" : "Set Up SquirrelOps Home")
                     .font(Typography.h2)
                     .foregroundStyle(Theme.textPrimary(colorScheme))
 
-                Text("Choose how you want to use this Mac.")
+                Text(adding ? "Your other sensors will stay paired." : "Choose how you want to use this Mac.")
                     .font(Typography.body)
                     .foregroundStyle(Theme.textSecondary(colorScheme))
             }
@@ -398,6 +400,7 @@ struct LocalSensorSetupView: View {
 
         while !Task.isCancelled {
             if let sensor = await pairingManager.detectLocalSensor() {
+                guard !Task.isCancelled else { return }
                 detectionState = .autoPairing(sensor)
                 do {
                     _ = try await pairingManager.autoLocalPair(sensor: sensor)

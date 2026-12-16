@@ -31,7 +31,7 @@ struct AppLockScreenView: View {
             Button("Reset This Mac", role: .destructive) { reset() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This deletes this Mac's pairing with the sensor and its app lock settings from the Keychain. You then pair this Mac again, which needs the sensor's setup key unless the sensor runs on this Mac. The sensor keeps monitoring, and other paired Macs and alert channels are not affected.")
+            Text("This deletes this Mac's pairing with the sensor and its app lock settings from the Keychain. Other saved sensors stay paired. To add this sensor again, you need its setup key unless it runs on this Mac. The sensor keeps monitoring, and other paired Macs and alert channels are not affected.")
         }
         .onDisappear { prompt.cancel() }
     }

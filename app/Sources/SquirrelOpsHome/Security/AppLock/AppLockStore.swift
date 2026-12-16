@@ -164,6 +164,7 @@ struct AppLockStore: Sendable {
     let keychain: any AppLockKeychain
     let identityProvider: AppLockIdentityProvider
     let deletePairingCredentials: @Sendable (PairingManager.PairedSensor?) throws -> Void
+    var deleteSingleIdentity: @Sendable (PairingManager.PairedSensor) throws -> Void = { _ in }
 
     // MARK: Launch
 
@@ -177,6 +178,12 @@ struct AppLockStore: Sendable {
         guard let stored, let record = try? JSONDecoder().decode(PairingRecord.self, from: stored.data) else {
             return .unpaired
         }
+        return evaluate(record, stored: stored)
+    }
+
+    private func evaluate(
+        _ record: PairingRecord, stored: StoredKeychainRecord, switching: Bool = false
+    ) -> AppLockEvaluation {
         let sensor = record.sensor
 
         let identity: any AppLockIdentity
@@ -185,7 +192,7 @@ struct AppLockStore: Sendable {
         } catch AppLockIdentityError.missing {
             // Without the identity nothing can be verified, and nothing can be
             // fetched from the sensor either. If the lock was ever on, say so.
-            if record.seal?.lockEverEnabled == true {
+            if switching || record.seal?.lockEverEnabled == true {
                 return .tampered(.identityUnavailable, sensor)
             }
             return .open(sensor)
@@ -201,6 +208,7 @@ struct AppLockStore: Sendable {
         }
 
         guard let seal = record.seal else {
+            if switching { return .tampered(.pairingSealInvalid, sensor) }
             return evaluateLegacy(stored: stored, sensor: sensor, identity: identity, lockData: lockData)
         }
         guard identity.isValidSignature(
@@ -217,7 +225,7 @@ struct AppLockStore: Sendable {
             return seal.lockEverEnabled ? .tampered(.lockRecordMissing, sensor) : .open(sensor)
         }
         guard let configuration = Self.verifyLockRecord(lockData, sensor: sensor, identity: identity) else {
-            if seal.lockEverEnabled {
+            if switching || seal.lockEverEnabled {
                 return .tampered(.lockRecordInvalid, sensor)
             }
             // The seal says the lock was never on for this identity, so an
@@ -315,6 +323,17 @@ struct AppLockStore: Sendable {
 
     /// "Reset this Mac": delete the lock record and the pairing identity.
     func resetThisMac(sensor: PairingManager.PairedSensor?) throws {
+        if let stored = try keychain.loadPairingRecord() {
+            var directory = try PairingDirectory(stored)
+            guard directory.active.sensor == sensor else { throw AppLockStoreError.notPaired }
+            if let sensor, !directory.others.isEmpty {
+                directory.active = directory.others.removeFirst()
+                try persist(directory, replacing: stored)
+                try keychain.deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
+                try deleteSingleIdentity(sensor)
+                return
+            }
+        }
         if let sensor {
             try keychain.deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
         }
@@ -327,20 +346,86 @@ struct AppLockStore: Sendable {
         lockEverEnabled: Bool,
         lockGeneration: UInt64
     ) throws {
+        let record = try signedRecord(
+            sensor: sensor, identity: identity, lockEverEnabled: lockEverEnabled, lockGeneration: lockGeneration
+        )
+        let stored = try keychain.loadPairingRecord()
+        var directory = try stored.map(PairingDirectory.init) ?? PairingDirectory(active: record)
+        guard directory.others.isEmpty || directory.active.sensor == sensor else {
+            throw AppLockStoreError.notPaired
+        }
+        directory.active = record
+        try persist(directory, replacing: stored)
+    }
+
+    private func signedRecord(
+        sensor: PairingManager.PairedSensor, identity: any AppLockIdentity,
+        lockEverEnabled: Bool, lockGeneration: UInt64
+    ) throws -> PairingRecord {
         let signature = try identity.sign(
             Self.sealMessage(
                 sensor: sensor, identity: identity,
                 lockEverEnabled: lockEverEnabled, lockGeneration: lockGeneration
             )
         )
-        let record = PairingRecord(
+        return PairingRecord(
             sensor: sensor,
             seal: PairingRecord.Seal(
                 version: 1, lockEverEnabled: lockEverEnabled,
                 lockGeneration: lockGeneration, signature: signature
             )
         )
-        try keychain.savePairingRecord(try JSONEncoder().encode(record))
+    }
+
+    func savedSensors() throws -> [PairingManager.PairedSensor] {
+        guard let stored = try keychain.loadPairingRecord() else { return [] }
+        return try PairingDirectory(stored).sensors
+    }
+
+    func activate(
+        _ target: PairingManager.PairedSensor, from current: PairingManager.PairedSensor, adding: Bool
+    ) throws {
+        guard let stored = try keychain.loadPairingRecord() else { throw AppLockStoreError.notPaired }
+        var directory = try PairingDirectory(stored)
+        guard directory.active.sensor == current, directory.active.seal != nil else {
+            throw AppLockStoreError.notPaired
+        }
+        let next: PairingRecord
+        if adding {
+            try PairingManager.checkNewSensor(
+                target.baseURL, identifier: target.credentialIdentifier, against: directory.sensors
+            )
+            next = try signedRecord(
+                sensor: target, identity: identityProvider(target), lockEverEnabled: false, lockGeneration: 0
+            )
+            try keychain.deleteLockRecord(credentialIdentifier: target.credentialIdentifier)
+        } else {
+            guard let index = directory.others.firstIndex(where: { $0.sensor == target }) else {
+                throw AppLockStoreError.notPaired
+            }
+            next = directory.others.remove(at: index)
+            switch evaluate(next, stored: stored, switching: true) {
+            case .open, .locked: break
+            default: throw AppLockStoreError.lockRecordInvalid
+            }
+        }
+        directory.others.insert(directory.active, at: 0)
+        directory.active = next
+        try persist(directory, replacing: stored)
+    }
+
+    private func persist(_ directory: PairingDirectory, replacing original: StoredKeychainRecord?) throws {
+        let data = try JSONEncoder().encode(directory)
+        do {
+            try keychain.savePairingRecord(data)
+        } catch {
+            // Keychain replacement recreates the ACL. Restore only if the add
+            // failed after deletion and no other writer has filled the slot.
+            if let original, (try? (keychain.loadPairingRecord() == nil)) == true {
+                try? keychain.savePairingRecord(original.data)
+            }
+            throw error
+        }
     }
 
     // MARK: Signed content
@@ -462,6 +547,39 @@ struct AppLockStore: Sendable {
 
 /// The pairing record JSON: exactly the `PairedSensor` keys, plus an optional
 /// `appLockSeal`. Earlier app versions ignore the extra key.
+// The active record keeps its existing flat encoding. Each inactive
+// record retains the exact seal and generation made with its own identity.
+private struct PairingDirectory: Codable {
+    var active: PairingRecord
+    var others: [PairingRecord] = []
+    var sensors: [PairingManager.PairedSensor] { [active.sensor] + others.map(\.sensor) }
+
+    init(active: PairingRecord) { self.active = active }
+    private enum CodingKeys: String, CodingKey { case otherSensors }
+
+    init(_ stored: StoredKeychainRecord) throws {
+        self = try JSONDecoder().decode(Self.self, from: stored.data)
+    }
+
+    init(from decoder: Decoder) throws {
+        active = try PairingRecord(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        others = try container.decodeIfPresent([PairingRecord].self, forKey: .otherSensors) ?? []
+        guard Set(sensors.map(\.credentialIdentifier)).count == sensors.count,
+              others.allSatisfy({ $0.seal != nil }) else {
+            throw AppLockStoreError.lockRecordInvalid
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try active.encode(to: encoder)
+        if !others.isEmpty {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(others, forKey: .otherSensors)
+        }
+    }
+}
+
 private struct PairingRecord: Codable {
     struct Seal: Codable {
         let version: Int

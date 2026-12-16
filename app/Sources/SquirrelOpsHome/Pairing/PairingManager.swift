@@ -149,6 +149,7 @@ extension SensorClient: PairingClientProtocol {
 // MARK: - PairingError
 
 public enum PairingError: Error, LocalizedError, Sendable {
+    case alreadySaved
     case noHostResolved
     case csrGenerationFailed(String)
     case decryptionFailed(String)
@@ -159,6 +160,8 @@ public enum PairingError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .alreadySaved:
+            return "This sensor is already paired. Select it from the sensor menu."
         case .noHostResolved:
             return "Could not resolve host and port from discovered sensor"
         case .csrGenerationFailed(let detail):
@@ -270,13 +273,58 @@ public final class PairingManager: @unchecked Sendable {
     private var browser: NWBrowser?
     private var browserStateHandler: ((NWBrowser.State) -> Void)?
 
+    let existingSensors: [PairedSensor]
+    private let onEnrollment: (@MainActor @Sendable (PairedSensor) throws -> Void)?
+
+    var isPairing: Bool {
+        if case .pairing = state { return true }
+        return false
+    }
+
+    static func checkNewSensor(_ url: URL, identifier: String? = nil, against saved: [PairedSensor]) throws {
+        guard !saved.contains(where: {
+            $0.credentialIdentifier == identifier ||
+            ($0.baseURL.host?.lowercased() == url.host?.lowercased() && $0.baseURL.port == url.port) ||
+            (SensorWaitStatus.isLocal(url) && SensorWaitStatus.isLocal($0.baseURL))
+        }) else { throw PairingError.alreadySaved }
+    }
+
+    @MainActor private var enrollmentCancelled = false
+
+    @MainActor
+    func cancelEnrollment() {
+        enrollmentCancelled = true
+        stopDiscovery()
+    }
+
+    @MainActor
+    private func finishEnrollment(_ sensor: PairedSensor) throws {
+        if let onEnrollment {
+            do {
+                try Task.checkCancellation()
+                guard !enrollmentCancelled else { throw CancellationError() }
+                try onEnrollment(sensor)
+            } catch {
+                try? Self.deleteIdentityCredentials(for: sensor)
+                throw error
+            }
+        } else {
+            Self.persistNewPairing(sensor)
+        }
+        state = .paired(sensor)
+    }
+
     // MARK: - Init
 
     public init(
         client: any PairingClientProtocol,
         localEnrollmentProvider: any LocalEnrollmentProviding =
-            PrivilegedLocalEnrollmentProvider()
+            PrivilegedLocalEnrollmentProvider(),
+        existingSensors: [PairedSensor] = [],
+        onEnrollment: (@MainActor @Sendable (PairedSensor) throws -> Void)? = nil
     ) {
+        self.existingSensors = existingSensors
+        self.onEnrollment = onEnrollment
         self.client = client
         self.localEnrollmentProvider = localEnrollmentProvider
     }
@@ -334,8 +382,7 @@ public final class PairingManager: @unchecked Sendable {
         state = .pairing
         do {
             let result = try await executeLocalEnrollment(sensor: sensor)
-            state = .paired(result)
-            PairingManager.persistNewPairing(result)
+            try await finishEnrollment(result)
             return result
         } catch {
             state = .error(error.localizedDescription)
@@ -352,6 +399,7 @@ public final class PairingManager: @unchecked Sendable {
             throw PairingError.noHostResolved
         }
 
+        try Self.checkNewSensor(baseURL, against: existingSensors)
         let requestID = UUID().uuidString.lowercased()
         let credentialIdentifier = "local-" + requestID.replacingOccurrences(
             of: "-",
@@ -550,8 +598,7 @@ public final class PairingManager: @unchecked Sendable {
                 sensor: sensor,
                 codeProvider: codeProvider
             )
-            state = .paired(result)
-            PairingManager.persistNewPairing(result)
+            try await finishEnrollment(result)
             return result
         } catch {
             state = .error(error.localizedDescription)
@@ -572,6 +619,7 @@ public final class PairingManager: @unchecked Sendable {
             throw PairingError.noHostResolved
         }
 
+        try Self.checkNewSensor(baseURL, against: existingSensors)
         // Step 2: GET challenge
         let challengeResponse = try await client.fetchChallenge(baseURL: baseURL)
 
@@ -579,6 +627,12 @@ public final class PairingManager: @unchecked Sendable {
             throw PairingError.unsupportedProtocol(challengeResponse.protocolVersion)
         }
 
+        // Reject an alias of a saved sensor before creating a key with its label.
+        let sensorDigest = SHA256.hash(data: Data(challengeResponse.sensorId.utf8))
+        let credentialIdentifier = sensorDigest.prefix(12).map {
+            String(format: "%02x", $0)
+        }.joined()
+        try Self.checkNewSensor(baseURL, identifier: credentialIdentifier, against: existingSensors)
         let code = try await codeProvider()
 
         // Step 3: Generate nonce and authenticate the v2 pairing transcript.
@@ -627,10 +681,6 @@ public final class PairingManager: @unchecked Sendable {
             throw PairingError.decryptionFailed("CA certificate: \(error.localizedDescription)")
         }
 
-        let sensorDigest = SHA256.hash(data: Data(challengeResponse.sensorId.utf8))
-        let credentialIdentifier = sensorDigest.prefix(12).map {
-            String(format: "%02x", $0)
-        }.joined()
         let caLabel = "io.squirrelops.home.ca.\(credentialIdentifier)"
         let clientLabel = "io.squirrelops.home.client.\(credentialIdentifier)"
         let privateKeyAccount = "io.squirrelops.home.key.\(credentialIdentifier)"
@@ -716,21 +766,7 @@ public final class PairingManager: @unchecked Sendable {
     public func unpair(sensor: PairedSensor) async throws {
         try await client.deleteUnpair(baseURL: sensor.baseURL, id: sensor.id)
 
-        // Clean up Keychain entries
-        let caLabel = "io.squirrelops.home.ca.\(sensor.credentialIdentifier)"
-        let clientLabel = "io.squirrelops.home.client.\(sensor.credentialIdentifier)"
-        let privateKeyAccount = "io.squirrelops.home.key.\(sensor.credentialIdentifier)"
-
-        try KeychainStore.deleteCertificate(label: caLabel)
-        try KeychainStore.deleteCertificate(label: clientLabel)
-        try KeychainStore.deleteClientIdentity(
-            certificateLabel: clientLabel,
-            privateKeyLabel: privateKeyAccount
-        )
-        try KeychainStore.deletePassword(account: privateKeyAccount)
-        try? KeychainAppLockKeychain().deleteLockRecord(credentialIdentifier: sensor.credentialIdentifier)
-
-        try? PairingManager.deletePairedSensor()
+        try Self.deleteStoredCredentials(for: sensor)
         state = .idle
     }
 
@@ -754,6 +790,7 @@ public final class PairingManager: @unchecked Sendable {
         do {
             try AppLockStore.production().sealNewPairing(sensor)
         } catch {
+            guard (try? (KeychainAppLockKeychain().loadPairingRecord() == nil)) == true else { return }
             if let data = try? JSONEncoder().encode(sensor) {
                 try? KeychainStore.replaceData(data, account: pairedSensorAccount)
             }
@@ -782,8 +819,7 @@ public final class PairingManager: @unchecked Sendable {
     }
 
     public static func deleteStoredCredentials(for sensor: PairedSensor) throws {
-        try deleteIdentityCredentials(for: sensor)
-        try deletePairedSensor()
+        try AppLockStore.production().resetThisMac(sensor: sensor)
     }
 
     /// Delete the certificates, private key, and app lock record of one

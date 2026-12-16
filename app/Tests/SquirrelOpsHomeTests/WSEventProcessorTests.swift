@@ -6,6 +6,26 @@ import Testing
 @MainActor
 struct WSEventProcessorTests {
 
+    @Test("A previous dashboard cannot consume the first batch after switching")
+    func lateFlushAfterSwitch() {
+        let previous = AppState()
+        let next = AppState()
+        let event = WSFrame.event(seq: 1, eventType: "device.online", payload: ["device_id": .int(1)])
+        WSEventProcessor.process(event, into: previous)
+        previous.clearSensorSession()
+        next.devices = [DeviceSummary(
+            id: 1, ipAddress: "192.0.2.1", macAddress: nil, hostname: nil,
+            vendor: nil, deviceType: "computer", customName: nil,
+            trustStatus: "unknown", isOnline: false, firstSeen: "2026-01-01", lastSeen: "2026-01-01"
+        )]
+        WSEventProcessor.process(event, into: next)
+        WSEventProcessor.flushPendingUpdates(into: previous)
+        #expect(!next.devices[0].isOnline)
+        WSEventProcessor.flushPendingUpdates(into: next)
+        #expect(next.devices[0].isOnline)
+        #expect(previous.devices.isEmpty)
+    }
+
     @Test("device.new event adds device to AppState")
     func deviceNewAddsDevice() {
         let state = AppState()

@@ -83,8 +83,9 @@ final class AppLockController {
     /// Called after the app locks, to clear anything that outlives the view
     /// swap (delivered notifications, sheets, modal panels).
     @ObservationIgnored var onLocked: (() -> Void)?
-    /// Called after "Reset this Mac", so the app disconnects and clears state.
+    /// Disconnect the previous session after a switch, enrollment or reset.
     @ObservationIgnored var onReset: (() -> Void)?
+    private(set) var savedSensors: [PairingManager.PairedSensor] = []
 
     @ObservationIgnored private let store: AppLockStore
     @ObservationIgnored private let biometrics: any BiometricAuthenticating
@@ -147,6 +148,7 @@ final class AppLockController {
 
     func evaluate() {
         lastError = nil
+        defer { savedSensors = (try? store.savedSensors()) ?? [] }
         switch store.evaluate() {
         case .unpaired:
             sensor = nil
@@ -175,11 +177,45 @@ final class AppLockController {
     /// A pairing completed in the setup flow; its record is already sealed.
     func didPair(_ paired: PairingManager.PairedSensor) {
         sensor = paired
+        savedSensors = [paired]
         configuration = nil
         touchIDInvalidated = false
         confirmedAt = nil
         lastError = nil
         state = .open
+    }
+
+    func switchSensor(to target: PairingManager.PairedSensor) throws {
+        let current = try requirePairing()
+        guard !isBusy, current != target else { return }
+        try store.activate(target, from: current, adding: false)
+        reloadSession()
+    }
+
+    /// Bind enrollment to this unlocked session. A late response must never
+    /// change the selection after a lock, reset, or another selection.
+    func enrollmentManager() throws -> PairingManager {
+        let current = try requirePairing()
+        let epoch = lockEpoch
+        let saved = try store.savedSensors()
+        guard saved.first == current else { throw AppLockControllerError.notPaired }
+        return PairingManager(
+            client: SensorClient(pairingBaseURL: URL(string: "https://localhost")!),
+            existingSensors: saved
+        ) { [weak self] target in
+            guard let self, !self.isBusy, self.sensor == current else { throw CancellationError() }
+            try self.requireUninterrupted(since: epoch)
+            try self.store.activate(target, from: current, adding: true)
+            self.reloadSession()
+        }
+    }
+
+    private func reloadSession() {
+        lockEpoch &+= 1
+        touchIDInvalidated = false
+        confirmedAt = nil
+        evaluate()
+        onReset?()
     }
 
     // MARK: - Locking
@@ -340,15 +376,14 @@ final class AppLockController {
         do {
             try store.resetThisMac(sensor: sensor)
         } catch {
+            // A cleanup error after selecting the next pairing must not
+            // leave the old session connected to a different Keychain record.
+            if let saved = try? store.savedSensors(), saved.first != sensor {
+                reloadSession()
+            }
             throw AppLockControllerError.storage(error.localizedDescription)
         }
-        sensor = nil
-        configuration = nil
-        touchIDInvalidated = false
-        confirmedAt = nil
-        lastError = nil
-        state = .open
-        onReset?()
+        reloadSession()
     }
 
     // MARK: - Private

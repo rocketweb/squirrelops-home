@@ -47,6 +47,7 @@ final class InMemoryAppLockKeychain: AppLockKeychain, @unchecked Sendable {
     private var lockRecords: [String: Data] = [:]
     var now: Date = Date(timeIntervalSince1970: 1_800_000_030)
     var failReads: OSStatus?
+    var interruptNextPairingWrite = false
     private(set) var pairingWrites = 0
 
     var pairingRecord: StoredKeychainRecord? {
@@ -68,6 +69,11 @@ final class InMemoryAppLockKeychain: AppLockKeychain, @unchecked Sendable {
     }
 
     func savePairingRecord(_ data: Data) throws {
+        if interruptNextPairingWrite {
+            interruptNextPairingWrite = false
+            try deletePairingRecord()
+            throw AppLockStoreError.notPaired
+        }
         lock.withLock {
             pairing = StoredKeychainRecord(data: data, modificationDate: now)
             pairingWrites += 1

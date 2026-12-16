@@ -665,8 +665,16 @@ updating it, so an item planted in advance with an open access list cannot
 collect copies of what the app writes. The seal also records the newest lock
 record generation, and an older lock record is refused as a replay.
 
-Reset This Mac deletes the lock record, the pairing identity, and the pairing
-record. It does not revoke the pairing on the sensor.
+The Keychain pairing item holds the selected sensor and the other saved
+pairings. Each entry retains its own identity and signed seal. The app verifies
+the selected entry and its lock before switching, clears the previous session
+and any recent identity confirmation, and evaluates the target lock again.
+Only the selected pairing has an active connection. Sensor-assigned numeric
+pairing IDs can repeat across sensors.
+
+Reset This Mac deletes the selected lock record, pairing identity and pairing
+entry. Other saved pairings keep their locks. Reset does not revoke the pairing
+on the sensor.
 
 ## Secrets and executable integrity
 

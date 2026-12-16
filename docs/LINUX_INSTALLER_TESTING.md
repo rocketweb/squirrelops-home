@@ -60,6 +60,16 @@ Keep it out of logs and screenshots. Check System Health and run the local
 self-test, then use Test from this Mac to check the network path separately.
 A local pass alone proves only the local listener path.
 
+### Check switching on the Mac
+
+With a sensor already paired, open the sensor menu at the bottom of the
+dashboard sidebar. Choose **Add Sensor…** and pair the Linux sensor. Confirm
+that its name and address appear, then switch back to **This Mac**. Repeat
+with a second remote sensor. Verify that each dashboard loads its own devices,
+alerts and Scouts, including when one sensor is offline. Enable app lock for
+one pairing and verify that returning to it requires unlocking. Quit and open
+the app again to check that it remembers the last selection.
+
 ## Troubleshooting and recovery
 
 ~~~sh

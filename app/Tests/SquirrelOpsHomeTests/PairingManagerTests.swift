@@ -225,6 +225,11 @@ struct PairingManagerTests {
 
     @Test("unpair() calls DELETE endpoint and removes Keychain entries")
     func unpairCallsDeleteAndCleansKeychain() async throws {
+        let account = useIsolatedPairedSensorAccount()
+        defer {
+            try? KeychainStore.deletePassword(account: account)
+            PairingManager.pairedSensorAccountOverride = nil
+        }
         let client = MockPairingClient()
         let manager = PairingManager(client: client)
         let sensorId = 42
@@ -232,25 +237,15 @@ struct PairingManagerTests {
         let pairedSensor = PairingManager.PairedSensor(
             id: sensorId, name: "Test Sensor",
             baseURL: URL(string: "https://192.168.1.50:8443")!,
-            certFingerprint: "sha256:test"
+            certFingerprint: "sha256:test", credentialIdentifier: UUID().uuidString
         )
 
-        // Store test data that unpair should clean up
-        let caLabel = "io.squirrelops.home.ca.\(sensorId)"
-        let clientLabel = "io.squirrelops.home.client.\(sensorId)"
-        try KeychainStore.storePassword("test-ca-data", account: caLabel)
-        try KeychainStore.storePassword("test-client-data", account: clientLabel)
-
+        try PairingManager.savePairedSensor(pairedSensor)
         try await manager.unpair(sensor: pairedSensor)
 
         #expect(client.callLog == ["unpair:\(sensorId)"])
 
-        // Verify Keychain entries removed - unpair uses deleteCertificate (cert service)
-        // but we stored with storePassword (default service). The deleteCertificate
-        // call won't find these items, so instead verify unpair was called correctly.
-        // Clean up our test data manually.
-        try? KeychainStore.deletePassword(account: caLabel)
-        try? KeychainStore.deletePassword(account: clientLabel)
+        #expect(PairingManager.loadPairedSensor() == nil)
     }
 
     @Test("Initial state is idle")
@@ -332,6 +327,11 @@ struct PairingManagerTests {
 
     @Test("unpair() sets state to idle after success")
     func unpairSetsStateToIdle() async throws {
+        let account = useIsolatedPairedSensorAccount()
+        defer {
+            try? KeychainStore.deletePassword(account: account)
+            PairingManager.pairedSensorAccountOverride = nil
+        }
         let client = MockPairingClient()
         let manager = PairingManager(client: client)
 
@@ -339,9 +339,10 @@ struct PairingManagerTests {
             id: 99,
             name: "Sensor",
             baseURL: URL(string: "https://10.0.0.1:8443")!,
-            certFingerprint: "sha256:abc"
+            certFingerprint: "sha256:abc", credentialIdentifier: UUID().uuidString
         )
 
+        try PairingManager.savePairedSensor(pairedSensor)
         try await manager.unpair(sensor: pairedSensor)
 
         if case .idle = manager.state {

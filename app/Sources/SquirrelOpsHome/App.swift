@@ -45,15 +45,16 @@ struct SquirrelOpsHomeApp: App {
                     connectToSensor(sensor)
                 }
             )
+            .id(ObjectIdentifier(appState))
             .preferredColorScheme(AppearanceMode.resolvedColorScheme(for: appearanceMode))
             .onAppear {
                 NSApp.setActivationPolicy(.regular)
                 NSApp.activate(ignoringOtherApps: true)
             }
-            .task {
+            .task(id: ObjectIdentifier(appState)) {
                 installAppLockHandlers()
                 notificationService.onOpenAlerts = { [appState, lockController] in
-                    if lockController.contentVisible {
+                    if lockController.contentVisible, appState.pairedSensor != nil {
                         appState.selectedDashboardSection = .alerts
                     }
                     WindowActivationController.present(.dashboard) {}
@@ -61,14 +62,14 @@ struct SquirrelOpsHomeApp: App {
                 appState.onAlertNotificationsRequested = {
                     [notificationService, appState, lockController] alerts in
                     Task { @MainActor in
+                        guard appState.pairedSensor != nil else { return }
                         await notificationService.deliver(
                             alerts,
                             isSilenced: appState.isSilenced,
-                            isLocked: { !lockController.contentVisible }
+                            isLocked: { appState.pairedSensor == nil || !lockController.contentVisible }
                         )
                     }
                 }
-                await notificationService.start()
 
                 // Wire up repair action for auth-failed banner
                 appState.onRepairRequested = {
@@ -81,6 +82,7 @@ struct SquirrelOpsHomeApp: App {
                 if appState.pairedSensor == nil, let sensor = lockController.sensorToConnect {
                     connectToSensor(sensor)
                 }
+                await notificationService.start()
             }
             .onChange(of: lockController.sensorToConnect) { _, sensor in
                 // A later evaluation (Try Again after an unreadable Keychain)
@@ -115,9 +117,19 @@ struct SquirrelOpsHomeApp: App {
             Task { await notificationService.removeDetailedAlertNotifications() }
             LockSurfaceSweeper.dismissTransientSurfaces()
         }
-        lockController.onReset = { [connectionOwner, appState] in
+        lockController.onReset = {
             connectionOwner.disconnect()
+            appState.onRepairRequested = nil
+            appState.onAlertNotificationsRequested = nil
             appState.clearSensorSession()
+            notificationService.onOpenAlerts = nil
+            Task { await notificationService.removeDetailedAlertNotifications() }
+            // In-flight view requests keep their old state, never the new dashboard.
+            appState = AppState()
+            pairingManager = PairingManager(
+                client: SensorClient(pairingBaseURL: URL(string: "https://localhost")!)
+            )
+            if let sensor = lockController.sensorToConnect { connectToSensor(sensor) }
         }
         lockEvents.start { [lockController] trigger in
             lockController.lock(trigger)
@@ -137,13 +149,9 @@ struct SquirrelOpsHomeApp: App {
         } catch {
             // Keep the previous repair behaviour if the Keychain refuses:
             // drop the in-memory session regardless.
-            connectionOwner.disconnect()
-            if let pairedSensor = appState.pairedSensor {
-                try? PairingManager.deleteStoredCredentials(for: pairedSensor)
-            } else {
-                try? PairingManager.deletePairedSensor()
-            }
-            appState.clearSensorSession()
+            let alert = NSAlert(error: error)
+            alert.messageText = "Couldn’t remove this pairing"
+            alert.runModal()
         }
     }
 
@@ -191,7 +199,8 @@ struct SquirrelOpsHomeApp: App {
             localSensorProbe: { [pairingManager] in
                 await pairingManager.detectLocalSensor() != nil
             },
-            offlineDelivery: { alert in
+            offlineDelivery: { [appState] alert in
+                guard await MainActor.run(body: { appState.pairedSensor == sensor }) else { return }
                 await OfflineAlertDispatcher.shared.deliver(
                     alert,
                     detail: "The SquirrelOps Home app has not been able to reach the sensor for five minutes."
@@ -199,6 +208,7 @@ struct SquirrelOpsHomeApp: App {
             },
             onEvent: { [appState] frame in
                 Task { @MainActor in
+                    guard appState.pairedSensor == sensor else { return }
                     WSEventProcessor.process(frame, into: appState)
                 }
             }

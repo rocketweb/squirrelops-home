@@ -13,6 +13,10 @@ struct KeychainStoreTests {
     @Test("Local test builds isolate credentials by build identifier")
     func localTestBuildUsesIsolatedService() {
         let buildID = "d6507fce-0d20-4d23-94ad-2ce17dd80130"
+        let testService = KeychainStore.serviceName(localTestMarker: buildID)
+        let label = "io.squirrelops.home.client.fixture"
+        #expect(KeychainStore.identityLabel(label, serviceName: testService) == testService + "." + label)
+        #expect(KeychainStore.identityLabel(label, serviceName: "io.squirrelops.home") == label)
 
         #expect(
             KeychainStore.serviceName(localTestMarker: buildID)

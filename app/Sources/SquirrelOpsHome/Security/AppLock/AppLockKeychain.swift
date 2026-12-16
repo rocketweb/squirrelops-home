@@ -125,7 +125,8 @@ extension AppLockStore {
                     try PairingManager.deleteIdentityCredentials(for: sensor)
                 }
                 try KeychainStore.deletePassword(account: pairingAccount)
-            }
+            },
+            deleteSingleIdentity: { try PairingManager.deleteIdentityCredentials(for: $0) }
         )
     }
 }
