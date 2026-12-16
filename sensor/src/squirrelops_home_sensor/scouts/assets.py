@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import deque
 from collections.abc import Mapping
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+import aiosqlite
 import httpx
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from squirrelops_home_sensor.scouts import captures as cap
 from squirrelops_home_sensor.scouts.replay import Resource, decoded_entity, http_sample
 
@@ -118,17 +121,53 @@ def dependencies(origin: str, path: str, raw: bytes) -> list[str]:
     return []
 
 
-def complete_page(origin: str, resources: Mapping[str, Resource]) -> bool:
-    """Every supported automatic load needs an approved reply, including CSS assets."""
+def _page_paths(origin: str, resources: Mapping[str, Resource]) -> set[str]:
     linked = dependencies(origin, "/", resources[cap.ROOT].data)
+    paths = set(linked)
     for path in linked:
         resource = resources.get("http:GET " + path)
-        if resource is None:
-            return False
-        for child in dependencies(origin, path, resource.data):
-            if "http:GET " + child not in resources:
-                return False
-    return True
+        if resource is not None:
+            paths.update(dependencies(origin, path, resource.data))
+    return paths
+
+
+def complete_page(origin: str, resources: Mapping[str, Resource]) -> bool:
+    """Every supported automatic load needs an approved reply, including CSS assets."""
+    return all("http:GET " + path in resources for path in _page_paths(origin, resources))
+
+
+async def observe_bundle(
+    db: aiosqlite.Connection, target: cap.Target, samples: dict[str, bytes | None], origin: str,
+) -> None:
+    """Retire old asset pairs only when their referring page has been confirmed."""
+    async with transaction(db, label="reconcile captured page"):
+        promoted = await cap.observe(db, target, cap.ROOT, samples[cap.ROOT])
+        # Reconcile the referring stylesheets first so a confirmed CSS
+        # change retires its old children on the same pass as the change.
+        styles = {
+            key for key in samples
+            if key.startswith("http:GET /") and key.partition("?")[0].lower().endswith(".css")
+        }
+        for key in sorted(styles):
+            await cap.observe(db, target, key, samples[key])
+        if promoted and origin:
+            resources = (await cap.approved(db, target.device_id, target.ip)).get(target.port, {})
+            if cap.ROOT in resources:
+                # Protect both the approved CSS graph and this pass's candidates.
+                # Make room for a new asset even at the host resource limit.
+                paths = _page_paths(origin, resources) | {"/", "/favicon.ico"}
+                keep = set(samples)
+                keep.update("http:" + verb + " " + path for path in paths for verb in ("GET", "HEAD"))
+                await db.execute(
+                    """DELETE FROM service_captures
+                       WHERE device_id=? AND source_ip=? AND port=? AND transport=?
+                         AND (probe GLOB 'http:GET /*' OR probe GLOB 'http:HEAD /*')
+                         AND probe NOT IN (SELECT value FROM json_each(?))""",
+                    (target.device_id, target.ip, target.port, target.transport, json.dumps(sorted(keep))),
+                )
+        for probe, raw in samples.items():
+            if probe != cap.ROOT and probe not in styles:
+                await cap.observe(db, target, probe, raw)
 
 
 async def reuse_connection(event: str, _info: dict) -> None:

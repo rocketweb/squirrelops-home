@@ -562,3 +562,35 @@ async def test_local_metadata_is_scoped_to_connection_and_excludes_self_test(mim
     assert not await db.execute_fetchall(
         "SELECT 1 FROM decoy_connections WHERE self_test=1 AND tool_guess IS NOT NULL"
     )
+
+
+async def test_cancelled_pass_cannot_be_repeated_after_engine_restart(mimic_setup, db, monkeypatch):
+    import asyncio
+
+    profile = mimic_setup.engine.get_mimic_candidates.return_value[0]
+    target = cap.Target(1, profile.ip_address, profile.port)
+    ports = {(1, target.ip): [target.port]}
+    started = asyncio.Event()
+    calls = []
+
+    async def suspended(self, *args, **kwargs):
+        calls.append(kwargs.get("capture", False))
+        started.set()
+        if len(calls) == 1:
+            await asyncio.Event().wait()
+        return None
+
+    monkeypatch.setattr(ScoutEngine, "_scout_port", suspended)
+    engine = ScoutEngine(db)
+    engine.pending_targets = frozenset({target})
+    task = asyncio.create_task(engine.scout_all(ports))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert not await cap.due_targets(db, pending=engine.pending_targets)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    replacement = ScoutEngine(db)
+    replacement.pending_targets = engine.pending_targets
+    await replacement.scout_all(ports)
+    assert calls == [True, False]
+    assert not await cap.samples_for(db, target)

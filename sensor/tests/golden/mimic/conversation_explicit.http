@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+Content-Length: 4
+Connection: keep-alive
+ETag: "v1"
+
+pageHTTP/1.1 200 OK
+Content-Length: 4
+Connection: keep-alive
+ETag: "v1"
+
+HTTP/1.1 304 Not Modified
+Connection: close
+ETag: "v1"
+

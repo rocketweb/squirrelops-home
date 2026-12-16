@@ -7,10 +7,10 @@ observations, and event logging.
 
 from __future__ import annotations
 
-from squirrelops_home_sensor.db.versions import CLIENT_VERSION
+from squirrelops_home_sensor.db.versions import SCHEDULE_VERSION
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = CLIENT_VERSION
+SCHEMA_VERSION = SCHEDULE_VERSION
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
@@ -45,6 +45,7 @@ _TABLE_NAMES: list[str] = [
     "security_insight_state",
     "service_profiles",
     "service_captures",
+    "capture_schedule",
     "host_observations",
     "virtual_ips",
     "mimic_templates",

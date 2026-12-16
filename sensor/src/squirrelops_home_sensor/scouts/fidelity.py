@@ -36,7 +36,9 @@ async def _round_trip(port: int, request: bytes) -> bytes:
         await writer.wait_closed()
 
 
-def _matches_http(saved: Resource, reply: bytes, rewrite, paired: Resource | None) -> bool:
+def _matches_http(
+    saved: Resource, reply: bytes, rewrite, paired: Resource | None, *, persistent: bool = False,
+) -> bool:
     """Derive expectations from the observation, independently of the renderer."""
     source, _, body = saved.data.partition(b"\r\n\r\n")
     actual, separator, returned = reply.partition(b"\r\n\r\n")
@@ -44,7 +46,7 @@ def _matches_http(saved: Resource, reply: bytes, rewrite, paired: Resource | Non
         return False
     lines = source.split(b"\r\n")
     observed = actual.split(b"\r\n")
-    if len(lines) != len(observed) or lines[0] != observed[0]:
+    if lines[0] != observed[0]:
         return False
 
     def entity(fields, raw):
@@ -56,11 +58,21 @@ def _matches_http(saved: Resource, reply: bytes, rewrite, paired: Resource | Non
     if saved.head_only and returned:
         return False
     expected = [lines[0]]
+    if saved.persistence == "implicit" and not persistent and not any(
+        line.lower().startswith(b"connection:") for line in lines[1:]
+    ):
+        for i, field in enumerate(lines):
+            if field.lower().startswith(b"date:"):
+                lines.insert(i, b"Connection: close")
+                break
     for line in lines[1:]:
         name, _, value = line.partition(b": ")
         key = name.lower()
         if key == b"connection":
-            value = b"close"
+            if persistent and saved.persistence == "implicit":
+                continue
+            if not persistent:
+                value = b"close"
         elif key == b"content-length":
             if not saved.head_only:
                 value = str(len(body)).encode()
@@ -111,6 +123,11 @@ def _matches_cached(root: Resource, reply: bytes) -> bool:
         retain.add(b"content-type")
     for line in head.split(b"\r\n")[1:]:
         name = line.partition(b":")[0]
+        if (
+            root.persistence == "implicit" and name.lower() == b"date"
+            and b"\r\nconnection:" not in head.lower()
+        ):
+            expected.append(b"Connection: close")
         if name.lower() == b"connection":
             expected.append(name + b": close")
         elif name.lower() in retain:
@@ -194,6 +211,7 @@ async def check(
                         return failed
                 return Assessment(3, "client", "Broker refusals verified locally")
             if http:
+                closed_root = b""
                 for probe, resource in resources.items():
                     if probe == NOT_FOUND:
                         method, path = "GET", "/__missing__"
@@ -210,8 +228,10 @@ async def check(
                     ):
                         return failed
                     reply = await request(
-                        f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii")
+                        f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
                     )
+                    if probe == ROOT:
+                        closed_root = reply
                     if not _matches_http(
                         resource,
                         reply,
@@ -221,8 +241,21 @@ async def check(
                         return failed
                 if OPTIONS in resources:
                     root = resources[ROOT]
+                    if root.persistence:
+                        # A second request must work on this exact socket. Use
+                        # the already verified close reply as the trailing frame.
+                        both = await request(
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                        )
+                        if not closed_root or not both.endswith(closed_root) or not _matches_http(
+                            root, both[:-len(closed_root)],
+                            lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),
+                            None, persistent=True,
+                        ):
+                            return failed
                     cached = await request(
-                        b"GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\n\r\n"
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n"
                     )
                     if not _matches_cached(root, cached):
                         return failed

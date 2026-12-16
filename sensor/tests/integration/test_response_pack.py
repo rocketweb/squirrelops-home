@@ -219,3 +219,85 @@ async def test_cached_header_and_empty_method_listing(tmp_path):
     assert (await check(CONFIG, after, None, "fixture")).depth == 2
     write_pack(tmp_path, options_status="200 OK", allow="GET\r\nAdded: data")
     assert not load(tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["explicit", "implicit"])
+async def test_pack_persistence_is_checked_on_one_socket(tmp_path, mode):
+    write_pack(tmp_path, persistence=mode)
+    current = table()
+    date = b"Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+    field = b"Connection: keep-alive\r\n" if mode == "explicit" else b""
+    current[cap.ROOT] = Resource(ROOT.replace(b"Server:", field + date + b"Server:"), ())
+    resources = p.supplement(current, load(tmp_path))
+    assert (await check(CONFIG, resources, None, "fixture")).depth == 2
+    assert resources[cap.ROOT].reusable() and not current[cap.ROOT].reusable()
+    events = []
+    endpoint = make_endpoint(events)
+    endpoint.routes = {"/": CONFIG["routes"][0]}
+    endpoint.resources = resources
+    await endpoint.start()
+    try:
+        request = b"GET / HTTP/1.1\r\nHost: fixture\r\n\r\n"
+        expected = current[cap.ROOT].data
+        closed = expected.replace(field + date, b"Connection: close\r\n" + date)
+        assert await _round_trip(endpoint.bind_port, request * 17) == expected * 15 + closed
+        assert len(events) == 1
+        for header in (
+            b"Connection: close",
+            b"Connection: keep-alive\r\nConnection: keep-alive",
+            b"Content-Length: 1",
+            b"Upgrade: fixture",
+            b"Host: duplicate",
+            b"Malformed",
+        ):
+            packet = request[:-2] + header + b"\r\n\r\n" + request
+            assert await _round_trip(endpoint.bind_port, packet) == closed
+    finally:
+        await endpoint.stop()
+
+
+async def test_persistence_refuses_ambiguous_or_unframed_responses(tmp_path):
+    write_pack(tmp_path, persistence="other")
+    assert not load(tmp_path)
+    for data in (
+        ROOT,
+        ROOT.replace(b"Server:", b"Connection: close\r\nServer:"),
+        ROOT.replace(b"Content-Length:", b"Connection: keep-alive\r\nX-Length:"),
+        ROOT.replace(b"Server:", b"Connection: keep-alive\r\nConnection: close\r\nServer:"),
+    ):
+        assert not Resource(data, (), persistence="explicit").reusable()
+    write_pack(tmp_path, persistence="explicit")
+    assert (await check(CONFIG, p.supplement(table(), load(tmp_path)), None, "fixture")).depth < 2
+
+
+async def test_followup_marker_upgrades_one_trip_without_recording_url_values(mimic_setup):
+    orch = mimic_setup.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    primary = next(iter(orch._active_mimics))
+    events = []
+    endpoint = make_endpoint(events)
+    endpoint.routes = {"/": CONFIG["routes"][0]}
+    endpoint.resources = {cap.ROOT: Resource(ROOT, (), persistence="implicit")}
+    endpoint.credential_values = {"fixture-marker"}
+    endpoint.port = 8080
+    endpoint.bind_port = 0
+    await endpoint.start()
+    try:
+        packet = (
+            b"GET /?note=private HTTP/1.1\r\nHost: fixture\r\n\r\n"
+            b"GET /?code=private HTTP/1.1\r\nHost: fixture\r\n"
+            b"Authorization: Bearer fixture-marker\r\n\r\n"
+        )
+        assert await _round_trip(endpoint.bind_port, packet) == ROOT * 2
+        assert [e.continuation for e in events] == [False, True]
+        assert events[1].credential_used == "fixture-marker"
+        assert events[0].session.auth_present and events[0].session.bytes_in == len(packet)
+        orch._event_bus.publish.reset_mock()
+        for event in events:
+            assert event.request_path == "/"
+            await orch._async_handle_connection(event, decoy_id=primary)
+        calls = orch._event_bus.publish.await_args_list
+        assert [c.args[0] for c in calls] == ["decoy.trip", "decoy.credential_trip"]
+        assert "private" not in repr(calls)
+    finally:
+        await endpoint.stop()

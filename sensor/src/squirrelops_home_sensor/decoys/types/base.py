@@ -44,6 +44,8 @@ class DecoyConnectionEvent:
     narrative_stage: int | None = None
     interaction_type: str | None = None
     session: Session | None = dataclasses.field(default=None, repr=False, compare=False)
+    # A later request on the same HTTP connection can add a marker trip.
+    continuation: bool = False
 
 
 class BaseDecoy(ABC):

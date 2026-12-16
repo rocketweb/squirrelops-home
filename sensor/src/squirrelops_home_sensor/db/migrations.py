@@ -34,6 +34,7 @@ from squirrelops_home_sensor.db.versions import (
     DEPTH_VERSION,
     POLICY_VERSION,
     REPLIES_VERSION,
+    SCHEDULE_VERSION,
 )
 
 logger = logging.getLogger(__name__)
@@ -3634,6 +3635,31 @@ async def _apply_service_fields(db: aiosqlite.Connection) -> None:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+async def _probe_schedule(db: aiosqlite.Connection) -> list[str]:
+    missing = await _need_columns(db, "capture_schedule", ("device_id", "started_at"))
+    missing += await _need_columns(db, "service_captures", ("pair_matches",))
+    keys = await db.execute_fetchall("PRAGMA foreign_key_list(capture_schedule)")
+    if not any(k[2:5] == ("devices", "device_id", "id") and k[6] == "CASCADE" for k in keys):
+        missing.append("cascade capture_schedule.device_id")
+    return missing
+
+
+@_migration(
+    version=SCHEDULE_VERSION,
+    name="local_capture_schedule" if SCHEDULE_VERSION >= 9000 else "capture_schedule",
+    probe=_probe_schedule,
+)
+async def _apply_schedule(db: aiosqlite.Connection) -> None:
+    if not await _column_exists(db, "service_captures", "pair_matches"):
+        await db.execute("ALTER TABLE service_captures ADD COLUMN pair_matches INTEGER")
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS capture_schedule (
+            device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+            started_at TEXT NOT NULL
+        )"""
+    )
+
+
 _CLIENT_COLUMNS = ("tls_sni", "ssh_client_ident", "tool_guess", "request_headers_json")
 
 
@@ -3788,6 +3814,7 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (ATTEMPT_VERSION, _apply_attempt),
     (REPLIES_VERSION, _apply_replies),
     (CLIENT_VERSION, _apply_client),
+    (SCHEDULE_VERSION, _apply_schedule),
 ]
 
 

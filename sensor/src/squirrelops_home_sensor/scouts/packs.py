@@ -71,6 +71,7 @@ class HTTPPack:
     options_status: bytes
     allow: bytes | None
     cache_content_type: bool
+    persistence: str | None = None
 
     @classmethod
     def read(cls, path: Path, owner: int) -> HTTPPack:
@@ -95,9 +96,11 @@ class HTTPPack:
         profile = _read(path / "http.json", owner, digest)
         allow = profile.pop("allow", None)
         cache_type = profile.pop("cache_content_type", False)
+        persistence = profile.pop("persistence", None)
         if (
             set(profile) != {"server", "missing_sha256", "options_sha256", "options_status"}
             or type(cache_type) is not bool
+            or persistence not in (None, "explicit", "implicit")
             or not all(isinstance(v, str) for v in profile.values())
             or not re.fullmatch(r"[!-~][ -~]{0,126}", profile["server"])
             or not _SHA.fullmatch(profile["missing_sha256"])
@@ -126,6 +129,7 @@ class HTTPPack:
             profile["options_status"].encode(),
             allow.encode() if allow else None,
             cache_type,
+            persistence,
         )
 
     def options(self, missing: Resource) -> Resource | None:
@@ -215,4 +219,8 @@ def supplement(table: dict[str, Resource], packs: tuple[HTTPPack, ...]) -> dict[
         for key in (ROOT, "http:HEAD /"):
             if key in table:
                 result[key] = replace(table[key], cache_content_type=True)
+    if mode := matches[0].persistence:
+        for key, resource in result.items():
+            if key.startswith("http:"):
+                result[key] = replace(resource, persistence=mode)
     return result

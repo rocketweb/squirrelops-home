@@ -56,12 +56,15 @@ async def due_targets(
              SELECT d.id,d.ip_address,json_extract(t.value,'$[2]')
              FROM json_each(?) t JOIN devices d ON d.id=json_extract(t.value,'$[0]')
              WHERE d.is_online=1 AND d.ip_address=json_extract(t.value,'$[1]')
+           ), attempts AS (
+             SELECT device_id,started_at AS stamp FROM capture_schedule
+             UNION ALL
+             SELECT device_id,attempted_at FROM service_captures WHERE transport='tcp'
            )
-           SELECT s.device_id,s.ip,s.port,max(c.attempted_at)
-           FROM selected s LEFT JOIN service_captures c ON c.device_id=s.device_id
-             AND c.source_ip=s.ip AND c.transport='tcp'
+           SELECT s.device_id,s.ip,s.port,max(a.stamp)
+           FROM selected s LEFT JOIN attempts a ON a.device_id=s.device_id
            GROUP BY s.device_id,s.ip,s.port
-           HAVING max(c.attempted_at) IS NULL OR max(c.attempted_at)<=?""",
+           HAVING max(a.stamp) IS NULL OR max(a.stamp)<=?""",
         (json.dumps([(t.device_id,t.ip,t.port) for t in pending if t.transport=="tcp"]), before),
     )
     targets = set()
@@ -77,6 +80,30 @@ async def due_targets(
     return targets
 
 
+async def reserve_pass(
+    db: aiosqlite.Connection,
+    inventory: dict[tuple[int, str], list[int]],
+    *,
+    seed: bytes | None,
+    pending: frozenset[Target],
+    now: datetime | None = None,
+) -> set[Target]:
+    """Charge one daily pass per source before I/O, even on cancellation or a full store."""
+    if not inventory:
+        return set()
+    async with transaction(db, label="reserve depth capture"):
+        now = now or datetime.now(UTC)
+        due = await due_targets(db, seed=seed, pending=pending, now=now)
+        selected = {t for t in due if t.port in inventory.get((t.device_id, t.ip), ())}
+        for device in {t.device_id for t in selected}:
+            await db.execute(
+                """INSERT INTO capture_schedule(device_id, started_at) VALUES (?,?)
+                   ON CONFLICT(device_id) DO UPDATE SET started_at=excluded.started_at""",
+                (device, now.isoformat()),
+            )
+        return selected
+
+
 async def record_sample(
     db: aiosqlite.Connection,
     target: Target,
@@ -86,6 +113,7 @@ async def record_sample(
     sample: int = 1,
     spans: str | None = None,
     captured_at: str | None = None,
+    pair_matches: bool | None = None,
 ) -> bool:
     """A failed or oversized observation cannot displace a complete sample."""
     if sample not in (1, 2) or not 1 <= len(probe) <= 2048:
@@ -145,13 +173,13 @@ async def record_sample(
         await db.execute(
             """INSERT INTO service_captures
                (device_id,port,transport,probe,sample,source_ip,ok,attempted_at,captured_at,
-                request_bytes,response_bytes,response_sha256,volatile_spans)
-               VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?)
+                request_bytes,response_bytes,response_sha256,volatile_spans,pair_matches)
+               VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?,?)
                ON CONFLICT(device_id,port,transport,probe,sample)
                DO UPDATE SET ok=1, attempted_at=excluded.attempted_at,
                  captured_at=excluded.captured_at, request_bytes=excluded.request_bytes,
                  response_bytes=excluded.response_bytes, response_sha256=excluded.response_sha256,
-                 volatile_spans=excluded.volatile_spans""",
+                 volatile_spans=excluded.volatile_spans, pair_matches=excluded.pair_matches""",
             (
                 *key,
                 target.ip,
@@ -161,6 +189,7 @@ async def record_sample(
                 response,
                 hashlib.sha256(response).hexdigest(),
                 spans,
+                pair_matches,
             ),
         )
         return True
@@ -181,14 +210,14 @@ async def samples_for(db: aiosqlite.Connection, target: Target) -> dict[str, dic
     return result
 
 
-async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: bytes | None) -> None:
-    """Compare consecutive observations. Keep the approved copy during churn."""
+async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: bytes | None) -> bool:
+    """Return whether this pass promoted a pair. Keep the approved copy during churn."""
     from squirrelops_home_sensor.scouts.replay import compare
 
     async with transaction(db, label="compare service samples"):
         if not raw or len(raw) > MAX_RESOURCE_BYTES:
             await record_sample(db, target, probe, None, sample=2)
-            return
+            return False
         # Preserve when the reference was actually observed. Promotion
         # must not turn the older sample into a new observation.
         rows = await db.execute_fetchall(
@@ -198,18 +227,50 @@ async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: byt
             (target.device_id,target.ip,target.port,target.transport,probe),
         )
         spans = None
+        matched = None
         if rows:
             reference, digest, observed_at = rows[0]
             if observed_at and hashlib.sha256(reference).hexdigest() == digest:
                 spans = compare(probe, reference, raw)
-        if not await record_sample(db, target, probe, raw, sample=2):
-            return
+                matched = spans is not None
+        if not await record_sample(db, target, probe, raw, sample=2, pair_matches=matched):
+            return False
         if spans is not None:
             # Retain the distinct inputs. Span offsets are identical in both
             # observations, and sample 1 remains the verified replay base.
-            await record_sample(
+            return await record_sample(
                 db, target, probe, reference, spans=json.dumps(spans), captured_at=observed_at,
             )
+        return False
+
+
+async def waiting_reasons(
+    db: aiosqlite.Connection, device_id: int | None, source_ip: str,
+) -> dict[tuple[int, str], str]:
+    """Explain missing pairs without exposing paths, samples or source addresses."""
+    if device_id is None:
+        return {}
+    rows = await db.execute_fetchall(
+        """SELECT c.port,c.probe,c.ok,c.captured_at,c.pair_matches
+             FROM service_captures c JOIN devices d ON c.device_id=d.id
+            WHERE c.device_id=? AND c.source_ip=? AND c.source_ip=d.ip_address
+              AND c.transport='tcp' AND c.sample=2 AND c.probe IN (?,?)""",
+        (device_id, source_ip, ROOT, GREETING),
+    )
+    reasons = {}
+    for port, probe, ok, captured, matched in rows:
+        if not captured:
+            reason = "No complete reply yet"
+        elif not ok:
+            reason = "Last check failed. Earlier reply retained"
+        elif matched == 0:
+            reason = "Replies differed. Waiting for a match"
+        elif matched == 1:
+            reason = "Matching replies could not be verified for replay"
+        else:
+            reason = "One reply saved. Waiting for a second"
+        reasons[port, probe] = reason
+    return reasons
 
 
 async def approved(

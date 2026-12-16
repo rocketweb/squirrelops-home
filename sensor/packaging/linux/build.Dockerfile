@@ -17,7 +17,7 @@ RUN uv export --locked --no-dev --no-emit-project --no-header -o /tmp/runtime.tx
 COPY src/ src/
 ARG REVISION=1~test1
 # Local packages must not reserve a release's schema identity.
-RUN case "$REVISION" in *~test*) printf 'CAPTURES_VERSION = 9001\nDEPTH_VERSION = 9002\nPOLICY_VERSION = 9003\nATTEMPT_VERSION = 9004\nREPLIES_VERSION = 9005\nCLIENT_VERSION = 9006\n' > src/squirrelops_home_sensor/db/versions.py ;; esac
+RUN case "$REVISION" in *~test*) printf 'CAPTURES_VERSION = 9001\nDEPTH_VERSION = 9002\nPOLICY_VERSION = 9003\nATTEMPT_VERSION = 9004\nREPLIES_VERSION = 9005\nCLIENT_VERSION = 9006\nSCHEDULE_VERSION = 9007\n' > src/squirrelops_home_sensor/db/versions.py ;; esac
 COPY signatures/ /opt/squirrelops/signatures/
 RUN python -m hatchling build -t wheel && \
     uv pip install --break-system-packages --python /opt/squirrelops/python/bin/python3 --no-deps dist/*.whl && \

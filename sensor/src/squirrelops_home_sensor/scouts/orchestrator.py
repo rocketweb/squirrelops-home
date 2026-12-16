@@ -53,7 +53,13 @@ from squirrelops_home_sensor.network.port_forward import PortForwardManager
 from squirrelops_home_sensor.network.virtual_ip import VirtualIPManager
 from squirrelops_home_sensor.scanner.bonjour import ServiceRecord
 from squirrelops_home_sensor.scanner.service_names import get_service_name
-from squirrelops_home_sensor.scouts.captures import Target, approved
+from squirrelops_home_sensor.scouts.captures import (
+    GREETING,
+    ROOT,
+    Target,
+    approved,
+    waiting_reasons,
+)
 from squirrelops_home_sensor.scouts.engine import ScoutEngine
 from squirrelops_home_sensor.scouts.fidelity import Assessment, check
 from squirrelops_home_sensor.scouts.identity import HostIdentity
@@ -3187,6 +3193,7 @@ class MimicOrchestrator:
         # Existing deployments may still be collecting their second sample.
         # Never use this transitional state to create a new listening host.
         waiting_ports = set()
+        reasons = await waiting_reasons(self._db, device_id, source_ip) if self._native_host else {}
         has_response = False
         for config in configs:
             port = int(config["port"])
@@ -3216,6 +3223,8 @@ class MimicOrchestrator:
                     elif silent and result.waiting:
                         result = Assessment(0, None, "No supported response observed")
                     elif result.waiting:
+                        probe = ROOT if config.get("routes") else GREETING
+                        result = replace(result, reason=reasons.get((port, probe), result.reason))
                         waiting_ports.add(port)
                     else:
                         result = Assessment(0, None, result.reason)
@@ -4853,24 +4862,25 @@ class MimicOrchestrator:
                         # A failed enrichment must never suppress the underlying trip.
                         logger.exception("Could not grade a mimic interaction")
 
-        await self._event_bus.publish(
-            "decoy.trip",
-            TripPayload({
-                "source_ip": event.source_ip,
-                "source_port": event.source_port,
-                "dest_port": event.dest_port,
-                "protocol": event.protocol,
-                "request_path": event.request_path,
-                "credential_used": event.credential_used,
-                "intruder_intent": event.intruder_intent,
-                "narrative_stage": event.narrative_stage,
-                "interaction_type": event.interaction_type,
-                "timestamp": event.timestamp.isoformat(),
-                "decoy_id": decoy_id,
-                "decoy_name": decoy_name,
-                **attribution,
-            }, event.session),
-        )
+        if not event.continuation:
+            await self._event_bus.publish(
+                "decoy.trip",
+                TripPayload({
+                    "source_ip": event.source_ip,
+                    "source_port": event.source_port,
+                    "dest_port": event.dest_port,
+                    "protocol": event.protocol,
+                    "request_path": event.request_path,
+                    "credential_used": event.credential_used,
+                    "intruder_intent": event.intruder_intent,
+                    "narrative_stage": event.narrative_stage,
+                    "interaction_type": event.interaction_type,
+                    "timestamp": event.timestamp.isoformat(),
+                    "decoy_id": decoy_id,
+                    "decoy_name": decoy_name,
+                    **attribution,
+                }, event.session),
+            )
 
         if event.credential_used is not None:
             await self._event_bus.publish(

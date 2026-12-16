@@ -12,8 +12,8 @@ Run from the repository root with Docker Buildx and target architecture
 support. Use a different Debian revision for each build you intend to compare.
 
 ~~~sh
-REVISION=1~test24 scripts/build-linux-deb.sh arm64
-REVISION=1~test24 scripts/build-linux-deb.sh amd64
+REVISION=1~test26 scripts/build-linux-deb.sh arm64
+REVISION=1~test26 scripts/build-linux-deb.sh amd64
 cd sensor/dist/linux
 shasum -a 256 *.deb > SHA256SUMS
 ~~~
@@ -39,7 +39,7 @@ transfer. They do not authenticate a release.
 ~~~sh
 arch=$(dpkg --print-architecture)
 sha256sum --check --ignore-missing SHA256SUMS &&
-    sudo apt install "./squirrelops-sensor_2.3.0-1~test24_${arch}.deb"
+    sudo apt install "./squirrelops-sensor_2.3.0-1~test26_${arch}.deb"
 squirrelops status
 squirrelops doctor
 sudo squirrelops setup-key
@@ -94,8 +94,16 @@ A healthy API alone doesn't establish that the service ports came back.
 Keep the host awake through the next daily observation. Take a second
 reading of the same service cards after at least 24 hours and the next
 scheduled Scout pass. Manual runs share the daily limit. Check the reason
-on each service that stays at **Listening** or **Not copied**. A missing
-page resource or an incomplete greeting can keep a service off the network.
+on each service that stays at **Listening** or **Not copied**.
+
+- **One reply saved** means the sensor needs another observation. A restart
+  during the check leaves the daily limit in place across all ports on that
+  device.
+- **Last check failed** means the sensor kept the earlier reply.
+- **Replies differed** means the sensor needs another matching observation.
+  A missing page resource or an incomplete greeting can also keep a service
+  off the network.
+
 Check that old connection history stays with the correct service when the
 primary port changes. Restart the sensor and compare the cards again.
 

@@ -162,3 +162,99 @@ async def test_promotion_retains_actual_observation_times(storage):
     assert first[0]==stamp and second[0]!=stamp
     sibling=cap.Target(HOST.device_id,HOST.ip,8080)
     assert not await cap.due_targets(storage,pending=frozenset({HOST,sibling}))
+
+
+async def test_reservation_survives_missing_results_and_follows_device(storage):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    second = cap.Target(1, HOST.ip, 443)
+    pending = frozenset({HOST, second, OTHER})
+    inventory = {(1, HOST.ip): [80, 443, 80]}
+    calls = [cap.reserve_pass(storage, inventory, seed=None, pending=pending, now=now) for _ in range(2)]
+    first, second_pass = await asyncio.gather(*calls)
+    assert sorted(map(len, (first, second_pass))) == [0, 2]
+    assert first | second_pass == {HOST, second}
+    assert not await cap.samples_for(storage, HOST)
+    assert await cap.due_targets(storage, pending=pending, now=now) == {OTHER}
+    moved = cap.Target(1, "192.0.2.50", 80)
+    async with transaction(storage):
+        await storage.execute("UPDATE devices SET ip_address=? WHERE id=1", (moved.ip,))
+    later = frozenset({moved})
+    assert not await cap.due_targets(storage, pending=later, now=now + timedelta(hours=23))
+    assert await cap.due_targets(storage, pending=later, now=now + timedelta(days=1)) == later
+    async with transaction(storage):
+        await storage.execute("DELETE FROM devices WHERE id=1")
+    assert not await storage.execute_fetchall("SELECT 1 FROM capture_schedule")
+
+
+def page_reply(body, mime="text/html"):
+    return (
+        f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+
+
+async def test_confirmed_page_reclaims_asset_pairs_at_capacity(storage, monkeypatch):
+    from squirrelops_home_sensor.scouts.assets import observe_bundle
+
+    monkeypatch.setattr(cap, "MAX_HOST_RESOURCES", 3)
+    origin = "http://192.0.2.1:80"
+
+    async def visit(name):
+        raw = page_reply(name.encode(), "image/png")
+        await observe_bundle(storage, HOST, {
+            cap.ROOT: page_reply(f'<img src="/{name}.png">'.encode()),
+            f"http:GET /{name}.png": raw,
+            f"http:HEAD /{name}.png": raw[: -len(name)],
+        }, origin)
+
+    await visit("old")
+    await visit("old")
+    original = await cap.approved(storage, 1, HOST.ip)
+    assert len(original[80]) == 3
+    await visit("replacement")
+    await observe_bundle(storage, HOST, {cap.ROOT: None}, origin)
+    assert await cap.approved(storage, 1, HOST.ip) == original
+    await visit("replacement")
+    current = await cap.samples_for(storage, HOST)
+    assert set(current) == {cap.ROOT, "http:GET /replacement.png", "http:HEAD /replacement.png"}
+    assert set(current["http:GET /replacement.png"]) == {2}
+    await visit("replacement")
+    assert set((await cap.approved(storage, 1, HOST.ip))[80]) == set(current)
+
+
+async def test_confirmed_stylesheet_retires_only_its_old_children(storage):
+    from squirrelops_home_sensor.scouts.assets import observe_bundle
+
+    async def visit(name):
+        await observe_bundle(storage, HOST, {
+            cap.ROOT: page_reply(b'<link rel="stylesheet" href="/main.css">'),
+            "http:GET /main.css": page_reply(f"body{{background:url({name}.png)}}".encode(), "text/css"),
+            f"http:GET /{name}.png": page_reply(name.encode(), "image/png"),
+        }, "http://192.0.2.1:80")
+
+    await visit("old")
+    await visit("old")
+    await visit("current")
+    assert "http:GET /old.png" in (await cap.approved(storage, 1, HOST.ip))[80]
+    await visit("current")
+    assert set((await cap.approved(storage, 1, HOST.ip))[80]) == {
+        cap.ROOT, "http:GET /main.css", "http:GET /current.png"
+    }
+
+
+async def test_pending_reasons_do_not_count_a_failed_refresh_as_a_match(storage):
+    async def status(raw):
+        await cap.observe(storage, HOST, cap.ROOT, raw)
+        return (await cap.waiting_reasons(storage, 1, HOST.ip))[80, cap.ROOT]
+
+    assert await status(None) == "No complete reply yet"
+    assert await status(page_reply(b"first")) == "One reply saved. Waiting for a second"
+    assert await status(None) == "Last check failed. Earlier reply retained"
+    assert await status(page_reply(b"second")) == "Replies differed. Waiting for a match"
+    assert not await cap.approved(storage, 1, HOST.ip)
+    assert not await cap.waiting_reasons(storage, 1, OTHER.ip)
+    await status(page_reply(b"second"))
+    assert (await cap.approved(storage, 1, HOST.ip))[80][cap.ROOT].data == page_reply(b"second")

@@ -31,7 +31,7 @@ from squirrelops_home_sensor.decoys.profile import derive_key
 from squirrelops_home_sensor.decoys.tls_shape import TLS_SHAPE, describe
 from squirrelops_home_sensor.scanner.bonjour import ServiceRecord
 from squirrelops_home_sensor.scouts import captures, responders
-from squirrelops_home_sensor.scouts.assets import page_bundle, reuse_connection
+from squirrelops_home_sensor.scouts.assets import observe_bundle, page_bundle, reuse_connection
 from squirrelops_home_sensor.scouts.replay import decoded_entity, http_sample
 
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
@@ -90,6 +90,7 @@ class ServiceProfile:
     protocol_version: str | None = None
 
     scouted_at: str = ""
+    _origin: str = field(default="", repr=False, compare=False)
     _samples: dict[str, bytes | None] | None = field(default=None, repr=False, compare=False)
 
 
@@ -170,8 +171,8 @@ class ScoutEngine:
         count = 0
         all_tasks = []
         inventory_keys: set[tuple[int, int, str]] = set()
-        due = await captures.due_targets(
-            self._db, seed=self._deployment_secret, pending=self.pending_targets,
+        due = await captures.reserve_pass(
+            self._db, device_ports, seed=self._deployment_secret, pending=self.pending_targets,
         )
         # Prefer a positive protocol observation over guessing from a port
         # number. Only select the handler for an existing inventory task.
@@ -230,8 +231,11 @@ class ScoutEngine:
                     await self._persist_profile(r)
                     if r._samples:
                         target = captures.Target(r.device_id, r.ip_address, r.port)
-                        for probe, raw in r._samples.items():
-                            await captures.observe(self._db, target, probe, raw)
+                        if captures.ROOT in r._samples:
+                            await observe_bundle(self._db, target, r._samples, r._origin)
+                        else:
+                            for probe, raw in r._samples.items():
+                                await captures.observe(self._db, target, probe, raw)
                         r._samples.clear()
                     count += 1
                 elif isinstance(r, Exception):
@@ -495,6 +499,7 @@ class ScoutEngine:
         """Full HTTP GET probe — captures status, headers, body snippet, favicon."""
         scheme = "https" if use_tls else "http"
         base_url = f"{scheme}://{ip}:{port}"
+        profile._origin = base_url
 
         # Do NOT follow redirects: the target is an untrusted LAN device, and a
         # 302 Location is a fingerprinting signal to record, not a URL to chase.

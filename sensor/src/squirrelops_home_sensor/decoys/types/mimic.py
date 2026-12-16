@@ -43,6 +43,7 @@ _MAX_HTTP_REQUEST_LINE_SIZE = 8 * 1024
 _MAX_HTTP_HEADER_LINE_SIZE = 8 * 1024
 _MAX_HTTP_HEADER_SECTION_SIZE = 32 * 1024
 _MAX_HTTP_HEADER_FIELDS = 100
+_MAX_HTTP_EXCHANGES = 16
 _MAX_CHUNK_LINE_SIZE = 128
 _MAX_CHUNK_COUNT = 64
 _MAX_TRAILER_LINE_SIZE = 256
@@ -194,12 +195,10 @@ class _MimicEndpoint:
         request_path: str | None = None,
         credential_used: str | None = None,
     ) -> None:
-        """Emit at most one event for an accepted connection."""
+        """Emit one connection trip and allow a later marker to upgrade it."""
         connection_id = id(writer)
-        if (
-            connection_id in self._notified_connections
-            or self.connection_callback is None
-        ):
+        continuation = connection_id in self._notified_connections
+        if (continuation and not credential_used) or self.connection_callback is None:
             return
         self._notified_connections.add(connection_id)
 
@@ -217,6 +216,7 @@ class _MimicEndpoint:
                     session=writer.session if isinstance(writer, Meter) else None,
                     interaction_type=writer.session.operation if isinstance(writer, Meter) else None,
                     request_path=request_path,
+                    continuation=continuation,
                     credential_used=credential_used,
                 )
             )
@@ -257,7 +257,26 @@ class _MimicEndpoint:
     async def _handle_http(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> None:
-        """Minimal HTTP request handler."""
+        """Bound all requests together, including idle time between them."""
+        loop = asyncio.get_running_loop()
+        until = loop.time() + _HTTP_REQUEST_DEADLINE_SECONDS
+        try:
+            for index in range(_MAX_HTTP_EXCHANGES):
+                if loop.time() >= until:
+                    break
+                if not await self._http_exchange(reader, writer, until, index):
+                    break
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except (ConnectionError, OSError, RuntimeError):
+                logger.debug("Mimic HTTP connection cleanup failed", exc_info=True)
+
+    async def _http_exchange(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, until: float, index: int,
+    ) -> bool | None:
+        marker_reported = False
         parsed_request_path: str | None = None
         parsed_header_credential: str | None = None
         parsed_headers: dict[str, str] = {}
@@ -268,6 +287,16 @@ class _MimicEndpoint:
             request_path: str | None = None,
             credential_used: str | None = None,
         ) -> None:
+            nonlocal marker_reported
+            if marker_reported:
+                return
+            marker_reported = credential_used is not None
+            # A visitor may have pasted a URL containing query credentials.
+            # Use the full target for local matching only.
+            if request_path is not None:
+                request_path = request_path.partition("?")[0].partition("#")[0][:512]
+                if not request_path.startswith("/") or request_path.startswith("//"):
+                    request_path = None
             self._notify_connection(
                 writer,
                 request_path=request_path,
@@ -306,13 +335,16 @@ class _MimicEndpoint:
                     credential_used=credential_used,
                 )
 
-        deadline = asyncio.get_running_loop().call_later(
-            _HTTP_REQUEST_DEADLINE_SECONDS,
-            expire_request,
-        )
+        deadline = asyncio.get_running_loop().call_at(until, expire_request)
         try:
             # Read request line
             request_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+            if index and request_line == b"\r\n":
+                # Both reviewed profiles consume a blank separator between
+                # requests. Never treat it as a request for the summary page.
+                request_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                if request_line == b"\r\n":
+                    return False
             if not request_line:
                 # TCP connect scanners commonly complete the handshake and
                 # immediately close without sending an HTTP request.  The
@@ -327,10 +359,14 @@ class _MimicEndpoint:
             parts = request_text.split(" ")
             path = parts[1] if len(parts) >= 2 else "/"
             parsed_request_path = path
-            if isinstance(writer, Meter):
+            if index == 0 and isinstance(writer, Meter):
                 writer.session.http(parts[0], {}, self.bind_ip, self.advertised_hostname)
             # Read headers
             headers = parsed_headers
+            clean = (
+                len(parts) == 3 and parts[2] == "HTTP/1.1" and path.startswith("/")
+                and request_line.endswith(b"\r\n")
+            )
             body_text = ""
             body_complete = True
             body_framing_valid = True
@@ -340,6 +376,8 @@ class _MimicEndpoint:
             header_section_size = 0
             while True:
                 header_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if not header_line.endswith(b"\r\n"):
+                    clean = False
                 if header_line in (b"\r\n", b"\n", b""):
                     break
                 header_count += 1
@@ -353,6 +391,9 @@ class _MimicEndpoint:
                         "HTTP header section exceeds limit"
                     )
                 decoded = header_line.decode("utf-8", errors="replace").strip()
+                field, separator, _ = header_line.partition(b":")
+                if not separator or not field or any(byte not in _HTTP_TOKEN_BYTES for byte in field):
+                    clean = False
                 if ":" in decoded:
                     key, _, value = decoded.partition(":")
                     normalized_key = key.strip().lower()
@@ -363,7 +404,9 @@ class _MimicEndpoint:
                         )
                     else:
                         headers[normalized_key] = normalized_value
-                    if isinstance(writer, Meter) and normalized_key in (
+                    if index and isinstance(writer, Meter) and normalized_key == "authorization":
+                        writer.session.auth_present = bool(writer.session.auth_present or normalized_value)
+                    if index == 0 and isinstance(writer, Meter) and normalized_key in (
                         "user-agent", "host", "authorization", "accept", "accept-encoding",
                         "content-type", "connection", "upgrade",
                     ):
@@ -460,13 +503,24 @@ class _MimicEndpoint:
             if resource is not None:
                 root = self.routes.get("/", {})
                 condition = headers.get("if-none-match")
+                persistent = (
+                    index + 1 < _MAX_HTTP_EXCHANGES and clean and body_framing_valid
+                    and method in ("GET", "HEAD", "OPTIONS") and not marker_reported
+                    and content_length in (None, 0) and transfer_encoding is None
+                    and not any(h in headers for h in ("upgrade", "expect", "proxy-connection"))
+                    and bool(headers.get("host")) and "\n" not in headers["host"]
+                    and headers.get("connection", "").lower() in ("", "keep-alive")
+                    and resource.reusable()
+                )
                 writer.write(resource.http_reply(
+                    persistent=persistent,
                     head=method == "HEAD",
                     representation=self._resource_for("GET", path, route) if resource.head_only else None,
                     rewrite=lambda data: self._rewrite_resource(data, root),
                     matches=lambda tag: condition is not None and _matches_validator(condition, tag),
                 ))
                 await writer.drain()
+                return persistent
             elif route and method in ("GET", "HEAD") and (
                 method == "HEAD" or "if-none-match" in headers
             ):
@@ -496,11 +550,7 @@ class _MimicEndpoint:
             notify_connection()
         finally:
             deadline.cancel()
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except (ConnectionError, OSError, RuntimeError):
-                logger.debug("Mimic HTTP connection cleanup failed", exc_info=True)
+        return False
 
     async def _read_chunked_body(
         self,

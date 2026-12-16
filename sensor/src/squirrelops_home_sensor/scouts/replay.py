@@ -368,6 +368,7 @@ class Resource:
     spans: tuple[Span, ...]
     head_only: bool = False
     cache_content_type: bool = False
+    persistence: str | None = None
 
     @classmethod
     def restore(cls, probe: str, data: bytes, metadata: str) -> Resource | None:
@@ -450,6 +451,18 @@ class Resource:
     def denied(self) -> bool:
         return self.data.startswith((b"HTTP/1.0 401 ", b"HTTP/1.1 401 "))
 
+    def reusable(self) -> bool:
+        """Only reviewed HTTP/1.1 profiles with unambiguous message boundaries."""
+        if not self.persistence or not self.data.startswith(b"HTTP/1.1 "):
+            return False
+        fields = self.data.partition(b"\r\n\r\n")[0].lower().split(b"\r\n")[1:]
+        policy = [field for field in fields if field.startswith(b"connection:")]
+        if policy != [b"connection: keep-alive"] and (policy or self.persistence != "implicit"):
+            return False
+        return self.head_only or any(
+            f.startswith((b"content-length: ", b"transfer-encoding: chunked")) for f in fields
+        )
+
     def http_reply(
         self,
         *,
@@ -457,6 +470,7 @@ class Resource:
         representation: Resource | None = None,
         rewrite: Callable[[bytes], bytes],
         matches: Callable[[str | None], bool],
+        persistent: bool = False,
     ) -> bytes:
         parsed = _parse(self.render(), head_only=self.head_only)
         if parsed is None:
@@ -482,6 +496,10 @@ class Resource:
         if cached:
             status = status[:9] + b"304 Not Modified"
         output = [status]
+        add_close = (
+            self.persistence == "implicit" and not persistent
+            and not any(name.lower() == b"connection" for name, _, _ in fields)
+        )
         chunked = False
         for name, sep, value in fields:
             key = name.lower()
@@ -516,7 +534,13 @@ class Resource:
             elif key == b"transfer-encoding":
                 chunked = True
             elif key == b"connection":
-                value = b"close"
+                if persistent and self.persistence == "implicit":
+                    continue
+                if not persistent:
+                    value = b"close"
+            elif key == b"date" and add_close:
+                output.append(b"Connection: close")
+                add_close = False
             elif key in (
                 b"location",
                 b"content-location",
