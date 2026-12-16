@@ -258,3 +258,81 @@ async def test_pending_reasons_do_not_count_a_failed_refresh_as_a_match(storage)
     assert not await cap.waiting_reasons(storage, 1, OTHER.ip)
     await status(page_reply(b"second"))
     assert (await cap.approved(storage, 1, HOST.ip))[80][cap.ROOT].data == page_reply(b"second")
+
+
+async def test_ssh_frame_ignores_following_packet_and_never_saves_partial_identification(storage):
+    import asyncio
+
+    from squirrelops_home_sensor.scouts import responders
+    from squirrelops_home_sensor.scouts.fidelity import check
+
+    line = b"SSH-2.0-fixture_1.0\r\n"
+    target = cap.Target(1, HOST.ip, 22)
+    for split in range(1, len(line) + 1):
+        reader = asyncio.StreamReader()
+        reader.feed_data(line[:split])
+        task = asyncio.create_task(responders.greeting(reader, ftp=False))
+        await asyncio.sleep(0)
+        reader.feed_data(line[split:] + b"\x00\x19\xff")
+        reader.feed_eof()
+        assert await task == line
+    for data in (
+        b"S",
+        b"SSH-",
+        line[:-1],
+        line + b"\0",
+        b"SSH-2.0-\x00\n",
+        b"SSH-2.0-" + b"x" * 247 + b"\n",
+    ):
+        assert not responders.complete_greeting(data)
+    # The candidate stored by an older release can contain part of the next packet.
+    first = "2026-01-15T00:00:00+00:00"
+    await cap.record_sample(
+        storage, target, cap.GREETING, line + b"\0first", sample=2, captured_at=first
+    )
+    assert not await cap.observe(storage, target, cap.GREETING, line[:-2])
+    assert await cap.observe(storage, target, cap.GREETING, line + b"\0second")
+    assert await cap.samples_for(storage, target) == {cap.GREETING: {1: line, 2: line}}
+    rows = await storage.execute_fetchall("SELECT captured_at FROM service_captures WHERE sample=1")
+    assert rows[0][0] == first
+    approved = (await cap.approved(storage, 1, target.ip))[22]
+    assert (await check({"port": 22}, approved, None, "fixture")).depth == 2
+
+
+async def test_observation_clock_requires_matching_elapsed_time_and_exact_field(
+    storage, monkeypatch
+):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from squirrelops_home_sensor.scouts import replay
+    from squirrelops_home_sensor.scouts.fidelity import check
+
+    now = datetime.now(UTC)
+    prior = now - timedelta(days=1)
+    source = b"HTTP/1.1 200 OK\r\nX-Fixture-Timestamp: 9900000000\r\nContent-Length: 5\r\n\r\nhello"
+    recent = source.replace(b"9900000000", b"9986400000")
+    times = (prior.isoformat(), now.isoformat())
+    assert replay.compare(cap.ROOT, source, recent) is None
+    for bad in ((times[1], times[0]), (times[0], times[0]), ("bad", times[1])):
+        assert replay.compare(cap.ROOT, source, recent, times=bad) is None
+    assert replay.compare(cap.ROOT, source, recent.replace(b"9986", b"9998"), times=times) is None
+    assert replay.compare(cap.ROOT, source, recent.replace(b"hello", b"other"), times=times) is None
+    wrong = [v.replace(b"Timestamp", b"OpaqueKey") for v in (source, recent)]
+    assert replay.compare(cap.ROOT, *wrong, times=times) is None
+    spans = replay.compare(cap.ROOT, source, recent, times=times)
+    assert spans and len(spans) == 1 and spans[0][2] == "clock-ms"
+    assert not replay.Resource.restore(cap.ROOT, source, json.dumps(spans))
+    assert not replay.Resource.restore(cap.ROOT, wrong[0], json.dumps(spans), captured_at=times[0])
+    await cap.record_sample(storage, HOST, cap.ROOT, source, sample=2, captured_at=times[0])
+    assert await cap.observe(storage, HOST, cap.ROOT, recent)
+    approved = (await cap.approved(storage, 1, HOST.ip))[80]
+    resource = approved[cap.ROOT]
+    assert resource.clock_origin_ms == int(prior.timestamp() * 1000)
+    monkeypatch.setattr(
+        replay.time, "time_ns", lambda: (resource.clock_origin_ms + 100_000_001) * 1_000_000
+    )
+    assert resource.render() == source.replace(b"9900000000", b"10000000001")
+    assert (
+        await check({"port": 80, "routes": [{"path": "/"}]}, approved, None, "fixture")
+    ).depth == 2

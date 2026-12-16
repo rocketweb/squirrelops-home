@@ -55,8 +55,23 @@ def _ftp(data: bytes, code: bytes) -> bool:
     )
 
 
+_SSH_IDENT = re.compile(rb"SSH-(?:2\.0|1\.99)-[!-~]+(?: [ -~]*)?\r?\n")
+
+
+def greeting_frame(data: bytes) -> bytes:
+    """SSH identification ends at LF even when another packet shares the read."""
+    if data.startswith(b"SSH-"):
+        first, end, _ = data[:255].partition(b"\n")
+        return first + end if end and _SSH_IDENT.fullmatch(first + end) else b""
+    if b"SSH-".startswith(data):
+        return b""
+    return data
+
+
 def complete_greeting(data: bytes) -> bool:
     """A continued 220 must include its terminator, even when TCP fragments it."""
+    if data != greeting_frame(data):
+        return False
     if data.startswith((b"220-", b"220 ")):
         return _ftp(data, b"220")
     return 0 < len(data) <= 512
@@ -64,19 +79,24 @@ def complete_greeting(data: bytes) -> bool:
 
 async def greeting(reader, *, ftp: bool) -> bytes:
     """Read at most one greeting from an existing stream. Send nothing."""
-    if not ftp:
-        return await reader.read(512)
     data = bytearray()
-    while len(data) < MAX_REPLY:
-        piece = await reader.read(min(512, MAX_REPLY - len(data)))
+    limit = MAX_REPLY if ftp else 512
+    while len(data) < limit:
+        piece = await reader.read(min(512, limit - len(data)))
         if not piece:
             break
         data.extend(piece)
+        if data.startswith(b"SSH-") or b"SSH-".startswith(data):
+            if b"\n" in data or len(data) >= 255:
+                return greeting_frame(bytes(data))
+            continue
+        if not ftp:
+            break
         if b"\r\n" in data:
             if not data.startswith(b"220-") or b"\r\n220 " in data:
                 if data.endswith(b"\r\n"):
                     break
-    return bytes(data)
+    return greeting_frame(bytes(data))
 
 
 def _headers(data: bytes) -> dict[bytes, bytes] | None:

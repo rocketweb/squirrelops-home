@@ -7,9 +7,11 @@ import json
 import re
 import secrets
 import string
+import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from email.utils import formatdate
 
 import httpx
@@ -235,7 +237,38 @@ def _challenge_range(value: bytes) -> tuple[int, int] | None:
     return None
 
 
-def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
+_CLOCK_FIELD = re.compile(rb"x-[a-z0-9-]{0,40}timestamp[a-z0-9-]{0,16}", re.I)
+_CLOCK_DIGITS = re.compile(rb"[1-9][0-9]{7,12}")
+
+
+def _millis(stamp: str | None) -> int | None:
+    try:
+        instant = datetime.fromisoformat(stamp or "")
+        return int(instant.timestamp() * 1000) if instant.tzinfo else None
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _tracks_clock(first: bytes, second: bytes, times: tuple[str, str] | None) -> bool:
+    if not times or not _CLOCK_DIGITS.fullmatch(first) or not _CLOCK_DIGITS.fullmatch(second):
+        return False
+    start, end = map(_millis, times)
+    if start is None or end is None or len(first) != len(second):
+        return False
+    elapsed = end - start
+    # Allow probe deadlines and modest drift, never just a pair of numeric IDs.
+    return (
+        elapsed >= 3_600_000 and abs(int(second) - int(first) - elapsed) <= 10_000 + elapsed // 1000
+    )
+
+
+def compare(
+    probe: str,
+    a: bytes,
+    b: bytes,
+    *,
+    times: tuple[str, str] | None = None,
+) -> list[Span] | None:
     """Approve a stable response or a bounded set of explainable variations."""
     if probe == TLS_SHAPE:
         return [] if a == b and Shape.read(a) else None
@@ -316,6 +349,12 @@ def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
             ):
                 return None
             spans.append((start + a_start, start + a_end, shape))
+        elif left != right and _CLOCK_FIELD.fullmatch(key):
+            if not right.startswith(key + b": ") or not _tracks_clock(
+                value, right[len(key) + 2 :], times
+            ):
+                return None
+            spans.append((start, start + len(value), "clock-ms"))
         elif left != right:
             # Compressed lengths can differ for same-width plaintext. Both
             # lengths have already been checked against their actual entities.
@@ -369,9 +408,17 @@ class Resource:
     head_only: bool = False
     cache_content_type: bool = False
     persistence: str | None = None
+    clock_origin_ms: int | None = None
 
     @classmethod
-    def restore(cls, probe: str, data: bytes, metadata: str) -> Resource | None:
+    def restore(
+        cls,
+        probe: str,
+        data: bytes,
+        metadata: str,
+        *,
+        captured_at: str | None = None,
+    ) -> Resource | None:
         try:
             spans = tuple(tuple(span) for span in json.loads(metadata))
             required = compare(probe, data, data)
@@ -383,17 +430,32 @@ class Resource:
                 return None
             clear = _span_buffer(data, head_only=probe.startswith("http:HEAD ")) if spans else data
             previous = 0
+            clock_origin = None
             for start, end, kind in spans:
                 if not (
                     isinstance(kind, str)
                     and type(start) is int
                     and type(end) is int
                     and previous <= start < end <= len(clear)
-                    and _shape(clear[start:end]) == kind
                 ):
                     return None
+                if kind == "clock-ms":
+                    clock_origin = _millis(captured_at)
+                    field = clear[clear.rfind(b"\r\n", 0, start) + 2 : start]
+                    if (
+                        clock_origin is None
+                        or not probe.startswith("http:")
+                        or not field.endswith(b": ")
+                        or not _CLOCK_FIELD.fullmatch(field[:-2])
+                        or not _CLOCK_DIGITS.fullmatch(clear[start:end])
+                        or clear[end : end + 2] != b"\r\n"
+                        or end > clear.find(b"\r\n\r\n")
+                    ):
+                        return None
+                elif _shape(clear[start:end]) != kind:
+                    return None
                 previous = end
-            return cls(data, spans, probe.startswith("http:HEAD "))
+            return cls(data, spans, probe.startswith("http:HEAD "), clock_origin_ms=clock_origin)
         except (ValueError, TypeError, RecursionError):
             return None
 
@@ -403,12 +465,22 @@ class Resource:
         clear = _span_buffer(self.data, head_only=self.head_only)
         output = bytearray(clear)
         values: dict[tuple[str, bytes], bytes] = {}
-        for start, end, shape in self.spans:
+        # A clock can gain a digit between observations. Render back to
+        # front so every offset still addresses the original bytes.
+        now = time.time_ns() // 1_000_000 if self.clock_origin_ms is not None else None
+        for start, end, shape in reversed(self.spans):
             token = clear[start:end]
+            if shape == "clock-ms":
+                if now is None or self.clock_origin_ms is None:
+                    raise ValueError("Unverified clock")
+                output[start:end] = str(int(token) + max(0, now - self.clock_origin_ms)).encode()
+                continue
             if (shape, token) not in values:
                 values[shape, token] = _fresh(token, shape)
             output[start:end] = values[shape, token]
         if clear is self.data:
+            if len(output) > MAX_RESOURCE_BYTES:
+                raise ValueError("Rendered response exceeds the resource budget")
             return bytes(output)
         fields, _, updated = bytes(output).partition(b"\r\n\r\n")
         original = self.data.partition(b"\r\n\r\n")[2]
@@ -497,7 +569,8 @@ class Resource:
             status = status[:9] + b"304 Not Modified"
         output = [status]
         add_close = (
-            self.persistence == "implicit" and not persistent
+            self.persistence == "implicit"
+            and not persistent
             and not any(name.lower() == b"connection" for name, _, _ in fields)
         )
         chunked = False

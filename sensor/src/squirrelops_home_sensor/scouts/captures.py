@@ -213,8 +213,11 @@ async def samples_for(db: aiosqlite.Connection, target: Target) -> dict[str, dic
 async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: bytes | None) -> bool:
     """Return whether this pass promoted a pair. Keep the approved copy during churn."""
     from squirrelops_home_sensor.scouts.replay import compare
+    from squirrelops_home_sensor.scouts.responders import greeting_frame
 
     async with transaction(db, label="compare service samples"):
+        if probe == GREETING and raw and len(raw) <= MAX_RESOURCE_BYTES:
+            raw = greeting_frame(raw)
         if not raw or len(raw) > MAX_RESOURCE_BYTES:
             await record_sample(db, target, probe, None, sample=2)
             return False
@@ -226,14 +229,21 @@ async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: byt
                  AND probe=? AND sample=2 AND response_bytes IS NOT NULL""",
             (target.device_id,target.ip,target.port,target.transport,probe),
         )
+        stamp = datetime.now(UTC).isoformat()
         spans = None
         matched = None
         if rows:
             reference, digest, observed_at = rows[0]
             if observed_at and hashlib.sha256(reference).hexdigest() == digest:
-                spans = compare(probe, reference, raw)
+                # Earlier versions kept bytes following the SSH line. Verify
+                # the entire original first, then compare only its first frame.
+                if probe == GREETING:
+                    reference = greeting_frame(reference)
+                spans = compare(probe, reference, raw, times=(observed_at, stamp))
                 matched = spans is not None
-        if not await record_sample(db, target, probe, raw, sample=2, pair_matches=matched):
+        if not await record_sample(
+            db, target, probe, raw, sample=2, captured_at=stamp, pair_matches=matched,
+        ):
             return False
         if spans is not None:
             # Retain the distinct inputs. Span offsets are identical in both
@@ -286,17 +296,17 @@ async def approved(
     ):
         return {}
     rows = await db.execute_fetchall(
-        """SELECT c.port,c.probe,c.response_bytes,c.response_sha256,c.volatile_spans
+        """SELECT c.port,c.probe,c.response_bytes,c.response_sha256,c.volatile_spans,c.captured_at
              FROM service_captures c JOIN devices d ON c.device_id=d.id
             WHERE c.device_id=? AND c.source_ip=? AND c.source_ip=d.ip_address
               AND c.transport='tcp' AND c.sample=1 AND c.volatile_spans IS NOT NULL""",
         (device_id, source_ip),
     )
     result: dict[int, dict[str, Resource]] = {}
-    for port, probe, data, digest, spans in rows:
+    for port, probe, data, digest, spans, stamp in rows:
         if not data or hashlib.sha256(data).hexdigest() != digest:
             continue
-        resource = Resource.restore(probe, data, spans)
+        resource = Resource.restore(probe, data, spans, captured_at=stamp)
         if resource:
             result.setdefault(port, {})[probe] = resource
     return result
