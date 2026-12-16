@@ -359,7 +359,9 @@ class MimicMDNSAdvertiser:
             if service_type is None:
                 return False
             return await self._helper.register_mdns(
-                registration_id=f"mimic:{decoy_id}:{port}",
+                # Retain the helper's per-host unregister prefix, but avoid
+                # replacing another service advertised on the same socket.
+                registration_id=f"mimic:{decoy_id}:{port}:{service_type.encode().hex()}",
                 virtual_ip=virtual_ip,
                 port=port,
                 service_type=service_type,

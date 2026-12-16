@@ -245,6 +245,9 @@ class _MimicEndpoint:
                 logger.debug("Mimic TLS connection cleanup failed", exc_info=True)
             return
 
+        if isinstance(writer, Meter):
+            tls = writer.get_extra_info("ssl_object")
+            writer.session.tls_sni = getattr(tls, "_mimic_server_name", None)
         if self.routes:
             await self._handle_http(reader, writer)
         else:
@@ -360,7 +363,8 @@ class _MimicEndpoint:
                     else:
                         headers[normalized_key] = normalized_value
                     if isinstance(writer, Meter) and normalized_key in (
-                        "user-agent", "host", "authorization",
+                        "user-agent", "host", "authorization", "accept", "accept-encoding",
+                        "content-type", "connection", "upgrade",
                     ):
                         writer.session.http(parts[0], headers, self.bind_ip, self.advertised_hostname)
                     if normalized_key == "authorization":
@@ -711,8 +715,10 @@ class _MimicEndpoint:
         if method not in ("GET", "HEAD"):
             # A protected path cannot fall through to an unprotected
             # summary route. Never consume a supplied value to authorize it.
-            protected = self.resources.get("http:GET " + path.partition("?")[0])
-            return protected if protected and protected.basic_challenge else None
+            protected = self.resources.get("http:GET " + path) or self.resources.get(
+                "http:GET " + path.partition("?")[0]
+            )
+            return protected if protected and protected.denied else None
         for key in (path, path.partition("?")[0]):
             if method == "HEAD":
                 metadata = self.resources.get(f"http:HEAD {key}")

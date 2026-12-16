@@ -11,7 +11,7 @@ from squirrelops_home_sensor.scouts import responders
 from squirrelops_home_sensor.scouts.assets import complete_page
 from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND, ROOT
 from squirrelops_home_sensor.scouts.identity import HostIdentity
-from squirrelops_home_sensor.scouts.replay import Resource, compare, rewritten_entity
+from squirrelops_home_sensor.scouts.replay import Resource, rewritten_entity
 
 
 @dataclass(frozen=True)
@@ -35,9 +35,7 @@ async def _round_trip(port: int, request: bytes) -> bytes:
         await writer.wait_closed()
 
 
-def _matches_http(
-    probe: str, saved: Resource, reply: bytes, rewrite, paired: Resource | None
-) -> bool:
+def _matches_http(saved: Resource, reply: bytes, rewrite, paired: Resource | None) -> bool:
     """Derive expectations from the observation, independently of the renderer."""
     source, _, body = saved.data.partition(b"\r\n\r\n")
     actual, separator, returned = reply.partition(b"\r\n\r\n")
@@ -91,7 +89,7 @@ def _matches_http(
         expected.append(name + b": " + value)
     baseline = b"\r\n".join(expected) + b"\r\n\r\n" + body
     actual = actual + b"\r\n\r\n" + returned
-    return actual == baseline or compare(probe, baseline, actual) is not None
+    return actual == baseline
 
 
 async def check(
@@ -139,12 +137,21 @@ async def check(
         credential_values=set(),
         advertised_hostname=hostname,
     )
-    endpoint.resources = resources
     endpoint.mqtt = mqtt
     endpoint.identity = identity
     failed = Assessment(1, None, "The saved response did not match in a local check")
     try:
         async with asyncio.timeout(3):
+            # Materialize only the ranges learned from the source pair. Use the
+            # same draw for the local listener and the independent expectation.
+            # A renderer error in a static field must never teach us a new mask.
+            originals = resources
+            if http:
+                resources = {
+                    k: Resource(r.render(), (), r.head_only) if r.spans else r
+                    for k, r in resources.items()
+                }
+            endpoint.resources = resources
             await endpoint.start()
 
             async def request(data: bytes) -> bytes:
@@ -178,21 +185,23 @@ async def check(
                         f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii")
                     )
                     if not _matches_http(
-                        probe,
                         resource,
                         reply,
                         lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),
                         resources.get("http:GET " + path),
                     ):
                         return failed
-                if resources[ROOT].basic_challenge:
+                if originals[ROOT].supported_challenge:
+                    # Exercise a fresh response on the retry. Never copy an
+                    # observed client request into either side of this check.
+                    root = originals[ROOT]
+                    resources[ROOT] = Resource(root.render(), ())
                     # An opaque, deliberately invalid field exercises denial on
                     # loopback only. The comparison includes the exact challenge.
                     reply = await request(
                         b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: invalid\r\n\r\n"
                     )
                     if not _matches_http(
-                        ROOT,
                         resources[ROOT],
                         reply,
                         lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),

@@ -1095,12 +1095,15 @@ an address. Running Scouts twice in a row won't shorten the daily interval
 between observations. Allow at least 24 hours and the next scheduled
 check while the source device and sensor are both awake.
 
-A saved web page can depend on other files. If a supported image or style
-sheet is missing, the service shows **Not copied** until the sensor can
-verify those files. An incomplete multi-line FTP greeting also keeps that
-service offline. An MQTT service can join a verified host when the source
-advertises it on Bonjour. It refuses connections and provides no messaging
-or subscriptions.
+Scouts provide partial service emulation. A service can stay at **Not
+copied** if the sensor gets an incomplete response or can’t verify a file
+the service needs. For example, a web page can depend on a style sheet
+that loads its own images.
+
+The sensor keeps a few details about a connection, such as the client
+software it recognizes and which fake host the client asked for. A client
+can report any name it likes. Treat the name as a clue when you review
+the alert.
 
 On Wi-Fi, the fake hosts share the sensor's hardware address. This Linux
 build also shares the sensor's hardware address on Ethernet.

@@ -2432,7 +2432,10 @@ class MimicOrchestrator:
                JOIN decoy_hosts h ON h.id=s.host_id
                JOIN devices d ON d.id=h.source_device_id
                JOIN host_observations o ON o.device_id=d.id
-               WHERE s.id=? AND h.retired_at IS NULL""", (decoy_id,)
+               WHERE s.id=? AND h.retired_at IS NULL
+                 AND (? = 0 OR (d.is_online=1 AND julianday(o.observed_at)
+                     BETWEEN julianday('now','-2 days') AND julianday('now')))""",
+            (decoy_id, int(self._native_host)),
         )
         if not rows or not rows[0][1]:
             return []
@@ -2446,15 +2449,20 @@ class MimicOrchestrator:
         if identity is None:
             return []
         ports = {int(c["port"]) for c in port_configs}
-        selected = {}
+        # Distinct DNS-SD types can share a port. Two conflicting TXT sets
+        # for the same type and port do not identify one source instance.
+        selected: dict[tuple[int, str], ServiceRecord | None] = {}
         for record in ServiceRecord.unpack(observed.get("records")):
-            if record.port in ports:
-                selected.setdefault(record.port, record)
+            if record.port not in ports:
+                continue
+            key = (record.port, record.kind)
+            selected[key] = record if selected.get(key, record) == record else None
+        current = [record for _, record in sorted(selected.items()) if record is not None]
         return [
-            (decoy_id, virtual_ip, port, record.kind, hostname,
-             f"{hostname}-{port}" if sum(r.kind == record.kind for r in selected.values()) > 1
+            (decoy_id, virtual_ip, record.port, record.kind, hostname,
+             f"{hostname}-{record.port}" if sum(r.kind == record.kind for r in current) > 1
              else hostname, record.publish(identity))
-            for port, record in sorted(selected.items())
+            for record in current
         ]
 
     async def _register_mdns_batch(

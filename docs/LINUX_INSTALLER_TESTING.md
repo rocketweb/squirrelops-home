@@ -12,8 +12,8 @@ Run from the repository root with Docker Buildx and target architecture
 support. Use a different Debian revision for each build you intend to compare.
 
 ~~~sh
-REVISION=1~test21 scripts/build-linux-deb.sh arm64
-REVISION=1~test21 scripts/build-linux-deb.sh amd64
+REVISION=1~test23 scripts/build-linux-deb.sh arm64
+REVISION=1~test23 scripts/build-linux-deb.sh amd64
 cd sensor/dist/linux
 shasum -a 256 *.deb > SHA256SUMS
 ~~~
@@ -39,7 +39,7 @@ transfer. They do not authenticate a release.
 ~~~sh
 arch=$(dpkg --print-architecture)
 sha256sum --check --ignore-missing SHA256SUMS &&
-    sudo apt install "./squirrelops-sensor_2.3.0-1~test21_${arch}.deb"
+    sudo apt install "./squirrelops-sensor_2.3.0-1~test23_${arch}.deb"
 squirrelops status
 squirrelops doctor
 sudo squirrelops setup-key

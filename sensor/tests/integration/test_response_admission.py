@@ -494,3 +494,71 @@ async def test_silent_refresh_keeps_last_success_only_on_same_address(mimic_setu
     await engine._persist_profile(replace(silent, ip_address="192.0.2.164"))
     (current,) = await engine.get_profiles_for_device(1)
     assert current.http_status is None
+
+
+async def test_current_service_records_follow_live_ports_and_expire(mimic_setup, db):
+    import json
+
+    lab = mimic_setup
+    orch = lab.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    enable(lab)
+    (owner,) = orch._active_mimics
+    ip = lab.engine.get_profiles_for_device.return_value[0].ip_address
+
+    async def current():
+        return await orch._registrations_for(
+            decoy_id=owner,
+            virtual_ip="192.0.2.47",
+            port_configs=[{"port": 8080}],
+            configured_type=None,
+            hostname="fixture",
+        )
+
+    await announce(db, ip, 8080, "_http._tcp", "_hap._tcp")
+    assert {r[3] for r in await current()} == {"_http._tcp", "_hap._tcp"}
+    records = [
+        {"kind": "_http._tcp", "port": 8080, "properties": {"path": path}} for path in ["/a", "/b"]
+    ]
+    records.extend(
+        [
+            {"kind": "_hap._tcp", "port": 8080, "properties": {}},
+            {"kind": "_other._tcp", "port": 8081, "properties": {}},
+        ]
+    )
+    await db.execute(
+        "UPDATE host_observations SET mdns_records_json=? WHERE device_id=1",
+        (json.dumps({"ip": ip, "records": records}),),
+    )
+    assert [r[3] for r in await current()] == ["_hap._tcp"]
+    await announce(db, ip, 8080, "_http._tcp", stale=True)
+    assert not await current()
+    await announce(db, "192.0.2.172", 8080, "_http._tcp")
+    assert not await current()
+
+
+async def test_local_metadata_is_scoped_to_connection_and_excludes_self_test(mimic_setup, db):
+    from squirrelops_home_sensor.decoys.session import Session
+
+    orch = mimic_setup.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    (owner,) = orch._active_mimics
+    session = Session()
+    session.identification(b"SSH-2.0-OpenSSH_9.8p1 private\r\n")
+    assert "private" not in repr(session)
+    session.finish()
+    stamp = "2026-01-01T00:00:00Z"
+    for internal in (False, True):
+        row = await db.execute(
+            """INSERT INTO decoy_connections
+        (decoy_id,source_ip,port,timestamp,self_test) VALUES (?,'192.0.2.45',8080,?,?)""",
+            (owner, stamp, internal),
+        )
+        await session.save(db, row.lastrowid, stamp)
+    rows = await db.execute_fetchall(
+        "SELECT ssh_client_ident,tool_guess FROM decoy_connections WHERE self_test=0"
+    )
+    assert [tuple(r) for r in rows] == [("SSH-2.0-OpenSSH_9.8p1", "OpenSSH")]
+    assert not await db.execute_fetchall(
+        "SELECT 1 FROM decoy_connections WHERE self_test=1 AND tool_guess IS NOT NULL"
+    )

@@ -30,6 +30,7 @@ from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
 from squirrelops_home_sensor.db.versions import (
     ATTEMPT_VERSION,
     CAPTURES_VERSION,
+    CLIENT_VERSION,
     DEPTH_VERSION,
     POLICY_VERSION,
     REPLIES_VERSION,
@@ -3633,6 +3634,24 @@ async def _apply_service_fields(db: aiosqlite.Connection) -> None:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+_CLIENT_COLUMNS = ("tls_sni", "ssh_client_ident", "tool_guess", "request_headers_json")
+
+
+async def _probe_client(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "decoy_connections", _CLIENT_COLUMNS)
+
+
+@_migration(
+    version=CLIENT_VERSION,
+    name="local_client_metadata" if CLIENT_VERSION >= 9000 else "client_metadata",
+    probe=_probe_client,
+)
+async def _apply_client(db: aiosqlite.Connection) -> None:
+    for field in _CLIENT_COLUMNS:
+        if not await _column_exists(db, "decoy_connections", field):
+            await db.execute(f"ALTER TABLE decoy_connections ADD COLUMN {field} TEXT")
+
+
 _REPLY_COLUMNS = ("reply_ip", "reply_mac", "udp_checked", "echo_checked")
 
 
@@ -3768,6 +3787,7 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (POLICY_VERSION, _apply_policy),
     (ATTEMPT_VERSION, _apply_attempt),
     (REPLIES_VERSION, _apply_replies),
+    (CLIENT_VERSION, _apply_client),
 ]
 
 

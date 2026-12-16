@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -11,6 +12,29 @@ from dataclasses import dataclass, field
 from squirrelops_home_sensor.db.coordinator import transaction
 
 logger = logging.getLogger(__name__)
+
+
+# Only standardized, non-identifying values. Never persist a raw header
+# block or accept a new field just because a client supplied it.
+_HEADER_VALUES = {
+    "accept": {"*/*", "application/json", "text/html", "application/xml", "text/plain"},
+    "accept-encoding": {"br", "gzip", "deflate", "identity", "zstd", "*"},
+    "connection": {"close", "keep-alive", "upgrade"},
+    "upgrade": {"websocket", "h2c"},
+    "content-type": {"application/json", "text/plain", "application/x-www-form-urlencoded"},
+}
+
+
+def _safe_headers(headers: dict[str, str]) -> dict[str, str]:
+    result = {}
+    for key, allowed in _HEADER_VALUES.items():
+        value = headers.get(key)
+        if not value or len(value) > 128 or not value.isascii() or not value.isprintable():
+            continue
+        items = [part.strip().lower() for part in value.split(",")]
+        if len(items) <= len(allowed) and all(item in allowed for item in items):
+            result[key] = ", ".join(items)
+    return result
 
 
 @dataclass
@@ -25,6 +49,9 @@ class Session:
     host: str | None = None
     reported_client: str | None = None
     operation: str | None = None
+    tls_sni: str | None = None
+    ssh_client_ident: str | None = None
+    request_headers: dict[str, str] = field(default_factory=dict)
     _row: tuple | None = field(default=None, repr=False)
 
     def identification(self, data: bytes) -> None:
@@ -41,6 +68,15 @@ class Session:
                 b"putty": "PuTTY",
                 b"asyncssh": "AsyncSSH",
             }.get(family.lower())
+            if self.reported_client:
+                # A suffix or comment often contains a machine or account name.
+                # Keep the protocol and recognized product/version only.
+                product = line.partition(b" ")[0].rstrip(b"\r")
+                if re.fullmatch(
+                    rb"SSH-(?:2\.0|1\.99)-[A-Za-z0-9]+[_/-][0-9]{1,4}(?:\.[0-9]{1,4}){0,3}(?:p[0-9]{1,3})?",
+                    product,
+                ):
+                    self.ssh_client_ident = product.decode("ascii")
 
     def http(self, method: str, headers: dict[str, str], address: str, hostname: str | None):
         if method in {
@@ -55,6 +91,7 @@ class Session:
             "TRACE",
         }:
             self.method = method
+        self.request_headers = _safe_headers(headers)
         self.auth_present = bool(headers.get("authorization", "").strip())
         # Client claims are untrusted. Only fixed labels may reach an alert.
         self.agent = self.reported_client = None
@@ -110,12 +147,19 @@ class Session:
             async with transaction(db):
                 await db.execute(
                     """UPDATE decoy_connections SET http_method=?,http_auth_present=?,user_agent=?,host_header=?,
+                       tls_sni=?,ssh_client_ident=?,tool_guess=?,request_headers_json=?,
                        duration_ms=?,bytes_in=?,bytes_out=? WHERE id=? AND timestamp=? AND self_test=0""",
                     (
                         self.method,
                         self.auth_present,
                         self.agent,
                         self.host,
+                        self.tls_sni,
+                        self.ssh_client_ident,
+                        self.reported_client,
+                        json.dumps(self.request_headers, sort_keys=True)
+                        if self.request_headers
+                        else None,
                         self.duration_ms,
                         self.bytes_in,
                         self.bytes_out,

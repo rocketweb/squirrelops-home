@@ -105,6 +105,24 @@ def server_ssl_context(cert_pem: str, key_pem: str) -> ssl.SSLContext:
         os.chmod(cert_path, 0o600)
         os.chmod(key_path, 0o600)
         context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+        # Store only the matching name from our own certificate. Never retain
+        # an arbitrary name supplied by a client or share it across handshakes.
+        leaf = x509.load_pem_x509_certificate(cert_pem.encode("ascii"))
+        try:
+            names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        except x509.ExtensionNotFound:
+            return context
+        known = {
+            name.lower(): name
+            for name in names.value.get_values_for_type(x509.DNSName)
+            if name.isascii() and 0 < len(name) <= 253
+        }
+
+        def match_name(connection, name, _context):
+            if name and (match := known.get(name.lower().rstrip("."))):
+                connection._mimic_server_name = match
+
+        context.sni_callback = match_name
         return context
     finally:
         for path in (cert_path, key_path):
