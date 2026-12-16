@@ -115,6 +115,12 @@ def archive(files):
         ("link", "runtime link"),
         ("path", "archive path"),
         ("migration", "Source mismatch"),
+        ("corpus", "Source mismatch"),
+        ("template", "Source mismatch"),
+        ("module", "Source mismatch"),
+        ("extra", "Unexpected first-party file"),
+        ("depends", "Debian control mismatch"),
+        ("missing-depends", "Debian control mismatch"),
         ("unit", "Source mismatch"),
         ("missing", "runtime link target"),
         ("writable", "Unsafe mode"),
@@ -130,7 +136,22 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
     control = {
         name: (packaging / name).read_bytes() for name in ("preinst", "postinst", "prerm", "postrm")
     }
-    control["control"] = b"Package: squirrelops-sensor\nVersion: 1.0.0-1\nArchitecture: amd64\n"
+    control["control"] = (
+        (packaging / "control.in")
+        .read_bytes()
+        .replace(b"@VERSION@", b"1.0.0-1")
+        .replace(b"@ARCH@", b"amd64")
+    )
+    shutil.copyfile(ROOT / "sensor/pyproject.toml", sensor / "pyproject.toml")
+    resources = {
+        "corpus": "squirrelops_home_sensor/decoys/corpora/versions.json",
+        "template": "clownpeanuts/services/http/nextjs_templates/released.json",
+        "module": "clownpeanuts/__init__.py",
+    }
+    for key in resources.values():
+        path = sensor / "src" / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}")
     (sensor / "LICENSE").write_bytes(b"license")
     (sensor / "signatures").mkdir()
     (sensor / "signatures/device_signatures.json").write_bytes(b"{}")
@@ -148,7 +169,18 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
         assets["LIB"]
         + "squirrelops_home_sensor-1.0.0.dist-info/METADATA": b"Name: squirrelops-home-sensor\nVersion: 1.0.0\n",
     }
-    if change == "arch":
+    payload.update({assets["LIB"] + key: b"{}" for key in resources.values()})
+    if change in resources:
+        payload[assets["LIB"] + resources[change]] = b"changed"
+    elif change == "extra":
+        payload[assets["LIB"] + "clownpeanuts/extra.json"] = b"{}"
+    elif change == "depends":
+        control["control"] = control["control"].replace(b"iptables, ", b"")
+    elif change == "missing-depends":
+        control["control"] = b"".join(
+            line for line in control["control"].splitlines(True) if not line.startswith(b"Depends:")
+        )
+    elif change == "arch":
         payload[runtime] = payload[runtime][:-2] + b"\xb7\x00"
     elif change == "link":
         payload[runtime + "-alias"] = "/etc/hosts"

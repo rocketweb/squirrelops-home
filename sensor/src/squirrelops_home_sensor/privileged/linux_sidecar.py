@@ -1601,6 +1601,13 @@ class LinuxNetworkHelperServer:
         limit = MAX_REQUEST_BYTES
         try:
             peer_uid = self._peer_uid(writer)
+            # Do not reserve a request timeout or parse input for other local users.
+            # Root still needs the method check below for the health probe.
+            if peer_uid not in (self.allowed_uid, 0):
+                writer.close()
+                with contextlib.suppress(ConnectionError):
+                    await writer.wait_closed()
+                return
             raw = await asyncio.wait_for(
                 reader.readline(),
                 timeout=RPC_TIMEOUT_SECONDS,

@@ -52,9 +52,27 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
         "usr/share/doc/squirrelops-sensor/copyright": SENSOR / "LICENSE",
         **{f"lib/systemd/system/{unit.name}": unit for unit in PACKAGING.glob("*.service")},
     }
-    source = SENSOR / "src/squirrelops_home_sensor"
-    payload.update(
-        {LIB + str(path.relative_to(source.parent)): path for path in source.rglob("*.py")}
+    source = SENSOR / "src"
+    roots = tomllib.loads((SENSOR / "pyproject.toml").read_text())["tool"]["hatch"]["build"][
+        "targets"
+    ]["wheel"]["packages"]
+    require(
+        set(roots) == {"src/squirrelops_home_sensor", "src/clownpeanuts"},
+        "Review the first-party wheel layout",
+    )
+    prefixes = tuple(LIB + Path(root).name + "/" for root in roots)
+    for root in roots:
+        for path in (SENSOR / root).rglob("*"):
+            if "__pycache__" in path.parts:
+                continue
+            require(not path.is_symlink(), f"Unexpected source symlink {path.name}")
+            if path.is_file():
+                payload[LIB + path.relative_to(source).as_posix()] = path
+    control = (
+        (PACKAGING / "control.in")
+        .read_bytes()
+        .replace(b"@VERSION@", (version + "-1").encode())
+        .replace(b"@ARCH@", arch.encode())
     )
     executable = "opt/squirrelops/python/bin/python3.12"
     metadata = LIB + f"squirrelops_home_sensor-{version}.dist-info/METADATA"
@@ -111,13 +129,7 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
                         section == "data" and name.startswith("opt/squirrelops/python/"),
                         f"Unexpected system file {name}",
                     )
-                    require(
-                        not (
-                            name.startswith(LIB + "squirrelops_home_sensor/")
-                            and name.endswith((".py", ".pyc"))
-                        ),
-                        f"Unexpected module {name}",
-                    )
+                    require(not name.startswith(prefixes), f"Unexpected first-party file {name}")
                     continue
                 stream = archive.extractfile(item)
                 if name == executable:
@@ -135,7 +147,10 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
                     if section == "control" or name == "usr/bin/squirrelops":
                         require(item.mode == 0o755, f"Wrong executable mode for {name}")
                 else:
-                    fields = BytesParser().parsebytes(stream.read(), headersonly=True)
+                    data = stream.read()
+                    if name == "control":
+                        require(data == control, "Debian control mismatch")
+                    fields = BytesParser().parsebytes(data, headersonly=True)
                     expected = (
                         {"Package": NAME, "Version": version + "-1", "Architecture": arch}
                         if name == "control"

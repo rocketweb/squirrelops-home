@@ -17,15 +17,5 @@ install -Dm644 linux/tmpfiles.conf pkg/usr/lib/tmpfiles.d/squirrelops.conf
 for script in preinst postinst prerm postrm; do
     install -m755 "linux/$script" pkg/DEBIAN/
 done
-cat >pkg/DEBIAN/control <<EOF
-Package: squirrelops-sensor
-Version: $version
-Architecture: $arch
-Maintainer: Rocket Web <matt.macdougall@rocketweb.com>
-Section: net
-Priority: optional
-Depends: systemd, systemd-sysv, adduser, iproute2, iptables, libpcap0.8, ca-certificates, libc6 (>= 2.34), libgcc-s1, util-linux
-Description: SquirrelOps Home sensor and constrained network helper
- Includes a private Python runtime and two systemd services.
-EOF
+sed -e "s/@VERSION@/$version/" -e "s/@ARCH@/$arch/" linux/control.in >pkg/DEBIAN/control
 dpkg-deb --root-owner-group -Zxz -z3 --build pkg /out/

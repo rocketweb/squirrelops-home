@@ -31,6 +31,33 @@ def _server(operations: LinuxPrivilegedOps | None = None) -> LinuxNetworkHelperS
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "uid,method,read,dispatch",
+    [(10002, "ping", False, False), (0, "ping", True, True),
+     (0, "lan_context", True, False), (10001, "lan_context", True, True)],
+)
+async def test_peer_authorization_before_read(uid, method, read, dispatch):
+    server = _server()
+    reader = AsyncMock()
+    reader.readline.return_value = (
+        '{"jsonrpc":"2.0","id":1,"method":"' + method + '"}\n'
+    ).encode()
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+    with patch.object(server, "_peer_uid", return_value=uid), patch.object(
+        server, "dispatch", new=AsyncMock(return_value={})
+    ) as rpc:
+        await server._handle(reader, writer)
+    assert reader.readline.await_count == int(read)
+    assert rpc.await_count == int(dispatch)
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
+    if not read:
+        writer.write.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_ping_exposes_only_reviewed_capabilities() -> None:
     result = await _server().dispatch("ping", {})
 
