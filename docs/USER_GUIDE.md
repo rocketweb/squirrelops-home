@@ -1717,9 +1717,13 @@ Adding a key that is already added is refused, before any PIN is asked for,
 however many keys you have. Removing Touch ID or a key only stops it unlocking
 SquirrelOps Home on this Mac; to use it again, set it up or add it again.
 
-**Unlock.** The lock screen shows **Unlock with Touch ID** and **Use security
-key** for the methods you set up. With a key: insert it, enter its PIN if it has
-one, and touch it. If several keys are plugged in, touch the one you want. The
+**Unlock.** If you set up only Touch ID or only security keys, the prompt opens
+automatically when the lock screen comes forward. The same applies when Settings
+asks you to confirm an App Lock change. If you use both, choose **Unlock with
+Touch ID** or **Use security key**. Canceling an unlock leaves the app locked.
+Use the button on the lock screen to try again.
+
+To use a security key, insert it, enter its PIN if it has one, and touch it. If several keys are plugged in, touch the one you want. The
 menu bar's **Unlock** brings the lock screen forward.
 
 **When it locks.** At every launch, when the Mac goes to sleep, when the screen

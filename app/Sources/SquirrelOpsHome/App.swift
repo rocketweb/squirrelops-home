@@ -4,6 +4,8 @@ import SwiftUI
 
 @main
 struct SquirrelOpsHomeApp: App {
+    @Environment(\.openWindow) private var openWindow
+    @State private var didPresentDashboard = false
     @State private var appState = AppState()
     @State private var connectionOwner = SensorConnectionOwner()
     @State private var pairingManager = PairingManager(
@@ -28,13 +30,6 @@ struct SquirrelOpsHomeApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarView(appState: appState, lockController: lockController)
-        } label: {
-            MenuBarIcon(status: appState.menuBarStatus, isLocked: !lockController.contentVisible)
-        }
-        .menuBarExtraStyle(.window)
-
         Window("SquirrelOps Home", id: "main") {
             RootView(
                 appState: appState,
@@ -48,6 +43,7 @@ struct SquirrelOpsHomeApp: App {
             .id(ObjectIdentifier(appState))
             .preferredColorScheme(AppearanceMode.resolvedColorScheme(for: appearanceMode))
             .onAppear {
+                didPresentDashboard = true
                 NSApp.setActivationPolicy(.regular)
                 NSApp.activate(ignoringOtherApps: true)
             }
@@ -101,6 +97,20 @@ struct SquirrelOpsHomeApp: App {
             SquirrelOpsHelpCommands(navigation: helpGuideNavigation)
             DecoyRefreshCommands()
         }
+
+        MenuBarExtra {
+            MenuBarView(appState: appState, lockController: lockController)
+        } label: {
+            MenuBarIcon(status: appState.menuBarStatus, isLocked: !lockController.contentVisible)
+                .onAppear {
+                    // Restoring only the menu bar leaves the connection and
+                    // lock screen uninitialized. Open the unique window once.
+                    guard !didPresentDashboard else { return }
+                    didPresentDashboard = true
+                    openWindow(id: AppWindow.dashboard.rawValue)
+                }
+        }
+        .menuBarExtraStyle(.window)
 
         Window("SquirrelOps Home Help", id: AppWindow.help.rawValue) {
             HelpGuideView(navigation: helpGuideNavigation)

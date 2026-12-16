@@ -35,6 +35,7 @@ struct AppLockSettingsSection: View {
     }
 
     @State private var pendingConfirmation: Change?
+    @State private var offeredConfirmation = false
     @State private var confirmPrompt = SecurityKeyPromptModel()
     @State private var enrolPrompt = SecurityKeyPromptModel()
     @State private var namingKey = false
@@ -258,6 +259,16 @@ struct AppLockSettingsSection: View {
         }
         .padding(Spacing.lg)
         .frame(width: 440)
+        .onAppear {
+            guard !offeredConfirmation, let method = lock.singleMethod else { return }
+            offeredConfirmation = true
+            switch method {
+            case .touchID:
+                Task { await confirm(with: .touchID) }
+            case .securityKey:
+                confirmPrompt.run { model in await confirm(with: .securityKey, interaction: model) }
+            }
+        }
     }
 
     // MARK: Actions
@@ -270,6 +281,7 @@ struct AppLockSettingsSection: View {
     private func request(_ change: Change) {
         errorMessage = nil
         if needsConfirmation(change) {
+            offeredConfirmation = false
             pendingConfirmation = change
         } else {
             perform(change)

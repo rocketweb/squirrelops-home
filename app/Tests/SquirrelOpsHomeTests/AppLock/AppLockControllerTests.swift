@@ -146,6 +146,38 @@ struct AppLockControllerTests {
         #expect(controller.lastError == nil)
     }
 
+    @Test("Automatic Touch ID waits for focus and offers once per lock, even after cancellation")
+    func automaticTouchID() async throws {
+        let controller = try await lockedWithTouchID()
+        #expect(controller.takeAutomaticUnlock(isActive: false) == nil)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .touchID)
+        biometrics.result = .failure(.cancelled)
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .locked)
+        #expect(controller.takeAutomaticUnlock(isActive: false) == nil)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+        biometrics.result = .success(())
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .unlocked)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+        controller.lock(.manual)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .touchID)
+    }
+
+    @Test("No automatic method for unpaired, tampered or unavailable lock state")
+    func automaticPromptRequiresValidLock() async throws {
+        let empty = makeController()
+        empty.evaluate()
+        #expect(empty.takeAutomaticUnlock(isActive: true) == nil)
+        let controller = try await lockedWithTouchID()
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        controller.evaluate()
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+        keychain.failReads = -25308
+        controller.evaluate()
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+    }
+
     @Test("A failed or cancelled Touch ID prompt leaves the app locked")
     func touchIDFailure() async throws {
         let controller = try await lockedWithTouchID()
@@ -232,6 +264,8 @@ struct AppLockControllerTests {
         let controller = makeController(keys: [key])
         controller.evaluate()
         #expect(controller.state == .locked)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .securityKey)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
         await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
         #expect(controller.state == .unlocked)
         #expect(try makeStore().loadConfiguration(for: sensor)?.securityKeys.first?.signCount == 3)
@@ -343,12 +377,19 @@ struct AppLockControllerTests {
         try await setup.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
         try await setup.setEnabled(true)
 
+        let choice = makeController(keys: [key])
+        choice.evaluate()
+        #expect(choice.unlockMethods == [.touchID, .securityKey])
+        #expect(choice.takeAutomaticUnlock(isActive: true) == nil)
+        #expect(choice.singleMethod == nil)
+
         biometrics.domainState = Data([0xD9])
         let controller = makeController(keys: [key])
         controller.evaluate()
         await controller.unlockWithTouchID()
         #expect(controller.state == .locked)
         #expect(controller.unlockMethods == [.securityKey])
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
         await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
         #expect(controller.state == .unlocked)
         try await controller.confirmIdentity(with: .securityKey, interaction: ScriptedInteraction())
@@ -408,6 +449,7 @@ struct AppLockControllerTests {
         #expect(!controller.isLockEnabled)
         try controller.switchSensor(to: sensor)
         #expect(controller.state == .locked)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .touchID)
         #expect(throws: AppLockControllerError.self) { try controller.switchSensor(to: local) }
         #expect(controller.sensorToConnect == sensor)
         await controller.unlockWithTouchID()

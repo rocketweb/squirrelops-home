@@ -184,6 +184,44 @@ struct PairingManagerTests {
         #expect(client.callLog[1] == "verify")
     }
 
+    @Test("Local recovery refreshes the setup key before entry and reuses that challenge")
+    func preparedLocalPairing() async throws {
+        let client = MockPairingClient()
+        client.challengeResponse = ChallengeResponse(
+            challenge: String(repeating: "ab", count: 32), sensorId: "local", sensorName: "Local Sensor"
+        )
+        client.verifyError = SensorClientError.badResponse(statusCode: 403)
+        let manager = PairingManager(client: client)
+        let local = PairingManager.DiscoveredSensor(
+            name: "Local Sensor", endpoint: .hostPort(host: "127.0.0.1", port: 8443),
+            host: "127.0.0.1", port: 8443
+        )
+        let result = try await manager.prepareLocalRecovery(for: local)
+        let prepared = try #require(result)
+        #expect(client.callLog == ["challenge"])
+        #expect(prepared.response(for: prepared.url, now: prepared.started + .seconds(270)) == nil)
+        #expect(prepared.response(for: URL(string: "https://127.0.0.1:8444")!) == nil)
+        do {
+            _ = try await manager.pair(sensor: local, code: "fixture", prepared: prepared)
+            Issue.record("Expected rejection of the test key")
+        } catch PairingError.setupKeyRejected {
+            #expect(client.callLog == ["challenge", "verify"])
+        }
+    }
+
+    @Test("Showing the key field for a remote sensor does not start a local recovery session")
+    func remoteDoesNotPreflight() async throws {
+        let client = MockPairingClient()
+        let manager = PairingManager(client: client)
+        let remote = PairingManager.DiscoveredSensor(
+            name: "Remote Sensor", endpoint: .hostPort(host: "192.0.2.10", port: 8443),
+            host: "192.0.2.10", port: 8443
+        )
+        let prepared = try await manager.prepareLocalRecovery(for: remote)
+        #expect(prepared == nil)
+        #expect(client.callLog.isEmpty)
+    }
+
     @Test("pair() with wrong code fails at verify step (mock 401)")
     func pairWithWrongCodeFailsAtVerify() async throws {
         let client = MockPairingClient()

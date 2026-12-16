@@ -863,6 +863,15 @@ and packet-filter rules, Time Machine discovery, Bonjour discovery from another
 LAN device, and signed-package containment remain mandatory manual deception
 review checks before a release is approved.
 
+For standalone Mac testing, the debug build of `app/build-app.sh` creates a
+fresh local-test UUID and signs the bundle ad hoc. Run the builder once, then
+reopen that same bundle for every switch and relaunch check. Use
+`bash app/build-app.sh --print-bundle-path` with the same build environment to
+find it without rebuilding. Never copy the marker to a different build.
+A new signature accessing the old items can trigger a login Keychain password
+dialog for each certificate and key. A rebuild starts unpaired. The marker
+alone does not authorize the debug app to use the installed enrollment helper.
+
 An explicit local-test package requires `SQUIRRELOPS_LOCAL_TEST_BUILD=1` and
 the one-time root-owned opt-in printed by the builder. The build writes a UUID
 into the app's local-test marker. That UUID is used only to isolate test

@@ -149,6 +149,7 @@ extension SensorClient: PairingClientProtocol {
 // MARK: - PairingError
 
 public enum PairingError: Error, LocalizedError, Sendable {
+    case setupKeyRejected
     case alreadySaved
     case noHostResolved
     case csrGenerationFailed(String)
@@ -160,6 +161,8 @@ public enum PairingError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .setupKeyRejected:
+            return "The setup key was rejected or expired. Get a fresh key from this sensor and try again."
         case .alreadySaved:
             return "This sensor is already paired. Select it from the sensor menu."
         case .noHostResolved:
@@ -568,6 +571,30 @@ public final class PairingManager: @unchecked Sendable {
 
     // MARK: - Pairing
 
+    struct LocalChallenge: Sendable {
+        let url: URL
+        let response: ChallengeResponse
+        let started: ContinuousClock.Instant
+
+        func response(for endpoint: URL, now: ContinuousClock.Instant = .now) -> ChallengeResponse? {
+            // Leave time for verification before the sensor's five-minute limit.
+            guard url == endpoint, started.duration(to: now) < .seconds(270) else { return nil }
+            return response
+        }
+    }
+
+    /// Packaged Mac sensors refresh their recovery key on the next challenge.
+    /// Start the session before asking the operator to read that key.
+    func prepareLocalRecovery(for sensor: DiscoveredSensor) async throws -> LocalChallenge? {
+        guard let host = sensor.host, let port = sensor.port,
+              let url = URL(string: "https://\(host):\(port)"), SensorWaitStatus.isLocal(url)
+        else { return nil }
+        try Self.checkNewSensor(url, against: existingSensors)
+        let started = ContinuousClock.now
+        let challenge = try await client.fetchChallenge(baseURL: url)
+        return LocalChallenge(url: url, response: challenge, started: started)
+    }
+
     /// Execute the full pairing challenge-response protocol with a discovered sensor.
     ///
     /// Flow:
@@ -584,19 +611,18 @@ public final class PairingManager: @unchecked Sendable {
     /// 11. Store CA + client cert + private key in Keychain
     /// 12. Return PairedSensor
     public func pair(sensor: DiscoveredSensor, code: String) async throws -> PairedSensor {
-        try await pair(sensor: sensor) { code }
+        try await pair(sensor: sensor, code: code, prepared: nil)
     }
 
-    private func pair(
-        sensor: DiscoveredSensor,
-        codeProvider: @Sendable () async throws -> String
+    func pair(
+        sensor: DiscoveredSensor, code: String, prepared: LocalChallenge?
     ) async throws -> PairedSensor {
         state = .pairing
 
         do {
             let result = try await executePairing(
                 sensor: sensor,
-                codeProvider: codeProvider
+                code: code, prepared: prepared
             )
             try await finishEnrollment(result)
             return result
@@ -608,7 +634,7 @@ public final class PairingManager: @unchecked Sendable {
 
     private func executePairing(
         sensor: DiscoveredSensor,
-        codeProvider: @Sendable () async throws -> String
+        code: String, prepared: LocalChallenge?
     ) async throws -> PairedSensor {
         // Step 1: Resolve host and port
         let (host, port) = await resolveHostPort(sensor: sensor)
@@ -621,7 +647,12 @@ public final class PairingManager: @unchecked Sendable {
 
         try Self.checkNewSensor(baseURL, against: existingSensors)
         // Step 2: GET challenge
-        let challengeResponse = try await client.fetchChallenge(baseURL: baseURL)
+        let challengeResponse: ChallengeResponse
+        if let ready = prepared?.response(for: baseURL) {
+            challengeResponse = ready
+        } else {
+            challengeResponse = try await client.fetchChallenge(baseURL: baseURL)
+        }
 
         guard challengeResponse.protocolVersion == 2 else {
             throw PairingError.unsupportedProtocol(challengeResponse.protocolVersion)
@@ -633,7 +664,6 @@ public final class PairingManager: @unchecked Sendable {
             String(format: "%02x", $0)
         }.joined()
         try Self.checkNewSensor(baseURL, identifier: credentialIdentifier, against: existingSensors)
-        let code = try await codeProvider()
 
         // Step 3: Generate nonce and authenticate the v2 pairing transcript.
         let challengeData = try PairingCrypto.hexDecode(challengeResponse.challenge)
@@ -657,7 +687,12 @@ public final class PairingManager: @unchecked Sendable {
             clientNonce: clientNonceHex,
             clientName: clientName
         )
-        let verifyResponse = try await client.postVerify(baseURL: baseURL, body: verifyBody)
+        let verifyResponse: VerifyResponse
+        do {
+            verifyResponse = try await client.postVerify(baseURL: baseURL, body: verifyBody)
+        } catch let error as SensorClientError where error.httpStatusCode == 403 || error.httpStatusCode == 400 {
+            throw PairingError.setupKeyRejected
+        }
 
         // Step 6: Derive shared key via HKDF (must match sensor parameters)
         let sharedKey = PairingCrypto.deriveSharedKey(

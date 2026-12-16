@@ -35,9 +35,11 @@ struct SensorSwitcher: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: icon(current))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 18)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(current.name).font(.headline)
-                        Text(location(current)).font(.caption).foregroundStyle(.secondary)
+                        Text(location(current)).font(.system(size: 12, weight: .semibold))
+                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
                     }
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -45,13 +47,16 @@ struct SensorSwitcher: View {
                     Image(systemName: "chevron.up.chevron.down").font(.caption)
                 }
                 .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize(horizontal: false, vertical: true)
             .help("Switch sensors or add another sensor")
             .accessibilityLabel("Switch sensor, \(current.name), \(location(current))")
-            .padding(12)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
         }
         .sheet(item: $enrollment) { item in
             SetupFlow(pairingManager: item.manager) { _ in enrollment = nil }
@@ -61,9 +66,9 @@ struct SensorSwitcher: View {
                         item.manager.cancelEnrollment()
                         enrollment = nil
                     }
-                        .keyboardShortcut(.cancelAction)
-                        .disabled(item.manager.isPairing)
-                        .padding()
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(item.manager.isPairing)
+                    .padding()
                 }
                 .interactiveDismissDisabled(item.manager.isPairing)
                 .onDisappear { item.manager.cancelEnrollment() }
@@ -82,12 +87,19 @@ struct SensorSwitcher: View {
         catch { failure = "Check the saved pairing and Keychain access, then try again." }
     }
 
+    private var subtitle: String {
+        if current.name != "SquirrelOps Home Sensor" { return current.name }
+        return SensorWaitStatus.isLocal(current.baseURL) ? "Local sensor" : "Remote sensor"
+    }
+
     private func icon(_ sensor: PairingManager.PairedSensor) -> String {
         SensorWaitStatus.isLocal(sensor.baseURL) ? "desktopcomputer" : "network"
     }
 
     private func location(_ sensor: PairingManager.PairedSensor) -> String {
         if SensorWaitStatus.isLocal(sensor.baseURL) { return "This Mac" }
-        return (sensor.baseURL.host ?? sensor.name) + (sensor.baseURL.port.map { ":\($0)" } ?? "")
+        let host = sensor.baseURL.host ?? sensor.name
+        guard let port = sensor.baseURL.port, port != 8443 else { return host }
+        return "\(host):\(port)"
     }
 }

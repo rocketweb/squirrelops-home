@@ -6,6 +6,8 @@ import SwiftUI
 /// no sensor data is rendered.
 struct AppLockScreenView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.controlActiveState) private var activity
     let lock: AppLockController
     let appState: AppState
 
@@ -32,6 +34,12 @@ struct AppLockScreenView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This deletes this Mac's pairing with the sensor and its app lock settings from the Keychain. Other saved sensors stay paired. To add this sensor again, you need its setup key unless it runs on this Mac. The sensor keeps monitoring, and other paired Macs and alert channels are not affected.")
+        }
+        .onChange(of: scenePhase == .active && activity == .key && lock.state == .locked,
+                   initial: true) { _, active in
+            guard !confirmingReset, !prompt.isActive,
+                  let method = lock.takeAutomaticUnlock(isActive: active) else { return }
+            unlock(with: method)
         }
         .onDisappear { prompt.cancel() }
     }
@@ -108,13 +116,24 @@ struct AppLockScreenView: View {
         }
     }
 
+    private func unlock(with method: AppLockMethod) {
+        switch method {
+        case .touchID:
+            Task { await lock.unlockWithTouchID() }
+        case .securityKey:
+            prompt.run { [lock] model in
+                await lock.unlockWithSecurityKey(interaction: model)
+            }
+        }
+    }
+
     @ViewBuilder
     private var unlockButtons: some View {
         let methods = lock.unlockMethods
         VStack(spacing: Spacing.s12) {
             if methods.contains(.touchID) {
                 Button {
-                    Task { await lock.unlockWithTouchID() }
+                    unlock(with: .touchID)
                 } label: {
                     Label("Unlock with Touch ID", systemImage: "touchid")
                         .frame(minWidth: 220)
@@ -126,9 +145,7 @@ struct AppLockScreenView: View {
             }
             if methods.contains(.securityKey) {
                 Button {
-                    prompt.run { [lock] model in
-                        await lock.unlockWithSecurityKey(interaction: model)
-                    }
+                    unlock(with: .securityKey)
                 } label: {
                     Label("Use security key", systemImage: "key.horizontal")
                         .frame(minWidth: 220)

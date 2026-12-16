@@ -397,6 +397,10 @@ enum HelpGuideContent {
                     ]
                 ),
                 .init(
+                    "Unlock the app",
+                    "If you set up only Touch ID or only security keys, the prompt opens automatically when the lock screen comes forward. If you use both, choose a method. Canceling leaves the app locked. Use the button on the lock screen to try again."
+                ),
+                .init(
                     "When it locks",
                     "At every launch, when the Mac sleeps, when the screen locks, and when you switch to another user or the login window. A display that sleeps without locking the screen does not lock the app, and there is no idle timer."
                 ),

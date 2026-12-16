@@ -95,6 +95,7 @@ final class AppLockController {
     /// Bumped by every lock trigger, so an authentication that started
     /// before the Mac slept or the screen locked cannot complete after it.
     @ObservationIgnored private var lockEpoch = 0
+    @ObservationIgnored private var offeredAutomaticUnlock = false
 
     init(
         store: AppLockStore,
@@ -133,6 +134,23 @@ final class AppLockController {
         return methods
     }
 
+    /// Several enrolled keys share a single security-key prompt. When
+    /// both kinds were enrolled, keep the choice, even after a biometric change.
+    var singleMethod: AppLockMethod? {
+        let methods = unlockMethods
+        guard !touchIDInvalidated, methods.count == 1 else { return nil }
+        return methods.first
+    }
+
+    /// A system prompt can take and restore focus. Consume the offer
+    /// before starting it so cancelling never opens another prompt.
+    func takeAutomaticUnlock(isActive: Bool) -> AppLockMethod? {
+        guard isActive, state == .locked, !isBusy, !offeredAutomaticUnlock,
+              let method = singleMethod else { return nil }
+        offeredAutomaticUnlock = true
+        return method
+    }
+
     var hasFreshConfirmation: Bool {
         guard let confirmedAt else { return false }
         let age = now().timeIntervalSince(confirmedAt)
@@ -159,6 +177,7 @@ final class AppLockController {
             configuration = try? store.loadConfiguration(for: paired)
             state = .open
         case .locked(let paired, let loaded):
+            offeredAutomaticUnlock = false
             sensor = paired
             configuration = loaded
             refreshTouchIDValidity()
@@ -224,6 +243,7 @@ final class AppLockController {
         confirmedAt = nil
         lockEpoch &+= 1
         guard isLockEnabled, state == .unlocked else { return }
+        offeredAutomaticUnlock = false
         state = .locked
         lastError = nil
         refreshTouchIDValidity()
@@ -234,6 +254,7 @@ final class AppLockController {
 
     func unlockWithTouchID() async {
         guard state == .locked, !isBusy else { return }
+        offeredAutomaticUnlock = true
         isBusy = true
         defer { isBusy = false }
         let epoch = lockEpoch
@@ -254,6 +275,7 @@ final class AppLockController {
 
     func unlockWithSecurityKey(interaction: any SecurityKeyInteraction) async {
         guard state == .locked, !isBusy else { return }
+        offeredAutomaticUnlock = true
         isBusy = true
         defer { isBusy = false }
         let epoch = lockEpoch
