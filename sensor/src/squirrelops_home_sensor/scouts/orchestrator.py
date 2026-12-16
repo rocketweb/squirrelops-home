@@ -65,6 +65,7 @@ from squirrelops_home_sensor.scouts.mdns import (
     network_uses_host_identifiers,
     should_refresh_mimic_name,
 )
+from squirrelops_home_sensor.scouts.packs import load_packs, supplement
 from squirrelops_home_sensor.scouts.templates import MimicTemplate, MimicTemplateGenerator
 
 logger = logging.getLogger("squirrelops_home_sensor.scouts")
@@ -241,6 +242,7 @@ class MimicOrchestrator:
         self._hardware_sighting = hardware_sighting
         self._marker_index = marker_index
         self._native_host = native_host
+        self._http_packs = load_packs() if native_host and deployment_secret else ()
         self.campaigns: NarrativeStore | None = None
         self._deployment_secret = deployment_secret
         self._engine = scout_engine
@@ -3191,10 +3193,20 @@ class MimicOrchestrator:
             if config.get("mqtt") and not await self._broker_observed(device_id, source_ip):
                 result = Assessment(0, None, "No current broker announcement")
             else:
+                observed = resources.get(port, {})
+                candidate = supplement(observed, self._http_packs) if config.get("routes") else observed
                 result = await check(
-                    config, resources.get(port, {}), identity, hostname,
+                    config, candidate, identity, hostname,
                     source_ip=source_ip if self._native_host else None,
                 )
+                if candidate is not observed:
+                    if result.depth >= 2:
+                        resources[port] = candidate
+                    else:
+                        # An optional method must never take down a working capture.
+                        result = await check(
+                            config, observed, identity, hostname, source_ip=source_ip,
+                        )
             if result.depth < 2:
                 resources.pop(port, None)
                 if self._native_host:

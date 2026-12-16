@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from squirrelops_home_sensor.decoys.types.mimic import _MimicEndpoint
 from squirrelops_home_sensor.scouts import responders
 from squirrelops_home_sensor.scouts.assets import complete_page
 from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND, ROOT
 from squirrelops_home_sensor.scouts.identity import HostIdentity
+from squirrelops_home_sensor.scouts.packs import OPTIONS
 from squirrelops_home_sensor.scouts.replay import Resource, rewritten_entity
 
 
@@ -92,6 +93,31 @@ def _matches_http(saved: Resource, reply: bytes, rewrite, paired: Resource | Non
     return actual == baseline
 
 
+def _matches_cached(root: Resource, reply: bytes) -> bool:
+    """Check a conditional hit independently of the endpoint's header filter."""
+    head, _, _ = root.data.partition(b"\r\n\r\n")
+    expected = [b"HTTP/1.1 304 Not Modified"]
+    retain = {
+        b"server",
+        b"date",
+        b"last-modified",
+        b"etag",
+        b"expires",
+        b"vary",
+        b"cache-control",
+        b"content-location",
+    }
+    if root.cache_content_type:
+        retain.add(b"content-type")
+    for line in head.split(b"\r\n")[1:]:
+        name = line.partition(b":")[0]
+        if name.lower() == b"connection":
+            expected.append(name + b": close")
+        elif name.lower() in retain:
+            expected.append(line)
+    return reply == b"\r\n".join(expected) + b"\r\n\r\n"
+
+
 async def check(
     config: dict,
     resources: dict[str, Resource],
@@ -148,7 +174,7 @@ async def check(
             originals = resources
             if http:
                 resources = {
-                    k: Resource(r.render(), (), r.head_only) if r.spans else r
+                    k: replace(r, data=r.render(), spans=()) if r.spans else r
                     for k, r in resources.items()
                 }
             endpoint.resources = resources
@@ -171,6 +197,8 @@ async def check(
                 for probe, resource in resources.items():
                     if probe == NOT_FOUND:
                         method, path = "GET", "/__missing__"
+                    elif probe == OPTIONS:
+                        method, path = "OPTIONS", "/"
                     elif probe.startswith(("http:GET ", "http:HEAD ")):
                         method, path = probe[5:].split(" ", 1)
                     else:
@@ -190,6 +218,13 @@ async def check(
                         lambda b: endpoint._rewrite_resource(b, endpoint.routes.get("/", {})),
                         resources.get("http:GET " + path),
                     ):
+                        return failed
+                if OPTIONS in resources:
+                    root = resources[ROOT]
+                    cached = await request(
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\n\r\n"
+                    )
+                    if not _matches_cached(root, cached):
                         return failed
                 if originals[ROOT].supported_challenge:
                     # Exercise a fresh response on the retry. Never copy an

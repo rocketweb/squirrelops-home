@@ -30,6 +30,7 @@ from squirrelops_home_sensor.decoys.types.base import BaseDecoy, DecoyConnection
 from squirrelops_home_sensor.scouts import responders
 from squirrelops_home_sensor.scouts.captures import GREETING, NOT_FOUND
 from squirrelops_home_sensor.scouts.identity import HostIdentity
+from squirrelops_home_sensor.scouts.packs import OPTIONS
 from squirrelops_home_sensor.scouts.replay import Resource
 
 logger = logging.getLogger("squirrelops_home_sensor.decoys.mimic")
@@ -718,7 +719,11 @@ class _MimicEndpoint:
             protected = self.resources.get("http:GET " + path) or self.resources.get(
                 "http:GET " + path.partition("?")[0]
             )
-            return protected if protected and protected.denied else None
+            if protected and protected.denied:
+                return protected
+            if method == "OPTIONS" and path == "/":
+                return self.resources.get(OPTIONS)
+            return None
         for key in (path, path.partition("?")[0]):
             if method == "HEAD":
                 metadata = self.resources.get(f"http:HEAD {key}")

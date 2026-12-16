@@ -12,8 +12,8 @@ Run from the repository root with Docker Buildx and target architecture
 support. Use a different Debian revision for each build you intend to compare.
 
 ~~~sh
-REVISION=1~test23 scripts/build-linux-deb.sh arm64
-REVISION=1~test23 scripts/build-linux-deb.sh amd64
+REVISION=1~test24 scripts/build-linux-deb.sh arm64
+REVISION=1~test24 scripts/build-linux-deb.sh amd64
 cd sensor/dist/linux
 shasum -a 256 *.deb > SHA256SUMS
 ~~~
@@ -39,7 +39,7 @@ transfer. They do not authenticate a release.
 ~~~sh
 arch=$(dpkg --print-architecture)
 sha256sum --check --ignore-missing SHA256SUMS &&
-    sudo apt install "./squirrelops-sensor_2.3.0-1~test23_${arch}.deb"
+    sudo apt install "./squirrelops-sensor_2.3.0-1~test24_${arch}.deb"
 squirrelops status
 squirrelops doctor
 sudo squirrelops setup-key
@@ -122,6 +122,18 @@ CHECK
 
 The command checks local listeners. It does not verify access from a
 second device. Keep helper state private.
+
+## Optional response packs
+
+The native sensor looks in `/etc/squirrelops/packs` at startup. A normal
+installation can leave this directory absent. A pack can supplement a
+service that already passed the sensor’s local check. Invalid or ambiguous
+data leaves the original service in place. The installer contains no
+product packs.
+
+Keep a separate backup of any locally installed packs. Move a pack
+outside this directory and restart the sensor to disable it. Check the
+Scouts cards and the local listeners again after restart.
 
 ## Upgrade, rollback and removal
 

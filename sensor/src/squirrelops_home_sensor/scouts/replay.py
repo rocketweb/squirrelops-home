@@ -283,6 +283,22 @@ def compare(probe: str, a: bytes, b: bytes) -> list[Span] | None:
             ):
                 return None
             spans.append((start + len(name) + 1, start + len(pair), shape))
+        elif key.lower() == b"etag" and left != right:
+            # A validator may vary independently of a stable page. Do not
+            # confuse a changed weak/strong prefix or syntax with a token.
+            tag = re.fullmatch(rb'(?:W/)?"([a-zA-Z0-9+/=]+)"', value)
+            if not tag or not right.startswith(key + b": " + value[: tag.start(1)]):
+                return None
+            peer = right[len(key) + 2 :]
+            shape = _shape(tag[1])
+            if (
+                len(peer) != len(value)
+                or not peer.endswith(b'"')
+                or shape is None
+                or _shape(peer[tag.start(1) : -1]) != shape
+            ):
+                return None
+            spans.append((start + tag.start(1), start + tag.end(1), shape))
         elif key.lower() == b"www-authenticate" and left != right:
             if lines[0][9:12] != b"401" or not right.startswith(key + b": "):
                 return None
@@ -351,6 +367,7 @@ class Resource:
     data: bytes
     spans: tuple[Span, ...]
     head_only: bool = False
+    cache_content_type: bool = False
 
     @classmethod
     def restore(cls, probe: str, data: bytes, metadata: str) -> Resource | None:
@@ -468,16 +485,21 @@ class Resource:
         chunked = False
         for name, sep, value in fields:
             key = name.lower()
-            if cached and key not in (
-                b"cache-control",
-                b"content-location",
-                b"date",
-                b"etag",
-                b"expires",
-                b"last-modified",
-                b"vary",
-                b"server",
-                b"connection",
+            if (
+                cached
+                and not (self.cache_content_type and key == b"content-type")
+                and key
+                not in (
+                    b"cache-control",
+                    b"content-location",
+                    b"date",
+                    b"etag",
+                    b"expires",
+                    b"last-modified",
+                    b"vary",
+                    b"server",
+                    b"connection",
+                )
             ):
                 continue
             if key == b"content-length" and self.head_only and representation:
