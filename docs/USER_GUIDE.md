@@ -22,7 +22,7 @@ Cloud AI, Slack, the Automation Webhook, Home Assistant Events, and manually
 configured APNs relay delivery are optional;
 update checks contact GitHub when requested.
 
-This guide describes the Home 2.3 feature set. Home, app, and sensor versions
+This guide describes the Home 2.4 feature set. Home, app, and sensor versions
 are independent. Use the attested release document from the selected
 [Home release](https://github.com/rocketweb/squirrelops-home/releases) for exact
 component versions, package verification, and installation.
@@ -30,6 +30,12 @@ component versions, package verification, and installation.
 ---
 
 ## System Requirements
+
+### Native Linux sensor (testing only)
+
+Use a dedicated, always-on 64-bit Debian-based host with systemd, amd64 or
+arm64, on your trusted LAN. The package includes its own Python runtime.
+Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
 
 ### Docker on Linux/NAS (publication on hold)
 
@@ -67,6 +73,17 @@ macOS support; Linux publication remains on hold.
 ## Installation
 
 The supported release installation is the signed macOS package.
+
+### Pair a native Linux test sensor
+
+Follow the [installer test guide](LINUX_INSTALLER_TESTING.md) on a disposable
+host. Check `squirrelops status`, then run `sudo squirrelops setup-key` on
+the host. Keep the one-time key private. On the Mac, select **Connect to
+Another Sensor** during setup or **Add Sensor…** in the dashboard sidebar.
+
+Use the same menu to return to **This Mac** or a saved remote sensor. The app
+remembers the last selection. Each pairing has its own app lock settings.
+With one unlock method enabled, the app opens that prompt automatically.
 
 ### Path A: Docker on Linux/NAS
 

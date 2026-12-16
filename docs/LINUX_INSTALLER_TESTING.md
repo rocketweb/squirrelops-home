@@ -12,18 +12,24 @@ Run from the repository root with Docker Buildx and target architecture
 support. Use a different Debian revision for each build you intend to compare.
 
 ~~~sh
-REVISION=1~test27 scripts/build-linux-deb.sh arm64
-REVISION=1~test27 scripts/build-linux-deb.sh amd64
+REVISION=1~test1 scripts/build-linux-deb.sh arm64
+REVISION=1~test1 scripts/build-linux-deb.sh amd64
 cd sensor/dist/linux
 shasum -a 256 *.deb > SHA256SUMS
 ~~~
 
 The version before the hyphen follows the sensor component in
-`sensor/pyproject.toml`. Home 2.3.1 includes sensor 2.3.0. The builder uses
+`sensor/pyproject.toml`. Home 2.4.0 includes sensor 2.4.0. The builder uses
 the pinned uv distribution manifest for standalone CPython 3.12.12. It
 requires hashes for the wheel-only runtime and build dependencies exported
 from the lock. The sensor wheel is built locally. The private runtime lives
 at `/opt/squirrelops/python`.
+
+For release rehearsals, use revision `1` in a separate output directory.
+This includes production database migrations. Keep local `~test` packages,
+which use reserved test migration numbers, out of that directory. Test
+upgrade and rollback on a disposable copy before moving a live sensor.
+Never install an unsigned candidate from an untrusted source.
 
 ## Install and pair
 
@@ -38,8 +44,9 @@ transfer. They do not authenticate a release.
 
 ~~~sh
 arch=$(dpkg --print-architecture)
-sha256sum --check --ignore-missing SHA256SUMS &&
-    sudo apt install "./squirrelops-sensor_2.3.0-1~test27_${arch}.deb"
+package="squirrelops-sensor_2.4.0-1~test1_${arch}.deb"
+grep -F "  $package" SHA256SUMS | sha256sum --check &&
+    sudo apt install "./$package"
 squirrelops status
 squirrelops doctor
 sudo squirrelops setup-key

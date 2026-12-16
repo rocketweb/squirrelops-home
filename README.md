@@ -150,6 +150,17 @@ The ceiling counts fake hosts, not service rows. Squirrel Scouts deploys at most
 
 ## Installation
 
+### Native Linux sensor for testing
+
+A dedicated Debian-based host with systemd can keep monitoring while your Mac
+sleeps. The amd64 and arm64 test packages include Python and install two
+services. The sensor runs without capabilities. Only its network helper
+receives `NET_RAW` and `NET_ADMIN`. Pair from the Mac app and use the
+sidebar to switch sensors. Studio Build Mac requires a Mac.
+
+Linux publication remains on hold. See the [native installer test guide](docs/LINUX_INSTALLER_TESTING.md)
+for local builds, pairing, backup and recovery.
+
 ### Sensor: Linux/NAS (Docker)
 
 Linux publication is currently on hold. The 2.0 tree separates the

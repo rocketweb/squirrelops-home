@@ -45,19 +45,15 @@ or invoke that checker; it still requires the protected component tags and all
 remote release controls. A component-only sensor tag is not Linux publication.
 The implementation is present but has not yet received the required independent
 boundary review. Do not change the policy merely to make the workflow pass.
-Unblocking requires one of these independently reviewed decisions:
+Approval for native packages requires an independent review of the native
+helper, service restrictions, installer and recovery behavior. Record that
+decision through a reviewed change to `native-deb-reviewed` with a valid UTC
+`reviewed_at` timestamp. Independent review of Compose or a macOS-only
+decision cannot authorize Debian packages.
 
-- review the constrained companion implementation, verify it on a real Linux
-  LAN, and set `constrained-sidecar-reviewed` with the review timestamp; or
-- deliberately make the release macOS-only, remove every Linux image,
-  installer, OCI, and GHCR publication path from the release workflow, and set
-  `macos-only-reviewed` with the review timestamp.
-
-The boundary checker verifies the corresponding repository shape, including
-the sensor's non-root/drop-all/read-only controls and the helper's exact
-capability and entry-point controls. An unknown mode, missing timestamp, direct
-sensor privilege, incomplete helper boundary, or lingering Linux publication
-path fails closed.
+The native checker pins the reviewed systemd unit contents. A unit change
+requires a new review and updated pins. It rejects container publication
+paths in the native workflow. The Home workflow remains separate.
 
 ## macOS release support
 
@@ -440,23 +436,24 @@ publish a GHCR tag, or promote a Linux installer.
 
 ## Separate Sensor release procedure (blocked)
 
-Do not dispatch `.github/workflows/release-sensor.yml` for Home 2.x. A Linux
-release needs the independently reviewed boundary decision described above
-and its own release authorization.
+Leave the workflow idle until the boundary review, real hardware acceptance
+and separate release authorization are complete. The protected `sensor-vX.Y.Z`
+tag must identify the same reviewed commit as protected main.
 
-Once that block is resolved, the Sensor workflow uses a signed `sensor-vX.Y.Z`
-tag, builds a private multi-platform OCI archive, renders `install.sh` with
-the attested image digest, and produces `sensor-release-metadata.json` and
-`SENSOR-RELEASE-VERIFICATION.md`. Its assets and image attestations identify
-`.github/workflows/release-sensor.yml`, not the Home workflow.
+The Sensor workflow builds revision `1` for amd64 and arm64 and smoke tests
+each packaged runtime. The build jobs have read-only access and retain the
+packages for one day. Before approving publication, compare each downloaded
+checksum with the build log and run the [installer checks](LINUX_INSTALLER_TESTING.md)
+on the matching architecture. Confirm clean install, pairing, restart,
+upgrade with preserved data, rollback and removal. If either artifact expires
+or changes, repeat acceptance on the new bytes.
 
-Only that workflow promotes the exact OCI archive to the final semver GHCR
-tag immediately before Sensor publication. It verifies the digest, amd64/arm64
-manifests and provenance before sealing the immutable release. It never
-publishes `latest` or major/minor aliases, and refuses to
-overwrite an existing release or versioned container tag. There is no public
-`release-build-*` staging reference. Semver container tags are not inherently
-immutable; the installer pins the verified digest.
+The publisher validates the packages against source, stages both packages,
+`SHA256SUMS`, `sensor-release-metadata.json` and `SENSOR-RELEASE-VERIFICATION.md`,
+and attests all five files. It verifies provenance, policy, the tag and exact
+draft before publication, then checks the immutable release. The Sensor
+release leaves the latest Home release selected. This procedure publishes
+no container image or apt repository.
 
 ## Post-release website manifest
 

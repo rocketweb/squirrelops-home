@@ -256,7 +256,8 @@ def test_release_container_build_inputs_are_digest_pinned() -> None:
     assert "no-cache: true" in workflow
     assert "cache-from:" not in workflow
     assert "cache-to:" not in workflow
-    assert workflow.count("provenance: mode=max") == 1
+    assert "outputs: type=local,dest=packages" in workflow
+    assert "push: false" in workflow
 
 
 def test_package_builders_sanitize_and_revalidate_the_python_payload() -> None:
@@ -1972,21 +1973,22 @@ def test_release_workflow_drafts_attests_and_publishes_last() -> None:
 
     sensor_draft = sensor.index("- name: Create draft sensor release")
     sensor_attest = sensor.index("- name: Attest sensor release assets")
-    sensor_publish = sensor.index("- name: Promote exact image and publish release last")
+    sensor_publish = sensor.index("- name: Verify exact native packages and publish release last")
     assert sensor_draft < sensor_attest < sensor_publish
     assert sensor.rfind("- name:") == sensor_publish
     final_step = sensor[sensor_publish:]
-    assert final_step.index("oras cp") < final_step.index("gh release edit")
+    assert final_step.index("gh attestation verify") < final_step.index("gh release edit")
     assert "bash scripts/verify-github-release.sh" in final_step
     assert '--source-digest "$RELEASE_COMMIT"' in final_step
     assert '--signer-digest "$RELEASE_COMMIT"' in final_step
     assert "release-assets/sensor-release-metadata.json" in sensor
-    assert "release-assets/squirrelops-sensor-*.oci.tar" in sensor
+    assert "release-assets/squirrelops-sensor_*.deb" in sensor
     assert "release-assets/SENSOR-RELEASE-VERIFICATION.md" in sensor
-    assert "--from-oci-layout" in sensor
-    assert ') == ["amd64", "arm64"]' in sensor
-    assert "oras manifest delete" in sensor
-    assert '[ "$(oras resolve "${IMAGE}:${SENSOR_VERSION}")" = "$DOCKER_DIGEST" ]' in (sensor)
+    assert "arch: [amd64, arm64]" in sensor
+    assert sensor.count(".github/release-policy.json . --native") == 3
+    assert "prepare-native-release-assets.py" in sensor
+    for forbidden in ("oras ", ".oci.tar", "ghcr.io/", "packages: write", "push: true"):
+        assert forbidden not in sensor
 
     for workflow in (home, sensor):
         assert "actions/attest@" in workflow

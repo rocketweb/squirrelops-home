@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 REVIEWED_AT_RE = re.compile(
@@ -20,6 +22,8 @@ DIRECT_SENSOR_PRIVILEGES = (
 )
 LINUX_RELEASE_MARKERS = (
     "build-linux-container:",
+    "build-linux-deb.sh",
+    ".deb",
     "container-oci",
     "install.sh",
     ".oci.tar",
@@ -166,7 +170,30 @@ def _require_no_linux_release(repo_root: Path) -> None:
         )
 
 
-def check_boundary(policy_path: Path, repo_root: Path) -> None:
+# Pin complete unit files. Checking for a handful of matching lines would
+# miss extra commands, privilege overrides and systemd directive resets.
+NATIVE_UNITS = {
+    "squirrelops-helper.service": "32bff24a9562d54398b2bb4f63f85845b382384fe0e6826b1eb1645a5b0d72e0",
+    "squirrelops-sensor.service": "019f82978db6cc7aaa2dbd9f41a87153b99a2c36e2e7fa6b0856fa63b6ee6152",
+}
+
+
+def check_native_layout(repo_root: Path) -> None:
+    packaging = repo_root / "sensor/packaging/linux"
+    for name, digest in NATIVE_UNITS.items():
+        unit = packaging / name
+        if (unit.is_symlink() or not unit.is_file()
+                or hashlib.sha256(unit.read_bytes()).hexdigest() != digest):
+            raise BoundaryError(f"Native service boundary changed: {name}. Review the exact unit.")
+
+    workflow = _read_text(repo_root / ".github/workflows/release-sensor.yml")
+    if any(marker in workflow for marker in (
+        "packages: write", "oras ", "ghcr.io/", ".oci.tar", "push: true", "push-to-registry: true",
+    )):
+        raise BoundaryError("Native Linux approval does not authorize container publishing.")
+
+
+def check_boundary(policy_path: Path, repo_root: Path, *, native: bool = False) -> None:
     try:
         policy = json.loads(_read_text(policy_path))
     except json.JSONDecodeError as exc:
@@ -186,11 +213,14 @@ def check_boundary(policy_path: Path, repo_root: Path) -> None:
     reviewed_at = linux_release.get("reviewed_at")
     if mode == "blocked":
         raise BoundaryError(
-            "Linux release is blocked until the constrained sidecar receives "
+            "Linux release is blocked until the Linux privilege boundary receives "
             "independent review. NET_RAW/NET_ADMIN must remain isolated in the "
-            "companion service and remote release controls must be verified."
+            "network helper and remote release controls must be verified."
         )
+    if native and mode != "native-deb-reviewed":
+        raise BoundaryError("Native packages require their own independent review.")
     if mode not in {
+        "native-deb-reviewed",
         "constrained-sidecar-reviewed",
         "macos-only-reviewed",
     }:
@@ -203,22 +233,33 @@ def check_boundary(policy_path: Path, repo_root: Path) -> None:
             "the Linux release boundary"
         )
 
-    if mode == "constrained-sidecar-reviewed":
+    if mode == "native-deb-reviewed":
+        if not native:
+            raise BoundaryError("Native approval only applies to the native package workflow.")
+        try:
+            reviewed = datetime.fromisoformat(reviewed_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise BoundaryError("Invalid native review timestamp") from exc
+        if reviewed > datetime.now(UTC):
+            raise BoundaryError("Native review timestamp is in the future")
+        check_native_layout(repo_root)
+    elif mode == "constrained-sidecar-reviewed":
         _require_unprivileged_sensor(repo_root)
     else:
         _require_no_linux_release(repo_root)
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    native = sys.argv[3:] == ["--native"]
+    if len(sys.argv) != 3 and not native:
         print(
-            "usage: check-linux-release-boundary.py POLICY_FILE REPOSITORY_ROOT",
+            "usage: check-linux-release-boundary.py POLICY_FILE REPOSITORY_ROOT [--native]",
             file=sys.stderr,
         )
         return 2
 
     try:
-        check_boundary(Path(sys.argv[1]), Path(sys.argv[2]).resolve())
+        check_boundary(Path(sys.argv[1]), Path(sys.argv[2]).resolve(), native=native)
     except BoundaryError as exc:
         print(f"Linux release boundary check failed: {exc}", file=sys.stderr)
         return 1

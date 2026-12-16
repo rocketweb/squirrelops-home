@@ -1,0 +1,180 @@
+"""Offline checks for the native Debian publication gate and archive verifier."""
+
+import io
+import json
+import runpy
+import shutil
+import tarfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+boundary = runpy.run_path(str(ROOT / "scripts/check-linux-release-boundary.py"))
+assets = runpy.run_path(str(ROOT / "scripts/prepare-native-release-assets.py"))
+check = boundary["check_boundary"]
+Error = boundary["BoundaryError"]
+inspect_package = assets["inspect_package"]
+WORKFLOW = ".github/workflows/release-sensor.yml"
+
+
+def policy(tmp_path, mode="native-deb-reviewed", date="2026-01-01T00:00:00Z"):
+    path = tmp_path / "policy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "linux_release": {"mode": mode, "reviewed_at": date},
+            }
+        )
+    )
+    return path
+
+
+def test_native_requires_separate_approval(tmp_path):
+    for mode in ("blocked", "macos-only-reviewed", "constrained-sidecar-reviewed"):
+        with pytest.raises(Error):
+            check(policy(tmp_path, mode), ROOT, native=True)
+    for date in (None, "2025-02-30T00:00:00Z", "2999-01-01T00:00:00Z"):
+        with pytest.raises(Error):
+            check(policy(tmp_path, date=date), ROOT, native=True)
+    with pytest.raises(Error):
+        check(policy(tmp_path), ROOT)
+    check(policy(tmp_path), ROOT, native=True)
+
+
+def test_review_does_not_approve_drift(tmp_path):
+    workflow = tmp_path / WORKFLOW
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("packages: write\n")
+    units = tmp_path / "sensor/packaging/linux"
+    units.mkdir(parents=True)
+    for name in boundary["NATIVE_UNITS"]:
+        shutil.copyfile(ROOT / "sensor/packaging/linux" / name, units / name)
+    with pytest.raises(Error, match="container"):
+        check(policy(tmp_path), tmp_path, native=True)
+    shutil.copyfile(ROOT / WORKFLOW, workflow)
+    unit = units / "squirrelops-sensor.service"
+    unit.write_text(unit.read_text() + "\n[Service]\nUser=root\n")
+    with pytest.raises(Error, match="boundary changed"):
+        check(policy(tmp_path), tmp_path, native=True)
+
+
+def test_only_verified_builds_reach_protected_publisher():
+    jobs = yaml.safe_load((ROOT / WORKFLOW).read_text())["jobs"]
+    build = jobs["build-debs"]
+    assert build["needs"] == "verify-release"
+    assert build["strategy"]["matrix"]["arch"] == ["amd64", "arm64"]
+    assert "environment" not in build
+    publish = jobs["publish-release"]
+    assert set(publish["needs"]) == {"build-debs", "verify-release"}
+    assert publish["environment"] == "release"
+    assert "packages" not in publish["permissions"]
+
+
+def test_incomplete_or_aliased_packages_do_not_stage(tmp_path):
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    sensor = ROOT / "sensor"
+    version = assets["tomllib"].loads((sensor / "pyproject.toml").read_text())["project"]["version"]
+    out = tmp_path / "out"
+    args = (packages, out, "sensor-v" + version, "a" * 40, "example/project")
+    (packages / f"squirrelops-sensor_{version}-1_amd64.deb").symlink_to(sensor / "LICENSE")
+    with pytest.raises(ValueError, match="exactly"):
+        assets["stage"](*args)
+    (packages / f"squirrelops-sensor_{version}-1_arm64.deb").touch()
+    with pytest.raises(ValueError, match="regular file"):
+        assets["stage"](*args)
+    (packages / "extra").touch()
+    with pytest.raises(ValueError, match="exactly"):
+        assets["stage"](*args)
+    assert not out.exists()
+
+
+def archive(files):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:xz") as tar:
+        for name, data in files.items():
+            item = tarfile.TarInfo(name)
+            item.mode = 0o666 if name.endswith(".lock") else 0o755
+            if isinstance(data, str):
+                item.type = tarfile.SYMTYPE
+                item.linkname = data
+                data = b""
+            item.size = len(data)
+            tar.addfile(item, io.BytesIO(data))
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("none", None),
+        ("arch", "architecture"),
+        ("link", "runtime link"),
+        ("path", "archive path"),
+        ("migration", "Source mismatch"),
+        ("unit", "Source mismatch"),
+        ("missing", "runtime link target"),
+        ("writable", "Unsafe mode"),
+        ("alias", "runtime alias"),
+    ],
+)
+def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
+    sensor = tmp_path / "sensor"
+    source = sensor / "src/squirrelops_home_sensor/db"
+    source.mkdir(parents=True)
+    (source / "versions.py").write_bytes(b"DEPTH_VERSION = 29\n")
+    packaging = assets["PACKAGING"]
+    control = {
+        name: (packaging / name).read_bytes() for name in ("preinst", "postinst", "prerm", "postrm")
+    }
+    control["control"] = b"Package: squirrelops-sensor\nVersion: 1.0.0-1\nArchitecture: amd64\n"
+    (sensor / "LICENSE").write_bytes(b"license")
+    (sensor / "signatures").mkdir()
+    (sensor / "signatures/device_signatures.json").write_bytes(b"{}")
+    module = assets["LIB"] + "squirrelops_home_sensor/db/versions.py"
+    runtime = "opt/squirrelops/python/bin/python3.12"
+    payload = {
+        "usr/bin/squirrelops": (packaging / "squirrelops").read_bytes(),
+        "usr/lib/tmpfiles.d/squirrelops.conf": (packaging / "tmpfiles.conf").read_bytes(),
+        "usr/share/doc/squirrelops-sensor/copyright": b"license",
+        **{f"lib/systemd/system/{p.name}": p.read_bytes() for p in packaging.glob("*.service")},
+        "opt/squirrelops/python/bin/python3": "python3.12",
+        "opt/squirrelops/signatures/device_signatures.json": b"{}",
+        module: (source / "versions.py").read_bytes(),
+        runtime: b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00",
+        assets["LIB"]
+        + "squirrelops_home_sensor-1.0.0.dist-info/METADATA": b"Name: squirrelops-home-sensor\nVersion: 1.0.0\n",
+    }
+    if change == "arch":
+        payload[runtime] = payload[runtime][:-2] + b"\xb7\x00"
+    elif change == "link":
+        payload[runtime + "-alias"] = "/etc/hosts"
+    elif change == "path":
+        payload["opt/squirrelops/../outside"] = b""
+    elif change == "migration":
+        payload[module] = b"DEPTH_VERSION = 9002\n"
+    elif change == "unit":
+        payload["lib/systemd/system/squirrelops-sensor.service"] += b"User=root\n"
+    elif change == "writable":
+        payload["opt/squirrelops/python/.lock"] = b""
+    elif change == "alias":
+        del payload["opt/squirrelops/python/bin/python3"]
+    elif change == "missing":
+        del payload[runtime]
+    parts = {
+        "debian-binary": b"2.0\n",
+        "control.tar.xz": archive(control),
+        "data.tar.xz": archive(payload),
+    }
+    env = inspect_package.__globals__
+    monkeypatch.setitem(env, "SENSOR", sensor)
+    monkeypatch.setitem(env, "member", lambda _, name: parts[name])
+    monkeypatch.setattr(assets["subprocess"], "check_output", lambda *a, **k: "\n".join(parts))
+    if reason:
+        with pytest.raises(ValueError, match=reason):
+            inspect_package(tmp_path / "pkg", "amd64", "1.0.0")
+    else:
+        inspect_package(tmp_path / "pkg", "amd64", "1.0.0")

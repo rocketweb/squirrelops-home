@@ -5,7 +5,8 @@ case "$arch" in amd64|arm64) ;; *) exit 2 ;; esac
 version=$(/opt/squirrelops/python/bin/python3 -I -c 'import squirrelops_home_sensor as s; print(s.__version__)')-$1
 dpkg --validate-version "$version"
 mkdir -p pkg/DEBIAN pkg/opt /out
-cp -a /opt/squirrelops pkg/opt/
+mkdir -p pkg/opt/squirrelops
+cp -a /opt/squirrelops/python /opt/squirrelops/signatures pkg/opt/squirrelops/
 find pkg/opt -type f -name '*.pyc' -delete
 for unit in squirrelops-helper squirrelops-sensor; do
     install -Dm644 "linux/$unit.service" "pkg/lib/systemd/system/$unit.service"
@@ -25,6 +26,6 @@ Section: net
 Priority: optional
 Depends: systemd, systemd-sysv, adduser, iproute2, iptables, libpcap0.8, ca-certificates, libc6 (>= 2.34), libgcc-s1, util-linux
 Description: SquirrelOps Home sensor and constrained network helper
- Native Linux test build with a private Python runtime.
+ Includes a private Python runtime and two systemd services.
 EOF
 dpkg-deb --root-owner-group -Zxz -z3 --build pkg /out/
