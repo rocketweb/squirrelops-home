@@ -133,7 +133,10 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
                     )
                     require(
                         not name.endswith(".pth")
-                        and Path(name).name.split(".")[0] not in ("sitecustomize", "usercustomize"),
+                        and not any(
+                            part.split(".")[0] in ("sitecustomize", "usercustomize")
+                            for part in Path(name).parts
+                        ),
                         f"Unexpected Python startup hook {name}",
                     )
                     require(not name.startswith(prefixes), f"Unexpected first-party file {name}")

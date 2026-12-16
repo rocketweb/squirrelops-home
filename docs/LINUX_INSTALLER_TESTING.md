@@ -191,7 +191,8 @@ are gone. Private state and the service account remain for recovery.
 Purging removes the LAN pin and still retains private sensor data.
 If helper cleanup fails, its private journal stays in `/run/squirrelops-helper`
 until reboot or successful cleanup. Restore the original firewall tools and
-resolve cleanup errors before changing the LAN pin or removing the software.
+resolve cleanup errors before changing the LAN pin, rolling back or removing
+the software. Older helpers cannot read the current journal format.
 
 ## Compose installations
 

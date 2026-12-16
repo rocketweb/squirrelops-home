@@ -1,10 +1,22 @@
 #!/bin/sh
 set -eu
+clear_intent() {
+    state=/run/squirrelops-package
+    rm -f "$state/running" "$state/runtime" "$state/enabled" "$state/fresh"
+    rmdir "$state" 2>/dev/null || true
+}
 case "$1" in
-    remove|purge|abort-install)
-        rm -f /run/squirrelops-package/running /run/squirrelops-package/enabled /run/squirrelops-package/fresh
-        rmdir /run/squirrelops-package 2>/dev/null || true
+    remove|purge)
+        clear_intent
         systemctl daemon-reload
+        ;;
+    abort-install) clear_intent ;;
+    upgrade)
+        # A downgrade also calls postrm upgrade. Older installers never
+        # consume these markers, which would affect a later upgrade.
+        if dpkg --compare-versions "$2" lt '2.4.0-1~test0'; then
+            clear_intent
+        fi
         ;;
 esac
 if [ "$1" = purge ]; then

@@ -10,13 +10,16 @@ case "$1" in
             if systemctl is-active --quiet squirrelops-sensor.service; then
                 touch "$state/running"
             fi
-            if systemctl is-enabled --quiet squirrelops-sensor.service; then
-                touch "$state/enabled"
-            fi
+            case "$(systemctl is-enabled squirrelops-sensor.service 2>/dev/null || true)" in
+                enabled) touch "$state/enabled" ;;
+                enabled-runtime) touch "$state/runtime" ;;
+            esac
         fi
         systemctl stop squirrelops-sensor.service squirrelops-helper.service
         if [ "$1" = remove ] && [ -f "$state/enabled" ]; then
             systemctl disable squirrelops-sensor.service
+        elif [ "$1" = remove ] && [ -f "$state/runtime" ]; then
+            systemctl disable --runtime squirrelops-sensor.service
         fi
         ;;
 esac

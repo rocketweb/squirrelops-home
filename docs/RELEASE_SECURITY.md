@@ -52,7 +52,7 @@ decision through a reviewed change to `native-deb-reviewed` with a valid UTC
 decision cannot authorize Debian packages.
 
 The native checker pins the complete Linux packaging directory, including
-maintainer scripts, service units and build inputs. Changes require renewed
+maintainer scripts, service units and the build Dockerfile. Changes require renewed
 review and updated pins. It rejects container publication
 paths in the native workflow. The Home workflow remains separate.
 

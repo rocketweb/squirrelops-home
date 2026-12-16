@@ -10,6 +10,8 @@ restore_service() {
         *)
             if [ -f "$state/fresh" ] || { [ "$1" = abort-remove ] && [ -f "$state/enabled" ]; }; then
                 systemctl enable "$sensor"
+            elif [ "$1" = abort-remove ] && [ -f "$state/runtime" ]; then
+                systemctl enable --runtime "$sensor"
             fi
             # Older test packages stopped the sensor without recording intent.
             if [ -f "$state/running" ] || [ -f "$state/fresh" ] ||
@@ -19,7 +21,7 @@ restore_service() {
             ;;
     esac
     if [ -d "$state" ]; then
-        rm -f "$state/running" "$state/enabled" "$state/fresh"
+        rm -f "$state/running" "$state/runtime" "$state/enabled" "$state/fresh"
         rmdir "$state"
     fi
 }

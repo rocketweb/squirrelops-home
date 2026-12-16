@@ -122,6 +122,7 @@ def archive(files):
         ("module", "Source mismatch"),
         ("extra", "Unexpected first-party file"),
         ("hook", "Unexpected Python startup hook"),
+        ("hook-package", "Unexpected Python startup hook"),
         ("depends", "Debian control mismatch"),
         ("missing-depends", "Debian control mismatch"),
         ("unit", "Source mismatch"),
@@ -178,6 +179,8 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
     payload.update({assets["LIB"] + key: b"{}" for key in resources.values()})
     if change in resources:
         payload[assets["LIB"] + resources[change]] = b"changed"
+    elif change == "hook-package":
+        payload[assets["LIB"] + "sitecustomize/__init__.py"] = b""
     elif change == "hook":
         payload[assets["LIB"] + "extra.pth"] = b""
     elif change == "extra":
@@ -259,7 +262,36 @@ esac
 
     invoke("prerm", op)
     assert not (tmp_path / "running").exists()
+    if op == "remove":
+        assert not (tmp_path / "enabled").exists()
     invoke("postinst", "abort-" + op)
     assert (tmp_path / "running").exists() == running
     assert (tmp_path / "enabled").exists() == enabled
     assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize(
+    "target,retained", [("2.3.0-1~test27", False), ("2.4.0-1", True), ("2.5.0-1", True)]
+)
+def test_postrm_keeps_intent_only_for_aware_versions(tmp_path, target, retained):
+    script = (ROOT / "sensor/packaging/linux/postrm").read_text()
+    assert "state=/run/squirrelops-package" in script
+    script = script.replace("state=/run/squirrelops-package", "state=./state")
+    # Stand in for dpkg on platforms where it is unavailable.
+    (tmp_path / "dpkg").write_text("""#!/bin/sh
+test "$1" = --compare-versions && test "$3" = lt && test "$4" = '2.4.0-1~test0' || exit 2
+case "$2" in 2.3.*) exit 0 ;; *) exit 1 ;; esac
+""")
+    (tmp_path / "dpkg").chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "enabled").touch()
+    subprocess.run(
+        ["/bin/sh", "-s", "upgrade", target],
+        input=script,
+        text=True,
+        cwd=tmp_path,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        check=True,
+    )
+    assert state.exists() == retained
