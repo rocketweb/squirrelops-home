@@ -170,21 +170,32 @@ def _require_no_linux_release(repo_root: Path) -> None:
         )
 
 
-# Pin complete unit files. Checking for a handful of matching lines would
-# miss extra commands, privilege overrides and systemd directive resets.
-NATIVE_UNITS = {
-    "squirrelops-helper.service": "32bff24a9562d54398b2bb4f63f85845b382384fe0e6826b1eb1645a5b0d72e0",
+# Re-review every change to the root-run scripts, build inputs or systemd sandbox.
+NATIVE_INPUTS = {
+    "build.Dockerfile": "166abf6d29e4cb15a671f0a636b3f6893e4aedc8fcc658d32368d05ae5f29421",
+    "control.in": "f78e59df661270519401467608e420cc66494b9d012a2887165ce59d07df6f98",
+    "package.sh": "da243eb4d2b9aa44130ea4ebb8c69f6461aabf691c54209dfb8c26281b58af41",
+    "postinst": "b6457b992f884e4ac97d6198cf26d978bb86740aa069c18391b92f3096deddef",
+    "postrm": "df242c789937f23a9ddf5942c358534e89940d484fc5cecbadc3f3a1521f2db9",
+    "preinst": "eb7c729b18ac4de7414a60458386dec6afef7c270c7f0eecb4599dcb60811e75",
+    "prerm": "62db6fe6f948e3307bfe5151d0f89f2cb7acbc735ebda9a4c4ba3c696738bed4",
+    "squirrelops": "fc8668f5d95d92f860ecebb33de38627b0df91dd93f0519a0d489c1c8d34e1f5",
+    "squirrelops-helper.service": "4d4eecf98d5330124e7aa40e1059b6bc30ad980ab05598d0259a6889bb1ddc2c",
     "squirrelops-sensor.service": "019f82978db6cc7aaa2dbd9f41a87153b99a2c36e2e7fa6b0856fa63b6ee6152",
+    "tmpfiles.conf": "b27e7bcb3e1e47f6be3625e5708a2e64ee0c17e13d9de51cecab795982600120",
 }
 
 
 def check_native_layout(repo_root: Path) -> None:
     packaging = repo_root / "sensor/packaging/linux"
-    for name, digest in NATIVE_UNITS.items():
-        unit = packaging / name
-        if (unit.is_symlink() or not unit.is_file()
-                or hashlib.sha256(unit.read_bytes()).hexdigest() != digest):
-            raise BoundaryError(f"Native service boundary changed: {name}. Review the exact unit.")
+    if (packaging.is_symlink() or not packaging.is_dir()
+            or {file.name for file in packaging.iterdir()} != set(NATIVE_INPUTS)):
+        raise BoundaryError("Native packaging boundary changed. Review the file inventory.")
+    for name, digest in NATIVE_INPUTS.items():
+        file = packaging / name
+        if (file.is_symlink() or not file.is_file()
+                or hashlib.sha256(file.read_bytes()).hexdigest() != digest):
+            raise BoundaryError(f"Native packaging boundary changed: {name}. Review the exact file.")
 
     workflow = _read_text(repo_root / ".github/workflows/release-sensor.yml")
     if any(marker in workflow for marker in (

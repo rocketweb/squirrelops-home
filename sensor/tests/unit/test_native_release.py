@@ -4,6 +4,7 @@ import io
 import json
 import runpy
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -44,18 +45,19 @@ def test_native_requires_separate_approval(tmp_path):
     check(policy(tmp_path), ROOT, native=True)
 
 
-def test_review_does_not_approve_drift(tmp_path):
+@pytest.mark.parametrize("file", sorted(boundary["NATIVE_INPUTS"]))
+def test_review_does_not_approve_drift(tmp_path, file):
     workflow = tmp_path / WORKFLOW
     workflow.parent.mkdir(parents=True)
     workflow.write_text("packages: write\n")
     units = tmp_path / "sensor/packaging/linux"
     units.mkdir(parents=True)
-    for name in boundary["NATIVE_UNITS"]:
+    for name in boundary["NATIVE_INPUTS"]:
         shutil.copyfile(ROOT / "sensor/packaging/linux" / name, units / name)
     with pytest.raises(Error, match="container"):
         check(policy(tmp_path), tmp_path, native=True)
     shutil.copyfile(ROOT / WORKFLOW, workflow)
-    unit = units / "squirrelops-sensor.service"
+    unit = units / file
     unit.write_text(unit.read_text() + "\n[Service]\nUser=root\n")
     with pytest.raises(Error, match="boundary changed"):
         check(policy(tmp_path), tmp_path, native=True)
@@ -119,6 +121,7 @@ def archive(files):
         ("template", "Source mismatch"),
         ("module", "Source mismatch"),
         ("extra", "Unexpected first-party file"),
+        ("hook", "Unexpected Python startup hook"),
         ("depends", "Debian control mismatch"),
         ("missing-depends", "Debian control mismatch"),
         ("unit", "Source mismatch"),
@@ -153,6 +156,8 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"{}")
     (sensor / "LICENSE").write_bytes(b"license")
+    (sensor / "config").mkdir()
+    (sensor / "config/home_defaults.yaml").write_bytes(b"{}")
     (sensor / "signatures").mkdir()
     (sensor / "signatures/device_signatures.json").write_bytes(b"{}")
     module = assets["LIB"] + "squirrelops_home_sensor/db/versions.py"
@@ -163,6 +168,7 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
         "usr/share/doc/squirrelops-sensor/copyright": b"license",
         **{f"lib/systemd/system/{p.name}": p.read_bytes() for p in packaging.glob("*.service")},
         "opt/squirrelops/python/bin/python3": "python3.12",
+        "opt/squirrelops/python/lib/python3.12/config/home_defaults.yaml": b"{}",
         "opt/squirrelops/signatures/device_signatures.json": b"{}",
         module: (source / "versions.py").read_bytes(),
         runtime: b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00",
@@ -172,6 +178,8 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
     payload.update({assets["LIB"] + key: b"{}" for key in resources.values()})
     if change in resources:
         payload[assets["LIB"] + resources[change]] = b"changed"
+    elif change == "hook":
+        payload[assets["LIB"] + "extra.pth"] = b""
     elif change == "extra":
         payload[assets["LIB"] + "clownpeanuts/extra.json"] = b"{}"
     elif change == "depends":
@@ -210,3 +218,48 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
             inspect_package(tmp_path / "pkg", "amd64", "1.0.0")
     else:
         inspect_package(tmp_path / "pkg", "amd64", "1.0.0")
+
+
+@pytest.mark.parametrize("op", ["remove", "upgrade", "deconfigure"])
+@pytest.mark.parametrize(
+    "running,enabled", [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_abort_restores_service_intent(tmp_path, op, running, enabled):
+    packaging = ROOT / "sensor/packaging/linux"
+    for name in ("prerm", "postinst"):
+        script = (packaging / name).read_text()
+        # Run the real abort path with private intent markers and a fake service manager.
+        assert "/run/squirrelops-package" in script
+        (tmp_path / name).write_text(script.replace("/run/squirrelops-package", "./state"))
+    (tmp_path / "systemctl").write_text("""#!/bin/sh
+case "$1" in
+    is-active) test -e running ;;
+    is-enabled) if [ -e enabled ]; then echo enabled; else echo disabled; exit 1; fi ;;
+    stop) rm -f running ;;
+    start) touch running ;;
+    enable) touch enabled ;;
+    disable) rm -f enabled ;;
+    daemon-reload) : ;;
+    *) exit 2 ;;
+esac
+""")
+    (tmp_path / "systemctl").chmod(0o755)
+    if running:
+        (tmp_path / "running").touch()
+    if enabled:
+        (tmp_path / "enabled").touch()
+
+    def invoke(name, action):
+        subprocess.run(
+            ["/bin/sh", name, action],
+            cwd=tmp_path,
+            check=True,
+            env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        )
+
+    invoke("prerm", op)
+    assert not (tmp_path / "running").exists()
+    invoke("postinst", "abort-" + op)
+    assert (tmp_path / "running").exists() == running
+    assert (tmp_path / "enabled").exists() == enabled
+    assert not (tmp_path / "state").exists()

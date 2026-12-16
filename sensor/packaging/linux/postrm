@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 case "$1" in
-    remove|purge) systemctl daemon-reload ;;
+    remove|purge|abort-install)
+        rm -f /run/squirrelops-package/running /run/squirrelops-package/enabled /run/squirrelops-package/fresh
+        rmdir /run/squirrelops-package 2>/dev/null || true
+        systemctl daemon-reload
+        ;;
 esac
 if [ "$1" = purge ]; then
     rm -f /etc/squirrelops/lan.conf

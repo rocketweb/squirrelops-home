@@ -86,7 +86,7 @@ async def test_native_targets_and_drift(tmp_path, monkeypatch):
     monkeypatch.setenv("SQUIRRELOPS_NATIVE", "1")
     alias = "192.168.2.200"
     assert LinuxNetworkHelperClient().listener_bind_address(alias) == alias
-    ops = AsyncMock(spec=LinuxPrivilegedOps)
+    ops = AsyncMock(spec=LinuxPrivilegedOps, iptables="iptables-nft")
     ops.setup_port_forwards.return_value = True
     ops.owned_snapshot.return_value = ("owned",)
     server = LinuxNetworkHelperServer(
@@ -207,7 +207,7 @@ async def test_native_rejects_unowned_backend(tmp_path, monkeypatch):
         socket_path=str(tmp_path / "helper"),
         interface="eth0",
         allowed_subnet=LAN["subnet"],
-        operations=AsyncMock(spec=LinuxPrivilegedOps),
+        operations=AsyncMock(spec=LinuxPrivilegedOps, iptables="iptables-nft"),
     )
     alias = "192.168.2.200"
     server._owned_aliases.add(alias)
@@ -357,7 +357,7 @@ async def test_full_ssdp_batch_round_trips_without_truncated_json(tmp_path, monk
 async def test_clean_restart_confirms_absence_but_preserves_foreign_addresses(
     tmp_path, monkeypatch
 ):
-    ops = AsyncMock(spec=LinuxPrivilegedOps)
+    ops = AsyncMock(spec=LinuxPrivilegedOps, iptables="iptables-nft")
     server = LinuxNetworkHelperServer(
         native=True,
         socket_path=str(tmp_path / "helper"),

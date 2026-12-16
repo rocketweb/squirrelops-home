@@ -650,6 +650,7 @@ class LinuxNetworkHelperServer:
         self._drift_count = 0
         self._firewall_ok = True
         self.socket_path = Path(socket_path)
+        self._saved_backend: str | None = None
         self.state_path = self.socket_path.with_name("network-helper-state.json")
         self.allowed_uid = allowed_uid
         self.allowed_subnet = ipaddress.IPv4Network(allowed_subnet, strict=False)
@@ -1088,13 +1089,19 @@ class LinuxNetworkHelperServer:
             if await asyncio.to_thread(alias_present, self.interface, ip):
                 if not await self.operations.remove_ip_alias(ip, self.interface):
                     raise RuntimeError(f"Could not withdraw alias {ip}")
+        # A changed default or a split ruleset must not strand owned aliases.
+        # Only pre-v3 journals need discovery, after address withdrawal.
+        self.operations.iptables = self._saved_backend or await asyncio.to_thread(firewall_backend)
         if not await self.operations.clear_port_forwards():
             raise RuntimeError("Could not withdraw owned firewall rules")
         self.state_path.unlink(missing_ok=True)
 
     def _state_payload(self) -> dict[str, Any]:
+        backend = self.operations.iptables if self.native else None
+        pinned = backend in ("iptables-nft", "iptables-legacy")
         return {
-            "schema_version": 2,
+            "schema_version": 3 if pinned else 2,
+            **({"firewall_backend": backend} if pinned else {}),
             "owned_aliases": sorted(self._owned_aliases),
             "mimic_rules": self._mimic_rules,
             "protected_endpoints": self._protected_endpoints,
@@ -1157,10 +1164,21 @@ class LinuxNetworkHelperServer:
         }
         schema_version = state.get("schema_version")
         expected_keys = required_keys | (
-            {"mdns_registrations"} if schema_version == 2 else set()
+            {"mdns_registrations"} if schema_version in (2, 3) else set()
         )
-        if set(state) != expected_keys or schema_version not in {1, 2}:
+        if schema_version == 3 and self.native:
+            expected_keys.add("firewall_backend")
+        if set(state) != expected_keys or schema_version not in (1, 2, 3) or (
+            schema_version == 3 and not self.native
+        ):
             raise RuntimeError("network-helper state schema is invalid")
+        if schema_version == 3:
+            backend = state["firewall_backend"]
+            if backend not in ("iptables-nft", "iptables-legacy"):
+                raise RuntimeError("network-helper state backend is invalid")
+            if not cleanup and backend != self.operations.iptables:
+                raise RuntimeError("Clean up the previous firewall backend before startup")
+            self._saved_backend = backend
 
         aliases = state["owned_aliases"]
         if not isinstance(aliases, list) or len(aliases) > MAX_PROTECTED_ENDPOINTS:
@@ -1781,13 +1799,13 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     server = _server_from_environment()
-    server.operations.iptables = firewall_backend()
     server.operations.native = server.native
     if args.cleanup:
         if not server.native:
             parser.error("cleanup requires native installation")
         asyncio.run(server.cleanup())
         return 0
+    server.operations.iptables = firewall_backend()
     context = discover_lan(server.interface)
     if context["subnet"] != str(server.allowed_subnet) or (
         os.environ.get("SQUIRRELOPS_LAN_IP", context["sensor_ip"]) != context["sensor_ip"]

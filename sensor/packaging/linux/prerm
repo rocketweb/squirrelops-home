@@ -2,7 +2,21 @@
 set -eu
 case "$1" in
     remove|upgrade|deconfigure)
+        # dpkg invokes the old postinst on abort. Keep the original intent
+        # through retries, even after the first stop succeeded.
+        state=/run/squirrelops-package
+        if [ ! -d "$state" ]; then
+            install -d -m 700 "$state"
+            if systemctl is-active --quiet squirrelops-sensor.service; then
+                touch "$state/running"
+            fi
+            if systemctl is-enabled --quiet squirrelops-sensor.service; then
+                touch "$state/enabled"
+            fi
+        fi
         systemctl stop squirrelops-sensor.service squirrelops-helper.service
-        if [ "$1" = remove ]; then systemctl disable squirrelops-sensor.service; fi
+        if [ "$1" = remove ] && [ -f "$state/enabled" ]; then
+            systemctl disable squirrelops-sensor.service
+        fi
         ;;
 esac

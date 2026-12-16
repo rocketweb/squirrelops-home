@@ -51,8 +51,9 @@ decision through a reviewed change to `native-deb-reviewed` with a valid UTC
 `reviewed_at` timestamp. Independent review of Compose or a macOS-only
 decision cannot authorize Debian packages.
 
-The native checker pins the reviewed systemd unit contents. A unit change
-requires a new review and updated pins. It rejects container publication
+The native checker pins the complete Linux packaging directory, including
+maintainer scripts, service units and build inputs. Changes require renewed
+review and updated pins. It rejects container publication
 paths in the native workflow. The Home workflow remains separate.
 
 ## macOS release support

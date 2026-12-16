@@ -1,6 +1,33 @@
 #!/bin/sh
 set -eu
-[ "$1" = configure ] || exit 0
+state=/run/squirrelops-package
+sensor=squirrelops-sensor.service
+restore_service() {
+    systemctl daemon-reload
+    status=$(systemctl is-enabled "$sensor" 2>/dev/null || true)
+    case "$status" in
+        masked|masked-runtime) echo "Leaving masked sensor stopped." ;;
+        *)
+            if [ -f "$state/fresh" ] || { [ "$1" = abort-remove ] && [ -f "$state/enabled" ]; }; then
+                systemctl enable "$sensor"
+            fi
+            # Older test packages stopped the sensor without recording intent.
+            if [ -f "$state/running" ] || [ -f "$state/fresh" ] ||
+                { [ ! -d "$state" ] && [ "$1" = configure ] && [ "$status" = enabled ]; }; then
+                systemctl start "$sensor"
+            fi
+            ;;
+    esac
+    if [ -d "$state" ]; then
+        rm -f "$state/running" "$state/enabled" "$state/fresh"
+        rmdir "$state"
+    fi
+}
+case "$1" in
+    abort-upgrade|abort-remove|abort-deconfigure) restore_service "$1"; exit 0 ;;
+    configure) ;;
+    *) exit 0 ;;
+esac
 if ! getent passwd squirrelops >/dev/null; then
     adduser --system --group --no-create-home --home /var/lib/squirrelops \
         --shell /usr/sbin/nologin squirrelops
@@ -16,7 +43,5 @@ if [ ! -e /etc/squirrelops/lan.conf ]; then
     mv "$tmp" /etc/squirrelops/lan.conf
 fi
 systemd-tmpfiles --create squirrelops.conf
-systemctl daemon-reload
-systemctl enable squirrelops-sensor.service
-systemctl restart squirrelops-sensor.service
+restore_service configure
 echo "Open SquirrelOps Home on another Mac on this LAN. Run sudo squirrelops setup-key and enter the key."

@@ -170,7 +170,14 @@ backup API. A lone database file can miss committed WAL changes. Include the hid
 `secrets.enc`, database and TLS identity. Losing the passphrase can make the
 secret store unreadable. Anyone with both files can recover the secrets.
 
-Keep the old verified package. Install the new local file with
+Keep the old verified package. The installer records whether the service is
+running when the upgrade starts. If you stopped a running sensor for backup,
+start it again before upgrading or run `sudo systemctl start squirrelops-sensor`
+afterward. Disabled and masked units keep their boot settings. Earlier test
+packages that stopped the service without recording its state use the enabled
+setting as a fallback.
+
+Install the new local file with
 `sudo apt install ./new-package.deb`. Check health and confirm the Mac
 reconnects without pairing again. For rollback stop the service and use
 `sudo apt install --allow-downgrades ./old-package.deb` with the exact saved
@@ -182,6 +189,9 @@ starting the old runtime. Do not overwrite newer operator data.
 runtime. Verify that the virtual addresses and SquirrelOps-owned chains
 are gone. Private state and the service account remain for recovery.
 Purging removes the LAN pin and still retains private sensor data.
+If helper cleanup fails, its private journal stays in `/run/squirrelops-helper`
+until reboot or successful cleanup. Restore the original firewall tools and
+resolve cleanup errors before changing the LAN pin or removing the software.
 
 ## Compose installations
 

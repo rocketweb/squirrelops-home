@@ -45,6 +45,8 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
     require(member(deb, "debian-binary") == b"2.0\n", "Bad Debian archive version")
     scripts = {name: PACKAGING / name for name in ("preinst", "postinst", "prerm", "postrm")}
     payload = {
+        "opt/squirrelops/python/lib/python3.12/config/home_defaults.yaml": SENSOR
+        / "config/home_defaults.yaml",
         "opt/squirrelops/signatures/device_signatures.json": SENSOR
         / "signatures/device_signatures.json",
         "usr/bin/squirrelops": PACKAGING / "squirrelops",
@@ -128,6 +130,11 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
                     require(
                         section == "data" and name.startswith("opt/squirrelops/python/"),
                         f"Unexpected system file {name}",
+                    )
+                    require(
+                        not name.endswith(".pth")
+                        and Path(name).name.split(".")[0] not in ("sitecustomize", "usercustomize"),
+                        f"Unexpected Python startup hook {name}",
                     )
                     require(not name.startswith(prefixes), f"Unexpected first-party file {name}")
                     continue

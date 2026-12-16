@@ -925,3 +925,45 @@ async def test_the_sensor_counts_and_logs_lookups_the_helper_overwrote(
     assert getattr(listener, "dropped", 0) == 44
     messages = [r.getMessage() for r in caplog.records]
     assert any("44" in message and "honey-name lookups" in message for message in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False])
+async def test_native_cleanup_releases_aliases_before_backend_discovery(tmp_path, saved):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    def make_server():
+        return LinuxNetworkHelperServer(
+            native=True,
+            socket_path=str(tmp_path / "helper"),
+            allowed_subnet="192.168.50.0/24",
+            interface="eth9",
+        )
+
+    original = make_server()
+    original._owned_aliases = {"192.168.50.200"}
+    if saved:
+        original.operations.iptables = "iptables-nft"
+    original._persist_state()
+    server = make_server()
+    server.operations.remove_ip_alias = AsyncMock(return_value=True)
+    server.operations.clear_port_forwards = AsyncMock(return_value=True)
+    with (
+        patch.object(Path, "lstat", return_value=MagicMock(st_mode=0o100600, st_uid=0)),
+        patch.object(sidecar, "alias_present", return_value=True),
+        patch.object(
+            sidecar, "firewall_backend", side_effect=RuntimeError("split backend")
+        ) as probe,
+    ):
+        if saved:
+            await server.cleanup()
+            probe.assert_not_called()
+            assert server.operations.iptables == "iptables-nft"
+            server.operations.clear_port_forwards.assert_awaited_once()
+            assert not server.state_path.exists()
+        else:
+            with pytest.raises(RuntimeError, match="split backend"):
+                await server.cleanup()
+            assert server.state_path.exists()
+            server.operations.clear_port_forwards.assert_not_awaited()
+    server.operations.remove_ip_alias.assert_awaited_once_with("192.168.50.200", "eth9")
