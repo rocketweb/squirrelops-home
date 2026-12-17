@@ -1309,8 +1309,8 @@ def test_checked_in_release_policy_has_a_fail_closed_schema() -> None:
         "tag_ruleset",
     }
     assert policy["linux_release"] == {
-        "mode": "blocked",
-        "reviewed_at": None,
+        "mode": "native-deb-reviewed",
+        "reviewed_at": "2026-12-17T20:10:11Z",
     }
     assert isinstance(policy["tag_bypass_user_id"], int)
     assert policy["tag_bypass_user_id"] >= 0
@@ -1357,15 +1357,23 @@ def test_checked_in_release_policy_has_a_fail_closed_schema() -> None:
     )
 
 
-def test_linux_release_boundary_is_explicitly_blocked() -> None:
+def test_linux_release_policy_only_permits_native_debian() -> None:
     checker = REPO_ROOT / "scripts/check-linux-release-boundary.py"
+    args = ["python3", str(checker), str(REPO_ROOT / ".github/release-policy.json"), str(REPO_ROOT)]
+    subprocess.run([*args, "--native"], check=True)
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "only applies to the native package workflow" in result.stderr
+
+
+def test_linux_release_boundary_is_explicitly_blocked(tmp_path: Path) -> None:
+    checker = REPO_ROOT / "scripts/check-linux-release-boundary.py"
+    policy = json.loads((REPO_ROOT / ".github/release-policy.json").read_text())
+    policy["linux_release"] = {"mode": "blocked", "reviewed_at": None}
+    path = tmp_path / "blocked.json"
+    path.write_text(json.dumps(policy))
     result = subprocess.run(
-        [
-            "python3",
-            str(checker),
-            str(REPO_ROOT / ".github/release-policy.json"),
-            str(REPO_ROOT),
-        ],
+        ["python3", str(checker), str(path), str(REPO_ROOT), "--native"],
         check=False,
         capture_output=True,
         text=True,
@@ -2234,7 +2242,7 @@ def test_macos_support_docs_distinguish_release_support_from_build_coverage() ->
         assert "Apple silicon and Intel" not in normalized, relative_path
 
     # Linux development targets and dual-architecture guest build coverage
-    # remain distinct from published macOS support. Linux publication is on hold.
+    # remain distinct from published macOS support. Container publication is on hold.
     guide = (REPO_ROOT / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
     linux_requirements = guide.split("### Docker on Linux/NAS", 1)[1].split("### ", 1)[0]
     assert "ARM64" in linux_requirements and "x86_64" in linux_requirements

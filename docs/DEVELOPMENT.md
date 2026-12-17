@@ -598,14 +598,14 @@ tags, socket-owner UID checks, failed quarantine writes, state-cleanup retries,
 and UID changes. The native CLT test runner needs an absolute test-bundle path
 for app resource lookup. Live PF acceptance is a separate release gate.
 
-**For the native Linux test package**, see [Linux installer testing](LINUX_INSTALLER_TESTING.md).
+**For the native Linux package**, see [Linux installer testing](LINUX_INSTALLER_TESTING.md).
 The Debian package bundles a standalone CPython 3.12 runtime and locked wheels.
 The target only needs systemd and the package's declared dependencies.
 
 **On Linux/Docker**, the source Compose configuration runs the sensor as an
 unprivileged UID on a private bridge with all capabilities dropped. Only the
 constrained `network-helper` sidecar uses host networking and
-`CAP_NET_RAW`/`CAP_NET_ADMIN`. Linux publication remains blocked pending
+`CAP_NET_RAW`/`CAP_NET_ADMIN`. Container publication remains blocked pending
 independent review of that boundary; see [Release security](RELEASE_SECURITY.md).
 
 ---
@@ -798,7 +798,7 @@ into the macOS job, selects the package architecture, and validates the copied
 app resource before signing.
 
 The x86_64 guest build is build coverage, not Intel Mac release support.
-The supported Home 2.3 macOS package contains the ARM64 app, native runtime,
+The supported Home 2.4 macOS package contains the ARM64 app, native runtime,
 and guest. Perform macOS runtime and installed-package acceptance on Apple
 Silicon; Intel execution is not a release gate for this ARM64-only release.
 
@@ -917,10 +917,10 @@ Every publishing job uses the protected `release` environment. Component
 identity and distribution releases are intentionally separate:
 
 1. A protected `app-vX.Y.Z` tag identifies the exact app component source.
-2. When Linux publication is independently approved, `Release Sensor` verifies
-   `sensor-vX.Y.Z`, builds and attests the multi-architecture image, and publishes
-   the digest-pinned Linux installer. Until then, the sensor tag identifies the
-   component embedded in Home; it does not authorize Linux publication.
+2. `Release Sensor` verifies `sensor-vX.Y.Z` and builds native amd64 and
+   arm64 Debian packages. The protected publisher attests the packages,
+   checksums, source archive, metadata and verification guide. A sensor tag
+   alone also serves as the embedded component identity for Home.
 3. `Release Home Distribution` verifies `home-vX.Y.Z`, confirms that the
    embedded app and sensor source exactly match their existing component tags,
    and builds the signed and notarized macOS package.
@@ -1004,5 +1004,5 @@ workflow verifies both component tags but does not publish a Linux image.
 When both publication paths are approved and needed, verify the Sensor release
 before dispatching Home.
 After publication, verify each immutable release and attestation. Verify the
-package digest and notarization for Home releases and the GHCR digest for
-sensor releases before opening website and Homebrew promotion pull requests.
+package digest and notarization for Home releases and both Debian package
+digests and source archive for Sensor releases before opening website and Homebrew promotion pull requests.

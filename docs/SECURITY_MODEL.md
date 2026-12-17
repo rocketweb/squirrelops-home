@@ -32,7 +32,7 @@ logs one critical line and exits with code 78 without publishing anything. When
 the verified LAN address later changes, the sensor stops in order and exits
 with code 75 so launchd starts it on the new address.
 
-Linux test builds ask the helper for the routed interface, gateway, subnet
+Linux sensors ask the helper for the routed interface, gateway, subnet
 and host address before binding. The native service binds that address and
 loopback. The container binds the bridge address and loopback, and Docker
 publishes only on the host IPv4 address checked by the helper. A pin mismatch

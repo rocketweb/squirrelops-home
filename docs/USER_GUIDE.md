@@ -31,7 +31,7 @@ component versions, package verification, and installation.
 
 ## System Requirements
 
-### Native Linux sensor (testing only)
+### Native Linux sensor
 
 Use a dedicated, always-on 64-bit Debian-based host with systemd, amd64 or
 arm64, on your trusted LAN. The package includes its own Python runtime.
@@ -66,18 +66,25 @@ Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
 
 Intel Macs are not supported. This applies to both the app and the native
 sensor. Linux x86_64 requirements above are separate from
-macOS support; Linux publication remains on hold.
+macOS support.
 
 ---
 
 ## Installation
 
-The supported release installation is the signed macOS package.
+Install the signed Home package on the Mac. For an always-on Linux
+sensor, install the Debian package separately on the Linux host.
 
-### Pair a native Linux test sensor
+### Pair a native Linux sensor
 
-Follow the [installer test guide](LINUX_INSTALLER_TESTING.md) on a disposable
-host. Check `squirrelops status`, then run `sudo squirrelops setup-key` on
+Choose the published `sensor-vX.Y.Z` release for your Linux host from
+[GitHub Releases](https://github.com/rocketweb/squirrelops-home/releases).
+Follow the [verification steps](RELEASE_SECURITY.md#verify-a-native-linux-installer)
+and the installation instructions in the verified
+`SENSOR-RELEASE-VERIFICATION.md`. See the [Linux guide](LINUX_INSTALLER_TESTING.md)
+for network requirements, backup and recovery.
+
+Check `squirrelops status`, then run `sudo squirrelops setup-key` on
 the host. Keep the one-time key private. On the Mac, select **Connect to
 Another Sensor** during setup or **Add Sensor…** in the dashboard sidebar.
 
@@ -87,11 +94,11 @@ With one unlock method enabled, the app opens that prompt automatically.
 
 ### Path A: Docker on Linux/NAS
 
-Linux release installation is paused. The source architecture now isolates
+Docker release installation is paused. The source architecture now isolates
 host networking and network-administration capabilities in a constrained
 network-helper companion; the sensor itself is unprivileged. Publication
 remains blocked pending independent review and real-LAN acceptance of that
-boundary. Its presence in source does not mean a Linux release is approved.
+boundary. Its presence in source does not mean a container release is approved.
 Existing experimental operators should stop the container when it is not
 needed and follow [Release security](RELEASE_SECURITY.md) before upgrading.
 
@@ -1109,7 +1116,7 @@ Shows all deployed fake hosts in a card grid. Each card displays:
 - **Category**: Device type being mimicked (Smart Home, Camera, NAS, Media, Printer, Router, Dev Server)
 - **Hostname**: The persistent, editable hostname used by all services in the group
 
-On the native Linux test build, expand a host to see how each service responds.
+On the native Linux sensor, expand a host to see how each service responds.
 
 | Service label | What to expect |
 |---|---|

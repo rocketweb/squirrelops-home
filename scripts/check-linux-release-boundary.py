@@ -186,7 +186,23 @@ NATIVE_INPUTS = {
 }
 
 
+# Bind the native review to the helper sources as well as the Debian scripts.
+NATIVE_HELPER_INPUTS = {
+    "helper.py": "ab54c662131a8fe4851c02f14ccf570ea4d193c4ec1dba3bd833339c18a12d98",
+    "linux_host.py": "fdf6343aa3e79fcb397a988b890851b02200b4ec836bd2e3254a3ca90e5d6607",
+    "linux_sidecar.py": "c119ec3990e3663dfcd57c2054e25d00509d75c9e0468c237026c53f9b7bcca5",
+    "network_identity_probe.py": "606bdb048848a65c1cdf9b99bf0315e5fa7ebeb8b66e99700f6c541e09d20dc0"
+}
+
+
 def check_native_layout(repo_root: Path) -> None:
+    helper = repo_root / "sensor/src/squirrelops_home_sensor/privileged"
+    for name, digest in NATIVE_HELPER_INPUTS.items():
+        file = helper / name
+        if (helper.is_symlink() or file.is_symlink() or not file.is_file()
+                or hashlib.sha256(file.read_bytes()).hexdigest() != digest):
+            raise BoundaryError(f"Native helper boundary changed: {name}. Review the exact file.")
+
     packaging = repo_root / "sensor/packaging/linux"
     if (packaging.is_symlink() or not packaging.is_dir()
             or {file.name for file in packaging.iterdir()} != set(NATIVE_INPUTS)):

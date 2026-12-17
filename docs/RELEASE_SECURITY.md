@@ -13,19 +13,20 @@ sensor inside the Apple Silicon installer. It does not publish a Linux
 installer or container. Building the embedded decoy guest on Linux, or creating
 a signed `sensor-v*` component tag, does not change that scope.
 
-## Current Linux release block
+## Native Linux release policy
 
-Linux publication is explicitly blocked. The Compose installation gives the sensor a
+Container publication remains blocked. The Compose installation gives the sensor a
 fixed private bridge address, a fixed non-root identity, a read-only root
 filesystem, `no-new-privileges`, and a drop-all capability set. Host networking
 plus `NET_RAW` and `NET_ADMIN` now exist only in the `network-helper`
 companion.
 
-The native Debian test package shares the host network namespace. The sensor
+The native Debian package shares the host network namespace. The sensor
 runs under a system account with an empty capability bounding set. Its helper
 checks the account UID on the socket and holds only NET_RAW and NET_ADMIN.
 Native forwarding must use a protected alias and an exact listener owned by the
-sensor UID. The helper monitors its own rules and withdraws its state at stop.
+sensor UID. The helper rechecks the listeners and firewall rules every 30 seconds.
+It withdraws its state at stop.
 Native startup, the service sandbox, listener ownership over time, cleanup and
 recovery need independent review alongside the Compose boundary. Local unsigned
 test builds do not create an apt repository or authorize publication.
@@ -38,23 +39,27 @@ caller-selected forwarding destinations, arbitrary commands, oversized
 requests, and aliases it does not own. The sensor mounts the socket volume
 read-only and cannot access the Docker socket.
 
-`.github/release-policy.json` keeps `linux_release.mode` set to `blocked`. The
-`Release Sensor` workflow invokes the Linux boundary checker before publishing
-Linux artifacts. The separate Home workflow does not publish Linux artifacts
-or invoke that checker; it still requires the protected component tags and all
-remote release controls. A component-only sensor tag is not Linux publication.
-The implementation is present but has not yet received the required independent
-boundary review. Do not change the policy merely to make the workflow pass.
-Approval for native packages requires an independent review of the native
-helper, service restrictions, installer and recovery behavior. Record that
-decision through a reviewed change to `native-deb-reviewed` with a valid UTC
-`reviewed_at` timestamp. Independent review of Compose or a macOS-only
-decision cannot authorize Debian packages.
+The `Release Sensor` workflow requires `linux_release.mode` to be
+`native-deb-reviewed` in `.github/release-policy.json`. Its scope is the
+native Debian packages for amd64 and arm64. Compose and macOS reviews
+cannot authorize those packages. The Home workflow has its own protected
+approvals and publishes only macOS assets.
 
-The native checker pins the complete Linux packaging directory, including
-maintainer scripts, service units and the build Dockerfile. Changes require renewed
-review and updated pins. It rejects container publication
-paths in the native workflow. The Home workflow remains separate.
+The UTC `reviewed_at` value records the source review. For 2.4.0 the
+review covered the helper and installer at `a7135c0`. It identified a stale
+systemd failure that can block a package change after successful cleanup.
+The [recovery procedure](LINUX_INSTALLER_TESTING.md#when-removal-or-an-upgrade-stops)
+retains the removal guard and requires the operator to verify cleanup before
+clearing the failure. The reviewer of the policy change must check the
+decision and recovery evidence before merging. Keep the mode `blocked`
+with a null timestamp if the review is incomplete.
+
+The checker pins the Linux packaging directory and the helper modules
+listed in `NATIVE_HELPER_INPUTS`. Any change to these inputs requires a new
+review and updated hashes. The checker rejects container publication paths.
+A protected sensor tag identifies the component. The release also requires
+remote control verification, acceptance of the exact packages and separate
+authorization to publish.
 
 ## macOS release support
 
@@ -67,8 +72,7 @@ ARM64. Installed upgrade, restart, LAN/PF, containment, and signed/notarized
 artifact acceptance apply to this supported architecture. Intel execution is
 not a Home 2.x release gate. Source builders retain x86_64 options and the
 workflow builds both guest architectures for build coverage; neither establishes
-Intel Mac support. Linux architecture support and its publication block are
-separate.
+Intel Mac support. Linux architecture support and release approval are separate.
 
 Home 2.3.0 adds no entitlement. The app lock reads USB FIDO security keys
 through IOKit HID, which the unsandboxed app can do without an entitlement or a
@@ -218,8 +222,8 @@ non-null GitHub Actions App source ID for the required supply-chain check as
 is the GitHub-owned GitHub Actions App, integration ID `15368`; that exact ID is
 pinned in policy. The current policy records nonzero control IDs and reviewed
 timestamps. Those checked-in pins are not evidence that the remote controls
-still match; the checker must verify them for each release. The separate Linux
-review timestamp remains null while Linux publication is blocked. A reviewer
+still match; the checker must verify them for each release. The Linux review
+timestamp belongs to the native package review. A reviewer
 substitution or any pinned control change blocks publication.
 
 The read-only App cannot see `bypass_actors`. That is deliberate. An
@@ -435,7 +439,7 @@ The private `macos-pkg` Actions artifact is retained for one day. A local ad-hoc
 installer is not a substitute. Home publication does not upload an OCI archive,
 publish a GHCR tag, or promote a Linux installer.
 
-## Separate Sensor release procedure (blocked)
+## Separate Sensor release procedure
 
 Leave the workflow idle until the boundary review, real hardware acceptance
 and separate release authorization are complete. The protected `sensor-vX.Y.Z`
@@ -479,8 +483,8 @@ the attested `release-metadata.json`, `SHA256SUMS`, and published release:
 2. Update the distribution and app versions, `home-vX.Y.Z` package and release
    URLs, and exact package SHA-256 in `site/public/manifest.json`.
 3. Do not advertise a Linux image or sensor release that was not published.
-   While Linux publication remains blocked, remove stale Linux download claims
-   rather than changing them to the component-only `sensor-vX.Y.Z` tag.
+   Link only to a verified, published Sensor release. A component tag alone
+   does not provide downloadable packages.
 4. Update the site's static fallback version and download URL to the same
    published Home release.
 5. Require normal CI and independent pull-request approval, merge the manifest
@@ -550,6 +554,34 @@ GitHub account may be able to register a different signing key. Offline
 verification against a hardware-backed GPG or minisign key whose fingerprint
 is pinned on independent channels remains the stronger additional trust
 anchor.
+
+## Verify a native Linux installer
+
+In an empty directory, use GitHub CLI to verify the immutable Sensor
+release and its instructions. Substitute the version and independently
+verified 40-character source commit for the two placeholders.
+
+~~~bash
+(
+set -euo pipefail
+repo=rocketweb/squirrelops-home
+tag=sensor-vX.Y.Z
+commit=REVIEWED_40_CHARACTER_COMMIT
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+gh release verify "$tag" --repo "$repo"
+gh release download "$tag" --repo "$repo"
+for file in SENSOR-RELEASE-VERIFICATION.md SHA256SUMS; do
+  gh attestation verify "$file" --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/release-sensor.yml" \
+    --signer-digest "$commit" --source-digest "$commit" --source-ref refs/heads/main
+done
+sha256sum --check SHA256SUMS
+)
+~~~
+
+Stop if any command fails. Follow the verified
+`SENSOR-RELEASE-VERIFICATION.md` to check the package attestation for your
+architecture and install it.
 
 ## Website and Homebrew promotion
 

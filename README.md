@@ -2,7 +2,7 @@
 
 **Local-first home network security with high-signal deception.**
 
-This README describes the Home 2.3 feature set. The Home package, macOS app,
+This README describes the Home 2.4 feature set. The Home package, macOS app,
 and sensor have independent versions. For published packages and their exact
 component versions, use [Home releases](https://github.com/rocketweb/squirrelops-home/releases)
 and the attested `RELEASE-VERIFICATION.md` attached to the selected release.
@@ -150,27 +150,31 @@ The ceiling counts fake hosts, not service rows. Squirrel Scouts deploys at most
 
 ## Installation
 
-### Native Linux sensor for testing
+### Native Linux sensor
 
 A dedicated Debian-based host with systemd can keep monitoring while your Mac
-sleeps. The amd64 and arm64 test packages include Python and install two
+sleeps. The amd64 and arm64 Debian packages include Python and install two
 services. The sensor runs without capabilities. Only its network helper
 receives `NET_RAW` and `NET_ADMIN`. Pair from the Mac app and use the
 sidebar to switch sensors. Studio Build Mac requires a Mac.
 
-Linux publication remains on hold. See the [native installer test guide](docs/LINUX_INSTALLER_TESTING.md)
-for local builds, pairing, backup and recovery.
+For a published build, find the `sensor-vX.Y.Z` release in
+[GitHub Releases](https://github.com/rocketweb/squirrelops-home/releases).
+Verify the [release and attestations](docs/RELEASE_SECURITY.md#verify-a-native-linux-installer)
+before following its `SENSOR-RELEASE-VERIFICATION.md`. See the
+[Linux guide](docs/LINUX_INSTALLER_TESTING.md) for system requirements,
+pairing, backup and recovery.
 
 ### Sensor: Linux/NAS (Docker)
 
-Linux publication is currently on hold. The 2.0 tree separates the
+Container publication remains on hold. The 2.0 tree separates the
 unprivileged sensor from a constrained `network-helper` companion. The sensor
 uses a private bridge, a fixed non-root identity, a read-only root filesystem,
 and no Linux capabilities. Only the helper receives host networking,
 `NET_RAW`, and `NET_ADMIN` through a peer-authenticated, allow-listed Unix
 socket API.
 
-The separate Sensor publication workflow remains blocked pending that review.
+The Sensor workflow covers native Debian packages only.
 The Home workflow publishes macOS artifacts only. See
 [Release security](docs/RELEASE_SECURITY.md).
 
@@ -248,7 +252,7 @@ logged-in user.
 # Sensor (Python 3.11+)
 (cd sensor && uv run pytest)
 
-# Docker source build; Linux publication remains blocked
+# Docker source build only. Container publication remains blocked.
 docker compose -f sensor/docker-compose.yml build
 ```
 

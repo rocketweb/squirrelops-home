@@ -78,7 +78,7 @@ jobs:
             echo "commit_sha=$RUN_COMMIT"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Keep Linux publication blocked until review
+      - name: Require independent review of the native Debian packages
         run: |
           python3 scripts/check-linux-release-boundary.py \
             .github/release-policy.json . --native

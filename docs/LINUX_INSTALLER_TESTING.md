@@ -1,10 +1,14 @@
-# Native Linux installer testing
+# Native Linux installation and testing
 
-These unsigned Debian packages are for a disposable test host on an authorized
-private LAN. Linux publication remains blocked. No Docker daemon or host
-Python installation is needed on the sensor. The Mac app pairs remotely with a
-one-time key. Studio Build Mac and local signed-app enrollment are unavailable
-on Linux. The installer leaves power settings alone.
+Use a dedicated Debian-based computer on your trusted private LAN. The
+package includes Python. Keep the Mac app for setup and monitoring. Studio
+Build Mac and local signed-app enrollment require a Mac.
+
+For a published package, start with the [release verification steps](RELEASE_SECURITY.md#verify-a-native-linux-installer).
+Use the verified `SENSOR-RELEASE-VERIFICATION.md` from the same release for
+installation. [Continue with pairing](#install-and-pair) after installation.
+The build commands and test package filenames below are for local testing
+on disposable hosts.
 
 ## Build on a development machine
 
@@ -48,7 +52,7 @@ IPv4 default route on a directly connected private /22 through /30 network
 and TCP 8443 free. Start wired. Test Wi-Fi separately. Use a fresh host
 without a Compose installation or an existing squirrelops account.
 
-Copy the package for the output of `dpkg --print-architecture` and its
+For local tests, copy the package for the output of `dpkg --print-architecture` and its
 trusted checksum file to a clean directory. The checksums verify the local
 transfer. They do not authenticate a release.
 
@@ -201,13 +205,43 @@ starting the old runtime. Do not overwrite newer operator data.
 runtime. Verify that the virtual addresses and SquirrelOps-owned chains
 are gone. Private state and the service account remain for recovery.
 Purging removes the LAN pin and still retains private sensor data.
-If helper cleanup fails, its private journal stays in `/run/squirrelops-helper`
-until reboot or successful cleanup. Removal and upgrade stop if the helper
-reports failure or its journal remains. Check the helper logs, restore the
-original LAN pin and firewall tools, then start and stop the sensor again.
-Verify that the helper result is successful, the journal is gone and the old
-aliases and owned rules are absent before retrying. Never delete the journal
-to bypass the check. Older helpers cannot read the current journal format.
+
+### When removal or an upgrade stops
+
+The package checks the helper's systemd result and its private journal at
+`/run/squirrelops-helper/network-helper-state.json`. A failed start can leave
+the result set to `exit-code` even when cleanup succeeded.
+
+Stop both services before checking. An aborted upgrade can restart them.
+Use the same firewall backend the helper used. On a host with both backends,
+check `iptables-nft-save` and `iptables-legacy-save` separately.
+
+~~~sh
+sudo systemctl stop squirrelops-sensor.service squirrelops-helper.service
+sudo systemctl show squirrelops-helper.service -p Result -p ExecStopPost
+sudo journalctl -b -u squirrelops-helper.service --no-pager
+sudo ls -la /run/squirrelops-helper/
+ip -4 addr show
+sudo iptables-save
+~~~
+
+Stop here if cleanup failed or you still see the journal, sensor aliases
+or `SQUIRRELOPS_MIMIC` rules. Resolve the cleanup error first. Restore
+the original LAN pin and firewall tools where possible, start and stop the
+sensor, then repeat the checks. Keep the journal intact. Older helpers
+cannot read the current format.
+
+If the failure was in startup, confirm that the cleanup command succeeded,
+the journal is gone, and every sensor alias and owned rule is gone. Only
+then clear the old failure and retry the package operation.
+
+~~~sh
+sudo systemctl reset-failed squirrelops-helper.service
+sudo systemctl show squirrelops-helper.service -p Result
+~~~
+
+The result should now be `success`. If you cannot verify cleanup, keep
+the current package installed while you investigate.
 
 ## Compose installations
 
@@ -219,11 +253,23 @@ The Compose API port is pinned to the installed LAN address. A changed
 address requires regenerating the Compose configuration. Never install
 both layouts in the same prefix.
 
-## Acceptance still required
+## Release acceptance
 
-Run the functional test plan on a physical Raspberry Pi 4 or 5 and a Debian
-or Ubuntu amd64 box. Check reboot, wireless discovery, real visitor address,
-Router Guard pins, UPnP, LAN self-test, firewall reload, DHCP renumbering,
-router replacement and cleanup. Exercise Docker restart separately for
-Compose. Keep lab captures private. Record the cross-platform deception
-review and independent privilege review before considering a release.
+Run the native Debian packages on ARM64 and AMD64. A server running
+Linux on ARM64 hardware qualifies for the ARM64 check. A Raspberry Pi is
+optional. Record the CPU architecture, OS, package digest and whether the
+test used a host, VM or container. An emulated CPU only covers build and
+smoke tests.
+
+Use an isolated private LAN. On a shared server, keep the test services,
+addresses and firewall in their own environment with no route to the
+public or production network. Check installation, pairing, service
+restart, boot, upgrade, rollback and removal on both architectures. Record
+a guest restart separately from a host reboot.
+
+Use the local network for Wi-Fi discovery, visitor addresses, Router Guard
+pins, UPnP, LAN self-test, firewall reload, DHCP renumbering and router
+replacement. Record which system covered each check and any gaps. Exercise
+Docker restart separately for Compose. Keep lab captures private. Record
+the cross-platform deception review and independent privilege review before
+considering a release.

@@ -46,7 +46,7 @@ def test_native_requires_separate_approval(tmp_path):
     check(policy(tmp_path), ROOT, native=True)
 
 
-@pytest.mark.parametrize("file", sorted(boundary["NATIVE_INPUTS"]))
+@pytest.mark.parametrize("file", sorted(boundary["NATIVE_INPUTS"] | boundary["NATIVE_HELPER_INPUTS"]))
 def test_review_does_not_approve_drift(tmp_path, file):
     workflow = tmp_path / WORKFLOW
     workflow.parent.mkdir(parents=True)
@@ -55,10 +55,14 @@ def test_review_does_not_approve_drift(tmp_path, file):
     units.mkdir(parents=True)
     for name in boundary["NATIVE_INPUTS"]:
         shutil.copyfile(ROOT / "sensor/packaging/linux" / name, units / name)
+    helper = tmp_path / "sensor/src/squirrelops_home_sensor/privileged"
+    helper.mkdir(parents=True)
+    for name in boundary["NATIVE_HELPER_INPUTS"]:
+        shutil.copyfile(ROOT / helper.relative_to(tmp_path) / name, helper / name)
     with pytest.raises(Error, match="container"):
         check(policy(tmp_path), tmp_path, native=True)
     shutil.copyfile(ROOT / WORKFLOW, workflow)
-    unit = units / file
+    unit = (helper if file in boundary["NATIVE_HELPER_INPUTS"] else units) / file
     unit.write_text(unit.read_text() + "\n[Service]\nUser=root\n")
     with pytest.raises(Error, match="boundary changed"):
         check(policy(tmp_path), tmp_path, native=True)
