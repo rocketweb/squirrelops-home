@@ -449,9 +449,18 @@ on the matching architecture. Confirm clean install, pairing, restart,
 upgrade with preserved data, rollback and removal. If either artifact expires
 or changes, repeat acceptance on the new bytes.
 
+The read-only amd64 build also collects the locked source distributions
+for the packaged Python dependencies, including Scapy. The publisher checks
+that both architectures have the same Python package names and versions.
+It verifies each cached source against the checked-in locks offline and
+stops on a missing or changed input. The resulting `SENSOR-PYTHON-SOURCES.tar`
+contains the Python dependencies, an inventory, the locks and the build recipe.
+It covers Python distributions installed in `site-packages`. Review the
+standalone interpreter and bundled native libraries separately.
+
 The publisher validates the packages against source, stages both packages,
-`SHA256SUMS`, `sensor-release-metadata.json` and `SENSOR-RELEASE-VERIFICATION.md`,
-and attests all five files. It verifies provenance, policy, the tag and exact
+the Python source archive, `SHA256SUMS`, `sensor-release-metadata.json` and
+`SENSOR-RELEASE-VERIFICATION.md`, and attests all six files. It verifies provenance, policy, the tag and exact
 draft before publication, then checks the immutable release. The Sensor
 release leaves the latest Home release selected. This procedure publishes
 no container image or apt repository.

@@ -158,6 +158,25 @@ jobs:
             'import sys, squirrelops_home_sensor as sensor; from squirrelops_home_sensor.db.schema import SCHEMA_VERSION; assert sensor.__version__ == sys.argv[1] and SCHEMA_VERSION < 9000' "$VERSION"
           sha256sum "$file"
 
+      - name: Collect locked Python sources without publisher permissions
+        if: matrix.arch == 'amd64'
+        env:
+          VERSION: ${{ needs.verify-release.outputs.sensor_version }}
+          COMMIT: ${{ needs.verify-release.outputs.commit_sha }}
+        run: |
+          python3 scripts/prepare-native-release-assets.py fetch-sources \
+            --package "packages/squirrelops-sensor_${VERSION}-1_amd64.deb" \
+            --source-cache python-sources --commit "$COMMIT"
+
+      - name: Retain Python sources for offline verification
+        if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-python-sources
+          path: python-sources/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Retain exact packages for acceptance before approval
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -199,6 +218,11 @@ jobs:
           merge-multiple: true
           path: release-input
 
+      - name: Download untrusted Python source cache
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: native-python-sources
+          path: python-sources
 
       - name: Recheck native package policy before preparing the draft
         run: python3 scripts/check-linux-release-boundary.py .github/release-policy.json . --native
@@ -207,6 +231,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/prepare-native-release-assets.py \
+            --source-cache python-sources \
             --packages release-input \
             --tag "$RELEASE_TAG" \
             --commit "$RELEASE_COMMIT" \
@@ -234,6 +259,7 @@ jobs:
         with:
           subject-path: |
             release-assets/squirrelops-sensor_*.deb
+            release-assets/SENSOR-PYTHON-SOURCES.tar
             release-assets/SHA256SUMS
             release-assets/sensor-release-metadata.json
             release-assets/SENSOR-RELEASE-VERIFICATION.md

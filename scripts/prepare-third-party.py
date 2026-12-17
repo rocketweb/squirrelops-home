@@ -46,7 +46,7 @@ def safe_path(name: str) -> str:
     return path.as_posix()
 
 
-def fetch(item: dict, cache: Path) -> Path:
+def fetch(item: dict, cache: Path, *, offline: bool = False) -> Path:
     sha, size = item["sha256"], item["size"]
     if not re.fullmatch(r"[0-9a-f]{64}", sha) or not 0 < size <= 1024**3:
         raise ValueError("Invalid source checksum/size")
@@ -60,6 +60,8 @@ def fetch(item: dict, cache: Path) -> Path:
         if target.stat().st_size != size or digest(target) != sha:
             raise ValueError("Source cache checksum mismatch")
         return target
+    if offline:
+        raise ValueError(f"Missing offline source: {sha}")
     cache.mkdir(parents=True, exist_ok=True)
     # Download into a private, exclusive temporary file, not a predictable link.
     with tempfile.TemporaryDirectory(dir=cache) as temporary:
@@ -257,6 +259,30 @@ def source_notice(version: str) -> str:
     )
 
 
+def python_sources(records: list[dict], lock: dict) -> list[dict]:
+    """Resolve installed wheel versions against the pinned sdist and bootstrap inputs."""
+    uv_lock = tomllib.loads((ROOT / "sensor/uv.lock").read_text())
+    sources = []
+    for record in records:
+        if record["name"] == "squirrelops-home-sensor":
+            continue
+        candidates = [p for p in uv_lock["package"]
+                      if p["name"] == record["name"] and p["version"] == record["version"]]
+        if len(candidates) == 1 and "sdist" in candidates[0]:
+            sdist = candidates[0]["sdist"]
+            source = {"url": sdist["url"], "size": sdist["size"],
+                      "sha256": sdist["hash"].removeprefix("sha256:")}
+        else:
+            extra = [s for s in lock["bootstrap_sources"]
+                     if s["name"] == record["name"] and s["version"] == record["version"]]
+            if len(extra) != 1:
+                raise ValueError(f"Missing locked Python source: {record['name']}")
+            source = extra[0]
+        name = PurePosixPath(urllib.parse.urlsplit(source["url"]).path).name
+        sources.append({**record, **source, "path": f"python-sources/{safe_path(name)}"})
+    return sources
+
+
 def prepare(python_root: Path, guest: Path, cache: Path, output: Path, installed: Path):
     notices = project_notices(guest)
     version = (ROOT / "VERSION").read_text().strip()
@@ -279,26 +305,8 @@ def prepare(python_root: Path, guest: Path, cache: Path, output: Path, installed
     covered += lock["guest_base_packages"]
     packages = guest_packages(guest / "studio-mini.initramfs")
     check_guest_coverage(packages, covered)
-    uv_lock = tomllib.loads((ROOT / "sensor/uv.lock").read_text())
     python_records = python_packages(python_root)
-    sources = []
-    for record, _ in python_records:
-        if record["name"] == "squirrelops-home-sensor":
-            continue
-        candidates = [p for p in uv_lock["package"]
-                      if p["name"] == record["name"] and p["version"] == record["version"]]
-        if len(candidates) == 1 and "sdist" in candidates[0]:
-            sdist = candidates[0]["sdist"]
-            source = {"url": sdist["url"], "size": sdist["size"],
-                      "sha256": sdist["hash"].removeprefix("sha256:")}
-        else:
-            extra = [s for s in lock["bootstrap_sources"]
-                     if s["name"] == record["name"] and s["version"] == record["version"]]
-            if len(extra) != 1:
-                raise ValueError(f"Missing locked Python source: {record['name']}")
-            source = extra[0]
-        name = PurePosixPath(urllib.parse.urlsplit(source["url"]).path).name
-        sources.append({**record, **source, "path": f"python-sources/{safe_path(name)}"})
+    sources = python_sources([record for record, _ in python_records], lock)
 
     output.mkdir(parents=True, exist_ok=True)
     installed.mkdir(parents=True, exist_ok=True)

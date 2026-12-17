@@ -7,8 +7,10 @@ import io
 import json
 import posixpath
 import re
+import runpy
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -22,6 +24,8 @@ ARCHES = {"amd64": 62, "arm64": 183}
 LIB = "opt/squirrelops/python/lib/python3.12/site-packages/"
 NAME = "squirrelops-sensor"
 GUIDE = "SENSOR-RELEASE-VERIFICATION.md"
+SOURCES = "SENSOR-PYTHON-SOURCES.tar"
+third_party = runpy.run_path(str(ROOT / "scripts/prepare-third-party.py"))
 
 
 def require(ok: bool, message: str) -> None:
@@ -38,7 +42,25 @@ def member(deb: Path, name: str) -> bytes:
     return subprocess.check_output(["ar", "p", str(deb), name])
 
 
-def inspect_package(deb: Path, arch: str, version: str, commit: str) -> None:
+def wheel_identity(archive: tarfile.TarFile, item: tarfile.TarInfo, folder: str) -> tuple[str, str]:
+    require(item.isfile() and item.size <= 4 * 1024**2, "Invalid wheel metadata")
+    fields = BytesParser().parsebytes(archive.extractfile(item).read(), headersonly=True)
+    require(
+        all(len(fields.get_all(k, [])) == 1 for k in ("Name", "Version")),
+        "Invalid distribution identity",
+    )
+    package = re.sub(r"[-_.]+", "-", fields["Name"]).lower()
+    release = fields["Version"]
+    require(
+        re.fullmatch(r"[a-z0-9-]+", package)
+        and package != "squirrelops-home-sensor"
+        and folder == f"{package.replace('-', '_')}-{release}.dist-info",
+        "Wheel identity mismatch",
+    )
+    return package, release
+
+
+def inspect_package(deb: Path, arch: str, version: str, commit: str) -> dict[str, str]:
     """Check a package without installing, extracting or executing its contents."""
     members = subprocess.check_output(["ar", "t", str(deb)], text=True).splitlines()
     require(members == ["debian-binary", "control.tar.xz", "data.tar.xz"], "Unexpected deb layout")
@@ -83,6 +105,8 @@ def inspect_package(deb: Path, arch: str, version: str, commit: str) -> None:
     )
     executable = "opt/squirrelops/python/bin/python3.12"
     metadata = dist + "METADATA"
+    distributions = {}
+    distribution_dirs = set()
     for section, required, extra in (
         ("control", scripts, {"control"}),
         ("data", payload, {executable, metadata, doc + "SOURCE.txt"}),
@@ -145,6 +169,16 @@ def inspect_package(deb: Path, arch: str, version: str, commit: str) -> None:
                         f"Unexpected Python startup hook {name}",
                     )
                     require(not name.startswith(prefixes), f"Unexpected first-party file {name}")
+                    if name.startswith(LIB) and not name.startswith(dist):
+                        folder, _, leaf = name.removeprefix(LIB).partition("/")
+                        if folder.endswith(".dist-info"):
+                            distribution_dirs.add(folder)
+                            if leaf == "METADATA":
+                                package, release = wheel_identity(archive, item, folder)
+                                require(
+                                    package not in distributions, "Duplicate Python distribution"
+                                )
+                                distributions[package] = release
                     continue
                 stream = archive.extractfile(item)
                 if name == executable:
@@ -209,6 +243,37 @@ def inspect_package(deb: Path, arch: str, version: str, commit: str) -> None:
             )
         missing = (set(required) | extra) - regular
         require(not missing, f"Missing package files {sorted(missing)[:3]}")
+    require(len(distribution_dirs) == len(distributions), "Missing distribution metadata")
+    return distributions
+
+
+def locked_sources(distributions: dict[str, str]) -> list[dict]:
+    require(
+        {"pip", "scapy", "zeroconf"} <= distributions.keys(), "Incomplete native Python inventory"
+    )
+    records = [{"name": k, "version": v} for k, v in sorted(distributions.items())]
+    lock = json.loads((ROOT / "third-party/sources.lock.json").read_text())
+    sources = third_party["python_sources"](records, lock)
+    require(len(set(s["path"] for s in sources)) == len(sources), "Duplicate source archive path")
+    return sources
+
+
+def write_sources(target: Path, distributions: dict[str, str], cache: Path) -> None:
+    """The publisher only reads regular files from the unprivileged build, verified against the locks."""
+    sources = locked_sources(distributions)
+    with tarfile.open(target, "x") as archive:
+        for item in sources:
+            file = third_party["fetch"](item, cache, offline=True)
+            third_party["archive_file"](archive, file, item["path"])
+        third_party["archive_bytes"](
+            archive, json.dumps(sources, indent=2).encode(), "inventory.json"
+        )
+        for file in (
+            "sensor/uv.lock",
+            "third-party/sources.lock.json",
+            "sensor/packaging/linux/build.Dockerfile",
+        ):
+            third_party["archive_file"](archive, ROOT / file, file)
 
 
 def render_guide(repository: str, tag: str, commit: str, version: str) -> str:
@@ -219,6 +284,11 @@ system with systemd. Choose a dedicated, always-on computer on your trusted
 LAN. Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
 
 [Source code for this release](https://github.com/{repository}/tree/{commit}) · [MPL 2.0](https://github.com/{repository}/blob/{commit}/LICENSE)
+
+`{SOURCES}` contains the source distributions for the bundled Python
+packages on both architectures. Its inventory records each version, source
+URL and SHA-256 digest. Verify the archive against the attested SHA256SUMS
+before opening it.
 
 Download the package for your architecture and SHA256SUMS from the same
 immutable release. Verify both with GitHub CLI before installing.
@@ -250,7 +320,14 @@ See the [installation and recovery guide](https://github.com/{repository}/blob/{
 """
 
 
-def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) -> None:
+def stage(
+    packages: Path,
+    output: Path,
+    tag: str,
+    commit: str,
+    repository: str,
+    source_cache: Path = ROOT / "build/third-party-cache",
+) -> None:
     version = tomllib.loads((SENSOR / "pyproject.toml").read_text())["project"]["version"]
     require(bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)), "Invalid version")
     require(tag == "sensor-v" + version, "Sensor tag mismatch")
@@ -273,17 +350,24 @@ def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) 
         dest = Path(scratch) / "assets"
         dest.mkdir()
         inventory = {}
+        distributions = None
         for arch, filename in files.items():
             src = packages / filename
             require(src.is_file() and not src.is_symlink(), "Package must be a regular file")
             target = dest / filename
             shutil.copyfile(src, target)
-            inspect_package(target, arch, version, commit)
+            observed = inspect_package(target, arch, version, commit)
+            require(
+                distributions is None or distributions == observed,
+                "Python inventories differ by architecture",
+            )
+            distributions = observed
             inventory[arch] = {
                 "filename": filename,
                 "sha256": digest(target),
                 "bytes": target.stat().st_size,
             }
+        write_sources(dest / SOURCES, distributions, source_cache)
         protocol = re.search(
             r"^SENSOR_API_PROTOCOL_VERSION = ([0-9]+)$",
             (SENSOR / "src/squirrelops_home_sensor/compatibility.py").read_text(),
@@ -302,6 +386,11 @@ def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) 
                 "sensor_api_protocol": int(protocol[1]),
             },
             "debian": {"revision": 1, "packages": inventory},
+            "python_sources": {
+                "filename": SOURCES,
+                "sha256": digest(dest / SOURCES),
+                "count": len(distributions),
+            },
         }
         (dest / "sensor-release-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
         (dest / GUIDE).write_text(render_guide(repository, tag, commit, version))
@@ -312,6 +401,18 @@ def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["fetch-sources"]:
+        parser.add_argument("--package", type=Path, required=True)
+        parser.add_argument("--source-cache", type=Path, required=True)
+        parser.add_argument("--commit", required=True)
+        args = parser.parse_args(sys.argv[2:])
+        version = tomllib.loads((SENSOR / "pyproject.toml").read_text())["project"]["version"]
+        packages = inspect_package(args.package, "amd64", version, args.commit)
+        for source in locked_sources(packages):
+            third_party["fetch"](source, args.source_cache)
+        print(f"Verified {len(packages)} native Python sources")
+        sys.exit(0)
+    parser.add_argument("--source-cache", type=Path, default=ROOT / "build/third-party-cache")
     for field in ("packages", "output"):
         parser.add_argument("--" + field, type=Path, required=True)
     for field in ("tag", "commit", "repository"):

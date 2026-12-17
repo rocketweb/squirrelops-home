@@ -1,5 +1,6 @@
 """Offline checks for the native Debian publication gate and archive verifier."""
 
+import hashlib
 import io
 import json
 import runpy
@@ -83,6 +84,12 @@ def test_only_verified_builds_reach_protected_publisher():
     assert set(publish["needs"]) == {"build-debs", "verify-release"}
     assert publish["environment"] == "release"
     assert "packages" not in publish["permissions"]
+    assert any("fetch-sources" in step.get("run", "") for step in build["steps"])
+    assert all("fetch-sources" not in step.get("run", "") for step in publish["steps"])
+    assert any(
+        "release-assets/SENSOR-PYTHON-SOURCES.tar" in step.get("with", {}).get("subject-path", "")
+        for step in publish["steps"]
+    )
 
 
 def test_incomplete_or_aliased_packages_do_not_stage(tmp_path):
@@ -128,6 +135,9 @@ def archive(files):
         ("wheel-notice", "Missing package files"),
         ("expression", "Wrong License-Expression"),
         ("declaration", "Wrong wheel license files"),
+        ("dependency", "Wheel identity mismatch"),
+        ("unidentified", "Missing distribution metadata"),
+        ("other-sensor", "Wheel identity mismatch"),
         ("source", "Wrong project source notice"),
         ("arch", "architecture"),
         ("link", "runtime link"),
@@ -205,9 +215,20 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
             b"License-File: LICENSE\nLicense-File: NOTICE.txt\n"
         ),
     }
+    dependency = assets["LIB"] + "example_dep-1.2.dist-info/"
+    payload[dependency + "METADATA"] = b"Name: Example-Dep\nVersion: 1.2\n"
+    payload[dependency + "RECORD"] = b"files"
     payload.update({assets["LIB"] + key: b"{}" for key in resources.values()})
     if change in resources:
         payload[assets["LIB"] + resources[change]] = b"changed"
+    elif change == "dependency":
+        payload[dependency + "METADATA"] = b"Name: unexpected\nVersion: 1.2\n"
+    elif change == "other-sensor":
+        payload[assets["LIB"] + "squirrelops_home_sensor-9.dist-info/METADATA"] = (
+            b"Name: squirrelops-home-sensor\nVersion: 9\n"
+        )
+    elif change == "unidentified":
+        del payload[dependency + "METADATA"]
     elif change == "notice":
         payload[doc + "NOTICE.txt"] = b"stale"
     elif change == "wheel-license":
@@ -261,7 +282,39 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
         with pytest.raises(ValueError, match=reason):
             inspect_package(tmp_path / "pkg", "amd64", "1.0.0", commit)
     else:
-        inspect_package(tmp_path / "pkg", "amd64", "1.0.0", commit)
+        inventory = inspect_package(tmp_path / "pkg", "amd64", "1.0.0", commit)
+        assert inventory == {"example-dep": "1.2"}
+
+
+def test_native_source_cache_is_verified_offline(tmp_path, monkeypatch):
+    write = assets["write_sources"]
+    data = b"source archive"
+    digest = hashlib.sha256(data).hexdigest()
+    entry = {
+        "path": "python-sources/example.tar.gz",
+        "url": "https://example.invalid/example.tar.gz",
+        "sha256": digest,
+        "size": len(data),
+    }
+    monkeypatch.setitem(write.__globals__, "locked_sources", lambda packages: [entry])
+    with pytest.raises(ValueError, match="Missing offline source"):
+        write(tmp_path / "absent.tar", {}, tmp_path)
+    file = tmp_path / digest
+    file.write_bytes(b"x" * len(data))
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        write(tmp_path / "bad.tar", {}, tmp_path)
+    file.write_bytes(data)
+    write(tmp_path / "good.tar", {}, tmp_path)
+    with tarfile.open(tmp_path / "good.tar") as archive:
+        assert json.load(archive.extractfile("inventory.json")) == [entry]
+        assert archive.extractfile(entry["path"]).read() == data
+
+
+def test_native_requires_locked_scapy_and_bootstrap_sources():
+    with pytest.raises(ValueError, match="Incomplete native"):
+        assets["locked_sources"]({"zeroconf": "1"})
+    with pytest.raises(ValueError, match="Missing locked Python source"):
+        assets["locked_sources"]({"zeroconf": "1", "pip": "unknown", "scapy": "unknown"})
 
 
 @pytest.mark.parametrize("op", ["remove", "upgrade", "deconfigure"])
