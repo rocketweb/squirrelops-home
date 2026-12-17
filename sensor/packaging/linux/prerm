@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 case "$1" in
+    failed-upgrade)
+        # dpkg can try the incoming prerm when the installed prerm fails.
+        # Do not turn a failed cleanup into permission to unpack.
+        exit 1
+        ;;
     remove|upgrade|deconfigure)
         # dpkg invokes the old postinst on abort. Keep the original intent
         # through retries, even after the first stop succeeded.
@@ -16,6 +21,14 @@ case "$1" in
             esac
         fi
         systemctl stop squirrelops-sensor.service squirrelops-helper.service
+        # A successful stop job alone does not establish ExecStopPost success.
+        journal=/run/squirrelops-helper/network-helper-state.json
+        if [ -e "$journal" ] || [ -L "$journal" ] ||
+            ! result=$(systemctl show --property=Result --value squirrelops-helper.service) ||
+            [ "$result" != success ]; then
+            echo "Helper cleanup incomplete. Check squirrelops-helper.service before retrying." >&2
+            exit 1
+        fi
         if [ "$1" = remove ] && [ -f "$state/enabled" ]; then
             systemctl disable squirrelops-sensor.service
         elif [ "$1" = remove ] && [ -f "$state/runtime" ]; then

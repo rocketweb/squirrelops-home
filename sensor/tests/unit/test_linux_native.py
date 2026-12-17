@@ -445,3 +445,60 @@ def test_seeded_placement_is_stable_only_among_eligible_addresses():
     assert set(allocate("alpha")) == set(allocate("beta")) == expected
     assert allocate("alpha") == allocate("alpha")
     assert allocate("alpha") != allocate("beta")
+
+
+@pytest.mark.parametrize("event", ["restart", "missing", "unreadable", "failed-update"])
+async def test_native_rechecks_listener_ownership_without_ruleset_drift(
+    tmp_path, monkeypatch, event
+):
+    ops = AsyncMock(spec=LinuxPrivilegedOps, iptables="iptables-nft")
+    ops.setup_port_forwards.return_value = True
+    ops.owned_snapshot.return_value = ("owned",)
+
+    def helper():
+        server = LinuxNetworkHelperServer(
+            native=True, socket_path=str(tmp_path / "helper"), interface=LAN["interface"],
+            allowed_subnet=LAN["subnet"], operations=ops,
+        )
+        server._verified = LAN
+        return server
+
+    server = helper()
+    alias = "192.168.2.200"
+    server._owned_aliases.add(alias)
+    rules = [
+        dict(from_ip=alias, from_port=port, to_ip=alias, to_port=backend)
+        for port, backend in [(80, 49153), (443, 49154)]
+    ]
+    endpoints = [{"ip": alias, "direct_ports": []}]
+    listeners = Mock(return_value={(alias, 49153), (alias, 49154)})
+    monkeypatch.setattr(linux_host, "sensor_listeners", listeners)
+    await server.dispatch("setup_port_forwards", {"rules": rules, "protected_endpoints": endpoints})
+    listeners.return_value = {(alias, 49154)}
+    if event == "restart":
+        server = helper()
+        with (
+            patch.object(Path, "lstat", return_value=Mock(st_mode=0o100600, st_uid=0)),
+            patch("asyncio.start_unix_server", new=AsyncMock(return_value=Mock())),
+            patch("os.chmod"),
+        ):
+            await server.start()
+            server._server.wait_closed = AsyncMock()
+            await server.stop()
+    else:
+        if event == "unreadable":
+            listeners.side_effect = PermissionError
+        if event == "failed-update":
+            ops.setup_port_forwards.side_effect = [False, True]
+            with pytest.raises(RuntimeError, match="restore owned firewall"):
+                await server.reconcile()
+            assert not server._firewall_ok
+            assert json.loads(server.state_path.read_text())["mimic_rules"] == rules
+        await server.reconcile()
+    expected = [] if event == "unreadable" else rules[1:]
+    ops.setup_port_forwards.assert_awaited_with(
+        expected, interface=LAN["interface"], protected_endpoints=endpoints
+    )
+    assert json.loads(server.state_path.read_text())["mimic_rules"] == expected
+    assert server._firewall_ok
+    ops.clear_port_forwards.assert_not_awaited()

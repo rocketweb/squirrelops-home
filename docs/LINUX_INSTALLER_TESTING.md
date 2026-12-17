@@ -105,7 +105,9 @@ SQUIRRELOPS_LAN_SUBNET=192.168.1.0/24
 ~~~
 
 Run `sudo dpkg --configure squirrelops-sensor` if installation was interrupted.
-For an installed host, run `sudo systemctl restart squirrelops-sensor` after correcting the pin.
+For an installed host, stop the sensor with `sudo systemctl stop squirrelops-sensor`
+before editing the pin. Verify helper cleanup as described below. After
+correcting the pin, run `sudo systemctl start squirrelops-sensor`.
 On DHCP changes within the same subnet the sensor should rebind automatically.
 A router change still requires checking Router Guard. Mixed legacy and nft
 iptables rules require resolving the host firewall configuration. Never flush
@@ -200,9 +202,12 @@ runtime. Verify that the virtual addresses and SquirrelOps-owned chains
 are gone. Private state and the service account remain for recovery.
 Purging removes the LAN pin and still retains private sensor data.
 If helper cleanup fails, its private journal stays in `/run/squirrelops-helper`
-until reboot or successful cleanup. Restore the original firewall tools and
-resolve cleanup errors before changing the LAN pin, rolling back or removing
-the software. Older helpers cannot read the current journal format.
+until reboot or successful cleanup. Removal and upgrade stop if the helper
+reports failure or its journal remains. Check the helper logs, restore the
+original LAN pin and firewall tools, then start and stop the sensor again.
+Verify that the helper result is successful, the journal is gone and the old
+aliases and owned rules are absent before retrying. Never delete the journal
+to bypass the check. Older helpers cannot read the current journal format.
 
 ## Compose installations
 

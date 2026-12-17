@@ -974,11 +974,14 @@ async def test_native_cleanup_releases_aliases_before_backend_discovery(tmp_path
         original.operations.iptables = "iptables-nft"
     original._persist_state()
     server = make_server()
+    if saved:
+        server.interface = "eth10"
     server.operations.remove_ip_alias = AsyncMock(return_value=True)
     server.operations.clear_port_forwards = AsyncMock(return_value=True)
     with (
         patch.object(Path, "lstat", return_value=MagicMock(st_mode=0o100600, st_uid=0)),
         patch.object(sidecar, "alias_present", return_value=True),
+        patch.object(sidecar, "address_absent", side_effect=[False, True]),
         patch.object(
             sidecar, "firewall_backend", side_effect=RuntimeError("split backend")
         ) as probe,
@@ -995,3 +998,42 @@ async def test_native_cleanup_releases_aliases_before_backend_discovery(tmp_path
             assert server.state_path.exists()
             server.operations.clear_port_forwards.assert_not_awaited()
     server.operations.remove_ip_alias.assert_awaited_once_with("192.168.50.200", "eth9")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("on_original", [False, True])
+async def test_cleanup_retains_protection_until_alias_absent(tmp_path, version, on_original):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    server = LinuxNetworkHelperServer(
+        native=True, socket_path=str(tmp_path / "helper"), interface="eth0",
+        allowed_subnet="192.0.2.0/24",
+    )
+    server.operations.iptables = "iptables-nft"
+    server.operations.remove_ip_alias = AsyncMock(return_value=True)
+    server.operations.clear_port_forwards = AsyncMock(return_value=True)
+    server._owned_aliases = {"192.0.2.200"}
+    payload = server._state_payload()
+    if version == 3:
+        payload.pop("interface")
+        payload["schema_version"] = 3
+    server.state_path.write_text(json.dumps(payload))
+    server.interface = "eth1"
+    with (
+        patch.object(Path, "lstat", return_value=MagicMock(st_mode=0o100600, st_uid=0)),
+        patch.object(sidecar, "alias_present", return_value=on_original),
+        patch.object(sidecar, "address_absent", return_value=False) as absent,
+    ):
+        if version == 4:
+            with pytest.raises(RuntimeError, match="previous LAN interface"):
+                server._load_state()
+        with pytest.raises(RuntimeError, match="Could not withdraw alias"):
+            await server.cleanup()
+        assert server.state_path.exists()
+        assert server.operations.remove_ip_alias.await_count == int(on_original)
+        server.operations.clear_port_forwards.assert_not_awaited()
+        absent.return_value = True
+        await server.cleanup()
+        server.operations.clear_port_forwards.assert_awaited_once()
+        assert not server.state_path.exists()

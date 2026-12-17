@@ -27,7 +27,13 @@ restore_service() {
 }
 case "$1" in
     abort-upgrade|abort-remove|abort-deconfigure) restore_service "$1"; exit 0 ;;
-    configure) ;;
+    configure)
+        # A reboot during first configuration clears the volatile intent.
+        if [ -z "${2:-}" ] && [ ! -d "$state" ]; then
+            install -d -m 700 "$state"
+            touch "$state/fresh"
+        fi
+        ;;
     *) exit 0 ;;
 esac
 if ! getent passwd squirrelops >/dev/null; then

@@ -143,7 +143,7 @@ def sensor_listeners(uid: int, table: Path = Path("/proc/net/tcp")) -> set[tuple
     """Only exact IPv4 TCP listeners owned by the sensor may receive native forwards."""
     listeners = set()
     with table.open(encoding="ascii") as stream:
-        next(stream)
+        next(stream, None)
         for row in stream:
             fields = row.split()
             if fields[3] == "0A" and int(fields[7]) == uid:

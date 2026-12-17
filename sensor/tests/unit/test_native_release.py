@@ -323,16 +323,22 @@ def test_native_requires_locked_scapy_and_bootstrap_sources():
 )
 def test_abort_restores_service_intent(tmp_path, op, running, enabled):
     packaging = ROOT / "sensor/packaging/linux"
-    for name in ("prerm", "postinst"):
+    for name in ("preinst", "prerm", "postinst"):
         script = (packaging / name).read_text()
         # Run the real abort path with private intent markers and a fake service manager.
         assert "/run/squirrelops-package" in script
+        script = script.replace("/run/squirrelops-helper/network-helper-state.json", "./journal")
+        script = script.replace("/opt/squirrelops/docker-compose.yml", "./compose")
         (tmp_path / name).write_text(script.replace("/run/squirrelops-package", "./state"))
     (tmp_path / "systemctl").write_text("""#!/bin/sh
 case "$1" in
     is-active) test -e running ;;
     is-enabled) if [ -e enabled ]; then echo enabled; else echo disabled; exit 1; fi ;;
     stop) rm -f running ;;
+    show)
+        test "$*" = 'show --property=Result --value squirrelops-helper.service' || exit 2
+        if [ -e unknown ]; then exit 1; fi
+        if [ -e failed ]; then echo exit-code; else echo success; fi ;;
     start) touch running ;;
     enable) touch enabled ;;
     disable) rm -f enabled ;;
@@ -354,6 +360,20 @@ esac
             env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
         )
 
+    if running and enabled:
+        for marker in ("failed", "unknown", "journal"):
+            (tmp_path / marker).touch()
+            with pytest.raises(subprocess.CalledProcessError):
+                invoke("prerm", op)
+            assert (tmp_path / "enabled").exists()
+            assert (tmp_path / "state/running").exists()
+            if op == "upgrade":
+                with pytest.raises(subprocess.CalledProcessError):
+                    invoke("prerm", "failed-upgrade")
+                if marker == "journal":
+                    with pytest.raises(subprocess.CalledProcessError):
+                        invoke("preinst", "upgrade")
+            (tmp_path / marker).unlink()
     invoke("prerm", op)
     assert not (tmp_path / "running").exists()
     if op == "remove":
@@ -389,3 +409,26 @@ case "$2" in 2.3.*) exit 0 ;; *) exit 1 ;; esac
         check=True,
     )
     assert state.exists() == retained
+
+
+@pytest.mark.parametrize("previous", ["", "2.4.0-1"])
+def test_configure_after_reboot_recovers_only_first_install(tmp_path, previous):
+    script = (ROOT / "sensor/packaging/linux/postinst").read_text()
+    script = script.split("if ! getent passwd")[0] + "restore_service configure\n"
+    script = script.replace("/run/squirrelops-package", "./state")
+    (tmp_path / "systemctl").write_text("""#!/bin/sh
+case "$1" in
+    is-enabled) echo disabled; exit 1 ;;
+    daemon-reload) : ;;
+    enable|start) touch "$1" ;;
+    *) exit 2 ;;
+esac
+""")
+    (tmp_path / "systemctl").chmod(0o755)
+    subprocess.run(
+        ["/bin/sh", "-s", "configure", previous], input=script, text=True,
+        cwd=tmp_path, env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, check=True,
+    )
+    assert (tmp_path / "enable").exists() == (previous == "")
+    assert (tmp_path / "start").exists() == (previous == "")
+    assert not (tmp_path / "state").exists()
