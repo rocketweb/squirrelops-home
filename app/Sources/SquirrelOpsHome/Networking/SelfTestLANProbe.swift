@@ -53,7 +53,9 @@ final class BSDSelfTestProbeSocket: SelfTestProbeSocket, @unchecked Sendable {
     private var closed = false
     let localPort: Int
 
-    static let connectTimeoutMilliseconds: Int32 = 3_000
+    // Wi-Fi connections can take over five seconds. Leave time for the
+    // exchange and result request within the sensor's ten-second ticket.
+    static let connectTimeoutMilliseconds: Int32 = 6_000
     static let readTimeoutMilliseconds: Int32 = 2_000
     static let maxReadBytes = 65_536
 
