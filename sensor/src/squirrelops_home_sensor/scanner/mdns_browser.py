@@ -104,12 +104,14 @@ class MDNSBrowser:
         service_types: list[str] | None = None,
         *,
         delegate_to_helper: bool = True,
+        multicast_interface_ip: str | None = None,
     ) -> None:
         self._browse_timeout = browse_timeout
         self._service_types = service_types or BROWSE_SERVICE_TYPES
         if service_types is None and os.environ.get("SQUIRRELOPS_NATIVE") == "1":
             self._service_types = [*BROWSE_SERVICE_TYPES, "_https._tcp.local.", "_mqtt._tcp.local."]
         self._delegate_to_helper = delegate_to_helper
+        self._multicast_interface_ip = multicast_interface_ip
 
     async def browse(self) -> list[MDNSResult]:
         """Browse for mDNS services and return results."""
@@ -143,7 +145,12 @@ class MDNSBrowser:
         pending: set[asyncio.Task[None]] = set()
 
         try:
-            aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+            if self._multicast_interface_ip is None:
+                aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+            else:
+                aiozc = AsyncZeroconf(
+                    ip_version=IPVersion.V4Only, interfaces=[self._multicast_interface_ip]
+                )
 
             async def handle_service_added(
                 zeroconf: Zeroconf,

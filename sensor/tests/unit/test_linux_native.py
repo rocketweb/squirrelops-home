@@ -282,6 +282,27 @@ def test_mac_readiness_on_battery(monkeypatch):
     assert result["autorestart"] == 1 and result["sleep"] == 0
 
 
+async def test_helper_browses_mdns_only_on_verified_lan(tmp_path, monkeypatch):
+    from squirrelops_home_sensor.scanner import mdns_browser
+
+    server = LinuxNetworkHelperServer(
+        socket_path=str(tmp_path / "helper"), allowed_subnet=LAN["subnet"], native=True
+    )
+    server._verified = LAN
+    create = Mock(return_value=AsyncMock())
+    monkeypatch.setattr(mdns_browser, "AsyncZeroconf", create)
+    monkeypatch.setattr(mdns_browser, "AsyncServiceBrowser", Mock(return_value=AsyncMock()))
+
+    result = await server.dispatch("mdns_browse", {
+        "service_types": ["_http._tcp.local."], "timeout": 0.1,
+    })
+
+    assert result == []
+    create.assert_called_once_with(
+        ip_version=mdns_browser.IPVersion.V4Only, interfaces=[LAN["sensor_ip"]]
+    )
+
+
 async def test_native_default_sensor_advertises_on_pinned_lan_with_host_label(tmp_path, monkeypatch):
     server = LinuxNetworkHelperServer(
         socket_path=str(tmp_path / "helper"), allowed_subnet=LAN["subnet"], native=True

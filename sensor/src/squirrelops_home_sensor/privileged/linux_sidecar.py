@@ -1319,6 +1319,7 @@ class LinuxNetworkHelperServer:
             browse_timeout=timeout,
             service_types=validated,
             delegate_to_helper=False,
+            multicast_interface_ip=self._host_lan_ip(),
         ).browse()
         batch = [
             {"ip": item.ip, "hostname": item.hostname,
