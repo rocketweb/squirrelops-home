@@ -35,6 +35,7 @@ class FakeMimic:
         tls_cert_pem=None,
         tls_key_pem=None,
         credentials_by_port=None,
+        identity=None,
     ):
         self.decoy_id = decoy_id
         self.name = name
@@ -47,6 +48,13 @@ class FakeMimic:
         self.tls_cert_pem = tls_cert_pem
         self.tls_key_pem = tls_key_pem
         self.credentials_by_port = dict(credentials_by_port or {})
+
+    def replace_responses(self, configs, server_header, resources):
+        self.port_configs = configs
+        self.resources = resources
+
+    def replace_resources(self, resources):
+        self.resources = resources
 
     async def start(self):
         dynamic_ports = sorted(
@@ -1420,6 +1428,13 @@ async def test_rescout_reconciles_services_without_replacing_host_identity(
         ssh_profile,
     ]
 
+    # First observation, plus a repeated evaluation of the same cycle.
+    running = mimic_setup.orchestrator._active_mimics[original["id"]]
+    for _ in range(2):
+        assert await mimic_setup.orchestrator.evaluate_and_deploy() == 0
+        assert mimic_setup.orchestrator._active_mimics[original["id"]] is running
+        assert running.started
+    tls_profile.scouted_at = ssh_profile.scouted_at = "2026-01-03T00:00:00Z"
     assert await mimic_setup.orchestrator.evaluate_and_deploy() == 0
 
     rows = list(await (
@@ -2721,3 +2736,103 @@ async def test_self_test_targets_report_restarting_while_lifecycle_is_busy(mimic
         release.set()
         await holder
     assert (target["state"], target["reason"]) == ("restarting", "decoy restarting")
+
+
+
+@pytest.mark.asyncio
+async def test_approved_samples_load_in_place_then_restore_after_restart(mimic_setup, db):
+    from squirrelops_home_sensor.db.coordinator import transaction
+    from squirrelops_home_sensor.scouts import captures
+
+    orch = mimic_setup.orchestrator
+    orch._deployment_secret = b"x" * 32
+    assert await orch.evaluate_and_deploy() == 1
+    primary, original = next(iter(orch._active_mimics.items()))
+    target = next(iter(await captures.due_targets(db)))
+    mimic_setup.mdns.register.assert_not_awaited()
+    async with transaction(db):
+        await db.execute(
+            """INSERT INTO host_observations(device_id,mdns_records_json,observed_at)
+               VALUES(?,?,?)""",
+            (target.device_id, json.dumps({"ip": target.ip, "records": [
+                {"port": target.port, "kind": "_http._tcp", "properties": {"path": "/ui"}},
+                {"port": 123, "kind": "_other._tcp", "properties": {}},
+            ]}), "2026-12-01T00:00:00Z"),
+        )
+    sample = b"HTTP/1.0 200 OK\r\n\r\nsynthetic extended content"
+    for _ in range(2):
+        await captures.observe(db, target, captures.ROOT, sample)
+    await orch.evaluate_and_deploy()
+    active = orch._active_mimics[primary]
+    assert active is original
+    assert active.resources[target.port][captures.ROOT].data == sample
+    mimic_setup.mdns.register.assert_awaited_once()
+    assert mimic_setup.mdns.register.await_args.kwargs["properties"] == {"path": "/ui"}
+    rows = await db.execute_fetchall("SELECT depth,fidelity_tier FROM decoys WHERE id=?", (primary,))
+    assert tuple(rows[0]) == (2, "scanner")
+    assert await orch.restart_mimic(primary)
+    assert orch._active_mimics[primary].resources[target.port][captures.ROOT].data == sample
+    for table, column in (("decoys", "config"), ("mimic_templates", "routes_json")):
+        rows = await db.execute_fetchall(f"SELECT {column} FROM {table}")
+        assert rows and all("synthetic extended content" not in row[0] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_content_refresh_and_timeout_keep_live_listener(mimic_setup):
+    orch = mimic_setup.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    primary, running = next(iter(orch._active_mimics.items()))
+    template = orch._template_gen.generate()
+    template.routes[0]["body"] = "updated page"
+    await orch.evaluate_and_deploy()
+    await orch.evaluate_and_deploy()
+    assert running.port_configs[0]["routes"][0]["body"] == "camera"
+    profile = mimic_setup.engine.get_profiles_for_device.return_value[0]
+    profile.scouted_at = "2026-01-02T00:00:00Z"
+    await orch.evaluate_and_deploy()
+    assert orch._active_mimics[primary] is running
+    assert running.port_configs[0]["routes"][0]["body"] == "updated page"
+    template.routes.clear()
+    profile.http_status = None
+    profile.http_headers = None
+    await orch.evaluate_and_deploy()
+    assert orch._active_mimics[primary] is running
+    assert running.port_configs[0]["routes"][0]["body"] == "updated page"
+
+
+@pytest.mark.asyncio
+async def test_mimic_campaign_skips_internal_visits_and_does_not_lose_trips(mimic_setup, db):
+    from datetime import UTC, datetime
+
+    from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
+    from squirrelops_home_sensor.decoys.session import Session
+    from squirrelops_home_sensor.decoys.types.base import DecoyConnectionEvent
+
+    orch = mimic_setup.orchestrator
+    assert await orch.evaluate_and_deploy() == 1
+    primary = next(iter(orch._active_mimics))
+    source = "192.0.2.12"
+    store = NarrativeStore(db, exclude_from_grading=lambda _, port: port == 2345)
+    orch.campaigns = store
+
+    async def visit(port, path):
+        await orch._async_handle_connection(
+            DecoyConnectionEvent(
+                source_ip=source, source_port=port, dest_port=8080,
+                timestamp=datetime.now(UTC), protocol="tcp", request_path=path,
+                session=Session(method="GET"),
+            ),
+            decoy_id=primary,
+        )
+        return orch._event_bus.publish.await_args.args[1]
+
+    await visit(2345, "/")
+    assert await store.get(primary, source) is None
+    await visit(2346, "/")
+    payload = await visit(2347, "/.env")
+    assert payload["intruder_intent"] == "credential_hunter"
+    state = await store.get(primary, source)
+    assert state.observation_count == 2
+    assert payload["narrative_stage"] == int(state.stage)
+    orch.campaigns = SimpleNamespace(observe_mimic=AsyncMock(side_effect=RuntimeError))
+    assert (await visit(2348, "/"))["decoy_id"] == primary

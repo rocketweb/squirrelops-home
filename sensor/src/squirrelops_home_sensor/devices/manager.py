@@ -11,6 +11,7 @@ Pipeline stages:
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass, replace
@@ -1039,6 +1040,7 @@ class DeviceManager:
         *,
         device_id: int | None = None,
         inconclusive_ports: Collection[int] = frozenset(),
+        refused_ports: Collection[int] = (),
     ) -> None:
         """Enrich a known device with open port data from a port scan.
 
@@ -1090,6 +1092,24 @@ class DeviceManager:
             open_ports=port_numbers,
             detected_services=detected_services,
         )
+        if len(set(refused_ports).difference(inconclusive_ports, port_numbers)) >= 2:
+            # Reuse authoritative refusals from this inventory pass. Never
+            # promote skipped, timed-out, or otherwise inconclusive results.
+            now = datetime.now(UTC).isoformat()
+            async with transaction(self._db):
+                await self._db.execute(
+                    """INSERT INTO host_observations
+                       (device_id, observed_at, policy_ip, policy_checked, closed_tcp)
+                       SELECT id, ?, ip_address, ?, 'reset' FROM devices
+                       WHERE id=? AND ip_address=? AND EXISTS (
+                         SELECT 1 FROM decoy_hosts h
+                         WHERE h.source_device_id=devices.id AND h.retired_at IS NULL
+                       )
+                       ON CONFLICT(device_id) DO UPDATE SET
+                         policy_ip=excluded.policy_ip, policy_checked=excluded.policy_checked,
+                         closed_tcp=excluded.closed_tcp""",
+                    (now, now, tracked.device_id, ip_address),
+                )
         preserved_ports = tracked.open_ports.intersection(inconclusive_ports)
         ports_set = frozenset(port_numbers).union(preserved_ports)
         if ports_set == tracked.open_ports:
@@ -1181,6 +1201,7 @@ class DeviceManager:
         upnp_model_name: str | None = None,
         upnp_server_header: str | None = None,
         *,
+        mdns_records: tuple = (),
         device_id: int | None = None,
     ) -> None:
         """Enrich a known device with mDNS/SSDP discovery data.
@@ -1222,6 +1243,16 @@ class DeviceManager:
         changed = False
         now = datetime.now(UTC)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        if mdns_records:
+            payload = json.dumps({"ip": ip_address, "records": [r.as_dict() for r in mdns_records]})
+            async with transaction(self._db):
+                await self._db.execute(
+                    """INSERT INTO host_observations(device_id,mdns_records_json,observed_at)
+                       VALUES(?,?,?) ON CONFLICT(device_id) DO UPDATE SET
+                       mdns_records_json=excluded.mdns_records_json, observed_at=excluded.observed_at""",
+                    (tracked.device_id, payload, now_iso),
+                )
 
         # Hostname: mDNS wins over UPnP friendly name
         new_hostname = mdns_hostname or upnp_friendly_name

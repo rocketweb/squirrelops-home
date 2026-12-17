@@ -256,7 +256,8 @@ def test_release_container_build_inputs_are_digest_pinned() -> None:
     assert "no-cache: true" in workflow
     assert "cache-from:" not in workflow
     assert "cache-to:" not in workflow
-    assert workflow.count("provenance: mode=max") == 1
+    assert "outputs: type=local,dest=packages" in workflow
+    assert "push: false" in workflow
 
 
 def test_package_builders_sanitize_and_revalidate_the_python_payload() -> None:
@@ -881,6 +882,19 @@ def test_linux_installer_detects_the_host_lan_without_a_guessed_default(
     assert 'SQUIRRELOPS_SUBNET: "10.23.4.0/24"' in compose
     assert "192.168.1.0/24" not in compose
     assert "Using LAN subnet 10.23.4.0/24" in result.stdout
+    assert '"10.23.4.19:8443:8443"' in compose
+    assert "exec -T sensor" in (install_dir / "squirrelops").read_text()
+
+
+def test_linux_installer_refuses_mismatched_lan(tmp_path: Path) -> None:
+    script, install_dir, env = _linux_installer_fixture(tmp_path)
+    result = subprocess.run(
+        ["bash", str(script), "--subnet", "10.55.8.0/24"],
+        capture_output=True, text=True, env=env,
+    )
+    assert result.returncode != 0
+    assert "does not match" in result.stderr
+    assert not (install_dir / "docker-compose.yml").exists()
 
 
 def test_linux_upgrade_migrates_legacy_privileges_and_preserves_settings(
@@ -901,7 +915,7 @@ def test_linux_upgrade_migrates_legacy_privileges_and_preserves_settings(
     environment:
       SQUIRRELOPS_DATA_DIR: /app/data
       SQUIRRELOPS_PORT: "9443"
-      SQUIRRELOPS_SUBNET: "10.55.8.19/24"
+      SQUIRRELOPS_SUBNET: "10.23.4.19/24"
       SQUIRRELOPS_PROFILE: "full"
 """,
         encoding="utf-8",
@@ -931,10 +945,10 @@ def test_linux_upgrade_migrates_legacy_privileges_and_preserves_settings(
     assert "NET_RAW" in helper_block
     assert "NET_ADMIN" in helper_block
     assert 'SQUIRRELOPS_PORT: "9443"' in compose
-    assert 'SQUIRRELOPS_SUBNET: "10.55.8.0/24"' in compose
-    assert 'SQUIRRELOPS_LAN_SUBNET: "10.55.8.0/24"' in compose
+    assert 'SQUIRRELOPS_SUBNET: "10.23.4.0/24"' in compose
+    assert 'SQUIRRELOPS_LAN_SUBNET: "10.23.4.0/24"' in compose
     assert 'SQUIRRELOPS_PROFILE: "full"' in compose
-    assert '"9443:9443"' in compose
+    assert '"10.23.4.19:9443:9443"' in compose
     assert "Migrating the legacy root/host-network sensor" in result.stdout
     assert not list(install_dir.glob(".docker-compose.previous.*"))
 
@@ -954,7 +968,7 @@ def test_linux_upgrade_restores_legacy_compose_after_failed_health_check(
       - NET_ADMIN
     environment:
       SQUIRRELOPS_PORT: "8443"
-      SQUIRRELOPS_SUBNET: "10.55.8.0/24"
+      SQUIRRELOPS_SUBNET: "10.23.4.0/24"
 """
     compose_path.write_text(legacy_compose, encoding="utf-8")
     fake_curl = Path(env["PATH"].split(":", 1)[0]) / "curl"
@@ -984,12 +998,18 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
     third_party = tmp_path / "third-party"
     third_party.mkdir()
     (third_party / "THIRD-PARTY-SOURCES.tar").write_bytes(b"retained-sources")
-    (third_party / "THIRD-PARTY-NOTICES.txt").write_bytes(b"original-notices")
+    commit = "b" * 40
+    repo = "https://github.com/rocketweb/squirrelops-home"
+    notices = (
+        f"Project source (MPL-2.0): {repo}/tree/{commit}\n"
+        f"Third-party source archive: {repo}/releases/download/home-v{version}/THIRD-PARTY-SOURCES.tar\n\n"
+    ).encode()
+    (third_party / "THIRD-PARTY-NOTICES.txt").write_bytes(notices)
     (third_party / "THIRD-PARTY-INVENTORY.json").write_text(json.dumps({
         "schema_version": 1, "distribution_version": version,
         "source_archive": {"name": "THIRD-PARTY-SOURCES.tar", "size": len(b"retained-sources"),
                            "sha256": hashlib.sha256(b"retained-sources").hexdigest()},
-        "notices_sha256": hashlib.sha256(b"original-notices").hexdigest(),
+        "notices_sha256": hashlib.sha256(notices).hexdigest(),
     }))
     output_dir = tmp_path / "release-assets"
     root_manifest = b'{"manifests":[],"schemaVersion":2}'
@@ -1020,7 +1040,6 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
         archive.add(oci_layout, arcname="oci-layout")
         archive.add(oci_index, arcname="index.json")
         archive.add(oci_blob, arcname=f"blobs/sha256/{digest_hex}")
-    commit = "b" * 40
     command = [
         "python3",
         str(REPO_ROOT / "scripts/prepare-release-assets.py"),
@@ -1067,6 +1086,7 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
     assert metadata["release"]["verification_sha256"] == verification_sha
     assert metadata["release"]["verification_url"].endswith("/RELEASE-VERIFICATION.md")
     assert f"Release commit: `{commit}`" in verification
+    assert f"https://github.com/rocketweb/squirrelops-home/tree/{commit}" in verification
     assert "canonical release-notes and verification document" in verification
     assert "GitHub's release title and description are editable" in verification
     assert "gh release verify" in verification
@@ -1137,6 +1157,10 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
     assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == {
         path.name: path.read_bytes() for path in repeat_output.iterdir()
     }
+    for stale in ([arg if arg != commit else "a" * 40 for arg in command], [*command, "--local-test"]):
+        invalid = subprocess.run(stale, capture_output=True, text=True)
+        assert invalid.returncode != 0
+        assert "Project source notice" in invalid.stderr
     # Source/notice companions are not optional and cannot drift after packaging.
     for name in ("THIRD-PARTY-SOURCES.tar", "THIRD-PARTY-NOTICES.txt"):
         path = third_party / name
@@ -1223,6 +1247,8 @@ def test_sensor_release_assets_are_independent_and_digest_pinned(
     installer = (output_dir / "install.sh").read_text(encoding="utf-8")
     assert "__RELEASE_IMAGE_DIGEST__" not in installer
     assert f'SQUIRRELOPS_IMAGE_DIGEST="{digest}"' in installer
+    verification = (output_dir / "SENSOR-RELEASE-VERIFICATION.md").read_text()
+    assert f"https://github.com/rocketweb/squirrelops-home/tree/{commit}" in verification
     metadata = json.loads((output_dir / "sensor-release-metadata.json").read_text(encoding="utf-8"))
     assert metadata["release"] == {
         "commit": commit,
@@ -1283,8 +1309,8 @@ def test_checked_in_release_policy_has_a_fail_closed_schema() -> None:
         "tag_ruleset",
     }
     assert policy["linux_release"] == {
-        "mode": "blocked",
-        "reviewed_at": None,
+        "mode": "native-deb-reviewed",
+        "reviewed_at": "2026-12-17T20:10:11Z",
     }
     assert isinstance(policy["tag_bypass_user_id"], int)
     assert policy["tag_bypass_user_id"] >= 0
@@ -1331,15 +1357,23 @@ def test_checked_in_release_policy_has_a_fail_closed_schema() -> None:
     )
 
 
-def test_linux_release_boundary_is_explicitly_blocked() -> None:
+def test_linux_release_policy_only_permits_native_debian() -> None:
     checker = REPO_ROOT / "scripts/check-linux-release-boundary.py"
+    args = ["python3", str(checker), str(REPO_ROOT / ".github/release-policy.json"), str(REPO_ROOT)]
+    subprocess.run([*args, "--native"], check=True)
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "only applies to the native package workflow" in result.stderr
+
+
+def test_linux_release_boundary_is_explicitly_blocked(tmp_path: Path) -> None:
+    checker = REPO_ROOT / "scripts/check-linux-release-boundary.py"
+    policy = json.loads((REPO_ROOT / ".github/release-policy.json").read_text())
+    policy["linux_release"] = {"mode": "blocked", "reviewed_at": None}
+    path = tmp_path / "blocked.json"
+    path.write_text(json.dumps(policy))
     result = subprocess.run(
-        [
-            "python3",
-            str(checker),
-            str(REPO_ROOT / ".github/release-policy.json"),
-            str(REPO_ROOT),
-        ],
+        ["python3", str(checker), str(path), str(REPO_ROOT), "--native"],
         check=False,
         capture_output=True,
         text=True,
@@ -1959,21 +1993,22 @@ def test_release_workflow_drafts_attests_and_publishes_last() -> None:
 
     sensor_draft = sensor.index("- name: Create draft sensor release")
     sensor_attest = sensor.index("- name: Attest sensor release assets")
-    sensor_publish = sensor.index("- name: Promote exact image and publish release last")
+    sensor_publish = sensor.index("- name: Verify exact native packages and publish release last")
     assert sensor_draft < sensor_attest < sensor_publish
     assert sensor.rfind("- name:") == sensor_publish
     final_step = sensor[sensor_publish:]
-    assert final_step.index("oras cp") < final_step.index("gh release edit")
+    assert final_step.index("gh attestation verify") < final_step.index("gh release edit")
     assert "bash scripts/verify-github-release.sh" in final_step
     assert '--source-digest "$RELEASE_COMMIT"' in final_step
     assert '--signer-digest "$RELEASE_COMMIT"' in final_step
     assert "release-assets/sensor-release-metadata.json" in sensor
-    assert "release-assets/squirrelops-sensor-*.oci.tar" in sensor
+    assert "release-assets/squirrelops-sensor_*.deb" in sensor
     assert "release-assets/SENSOR-RELEASE-VERIFICATION.md" in sensor
-    assert "--from-oci-layout" in sensor
-    assert ') == ["amd64", "arm64"]' in sensor
-    assert "oras manifest delete" in sensor
-    assert '[ "$(oras resolve "${IMAGE}:${SENSOR_VERSION}")" = "$DOCKER_DIGEST" ]' in (sensor)
+    assert "arch: [amd64, arm64]" in sensor
+    assert sensor.count(".github/release-policy.json . --native") == 3
+    assert "prepare-native-release-assets.py" in sensor
+    for forbidden in ("oras ", ".oci.tar", "ghcr.io/", "packages: write", "push: true"):
+        assert forbidden not in sensor
 
     for workflow in (home, sensor):
         assert "actions/attest@" in workflow
@@ -2207,7 +2242,7 @@ def test_macos_support_docs_distinguish_release_support_from_build_coverage() ->
         assert "Apple silicon and Intel" not in normalized, relative_path
 
     # Linux development targets and dual-architecture guest build coverage
-    # remain distinct from published macOS support. Linux publication is on hold.
+    # remain distinct from published macOS support. Container publication is on hold.
     guide = (REPO_ROOT / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
     linux_requirements = guide.split("### Docker on Linux/NAS", 1)[1].split("### ", 1)[0]
     assert "ARM64" in linux_requirements and "x86_64" in linux_requirements

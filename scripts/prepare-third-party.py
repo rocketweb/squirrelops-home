@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -29,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_NAME = "THIRD-PARTY-SOURCES.tar"
 INVENTORY_NAME = "THIRD-PARTY-INVENTORY.json"
 NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
+FONT_LICENSE = "app/Sources/SquirrelOpsHome/Resources/Fonts/OFL.txt"
 NOTICE_PATTERN = re.compile(r"^(COPYING|COPYRIGHT|LICEN[SC]E|NOTICE)([._-].*)?$", re.I)
 
 
@@ -44,7 +46,7 @@ def safe_path(name: str) -> str:
     return path.as_posix()
 
 
-def fetch(item: dict, cache: Path) -> Path:
+def fetch(item: dict, cache: Path, *, offline: bool = False) -> Path:
     sha, size = item["sha256"], item["size"]
     if not re.fullmatch(r"[0-9a-f]{64}", sha) or not 0 < size <= 1024**3:
         raise ValueError("Invalid source checksum/size")
@@ -58,6 +60,8 @@ def fetch(item: dict, cache: Path) -> Path:
         if target.stat().st_size != size or digest(target) != sha:
             raise ValueError("Source cache checksum mismatch")
         return target
+    if offline:
+        raise ValueError(f"Missing offline source: {sha}")
     cache.mkdir(parents=True, exist_ok=True)
     # Download into a private, exclusive temporary file, not a predictable link.
     with tempfile.TemporaryDirectory(dir=cache) as temporary:
@@ -164,9 +168,18 @@ def python_packages(python_root: Path) -> list[tuple[dict, Path]]:
         record = {"name": name, "version": metadata["Version"]}
         if any(r[0]["name"] == name for r in records):
             raise ValueError("Duplicate Python distribution")
+        if name == "squirrelops-home-sensor":
+            if metadata["License-Expression"] != "MPL-2.0":
+                raise ValueError("Incorrect sensor license expression")
+            for filename in ("LICENSE", "NOTICE.txt"):
+                staged = path / "licenses" / filename
+                if not staged.is_file() or staged.read_bytes() != (ROOT / "sensor" / filename).read_bytes():
+                    raise ValueError(f"Missing or stale sensor {filename}")
         records.append((record, path))
     if not records or any(r[0]["name"] == "scapy" for r in records):
         raise ValueError("Missing Python inventory or unused Scapy in macOS payload")
+    if not any(r[0]["name"] == "squirrelops-home-sensor" for r in records):
+        raise ValueError("Missing sensor distribution")
     return records
 
 
@@ -217,7 +230,63 @@ def python_build_notices(metadata: dict, available: set[str]) -> tuple[set[str],
     return paths, exceptions
 
 
+def project_notices(guest: Path) -> list[tuple[str, bytes]]:
+    license_text = (ROOT / "LICENSE").read_bytes()
+    if (ROOT / "sensor/LICENSE").read_bytes() != license_text:
+        raise ValueError("Sensor and project licenses differ")
+    fonts = (ROOT / FONT_LICENSE).read_bytes()
+    # SwiftPM can use a flat bundle or a macOS Contents/Resources hierarchy.
+    bundled = list(guest.parent.glob("*_SquirrelOpsHome.bundle/**/Fonts/OFL.txt"))
+    if len(bundled) != 1 or bundled[0].read_bytes() != fonts:
+        raise ValueError("Missing or stale font license in app bundle")
+    return [
+        ("SquirrelOps Home (project terms)", license_text),
+        ("Space Grotesk and Space Mono", fonts),
+    ]
+
+
+def source_notice(version: str) -> str:
+    if os.environ.get("SQUIRRELOPS_RELEASE_BUILD") != "1":
+        return "Local build. Obtain the corresponding project source from the builder."
+    # The release workflow checks the dispatch SHA against the tag and checkout.
+    commit = os.environ.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Missing or invalid release commit for the source notice")
+    repo = "https://github.com/rocketweb/squirrelops-home"
+    return (
+        f"Project source (MPL-2.0): {repo}/tree/{commit}\n"
+        f"Third-party source archive: {repo}/releases/download/home-v{version}/{SOURCE_NAME}"
+    )
+
+
+def python_sources(records: list[dict], lock: dict) -> list[dict]:
+    """Resolve installed wheel versions against the pinned sdist and bootstrap inputs."""
+    uv_lock = tomllib.loads((ROOT / "sensor/uv.lock").read_text())
+    sources = []
+    for record in records:
+        if record["name"] == "squirrelops-home-sensor":
+            continue
+        candidates = [p for p in uv_lock["package"]
+                      if p["name"] == record["name"] and p["version"] == record["version"]]
+        if len(candidates) == 1 and "sdist" in candidates[0]:
+            sdist = candidates[0]["sdist"]
+            source = {"url": sdist["url"], "size": sdist["size"],
+                      "sha256": sdist["hash"].removeprefix("sha256:")}
+        else:
+            extra = [s for s in lock["bootstrap_sources"]
+                     if s["name"] == record["name"] and s["version"] == record["version"]]
+            if len(extra) != 1:
+                raise ValueError(f"Missing locked Python source: {record['name']}")
+            source = extra[0]
+        name = PurePosixPath(urllib.parse.urlsplit(source["url"]).path).name
+        sources.append({**record, **source, "path": f"python-sources/{safe_path(name)}"})
+    return sources
+
+
 def prepare(python_root: Path, guest: Path, cache: Path, output: Path, installed: Path):
+    notices = project_notices(guest)
+    version = (ROOT / "VERSION").read_text().strip()
+    source_link = source_notice(version)
     lock_path = ROOT / "third-party/sources.lock.json"
     lock = json.loads(lock_path.read_text())
     if lock["schema_version"] != 1 or lock["architecture"] != "arm64":
@@ -236,33 +305,14 @@ def prepare(python_root: Path, guest: Path, cache: Path, output: Path, installed
     covered += lock["guest_base_packages"]
     packages = guest_packages(guest / "studio-mini.initramfs")
     check_guest_coverage(packages, covered)
-    uv_lock = tomllib.loads((ROOT / "sensor/uv.lock").read_text())
     python_records = python_packages(python_root)
-    sources = []
-    for record, _ in python_records:
-        if record["name"] == "squirrelops-home-sensor":
-            continue
-        candidates = [p for p in uv_lock["package"]
-                      if p["name"] == record["name"] and p["version"] == record["version"]]
-        if len(candidates) == 1 and "sdist" in candidates[0]:
-            sdist = candidates[0]["sdist"]
-            source = {"url": sdist["url"], "size": sdist["size"],
-                      "sha256": sdist["hash"].removeprefix("sha256:")}
-        else:
-            extra = [s for s in lock["bootstrap_sources"]
-                     if s["name"] == record["name"] and s["version"] == record["version"]]
-            if len(extra) != 1:
-                raise ValueError(f"Missing locked Python source: {record['name']}")
-            source = extra[0]
-        name = PurePosixPath(urllib.parse.urlsplit(source["url"]).path).name
-        sources.append({**record, **source, "path": f"python-sources/{safe_path(name)}"})
+    sources = python_sources([record for record, _ in python_records], lock)
 
     output.mkdir(parents=True, exist_ok=True)
     installed.mkdir(parents=True, exist_ok=True)
     archive_path = output / SOURCE_NAME
-    notices = [("SquirrelOps Home (project terms, not third-party terms)", (ROOT / "LICENSE").read_bytes())]
     inventory = {"schema_version": 1, "architecture": "arm64",
-                 "distribution_version": (ROOT / "VERSION").read_text().strip(),
+                 "distribution_version": version,
                  "guest_packages": packages, "python_packages": [r for r, _ in python_records],
                  "python_sources": sources, "source_lock_sha256": digest(lock_path),
                  "guest_initramfs_sha256": digest(guest / "studio-mini.initramfs")}
@@ -323,6 +373,7 @@ def prepare(python_root: Path, guest: Path, cache: Path, output: Path, installed
             archive_bytes(archive, data, "python-build/" + name)
         # Keep the lock, recipes, instructions and original project terms with sources.
         for relative in ("third-party/sources.lock.json", "sensor/uv.lock", "LICENSE", "docs/THIRD_PARTY.md",
+                         FONT_LICENSE, "sensor/NOTICE.txt", "TRADEMARK_POLICY.md",
                          "scripts/prepare-third-party.py", "scripts/retain-alpine-sources.py",
                          "scripts/build-sensor-venv.sh", "guest/studio-mini/Dockerfile",
                          "guest/studio-mini/build-guest.sh", "guest/studio-mini/install-packages.sh",
@@ -333,8 +384,7 @@ def prepare(python_root: Path, guest: Path, cache: Path, output: Path, installed
     inventory["source_archive"] = {"name": SOURCE_NAME, "size": archive_path.stat().st_size,
                                    "sha256": digest(archive_path)}
     inventory["notice_count"] = len(notices)
-    release = "https://github.com/rocketweb/squirrelops-home/releases/tag/home-v" + inventory["distribution_version"]
-    preface = (ROOT / "docs/THIRD_PARTY.md").read_text() + f"\n\nRelease source download: {release}\n\n"
+    preface = source_link + "\n\n" + (ROOT / "docs/THIRD_PARTY.md").read_text() + "\n\n"
     notice_text = preface + "\n\n".join(f"===== {name} =====\n{data.decode('utf-8', errors='replace')}" for name, data in notices)
     (output / NOTICE_NAME).write_text(notice_text)
     inventory["notices_sha256"] = digest(output / NOTICE_NAME)

@@ -53,6 +53,7 @@ jobs:
           cd sensor
           uv run pytest \
             tests/unit/test_supply_chain_security.py \
+            tests/unit/test_native_release.py \
             tests/unit/test_guest_package_inputs.py \
             tests/unit/test_third_party_packaging.py \
             tests/unit/test_package_security.py \
@@ -67,6 +68,7 @@ jobs:
           cd sensor
           uv run ruff check \
             tests/unit/test_supply_chain_security.py \
+            tests/unit/test_native_release.py \
             tests/unit/test_guest_package_inputs.py \
             tests/unit/test_third_party_packaging.py \
             tests/unit/test_package_security.py \
@@ -76,6 +78,7 @@ jobs:
             tests/unit/test_macos_lan_context.py \
             ../scripts/check-linux-release-boundary.py \
             ../scripts/prepare-release-assets.py \
+            ../scripts/prepare-native-release-assets.py \
             ../scripts/prepare-third-party.py \
             ../scripts/retain-alpine-sources.py \
             ../scripts/guest-package-inputs.py \
@@ -94,6 +97,7 @@ jobs:
           python3 -m py_compile \
             scripts/check-linux-release-boundary.py \
             scripts/prepare-release-assets.py \
+            scripts/prepare-native-release-assets.py \
             scripts/prepare-third-party.py \
             scripts/retain-alpine-sources.py \
             scripts/guest-package-inputs.py \

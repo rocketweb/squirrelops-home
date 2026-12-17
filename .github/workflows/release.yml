@@ -107,6 +107,8 @@ jobs:
             "+refs/tags/${SENSOR_TAG}:refs/tags/${SENSOR_TAG}"
           git diff --quiet "$SENSOR_TAG" "$RELEASE_TAG" -- \
             sensor/Dockerfile \
+            sensor/LICENSE \
+            sensor/NOTICE.txt \
             sensor/config \
             sensor/pyproject.toml \
             sensor/resources \

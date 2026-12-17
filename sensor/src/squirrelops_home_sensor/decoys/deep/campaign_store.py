@@ -114,9 +114,33 @@ class NarrativeStore:
         """
         if persona_id != "studio-mini-v1":
             raise ValueError("Campaign persona must be the reviewed studio-mini identity")
+        return await self._observe(
+            decoy_id, source_ip, persona_id, evidence, source_port,
+        )
+
+    async def observe_mimic(
+        self, *, decoy_id: int, source_ip: str, source_port: int,
+        evidence: InteractionEvidence,
+    ) -> CampaignState:
+        """Use the primary service owner to carry history across sibling ports."""
+        return await self._observe(
+            decoy_id, source_ip, "mimic", evidence, source_port,
+        )
+
+    async def _observe(
+        self, decoy_id: int, source_ip: str, persona_id: str,
+        evidence: InteractionEvidence, source_port: int | None,
+    ) -> CampaignState:
         # The read that decides the state and the upsert are one write
         # transaction: no other writer can change the row in between.
         async with self._lock, transaction(self._db):
+            if persona_id == "mimic":
+                cursor = await self._db.execute(
+                    """SELECT 1 FROM decoys WHERE id=? AND decoy_type='mimic'
+                       AND is_primary=1 AND retired_at IS NULL""", (decoy_id,),
+                )
+                if not await cursor.fetchone():
+                    raise ValueError("Expected a current primary mimic service")
             row = await self._row(decoy_id, source_ip)
             if row is None:
                 current = new_campaign(decoy_id, source_ip)

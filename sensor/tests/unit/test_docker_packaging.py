@@ -35,11 +35,11 @@ class TestDockerfile:
         ]
 
     def test_base_image_is_python_311(self) -> None:
-        """Base image must be python:3.11-slim-bookworm."""
+        """Base image must be python:3.12-slim-trixie."""
         from_lines = [l for l in self.lines if l.startswith("FROM")]
         assert any(
-            "python:3.11-slim-bookworm" in l for l in from_lines
-        ), f"Expected python:3.11-slim-bookworm in FROM, got: {from_lines}"
+            "python:3.12-slim-trixie" in l for l in from_lines
+        ), f"Expected python:3.12-slim-trixie in FROM, got: {from_lines}"
 
     def test_installs_runtime_libpcap(self) -> None:
         """Helper needs libpcap at runtime, not compiler headers."""

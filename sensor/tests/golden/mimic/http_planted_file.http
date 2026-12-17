@@ -1,0 +1,8 @@
+HTTP/1.1 200 OK
+Content-Type: text/plain; charset=utf-8
+Server: nginx/1.18.0
+Content-Length: 50
+Connection: close
+
+placeholder-password-one
+placeholder-password-two

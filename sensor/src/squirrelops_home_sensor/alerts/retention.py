@@ -46,6 +46,7 @@ class PurgeResult:
     incidents_purged: int = 0
     self_test_connections_purged: int = 0
     self_test_runs_purged: int = 0
+    source_samples_purged: int = 0
 
     @property
     def total_purged(self) -> int:
@@ -59,6 +60,7 @@ class PurgeResult:
             + self.incidents_purged
             + self.self_test_connections_purged
             + self.self_test_runs_purged
+            + self.source_samples_purged
         )
 
 
@@ -125,6 +127,15 @@ class AlertRetentionService:
             result.device_port_events_purged = (
                 await self._purge_device_port_events(cutoff_str)
             )
+            # An unsuccessful refresh never extends the life of old content.
+            removed = await self._db.execute(
+                "DELETE FROM service_captures WHERE COALESCE(captured_at, attempted_at) < ?",
+                (cutoff.isoformat(),),
+            )
+            observations = await self._db.execute(
+                "DELETE FROM host_observations WHERE observed_at < ?", (cutoff.isoformat(),),
+            )
+            result.source_samples_purged = removed.rowcount + observations.rowcount
             await self._detach_old_event_references(cutoff_str)
             result.events_purged = await self._purge_events(cutoff_str)
 
@@ -133,7 +144,7 @@ class AlertRetentionService:
                 "Retention purge complete: %d total records purged "
                 "(alerts=%d, events=%d, connections=%d, observations=%d, "
                 "name_probe_observations=%d, port_events=%d, incidents=%d, "
-                "self-test evidence=%d, self-test runs=%d)",
+                "self-test evidence=%d, self-test runs=%d, source samples=%d)",
                 result.total_purged,
                 result.alerts_purged,
                 result.events_purged,
@@ -144,6 +155,7 @@ class AlertRetentionService:
                 result.incidents_purged,
                 result.self_test_connections_purged,
                 result.self_test_runs_purged,
+                result.source_samples_purged,
             )
 
         return result

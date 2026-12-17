@@ -38,6 +38,7 @@ from squirrelops_home_sensor.db.queries import (
     insert_decoy_connection,
     mark_credential_tripped,
 )
+from squirrelops_home_sensor.decoys.session import TripPayload
 from squirrelops_home_sensor.events.attribution import observed_hardware
 from squirrelops_home_sensor.selftest.registry import (
     ProbeOutcome,
@@ -784,6 +785,8 @@ class DecoyAlertHandler:
         decoy_name = payload.get("decoy_name")
         if isinstance(decoy_name, str) and decoy_name:
             evidence["decoy_name"] = decoy_name[:128]
+        if isinstance(payload, TripPayload) and payload.session and payload.session.reported_client:
+            evidence["reported_client"] = payload.session.reported_client
         interaction_type = payload.get("interaction_type")
         if isinstance(interaction_type, str) and interaction_type:
             evidence["interaction_type"] = interaction_type[:64]
@@ -840,7 +843,7 @@ class DecoyAlertHandler:
                     cred = await get_credential_by_value(self._db, credential_used)
                     if cred:
                         credential_id = cred["id"]
-                await insert_decoy_connection(
+                connection_row = await insert_decoy_connection(
                     self._db,
                     decoy_id=decoy_id,
                     source_ip=source_ip,
@@ -857,6 +860,8 @@ class DecoyAlertHandler:
                 )
                 await increment_decoy_connection_count(self._db, decoy_id)
                 await self._publish_count_changed(events, decoy_id)
+            if isinstance(payload, TripPayload) and payload.session is not None:
+                await payload.session.save(self._db, connection_row, timestamp)
 
         elif event_type == "decoy.credential_trip":
             async with self._event_bus.transaction(self._db) as events:
@@ -1012,10 +1017,18 @@ class DecoyAlertHandler:
                     ],
                 }
             )
+        if isinstance(payload, TripPayload) and payload.session and payload.session.reported_client:
+            detail_obj["reported_client"] = payload.session.reported_client
         if payload.get("request_path"):
             detail_obj["request_path"] = payload["request_path"]
         if payload.get("credential_used"):
             detail_obj["credential_used"] = payload["credential_used"]
+            if alert_type == AlertType.DECOY_CREDENTIAL_TRIP and decoy_id is not None:
+                marker = await get_credential_by_value(self._db, payload["credential_used"])
+                origin = marker["decoy_id"] if marker else None
+                if origin is not None and origin != decoy_id:
+                    detail_obj["credential_origin_decoy_id"] = origin
+                    title = f"Credential from decoy {origin} used on decoy {decoy_id}"
         if payload.get("detection_method"):
             detail_obj["detection_method"] = payload["detection_method"]
         if payload.get("decoy_name"):

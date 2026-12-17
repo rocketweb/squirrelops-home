@@ -25,6 +25,7 @@ from squirrelops_home_sensor.events.attribution import HardwareSighting, Sightin
 from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.events.types import EventType
 from squirrelops_home_sensor.fingerprint.signals import normalize_mac
+from squirrelops_home_sensor.host import Coverage
 from squirrelops_home_sensor.privileged.helper import PrivilegedOperations
 from squirrelops_home_sensor.scanner.mdns_browser import MDNSBrowser
 from squirrelops_home_sensor.scanner.port_scanner import PROBE_COOLDOWNS, PortScanner
@@ -270,6 +271,7 @@ class ScanLoop:
     ) -> None:
         if scan_interval <= 0:
             raise ValueError("Scan interval must be greater than zero")
+        self.coverage: Coverage | None = None
         self._manager = device_manager
         self._bus = event_bus
         self._ops = privileged_ops
@@ -282,6 +284,7 @@ class ScanLoop:
         self._scan_ports = scan_ports or DEFAULT_SCAN_PORTS
         self._port_scanner = port_scanner or PortScanner()
         self._mdns_browser = mdns_browser or MDNSBrowser()
+        self.bonjour_names: tuple[str, ...] = ()
         self._ssdp_scanner = ssdp_scanner or SSDPScanner()
         self._ha_client = ha_client
         self._ha_config = ha_config or {}
@@ -445,6 +448,11 @@ class ScanLoop:
         )
 
         while not shutdown_event.is_set():
+            if self.coverage is not None:
+                try:
+                    await self.coverage.tick(self._scan_interval)
+                except Exception:
+                    logger.exception("Could not record sensor coverage")
             try:
                 await self.run_single_scan()
             except Exception:
@@ -625,6 +633,8 @@ class ScanLoop:
                         results,
                         device_id=observed_device_by_ip[ip],
                         inconclusive_ports=inconclusive,
+                        **({"refused_ports": scanned_ports - inconclusive - {r.port for r in results}}
+                           if hasattr(port_results, "inconclusive_ports") else {}),
                     )
                     port_observations.append(
                         DevicePortObservation(
@@ -834,6 +844,11 @@ class ScanLoop:
             if isinstance(mdns_results, BaseException):
                 logger.warning("mDNS browse failed: %s", mdns_results)
                 mdns_results = []
+            else:
+                self.bonjour_names = tuple(dict.fromkeys(
+                    item.hostname for item in mdns_results
+                    if isinstance(item.hostname, str) and 0 < len(item.hostname) <= 255
+                ))[:512]
             if isinstance(ssdp_results, BaseException):
                 logger.warning("SSDP scan failed: %s", ssdp_results)
                 ssdp_results = []
@@ -854,6 +869,7 @@ class ScanLoop:
                     ip_address=ip,
                     mdns_hostname=mdns.hostname if mdns else None,
                     mdns_service_types=mdns.service_types if mdns else frozenset(),
+                    **({"mdns_records": mdns.records} if mdns and getattr(mdns, "records", ()) else {}),
                     upnp_friendly_name=ssdp.friendly_name if ssdp else None,
                     upnp_manufacturer=ssdp.manufacturer if ssdp else None,
                     upnp_model_name=ssdp.model_name if ssdp else None,

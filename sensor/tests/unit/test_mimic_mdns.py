@@ -20,6 +20,22 @@ from squirrelops_home_sensor.scouts.mdns import (
 class TestGenerateMimicHostname:
     """Tests for generate_mimic_hostname()."""
 
+    def test_installation_order_is_stable_and_respects_local_ownership(self):
+        def draw(sensor, names=()):
+            return generate_mimic_hostname(
+                None, "generic", "192.0.2.201",
+                installation_id=sensor, existing_hostnames=names,
+            )
+
+        assert draw("alpha") == draw("alpha")
+        assert len({draw(str(i)) for i in range(16)}) > 1
+        first = draw("alpha")
+        assert draw("alpha", iter([first.upper() + ".local."])) != first
+        assert generate_mimic_hostname(
+            first, "generic", "192.0.2.201", installation_id="alpha",
+            suggested_names=[first],
+        ) != first
+
     def test_deterministic_for_same_ip(self):
         """Same virtual IP always produces the same hostname."""
         h1 = generate_mimic_hostname(None, "smart_home", "192.168.1.200")

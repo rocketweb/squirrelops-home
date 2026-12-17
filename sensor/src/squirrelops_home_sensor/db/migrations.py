@@ -27,6 +27,15 @@ import aiosqlite
 
 from squirrelops_home_sensor.db.coordinator import execute_script, transaction
 from squirrelops_home_sensor.db.schema import SCHEMA_V1_SQL
+from squirrelops_home_sensor.db.versions import (
+    ATTEMPT_VERSION,
+    CAPTURES_VERSION,
+    CLIENT_VERSION,
+    DEPTH_VERSION,
+    POLICY_VERSION,
+    REPLIES_VERSION,
+    SCHEDULE_VERSION,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3561,6 +3570,215 @@ async def _apply_v25(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _probe_v27(db: aiosqlite.Connection) -> list[str]:
+    missing = []
+    for table, required in (
+        ("coverage_gaps", {"started", "ended", "cause"}),
+        ("coverage_checkpoint", {"id", "seen", "clean"}),
+    ):
+        cursor = await db.execute(f"PRAGMA table_info({table})")
+        columns = {row[1] for row in await cursor.fetchall()}
+        missing.extend(f"column {table}.{name}" for name in sorted(required - columns))
+    return missing
+
+
+@_migration(version=27, name="host_coverage", probe=_probe_v27)
+async def _apply_v27(db: aiosqlite.Connection) -> None:
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS coverage_gaps ("
+        "started REAL NOT NULL, ended REAL NOT NULL, cause TEXT NOT NULL)"
+    )
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS coverage_checkpoint ("
+        "id INTEGER PRIMARY KEY CHECK(id=1), seen REAL NOT NULL, clean INTEGER NOT NULL)"
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
+        (27, datetime.now(UTC).isoformat()),
+    )
+
+
+_SERVICE_FIELDS = {
+    "decoys": {
+        "depth": "INTEGER CHECK(depth BETWEEN 0 AND 5)",
+        "fidelity_tier": "TEXT",
+        "gate_reason": "TEXT",
+        "fidelity_checked": "TEXT",
+    },
+    "decoy_connections": {
+        "http_method": "TEXT",
+        "user_agent": "TEXT",
+        "host_header": "TEXT",
+        "duration_ms": "INTEGER",
+        "bytes_in": "INTEGER",
+        "bytes_out": "INTEGER",
+    },
+}
+
+
+async def _probe_service_fields(db: aiosqlite.Connection) -> list[str]:
+    missing = []
+    for table, columns in _SERVICE_FIELDS.items():
+        missing.extend(await _need_columns(db, table, tuple(columns)))
+    return missing
+
+
+@_migration(
+    version=DEPTH_VERSION,
+    name="local_service_details" if DEPTH_VERSION >= 9000 else "service_details",
+    probe=_probe_service_fields,
+)
+async def _apply_service_fields(db: aiosqlite.Connection) -> None:
+    for table, columns in _SERVICE_FIELDS.items():
+        for name, declaration in columns.items():
+            if not await _column_exists(db, table, name):
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+
+
+async def _probe_schedule(db: aiosqlite.Connection) -> list[str]:
+    missing = await _need_columns(db, "capture_schedule", ("device_id", "started_at"))
+    missing += await _need_columns(db, "service_captures", ("pair_matches",))
+    keys = await db.execute_fetchall("PRAGMA foreign_key_list(capture_schedule)")
+    if not any(k[2:5] == ("devices", "device_id", "id") and k[6] == "CASCADE" for k in keys):
+        missing.append("cascade capture_schedule.device_id")
+    return missing
+
+
+@_migration(
+    version=SCHEDULE_VERSION,
+    name="local_capture_schedule" if SCHEDULE_VERSION >= 9000 else "capture_schedule",
+    probe=_probe_schedule,
+)
+async def _apply_schedule(db: aiosqlite.Connection) -> None:
+    if not await _column_exists(db, "service_captures", "pair_matches"):
+        await db.execute("ALTER TABLE service_captures ADD COLUMN pair_matches INTEGER")
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS capture_schedule (
+            device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+            started_at TEXT NOT NULL
+        )"""
+    )
+
+
+_CLIENT_COLUMNS = ("tls_sni", "ssh_client_ident", "tool_guess", "request_headers_json")
+
+
+async def _probe_client(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "decoy_connections", _CLIENT_COLUMNS)
+
+
+@_migration(
+    version=CLIENT_VERSION,
+    name="local_client_metadata" if CLIENT_VERSION >= 9000 else "client_metadata",
+    probe=_probe_client,
+)
+async def _apply_client(db: aiosqlite.Connection) -> None:
+    for field in _CLIENT_COLUMNS:
+        if not await _column_exists(db, "decoy_connections", field):
+            await db.execute(f"ALTER TABLE decoy_connections ADD COLUMN {field} TEXT")
+
+
+_REPLY_COLUMNS = ("reply_ip", "reply_mac", "udp_checked", "echo_checked")
+
+
+async def _probe_replies(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "host_observations", _REPLY_COLUMNS)
+
+
+@_migration(
+    version=REPLIES_VERSION,
+    name="local_host_replies" if REPLIES_VERSION >= 9000 else "host_replies",
+    probe=_probe_replies,
+)
+async def _apply_replies(db: aiosqlite.Connection) -> None:
+    for field in _REPLY_COLUMNS:
+        if not await _column_exists(db, "host_observations", field):
+            await db.execute(f"ALTER TABLE host_observations ADD COLUMN {field} TEXT")
+
+
+async def _probe_attempt(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "decoy_connections", ("http_auth_present",))
+
+
+@_migration(
+    version=ATTEMPT_VERSION,
+    name="local_http_attempt" if ATTEMPT_VERSION >= 9000 else "http_attempt",
+    probe=_probe_attempt,
+)
+async def _apply_attempt(db: aiosqlite.Connection) -> None:
+    if not await _column_exists(db, "decoy_connections", "http_auth_present"):
+        await db.execute(
+            "ALTER TABLE decoy_connections ADD COLUMN http_auth_present "
+            "INTEGER CHECK(http_auth_present IN (0,1))"
+        )
+
+
+async def _probe_policy(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "host_observations", ("policy_ip", "policy_checked"))
+
+
+@_migration(
+    version=POLICY_VERSION,
+    name="local_host_policy" if POLICY_VERSION >= 9000 else "host_policy",
+    probe=_probe_policy,
+)
+async def _apply_policy(db: aiosqlite.Connection) -> None:
+    for field in ("policy_ip", "policy_checked"):
+        if not await _column_exists(db, "host_observations", field):
+            await db.execute(f"ALTER TABLE host_observations ADD COLUMN {field} TEXT")
+
+
+async def _probe_captures(db: aiosqlite.Connection) -> list[str]:
+    missing = await _need_columns(db, "service_captures", (
+        "id", "device_id", "source_ip", "port", "transport", "probe", "sample",
+        "request_bytes", "response_bytes", "response_sha256", "volatile_spans",
+        "ok", "captured_at", "attempted_at",
+    ))
+    missing += await _need_columns(db, "host_observations", (
+        "device_id", "closed_tcp", "closed_udp", "answers_echo", "ttl",
+        "rtt_ms_p50", "rtt_ms_p95", "mdns_records_json", "observed_at",
+    ))
+    for table in ("service_captures", "host_observations"):
+        keys = await db.execute_fetchall(f"PRAGMA foreign_key_list({table})")
+        if not any(k[2:5] == ("devices", "device_id", "id") and k[6] == "CASCADE" for k in keys):
+            missing.append(f"cascade {table}.device_id")
+    missing += await _need_indexes(db, "idx_capture_sample")
+    return missing
+
+
+@_migration(
+    version=CAPTURES_VERSION,
+    name="local_service_captures" if CAPTURES_VERSION >= 9000 else "service_captures",
+    probe=_probe_captures,
+)
+async def _apply_captures(db: aiosqlite.Connection) -> None:
+    await execute_script(db, """
+        CREATE TABLE IF NOT EXISTS service_captures (
+            id INTEGER PRIMARY KEY,
+            device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            source_ip TEXT NOT NULL,
+            port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+            transport TEXT NOT NULL CHECK(transport IN ('tcp','udp')),
+            probe TEXT NOT NULL CHECK(length(probe) BETWEEN 1 AND 2048),
+            sample INTEGER NOT NULL CHECK(sample IN (1,2)),
+            request_bytes BLOB,
+            response_bytes BLOB CHECK(length(response_bytes) <= 262144),
+            response_sha256 TEXT,
+            volatile_spans TEXT,
+            ok INTEGER NOT NULL CHECK(ok IN (0,1)),
+            captured_at TEXT,
+            attempted_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_capture_sample
+            ON service_captures(device_id,port,transport,probe,sample);
+        CREATE TABLE IF NOT EXISTS host_observations (
+            device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+            closed_tcp TEXT, closed_udp TEXT, answers_echo INTEGER, ttl INTEGER,
+            rtt_ms_p50 REAL, rtt_ms_p95 REAL, mdns_records_json TEXT, observed_at TEXT NOT NULL
+        );
+    """)
+
+
 # Ordered list of migration functions. Index 0 = migration to version 1.
 _MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _apply_v1),
@@ -3589,6 +3807,14 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (24, _apply_v24),
     (25, _apply_v25),
     (26, _apply_v26),
+    (27, _apply_v27),
+    (CAPTURES_VERSION, _apply_captures),
+    (DEPTH_VERSION, _apply_service_fields),
+    (POLICY_VERSION, _apply_policy),
+    (ATTEMPT_VERSION, _apply_attempt),
+    (REPLIES_VERSION, _apply_replies),
+    (CLIENT_VERSION, _apply_client),
+    (SCHEDULE_VERSION, _apply_schedule),
 ]
 
 

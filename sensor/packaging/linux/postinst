@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+state=/run/squirrelops-package
+sensor=squirrelops-sensor.service
+restore_service() {
+    systemctl daemon-reload
+    status=$(systemctl is-enabled "$sensor" 2>/dev/null || true)
+    case "$status" in
+        masked|masked-runtime) echo "Leaving masked sensor stopped." ;;
+        *)
+            if [ -f "$state/fresh" ] || { [ "$1" = abort-remove ] && [ -f "$state/enabled" ]; }; then
+                systemctl enable "$sensor"
+            elif [ "$1" = abort-remove ] && [ -f "$state/runtime" ]; then
+                systemctl enable --runtime "$sensor"
+            fi
+            # Older test packages stopped the sensor without recording intent.
+            if [ -f "$state/running" ] || [ -f "$state/fresh" ] ||
+                { [ ! -d "$state" ] && [ "$1" = configure ] && [ "$status" = enabled ]; }; then
+                systemctl start "$sensor"
+            fi
+            ;;
+    esac
+    if [ -d "$state" ]; then
+        rm -f "$state/running" "$state/runtime" "$state/enabled" "$state/fresh"
+        rmdir "$state"
+    fi
+}
+case "$1" in
+    abort-upgrade|abort-remove|abort-deconfigure) restore_service "$1"; exit 0 ;;
+    configure)
+        # A reboot during first configuration clears the volatile intent.
+        if [ -z "${2:-}" ] && [ ! -d "$state" ]; then
+            install -d -m 700 "$state"
+            touch "$state/fresh"
+        fi
+        ;;
+    *) exit 0 ;;
+esac
+if ! getent passwd squirrelops >/dev/null; then
+    adduser --system --group --no-create-home --home /var/lib/squirrelops \
+        --shell /usr/sbin/nologin squirrelops
+fi
+[ "$(id -u squirrelops)" -gt 0 ] && [ "$(id -gn squirrelops)" = squirrelops ] &&
+    [ "$(getent passwd squirrelops | cut -d: -f6,7)" = /var/lib/squirrelops:/usr/sbin/nologin ] ||
+    { echo "Conflicting squirrelops service account" >&2; exit 1; }
+install -d -m 755 /etc/squirrelops
+if [ ! -e /etc/squirrelops/lan.conf ]; then
+    tmp=$(mktemp /etc/squirrelops/lan.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli detect-lan >"$tmp"
+    mv "$tmp" /etc/squirrelops/lan.conf
+fi
+systemd-tmpfiles --create squirrelops.conf
+restore_service configure
+echo "Open SquirrelOps Home on another Mac on this LAN. Run sudo squirrelops setup-key and enter the key."

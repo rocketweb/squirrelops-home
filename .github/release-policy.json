@@ -1,8 +1,8 @@
 {
   "schema_version": 3,
   "linux_release": {
-    "mode": "blocked",
-    "reviewed_at": null
+    "mode": "native-deb-reviewed",
+    "reviewed_at": "2026-12-17T20:10:11Z"
   },
   "tag_bypass_user_id": 247222255,
   "release_environment": {

@@ -8,6 +8,8 @@ public struct PairingView: View {
     let sensor: PairingManager.DiscoveredSensor
     let onComplete: () -> Void
 
+    @State private var challenge: PairingManager.LocalChallenge?
+    @State private var preparing = true
     @State private var codeText: String = ""
     @State private var isPairing = false
     @State private var errorMessage: String?
@@ -35,7 +37,9 @@ public struct PairingView: View {
         VStack(spacing: Spacing.lg) {
             Spacer()
 
-            if isPairing {
+            if preparing {
+                ProgressView("Preparing setup…")
+            } else if isPairing {
                 pairingProgressContent
             } else {
                 codeEntryContent
@@ -44,14 +48,14 @@ public struct PairingView: View {
             Spacer()
         }
         .padding(Spacing.xl)
-        .onAppear {
-            NSApp.activate(ignoringOtherApps: true)
-            if let window = NSApp.windows.first(where: { $0.isVisible }) {
-                window.makeKey()
+        .task(id: sensor.id) {
+            do {
+                challenge = try await pairingManager.prepareLocalRecovery(for: sensor)
+            } catch {
+                errorMessage = error.localizedDescription
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                isFieldFocused = true
-            }
+            guard !Task.isCancelled else { return }
+            preparing = false
         }
     }
 
@@ -67,18 +71,23 @@ public struct PairingView: View {
                 .font(Typography.h2)
                 .foregroundStyle(Theme.textPrimary(colorScheme))
 
-            Text("Enter the one-time setup key displayed on your sensor.")
+            Text(challenge == nil
+                ? "Enter the one-time setup key from this sensor."
+                : "Get a fresh setup key on this Mac now. See Help for the recovery command.")
                 .font(Typography.body)
                 .foregroundStyle(Theme.textSecondary(colorScheme))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
 
             codeInputFields
+                .onAppear { isFieldFocused = true }
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(Typography.bodySmall)
                     .foregroundStyle(Theme.statusError(colorScheme))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 400)
             }
 
             Button {
@@ -152,15 +161,19 @@ public struct PairingView: View {
     // MARK: - Actions
 
     private func performPairing() async {
+        guard !isPairing else { return }
         isPairing = true
         errorMessage = nil
 
         do {
-            _ = try await pairingManager.pair(sensor: sensor, code: codeText.uppercased())
+            let prepared = challenge
+            challenge = nil
+            _ = try await pairingManager.pair(sensor: sensor, code: codeText.uppercased(), prepared: prepared)
             onComplete()
         } catch {
             isPairing = false
-            errorMessage = "Pairing failed: \(error.localizedDescription)"
+            codeText = ""
+            errorMessage = error.localizedDescription
         }
     }
 }

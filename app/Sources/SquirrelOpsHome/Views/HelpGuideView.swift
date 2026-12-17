@@ -34,6 +34,10 @@ enum HelpGuideContent {
                     "Choose Build Local Sensor for the sensor installed by the SquirrelOps Home package. The signed app enrolls automatically and stores its private key in macOS Keychain. Choose Connect to Another Sensor for a sensor elsewhere on your trusted network, then select it and enter its one-time setup key."
                 ),
                 .init(
+                    "Switch sensors",
+                    "Open the sensor menu at the bottom of the dashboard sidebar. Choose Add Sensor to pair another sensor, or select a saved one to switch. This Mac identifies the local sensor. You can switch even if the current sensor is offline. The dashboard, menu bar and Mac notifications follow your selection. Other sensors keep monitoring. The app remembers your last selection and checks each sensor’s own app lock."
+                ),
+                .init(
                     "Recover with the packaged Mac setup key",
                     "Normal local setup does not need a setup key. If automatic enrollment cannot finish, choose Use Setup Key. Open Terminal and run:\n\nsudo -u _squirrelops /Library/SquirrelOps/sensor/python/bin/python3 -m squirrelops_home_sensor --config /Library/SquirrelOps/sensor/config.yaml --show-pairing-code\n\nmacOS asks for an administrator password. The 20-character key expires after 10 minutes or after it is used. If it expired, run sudo launchctl kickstart -k system/com.squirrelops.sensor, then retrieve it again."
                 ),
@@ -121,7 +125,7 @@ enum HelpGuideContent {
                 ),
                 .init(
                     "macOS notifications",
-                    "Enable macOS Notifications in Settings and choose a minimum severity. The first time, macOS asks for permission. New qualifying alerts appear as standard Notification Center banners with sound, even while the dashboard is behind other windows.",
+                    "In Settings, select Alerts, enable macOS Notifications and choose a minimum severity. The first time, macOS asks for permission. New qualifying alerts appear as standard Notification Center banners with sound, even while the dashboard is behind other windows.",
                     bullets: [
                         "Click a SquirrelOps notification to open the Alerts view.",
                         "Silence for 1 Hour suppresses menu-bar escalation, critical dialogs, and macOS notifications.",
@@ -355,11 +359,15 @@ enum HelpGuideContent {
             summary: "Control resources, alerts, integrations, appearance, the app lock, and updates.",
             blocks: [
                 .init(
-                    "Resource profiles",
-                    "Lite minimizes resource use, Standard balances coverage and load, and Full enables the broadest supported analysis. Apply a profile only when the sensor has enough CPU and memory."
+                    "General",
+                    "Choose a light or dark appearance, follow the system setting, set up App lock, or check for software updates."
                 ),
                 .init(
-                    "Alert methods",
+                    "Sensor",
+                    "Check the sensor address, uptime and versions here. Lite minimizes resource use, Standard balances coverage and load, and Full enables the broadest supported analysis. Apply a profile only when the sensor has enough CPU and memory."
+                ),
+                .init(
+                    "Alerts",
                     "Configure macOS notifications, menu bar alerts, Slack, the Automation Webhook, and Home Assistant Events independently. Minimum Severity limits each method.",
                     bullets: [
                         "Slack posts alert summaries to a channel through an incoming webhook. Enabling Include Device Identifiers sends MAC addresses and device IDs outside your network. With it off, no MAC address appears in a Slack message and the summary carries no IP address; each reads [hidden].",
@@ -368,12 +376,16 @@ enum HelpGuideContent {
                     ]
                 ),
                 .init(
-                    "Router Guard",
-                    "Lists what the sensor accepts as your router, DHCP server, DNS resolvers, and IPv6 routers. A value pinned on first use has a Confirm button. Check it against your router's label or admin page before confirming."
+                    "Integrations",
+                    "Connect Home Assistant here, then choose which events to send under Alerts. With Standard or Full selected under Sensor, you can also configure an AI provider."
+                ),
+                .init(
+                    "Protection",
+                    "Set device matching and credential filenames here. Router Guard lists what the sensor accepts as your router, DHCP server, DNS resolvers, and IPv6 routers. A value pinned on first use has a Confirm button. Check it against your router's label or admin page before confirming."
                 ),
                 .init(
                     "Updates",
-                    "The Home distribution, macOS app, and sensor have independent versions. Settings shows all three. Compatibility uses the sensor API protocol rather than requiring matching version numbers. Check for Updates compares the installed Home distribution with the latest home-v release. Verify downloaded packages and release attestations before installation."
+                    "The Home distribution, macOS app, and sensor have independent versions. Select Sensor in Settings to see all three. Compatibility uses the sensor API protocol rather than requiring matching version numbers. Check for Updates compares the installed Home distribution with the latest home-v release. Verify downloaded packages and release attestations before installation."
                 ),
             ]
         ),
@@ -385,12 +397,16 @@ enum HelpGuideContent {
             blocks: [
                 .init(
                     "Set it up",
-                    "In Settings under App Lock, click Set Up next to Touch ID, or click Add Security Key, name the key, and touch it when asked. Then turn on Require Touch ID or a security key to open SquirrelOps Home.",
+                    "In Settings, select General. Under App lock, click Set Up next to Touch ID, or click Add Security Key, name the key, and touch it when asked. Then turn on Lock SquirrelOps Home on this Mac.",
                     bullets: [
                         "Any FIDO2 security key connected by USB works. NFC, Bluetooth, and older U2F-only keys do not.",
                         "Set a PIN on your key. A key with no PIN and no fingerprint reader unlocks the app with a touch alone.",
                         "There is no password fallback, so enroll more than one method if you can, such as Touch ID and a key, or two keys.",
                     ]
+                ),
+                .init(
+                    "Unlock the app",
+                    "If you set up only Touch ID or only security keys, the prompt opens automatically when the lock screen comes forward. If you use both, choose a method. Canceling leaves the app locked. Use the button on the lock screen to try again."
                 ),
                 .init(
                     "When it locks",
@@ -408,7 +424,7 @@ enum HelpGuideContent {
                 ),
                 .init(
                     "Reset This Mac",
-                    "If you lose your key or Touch ID stops working, choose Reset This Mac on the lock screen. It removes this Mac's pairing with the sensor and its lock settings, and the app returns to pairing. A sensor on another machine needs its setup key; a sensor on this Mac pairs automatically. Nothing on the sensor is lost.",
+                    "If you lose your key or Touch ID stops working, choose Reset This Mac on the lock screen. It removes the selected pairing and its lock settings. The app opens the previous sensor or returns to setup if no pairings remain. To add a remote sensor again, use its setup key. Nothing on the sensor is lost.",
                     bullets: [
                         "The lock settings are signed with this Mac's pairing key. If they are deleted or edited, the app does not open unlocked and does not connect to the sensor. Reset This Mac, pair again, and set the lock up again.",
                     ]
@@ -504,7 +520,7 @@ enum HelpGuideContent {
             ),
             .init(
                 "Turn it on",
-                "Detect name poisoning, under Tripwires in Settings, is off by default because it adds a small amount of network traffic from the sensor. Turning it on needs no sensor restart, but the first check can be hours later.",
+                "Detect name poisoning, under Settings > Protection > Tripwires, is off by default because it adds a small amount of network traffic from the sensor. Turning it on needs no sensor restart, but the first check can be hours later.",
                 bullets: [
                     "The sensor confirms a finding before it alerts, so an alert can take a day or more to appear after a device starts answering.",
                 ]

@@ -1,0 +1,34 @@
+[Unit]
+Description=SquirrelOps Home network helper
+Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service
+PartOf=squirrelops-sensor.service
+
+[Service]
+User=root
+RuntimeDirectory=squirrelops-helper
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/xtables.lock
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+ExecStart=/opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.privileged.linux_sidecar
+ExecStopPost=/opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.privileged.linux_sidecar --cleanup
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+WorkingDirectory=/opt/squirrelops
+Environment=SQUIRRELOPS_NATIVE=1
+Environment=SQUIRRELOPS_NETWORK_HELPER_SOCKET=/run/squirrelops-helper/network-helper.sock
+EnvironmentFile=/etc/squirrelops/lan.conf
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90

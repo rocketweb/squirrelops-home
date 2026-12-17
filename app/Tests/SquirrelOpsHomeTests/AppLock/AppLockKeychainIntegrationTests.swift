@@ -31,7 +31,7 @@ struct AppLockKeychainIntegrationTests {
         }
     }
 
-    private func makeFixture() throws -> Fixture {
+    private func makeFixture(host: String = "192.0.2.44") throws -> Fixture {
         let credential = "applock-test-\(UUID().uuidString.lowercased())"
         let account = "io.squirrelops.home.paired-sensor.test.\(UUID().uuidString)"
         let keyLabel = "io.squirrelops.home.key.\(credential)"
@@ -48,11 +48,36 @@ struct AppLockKeychainIntegrationTests {
         let sensor = PairingManager.PairedSensor(
             id: 41,
             name: "Integration sensor",
-            baseURL: URL(string: "https://192.0.2.44:8443")!,
+            baseURL: URL(string: "https://\(host):8443")!,
             certFingerprint: "sha256:" + String(repeating: "0f", count: 32),
             credentialIdentifier: credential
         )
         return Fixture(sensor: sensor, account: account, notBefore: notBefore)
+    }
+
+    @Test("Two real Keychain identities keep separate locks and survive switching")
+    func switchRealIdentities() throws {
+        let local = try makeFixture(host: "localhost")
+        defer { local.cleanUp() }
+        let remote = try makeFixture()
+        defer { remote.cleanUp() }
+        let store = local.store
+        try store.sealNewPairing(local.sensor)
+        var configuration = AppLockConfiguration()
+        configuration.securityKeys = [AppLockFixtures.securityKey()]
+        configuration.enabled = true
+        let saved = try store.save(configuration, for: local.sensor)
+        try store.activate(remote.sensor, from: local.sensor, adding: true)
+        #expect(try local.storedSensor() == remote.sensor)
+        #expect(store.evaluate() == .open(remote.sensor))
+        try store.activate(local.sensor, from: remote.sensor, adding: false)
+        #expect(store.evaluate() == .locked(local.sensor, saved))
+        try store.resetThisMac(sensor: local.sensor)
+        #expect(store.evaluate() == .open(remote.sensor))
+        #expect(try store.savedSensors() == [remote.sensor])
+        #expect(throws: AppLockIdentityError.missing) {
+            _ = try KeychainAppLockIdentity(sensor: local.sensor)
+        }
     }
 
     @Test("The Keychain identity signs with the private key and reads notBefore")

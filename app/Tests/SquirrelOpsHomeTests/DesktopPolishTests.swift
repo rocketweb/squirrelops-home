@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 import Testing
 
@@ -6,6 +7,9 @@ import Testing
 
 /// An offline rendering fixture. No pairing, Keychain access or live sensor requests.
 private final class DesktopPreviewClient: SensorClientProtocol, Sendable {
+    private let writes = OSAllocatedUnfairLock(initialState: 0)
+    var writeCount: Int { writes.withLock { $0 } }
+
     func request<T: Decodable>(_ endpoint: Endpoint) async throws -> T {
         let value: any Encodable
         switch endpoint.path {
@@ -30,8 +34,19 @@ private final class DesktopPreviewClient: SensorClientProtocol, Sendable {
             value = [ServiceProfileSummary(id: 1, deviceId: 1, ipAddress: "192.168.1.10", port: 22,
                 protocol_: "tcp", serviceName: "SSH", httpStatus: nil, httpServerHeader: nil,
                 tlsCn: nil, protocolVersion: "OpenSSH", scoutedAt: "2026-09-26T07:00:00Z")]
+        case "/network/pins":
+            value = NetworkPinsResponse(pins: [
+                NetworkPin(kind: "gateway", value: .object([
+                    "ip": .string("192.0.2.1"), "mac": .string("00:00:5e:00:53:01"),
+                ]), acceptedAt: "2026-12-01T00:00:00Z", confirmed: false)
+            ])
         case "/config":
-            value = ["profile": AnyCodableValue.string("standard")]
+            value = [
+                "profile": AnyCodableValue.string("standard"),
+                "credential_filename": .string("accounts.txt"),
+                "fingerprint": .object(["auto_approve_threshold": .double(0.90)]),
+                "home_assistant": .object(["enabled": .bool(true), "url": .string("http://192.0.2.9:8123")]),
+            ]
         case "/alerts/1":
             value = AlertDetail(id: 1, incidentId: nil, alertType: "decoy.trip", severity: "high",
                 title: "SMB file access on engineering-build-archive-workstation.local",
@@ -44,6 +59,7 @@ private final class DesktopPreviewClient: SensorClientProtocol, Sendable {
     }
 
     func request(_ endpoint: Endpoint) async throws {
+        writes.withLock { $0 += 1 }
         throw SensorClientError.connectionFailed("Offline UI fixture does not allow writes")
     }
 }
@@ -130,6 +146,65 @@ struct DesktopPolishTests {
     }
 
     @MainActor
+    private func previewLock() -> AppLockController {
+        let keychain = InMemoryAppLockKeychain()
+        let identity = SoftwareIdentity()
+        return AppLockController(
+            store: AppLockStore(
+                keychain: keychain,
+                identityProvider: { _ in identity },
+                deletePairingCredentials: { _ in try keychain.deletePairingRecord() }
+            ),
+            biometrics: FakeBiometrics(),
+            securityKeys: SecurityKeyAuthenticator(source: FakeDeviceSource([]))
+        )
+    }
+
+    @MainActor
+    @Test("Settings categories render at narrow and regular widths without writing configuration")
+    func settingsMatrix() async throws {
+        let output = ProcessInfo.processInfo.environment["SQUIRRELOPS_DESKTOP_UI_OUTPUT"]
+        if let output { try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true) }
+        FontRegistration.registerAllFonts()
+        let client = DesktopPreviewClient()
+        for page in SettingsPage.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                let state = PreviewData.populatedAppState()
+                state.sensorClient = client
+                let size = NSSize(width: scheme == .dark ? 520 : 880, height: 800)
+                if page == .protection { state.openRouterGuardSettings() }
+                let root = SettingsView(appState: state, initialPage: page == .protection ? .general : page)
+                    .environment(previewLock())
+                    .environment(\.colorScheme, scheme)
+                    .frame(width: size.width, height: size.height)
+                let host = NSHostingView(rootView: root)
+                host.frame = NSRect(origin: .zero, size: size)
+                let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                defer { window.close() }
+                window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                window.contentView = host
+                host.layoutSubtreeIfNeeded()
+                // Keep each debounced field mounted past the one-second save delay once.
+                let hasDrafts = page == .protection || page == .integrations || page == .alerts
+                try await Task.sleep(for: .milliseconds(hasDrafts && scheme == .light ? 1_250 : 180))
+                host.layoutSubtreeIfNeeded()
+                #expect(state.pendingSettingsAnchor == nil)
+                #expect(host.fittingSize.width <= size.width)
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                #expect(data.count > 10_000)
+                if let output {
+                    let filename = "pane-\(page.rawValue)-\(scheme).png"
+                    try data.write(to: URL(fileURLWithPath: output).appendingPathComponent(filename))
+                }
+            }
+        }
+        #expect(client.writeCount == 0)
+    }
+
+    @MainActor
     @Test("All six screens render at minimum, default and wide window sizes")
     func screenMatrix() async throws {
         let output = ProcessInfo.processInfo.environment["SQUIRRELOPS_DESKTOP_UI_OUTPUT"]
@@ -143,6 +218,7 @@ struct DesktopPolishTests {
                     state.sensorClient = DesktopPreviewClient()
                     state.selectedDashboardSection = section
                     let root = DashboardView(appState: state)
+                        .environment(previewLock())
                         .environment(\.colorScheme, scheme)
                         .frame(width: size.width, height: size.height)
                     let host = NSHostingView(rootView: root)

@@ -15,6 +15,8 @@ extension DashboardSection {
 
 struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppLockController.self) private var lock: AppLockController?
+    @State private var confirmRepair = false
     @Bindable var appState: AppState
 
     var body: some View {
@@ -41,8 +43,14 @@ struct DashboardView: View {
                 .font(Typography.body)
                 .foregroundStyle(.black)
             Spacer()
-            Button("Re-pair") {
-                appState.onRepairRequested?()
+            Button("Re-pair…") { confirmRepair = true }
+            .confirmationDialog(
+                "Remove this pairing?", isPresented: $confirmRepair, titleVisibility: .visible
+            ) {
+                Button("Remove Pairing", role: .destructive) { appState.onRepairRequested?() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the selected sensor and its app lock from this Mac. If another sensor is saved, use Add Sensor to pair this one again.")
             }
             .buttonStyle(.borderedProminent)
             .tint(.black.opacity(0.2))
@@ -73,15 +81,45 @@ struct DashboardView: View {
             id: \.self,
             selection: $appState.selectedDashboardSection
         ) { item in
-            Label {
-                Text(item.rawValue)
-                    .font(.system(size: 13))
-            } icon: {
+            let selected = appState.selectedDashboardSection == item
+            let count = badgeCount(for: item)
+            HStack(spacing: Spacing.sm) {
                 Image(systemName: item.icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+                Text(item.rawValue)
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                Spacer(minLength: 0)
+                if count > 0 {
+                    Text(count.formatted())
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.primary.opacity(0.10), in: Capsule())
+                        .accessibilityLabel("\(count) unread")
+                }
             }
-            .badge(badgeCount(for: item))
+            .foregroundStyle(selected ? Color.white : Theme.textPrimary(colorScheme))
+            .padding(.horizontal, Spacing.sm)
+            .frame(height: 34)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: Spacing.radiusMd)
+                        .fill(Theme.accentDefault(colorScheme))
+                        .padding(.horizontal, -6)
+                }
+            }
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .listRowInsets(EdgeInsets())
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let lock, let current = appState.pairedSensor {
+                SensorSwitcher(lock: lock, current: current)
+            }
+        }
         .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
     }
 

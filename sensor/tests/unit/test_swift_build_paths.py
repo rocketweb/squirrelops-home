@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -66,6 +67,21 @@ def run_builder(builder, *args):
         ["/bin/bash", str(app / "build-app.sh"), *args],
         cwd=app.parent, env=env, text=True, capture_output=True,
     )
+
+
+def test_debug_keychain_is_stable_on_lookup_and_isolated_on_rebuild(builder):
+    _, products, _ = builder
+    marker = products / "SquirrelOpsHome.app/Contents/Resources/com.squirrelops.local-test-build"
+
+    first = run_builder(builder)
+    assert first.returncode == 0, first.stdout + first.stderr
+    original = UUID(marker.read_text().strip())
+    assert run_builder(builder, "--print-bundle-path").returncode == 0
+    assert UUID(marker.read_text().strip()) == original
+
+    second = run_builder(builder)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert UUID(marker.read_text().strip()) != original
 
 
 def test_bundle_uses_swift_reported_products_not_stale_legacy_output(builder):

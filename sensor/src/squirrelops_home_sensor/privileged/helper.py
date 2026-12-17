@@ -24,6 +24,7 @@ from typing import Any
 
 import defusedxml.ElementTree as ET
 
+from squirrelops_home_sensor.network.host_policy import HostPolicy
 from squirrelops_home_sensor.subprocess_security import (
     UntrustedExecutableError,
     trusted_executable,
@@ -125,8 +126,12 @@ class PrivilegedOperations(ABC):
         return True
 
     async def lan_context(self) -> dict[str, str]:
-        """Read the macOS helper-selected physical LAN before sensor startup."""
-        raise NotImplementedError("Helper LAN discovery is only supported on macOS")
+        """Read the helper-selected physical LAN before sensor startup."""
+        raise NotImplementedError("Helper LAN discovery is unavailable")
+
+    async def host_status(self) -> dict[str, Any]:
+        """Read the Linux host route, readiness and firewall state."""
+        raise NotImplementedError("Host status requires the Linux helper")
 
     async def observe_network_identity(self) -> dict[str, Any]:
         """Router Guard observations from the Linux network helper.
@@ -320,6 +325,9 @@ class LinuxPrivilegedOps(PrivilegedOperations):
     """Host-side implementation used only by the constrained Linux helper."""
 
     def __init__(self) -> None:
+        self.iptables = "iptables"
+        self.interface: str | None = None
+        self.native = False
         self._dns_queries: list[DNSQuery] = []
         self._sniff_task: asyncio.Task | None = None
         self._sniffing = False
@@ -339,7 +347,8 @@ class LinuxPrivilegedOps(PrivilegedOperations):
         # the identity-conflict check (and Router Guard's gateway check) look
         # for; with the default, a spoofer racing the real owner was either
         # reported as a change or not at all. It changes nothing that is sent.
-        answered, _ = srp(arp_request, timeout=3, verbose=False, multi=True)
+        options: dict[str, Any] = {"iface": self.interface} if self.interface else {}
+        answered, _ = srp(arp_request, timeout=3, verbose=False, multi=True, **options)
 
         results: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
@@ -530,6 +539,17 @@ class LinuxPrivilegedOps(PrivilegedOperations):
             rules,
             protected_endpoints or [],
         )
+        if self.native:
+            # Native self-tests reach the backend via lo. Only permit the
+            # local connection and its replies on the isolated /32 address.
+            for rule in rules:
+                ip = rule["to_ip"]
+                port = rule["to_port"]
+                filter_rules[:0] = [
+                    f"-A {_MIMIC_CHAIN} -i lo -p tcp -d {ip} --dport {port} -j ACCEPT",
+                    f"-A {_MIMIC_CHAIN} -i lo -p tcp -s {ip} --sport {port} "
+                    "-m conntrack --ctstate ESTABLISHED -j ACCEPT",
+                ]
         return await self._apply_iptables_transaction(
             nat_rules=nat_rules,
             filter_rules=filter_rules,
@@ -612,10 +632,22 @@ class LinuxPrivilegedOps(PrivilegedOperations):
                     f"-A {_MIMIC_CHAIN} -p tcp -d {endpoint_ip} "
                     f"--dport {port} -j ACCEPT"
                 )
-            filter_rules.append(
-                f"-A {_MIMIC_CHAIN} -p icmp -d {endpoint_ip} "
-                "--icmp-type echo-request -j ACCEPT"
-            )
+            policy = HostPolicy.parse(endpoint["policy"]) if "policy" in endpoint else HostPolicy()
+            if policy.echo:
+                filter_rules.append(
+                    f"-A {_MIMIC_CHAIN} -p icmp -d {endpoint_ip} "
+                    "--icmp-type echo-request -j ACCEPT"
+                )
+            if policy.tcp == "reset":
+                filter_rules.append(
+                    f"-A {_MIMIC_CHAIN} -p tcp -d {endpoint_ip} "
+                    "-j REJECT --reject-with tcp-reset"
+                )
+            if policy.udp == "unreachable":
+                filter_rules.append(
+                    f"-A {_MIMIC_CHAIN} -p udp -d {endpoint_ip} "
+                    "-j REJECT --reject-with icmp-port-unreachable"
+                )
             filter_rules.append(
                 f"-A {_MIMIC_CHAIN} -d {endpoint_ip} -j DROP"
             )
@@ -937,11 +969,20 @@ class LinuxPrivilegedOps(PrivilegedOperations):
             for index in range(len(tokens) - 1)
         )
 
+    async def owned_snapshot(self) -> tuple[_OwnedIptablesState, ...]:
+        states = []
+        for table in ("filter", "nat"):
+            snapshot = await self._capture_iptables_table(table)
+            if snapshot is None:
+                raise RuntimeError(f"Cannot read {table} rules")
+            states.append(self._parse_owned_iptables_state(snapshot, table=table))
+        return tuple(states)
+
     async def _capture_iptables_table(self, table: str) -> str | None:
         """Capture a table so its owned subset can be inspected."""
         try:
             proc = await asyncio.create_subprocess_exec(
-                trusted_executable("iptables-save"),
+                trusted_executable(f"{self.iptables}-save"),
                 "-t",
                 table,
                 stdout=asyncio.subprocess.PIPE,
@@ -955,6 +996,9 @@ class LinuxPrivilegedOps(PrivilegedOperations):
                     stderr.decode(errors="replace").strip(),
                 )
                 return None
+            if not stdout.strip() and self.iptables == "iptables-nft":
+                # nft has no table until the first rule is created.
+                return f"*{table}\nCOMMIT\n"
             return stdout.decode()
         except UntrustedExecutableError:
             logger.critical(
@@ -971,7 +1015,7 @@ class LinuxPrivilegedOps(PrivilegedOperations):
     async def _run_iptables_restore(self, payload: str, *, test: bool) -> bool:
         """Validate or apply an owned-only iptables-restore payload."""
         try:
-            binary = trusted_executable("iptables-restore")
+            binary = trusted_executable(f"{self.iptables}-restore")
         except UntrustedExecutableError:
             # Deliberately ahead of the operational handler below. Running an
             # untrusted iptables-restore as root is not a degraded mode, and

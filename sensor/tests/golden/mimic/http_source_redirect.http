@@ -1,0 +1,6 @@
+HTTP/1.1 307 Temporary Redirect
+server: lighttpd/1.4.59
+location: http://127.0.0.1/login
+Content-Length: 0
+Connection: close
+

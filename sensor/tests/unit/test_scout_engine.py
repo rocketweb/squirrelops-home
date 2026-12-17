@@ -8,7 +8,7 @@ import aiosqlite
 import httpx
 import pytest
 
-from squirrelops_home_sensor.db.coordinator import connect_database
+from squirrelops_home_sensor.db.coordinator import connect_database, transaction
 from squirrelops_home_sensor.scouts.engine import (
     ScoutEngine,
     ServiceProfile,
@@ -526,6 +526,22 @@ class TestScoutEnginePersistence:
         assert profiles[0].port == 80
         assert profiles[0].http_status == 200
         assert profiles[0].http_server_header == "gunicorn"
+
+    @pytest.mark.asyncio
+    async def test_singleton_exclusion_covers_all_services(self, db) -> None:
+        engine = ScoutEngine(db=db, max_concurrent=5)
+        for device in (1, 2):
+            for port in (80, 8080):
+                await engine._persist_profile(ServiceProfile(
+                    device_id=device, ip_address=f"192.0.2.{device}", port=port,
+                    http_status=200, scouted_at="2026-01-01T00:00:00Z",
+                    http_server_header="Home Assistant" if device == 1 and port == 8080 else None,
+                ))
+        candidates = await engine.get_mimic_candidates(count=5)
+        assert [p.device_id for p in candidates] == [2, 2]
+        async with transaction(db):
+            await db.execute("UPDATE devices SET device_type='router' WHERE id=2")
+        assert await engine.get_mimic_candidates(count=5) == []
 
     @pytest.mark.asyncio
     async def test_get_mimic_candidates_prioritizes_smart_home(self, db) -> None:

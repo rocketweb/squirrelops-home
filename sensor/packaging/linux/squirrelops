@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${1:-}" in
+    status|doctor) ;;
+    setup-key)
+        [ "$(id -u)" = 0 ] || { echo "Run sudo squirrelops setup-key" >&2; exit 1; }
+        systemctl is-active --quiet squirrelops-sensor.service || { echo "Sensor is stopped" >&2; exit 1; }
+        exec /usr/sbin/runuser -u squirrelops -- /usr/bin/env -i PATH="$PATH" \
+            SQUIRRELOPS_NATIVE=1 /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli setup-key ;;
+    *) echo "usage: squirrelops status|doctor|setup-key" >&2; exit 2 ;;
+esac
+export SQUIRRELOPS_NATIVE=1
+exec /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli "$@"

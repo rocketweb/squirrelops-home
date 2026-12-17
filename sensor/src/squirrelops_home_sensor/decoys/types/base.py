@@ -12,6 +12,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
 
+from squirrelops_home_sensor.decoys.markers import MarkerIndex
+from squirrelops_home_sensor.decoys.session import Session
+
 
 @dataclasses.dataclass(frozen=True)
 class DecoyConnectionEvent:
@@ -40,6 +43,9 @@ class DecoyConnectionEvent:
     intruder_intent: str | None = None
     narrative_stage: int | None = None
     interaction_type: str | None = None
+    session: Session | None = dataclasses.field(default=None, repr=False, compare=False)
+    # A later request on the same HTTP connection can add a marker trip.
+    continuation: bool = False
 
 
 class BaseDecoy(ABC):
@@ -68,6 +74,7 @@ class BaseDecoy(ABC):
         self.port = port
         self.bind_address = bind_address
         self.decoy_type = decoy_type
+        self.marker_index: MarkerIndex | None = None
         self._on_connection: Callable[[DecoyConnectionEvent], None] | None = None
 
     @property

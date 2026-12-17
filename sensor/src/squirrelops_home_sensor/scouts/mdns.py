@@ -112,6 +112,7 @@ def generate_mimic_hostname(
     existing_hostnames: Iterable[str] = (),
     suggested_names: Iterable[str] = (),
     allow_identifiers: bool | None = None,
+    installation_id: str = "",
 ) -> str:
     """Generate a deterministic, plausible, collision-free hostname.
 
@@ -128,7 +129,9 @@ def generate_mimic_hostname(
     device_category:
         Device type category for prefix selection.
     virtual_ip:
-        The virtual IP address (used as deterministic seed).
+        The virtual IP address.
+    installation_id:
+        Stable local identifier for independent ordering on different sensors.
     """
     stable_token = hashlib.blake2s(
         virtual_ip.encode("utf-8"),
@@ -141,7 +144,7 @@ def generate_mimic_hostname(
         observed.append(str(mdns_name))
     existing = {
         label
-        for value in existing_hostnames
+        for value in observed
         if (label := _normalize_hostname_label(value)) is not None
     }
     if allow_identifiers is None:
@@ -155,9 +158,18 @@ def generate_mimic_hostname(
     ordered_category = (
         category_choices[category_offset:] + category_choices[:category_offset]
     )
-    deterministic = list(
-        dict.fromkeys(ordered_category + _GENERAL_HOSTNAME_CHOICES)
-    )
+    general = _GENERAL_HOSTNAME_CHOICES
+    if installation_id:
+        def rank(label: str) -> bytes:
+            return hashlib.blake2s(
+                f"{installation_id}\0{virtual_ip}\0{label}".encode(),
+                digest_size=16,
+                usedforsecurity=False,
+            ).digest()
+
+        ordered_category = sorted(category_choices, key=rank)
+        general = sorted(general, key=rank)
+    deterministic = list(dict.fromkeys(ordered_category + general))
 
     compounds = [
         f"{modifier}-{base}"
@@ -325,6 +337,7 @@ class MimicMDNSAdvertiser:
         service_type: str | None,
         hostname: str,
         instance_name: str | None = None,
+        properties: dict[str, str] | None = None,
     ) -> bool:
         """Register an mDNS service for a mimic decoy.
 
@@ -346,16 +359,15 @@ class MimicMDNSAdvertiser:
             if service_type is None:
                 return False
             return await self._helper.register_mdns(
-                registration_id=f"mimic:{decoy_id}:{port}",
+                # Retain the helper's per-host unregister prefix, but avoid
+                # replacing another service advertised on the same socket.
+                registration_id=f"mimic:{decoy_id}:{port}:{service_type.encode().hex()}",
                 virtual_ip=virtual_ip,
                 port=port,
                 service_type=service_type,
                 hostname=hostname,
                 instance_name=instance_name or hostname,
-                properties=self._properties_for(
-                    service_type=service_type,
-                    hostname=hostname,
-                ),
+                properties=properties or {},
             )
 
         if self._zeroconf is None:
@@ -374,10 +386,7 @@ class MimicMDNSAdvertiser:
             addresses=[ip_bytes],
             port=port,
             server=fqdn,
-            properties=self._properties_for(
-                service_type=service_type,
-                hostname=hostname,
-            ),
+            properties=properties or {},
         )
 
         try:
@@ -394,39 +403,6 @@ class MimicMDNSAdvertiser:
                 decoy_id, exc,
             )
             return False
-
-    @staticmethod
-    def _properties_for(
-        *,
-        service_type: str,
-        hostname: str,
-    ) -> dict[str, str]:
-        """Return a small credible TXT set for the advertised protocol."""
-        if service_type == "_ipp._tcp":
-            return {
-                "txtvers": "1",
-                "qtotal": "1",
-                "rp": "ipp/print",
-                "ty": "Network Printer",
-                "product": "(Network Printer)",
-                "pdl": "application/pdf,image/urf",
-            }
-        if service_type in {"_http._tcp", "_https._tcp"}:
-            return {"path": "/"}
-        if service_type == "_pdl-datastream._tcp":
-            return {"ty": "Network Printer", "product": "(Network Printer)"}
-        if service_type == "_plexmediasvr._tcp":
-            stable_id = hashlib.blake2s(
-                hostname.encode("utf-8"),
-                digest_size=8,
-                usedforsecurity=False,
-            ).hexdigest()
-            return {
-                "name": hostname,
-                "machineIdentifier": stable_id,
-                "version": "1.41.0",
-            }
-        return {}
 
     async def unregister(self, decoy_id: int) -> None:
         """Unregister all mDNS services for a mimic decoy."""

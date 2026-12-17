@@ -410,6 +410,41 @@ class TestScanConnection:
         assert rows[1]["read_at"] is None
 
     @pytest.mark.asyncio
+    async def test_local_measurements_and_marker_origin(self, handler, bus, db):
+        from squirrelops_home_sensor.db import queries as q
+        from squirrelops_home_sensor.decoys.session import Session, TripPayload
+
+        now = "2026-03-02T00:00:00Z"
+        first, second = [
+            await q.insert_decoy(
+                db, name="Test", decoy_type="mimic", bind_address=f"192.0.2.{i}",
+                port=8080, created_at=now, updated_at=now,
+            ) for i in (1, 2)
+        ]
+        await q.insert_planted_credential(
+            db, credential_type="password", credential_value="synthetic:test",
+            planted_location="/test", created_at=now, decoy_id=first,
+        )
+        session = Session(bytes_in=12, bytes_out=34)
+        session.http("GET", {"host": "192.0.2.2", "user-agent": "curl/8.0 extra"},
+                     "192.0.2.2", None)
+        session.finish()
+        payload = TripPayload({
+            "source_ip": "192.0.2.3", "source_port": 1234, "dest_port": 8080,
+            "protocol": "tcp", "timestamp": now, "decoy_id": second,
+            "credential_used": "synthetic:test",
+        }, session)
+        await bus.deliver("decoy.trip", payload)
+        await bus.deliver("decoy.credential_trip", dict(payload))
+        rows = await db.execute_fetchall(
+            "SELECT http_method,user_agent,bytes_in,bytes_out FROM decoy_connections WHERE self_test=0"
+        )
+        assert tuple(rows[0]) == ("GET", "curl/8.0", 12, 34)
+        alerts = await db.execute_fetchall("SELECT title FROM home_alerts")
+        assert alerts[0][0] == f"Credential from decoy {first} used on decoy {second}"
+        assert "curl" not in json.dumps(bus.published)
+
+    @pytest.mark.asyncio
     async def test_credential_connection_creates_only_critical_alert(
         self, handler, bus, db,
     ):

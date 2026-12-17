@@ -121,7 +121,7 @@ public final class SensorConnectionService: @unchecked Sendable {
             try Task.checkCancellation()
         } catch {
             guard !Task.isCancelled else { return }
-            if await localSensorProbe() {
+            if SensorWaitStatus.isLocal(baseURL), await localSensorProbe() {
                 // A sensor that starts listening between the failed request
                 // and the probe answers the probe too. Ask again with the
                 // pairing before deciding it does not match.

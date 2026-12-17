@@ -8,23 +8,27 @@ struct MetricCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
-            HStack(alignment: .top, spacing: Spacing.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
                 Image(systemName: icon)
                     .font(.system(size: 14))
-                    .foregroundStyle(Theme.textTertiary(colorScheme))
-                Text(title.uppercased())
-                    .font(Typography.caption)
-                    .tracking(Typography.captionTracking)
-                    .foregroundStyle(Theme.textTertiary(colorScheme))
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary(colorScheme))
             }
-            .frame(minHeight: 30, alignment: .top)
+            .frame(minHeight: 32, alignment: .top)
             Text(value)
-                .font(Typography.h3)
+                .font(Typography.h3.monospacedDigit())
                 .foregroundStyle(Theme.textPrimary(colorScheme))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Spacing.md)
         .background(Theme.backgroundSecondary(colorScheme))
         .cornerRadius(Spacing.radiusLg)
+        .overlay {
+            RoundedRectangle(cornerRadius: Spacing.radiusLg)
+                .strokeBorder(Theme.borderDefault(colorScheme))
+        }
+        .accessibilityElement(children: .combine)
     }
 }

@@ -184,6 +184,44 @@ struct PairingManagerTests {
         #expect(client.callLog[1] == "verify")
     }
 
+    @Test("Local recovery refreshes the setup key before entry and reuses that challenge")
+    func preparedLocalPairing() async throws {
+        let client = MockPairingClient()
+        client.challengeResponse = ChallengeResponse(
+            challenge: String(repeating: "ab", count: 32), sensorId: "local", sensorName: "Local Sensor"
+        )
+        client.verifyError = SensorClientError.badResponse(statusCode: 403)
+        let manager = PairingManager(client: client)
+        let local = PairingManager.DiscoveredSensor(
+            name: "Local Sensor", endpoint: .hostPort(host: "127.0.0.1", port: 8443),
+            host: "127.0.0.1", port: 8443
+        )
+        let result = try await manager.prepareLocalRecovery(for: local)
+        let prepared = try #require(result)
+        #expect(client.callLog == ["challenge"])
+        #expect(prepared.response(for: prepared.url, now: prepared.started + .seconds(270)) == nil)
+        #expect(prepared.response(for: URL(string: "https://127.0.0.1:8444")!) == nil)
+        do {
+            _ = try await manager.pair(sensor: local, code: "fixture", prepared: prepared)
+            Issue.record("Expected rejection of the test key")
+        } catch PairingError.setupKeyRejected {
+            #expect(client.callLog == ["challenge", "verify"])
+        }
+    }
+
+    @Test("Showing the key field for a remote sensor does not start a local recovery session")
+    func remoteDoesNotPreflight() async throws {
+        let client = MockPairingClient()
+        let manager = PairingManager(client: client)
+        let remote = PairingManager.DiscoveredSensor(
+            name: "Remote Sensor", endpoint: .hostPort(host: "192.0.2.10", port: 8443),
+            host: "192.0.2.10", port: 8443
+        )
+        let prepared = try await manager.prepareLocalRecovery(for: remote)
+        #expect(prepared == nil)
+        #expect(client.callLog.isEmpty)
+    }
+
     @Test("pair() with wrong code fails at verify step (mock 401)")
     func pairWithWrongCodeFailsAtVerify() async throws {
         let client = MockPairingClient()
@@ -225,6 +263,11 @@ struct PairingManagerTests {
 
     @Test("unpair() calls DELETE endpoint and removes Keychain entries")
     func unpairCallsDeleteAndCleansKeychain() async throws {
+        let account = useIsolatedPairedSensorAccount()
+        defer {
+            try? KeychainStore.deletePassword(account: account)
+            PairingManager.pairedSensorAccountOverride = nil
+        }
         let client = MockPairingClient()
         let manager = PairingManager(client: client)
         let sensorId = 42
@@ -232,25 +275,15 @@ struct PairingManagerTests {
         let pairedSensor = PairingManager.PairedSensor(
             id: sensorId, name: "Test Sensor",
             baseURL: URL(string: "https://192.168.1.50:8443")!,
-            certFingerprint: "sha256:test"
+            certFingerprint: "sha256:test", credentialIdentifier: UUID().uuidString
         )
 
-        // Store test data that unpair should clean up
-        let caLabel = "io.squirrelops.home.ca.\(sensorId)"
-        let clientLabel = "io.squirrelops.home.client.\(sensorId)"
-        try KeychainStore.storePassword("test-ca-data", account: caLabel)
-        try KeychainStore.storePassword("test-client-data", account: clientLabel)
-
+        try PairingManager.savePairedSensor(pairedSensor)
         try await manager.unpair(sensor: pairedSensor)
 
         #expect(client.callLog == ["unpair:\(sensorId)"])
 
-        // Verify Keychain entries removed - unpair uses deleteCertificate (cert service)
-        // but we stored with storePassword (default service). The deleteCertificate
-        // call won't find these items, so instead verify unpair was called correctly.
-        // Clean up our test data manually.
-        try? KeychainStore.deletePassword(account: caLabel)
-        try? KeychainStore.deletePassword(account: clientLabel)
+        #expect(PairingManager.loadPairedSensor() == nil)
     }
 
     @Test("Initial state is idle")
@@ -332,6 +365,11 @@ struct PairingManagerTests {
 
     @Test("unpair() sets state to idle after success")
     func unpairSetsStateToIdle() async throws {
+        let account = useIsolatedPairedSensorAccount()
+        defer {
+            try? KeychainStore.deletePassword(account: account)
+            PairingManager.pairedSensorAccountOverride = nil
+        }
         let client = MockPairingClient()
         let manager = PairingManager(client: client)
 
@@ -339,9 +377,10 @@ struct PairingManagerTests {
             id: 99,
             name: "Sensor",
             baseURL: URL(string: "https://10.0.0.1:8443")!,
-            certFingerprint: "sha256:abc"
+            certFingerprint: "sha256:abc", credentialIdentifier: UUID().uuidString
         )
 
+        try PairingManager.savePairedSensor(pairedSensor)
         try await manager.unpair(sensor: pairedSensor)
 
         if case .idle = manager.state {

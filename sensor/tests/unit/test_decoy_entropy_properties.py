@@ -152,12 +152,19 @@ def _string_literals(path: Path) -> list[tuple[int, str]]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+            found.append((node.lineno, node.value.decode("latin1")))
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             found.append((node.lineno, node.value))
     return found
 
 
-@pytest.mark.parametrize("module", ["file_share.py", "dev_server.py", "home_assistant.py"])
+@pytest.mark.parametrize("module", [
+    "file_share.py", "dev_server.py", "home_assistant.py", "mimic.py",
+    *[str(Path(decoy_types.__file__).parents[1] / module)
+      for module in ("tls_shape.py", "tls_identity.py", "profile.py")],
+    *[str(path) for path in sorted((Path(decoy_types.__file__).parents[2] / "scouts").rglob("*.py"))],
+], ids=lambda module: Path(module).name)
 def test_decoy_modules_carry_no_wire_identity_literals(module: str) -> None:
     path = Path(decoy_types.__file__).parent / module
     offenders = [
@@ -204,3 +211,49 @@ def test_dev_server_env_template_values_are_not_shared_across_installs() -> None
         env = _dev_server_env(seed)
         assert not has_legacy_env_template(env)
         assert "sentry.io/123456" not in env
+
+
+async def test_mimic_identity_varies_across_seeds_and_agrees_across_services():
+    """Hold protocol bytes fixed. Compare just the source identifiers on each wire."""
+    from squirrelops_home_sensor.decoys.profile import derive_key
+    from squirrelops_home_sensor.scanner.bonjour import ServiceRecord
+    from squirrelops_home_sensor.scouts import responders as r
+    from squirrelops_home_sensor.scouts.captures import ROOT
+    from squirrelops_home_sensor.scouts.fidelity import _round_trip
+    from squirrelops_home_sensor.scouts.identity import HostIdentity
+    from squirrelops_home_sensor.scouts.replay import Resource
+    from tests.integration.test_response_exchange import FTP, RTSP, make_endpoint
+
+    mac = "00:00:5e:00:53:0a"
+    uuid = "296367dd-f7c0-413b-855c-773b67f0bdd1"
+    record = ServiceRecord.parse("_http._tcp", 80, {"uuid": uuid, "deviceid": mac})
+    tokens = f"serial:ABC12345 uuid:{uuid} {mac}"
+    ftp = FTP | {r.FTP_SYST: f"215 {tokens}\r\n".encode()}
+    rtsp = RTSP | {r.DESCRIBE: RTSP[r.DESCRIBE].replace(b"test", tokens.encode())}
+    root = {ROOT: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n" + tokens.encode()}
+    distinct = defaultdict(set)
+    for seed in SEEDS:
+        identity = HostIdentity(derive_key(seed, "host", "1"), mac)
+        props = record.publish(identity)
+        for surface, material, request in (
+            ("http", root, b"GET / HTTP/1.1\r\n\r\n"),
+            ("ftp", ftp, b"SYST\r\nQUIT\r\n"),
+            ("rtsp", rtsp, b"DESCRIBE * RTSP/1.0\r\nCSeq: 2\r\n\r\n"),
+        ):
+            endpoint = make_endpoint([])
+            endpoint.identity = identity
+            if surface == "http":
+                endpoint.routes = {"/": {"path": "/"}}
+            endpoint.resources = {k: Resource(v, ()) for k, v in material.items()}
+            await endpoint.start()
+            try:
+                reply = await _round_trip(endpoint.bind_port, request)
+            finally:
+                await endpoint.stop()
+            assert identity.rewrite(tokens).encode() in reply
+            assert props["uuid"].encode() in reply and props["deviceid"].encode() in reply
+            assert all(value.encode() not in reply for value in ("ABC12345", uuid, mac))
+            for field in identity.rewrite(tokens).split():
+                distinct[(surface, field.split(":")[0])].add(field)
+    assert len(distinct) == 9
+    assert all(len(values) == len(SEEDS) for values in distinct.values())

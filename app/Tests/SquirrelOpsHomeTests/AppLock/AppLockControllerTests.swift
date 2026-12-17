@@ -146,6 +146,38 @@ struct AppLockControllerTests {
         #expect(controller.lastError == nil)
     }
 
+    @Test("Automatic Touch ID waits for focus and offers once per lock, even after cancellation")
+    func automaticTouchID() async throws {
+        let controller = try await lockedWithTouchID()
+        #expect(controller.takeAutomaticUnlock(isActive: false) == nil)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .touchID)
+        biometrics.result = .failure(.cancelled)
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .locked)
+        #expect(controller.takeAutomaticUnlock(isActive: false) == nil)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+        biometrics.result = .success(())
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .unlocked)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+        controller.lock(.manual)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .touchID)
+    }
+
+    @Test("No automatic method for unpaired, tampered or unavailable lock state")
+    func automaticPromptRequiresValidLock() async throws {
+        let empty = makeController()
+        empty.evaluate()
+        #expect(empty.takeAutomaticUnlock(isActive: true) == nil)
+        let controller = try await lockedWithTouchID()
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        controller.evaluate()
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+        keychain.failReads = -25308
+        controller.evaluate()
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
+    }
+
     @Test("A failed or cancelled Touch ID prompt leaves the app locked")
     func touchIDFailure() async throws {
         let controller = try await lockedWithTouchID()
@@ -232,6 +264,8 @@ struct AppLockControllerTests {
         let controller = makeController(keys: [key])
         controller.evaluate()
         #expect(controller.state == .locked)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .securityKey)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
         await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
         #expect(controller.state == .unlocked)
         #expect(try makeStore().loadConfiguration(for: sensor)?.securityKeys.first?.signCount == 3)
@@ -343,12 +377,19 @@ struct AppLockControllerTests {
         try await setup.addSecurityKey(name: "Desk key", interaction: ScriptedInteraction())
         try await setup.setEnabled(true)
 
+        let choice = makeController(keys: [key])
+        choice.evaluate()
+        #expect(choice.unlockMethods == [.touchID, .securityKey])
+        #expect(choice.takeAutomaticUnlock(isActive: true) == nil)
+        #expect(choice.singleMethod == nil)
+
         biometrics.domainState = Data([0xD9])
         let controller = makeController(keys: [key])
         controller.evaluate()
         await controller.unlockWithTouchID()
         #expect(controller.state == .locked)
         #expect(controller.unlockMethods == [.securityKey])
+        #expect(controller.takeAutomaticUnlock(isActive: true) == nil)
         await controller.unlockWithSecurityKey(interaction: ScriptedInteraction())
         #expect(controller.state == .unlocked)
         try await controller.confirmIdentity(with: .securityKey, interaction: ScriptedInteraction())
@@ -357,6 +398,119 @@ struct AppLockControllerTests {
         controller.lock(.manual)
         await controller.unlockWithTouchID()
         #expect(controller.state == .unlocked)
+    }
+
+    // MARK: Sensor selection
+
+    private func other(_ host: String) -> PairingManager.PairedSensor {
+        .init(id: sensor.id, name: sensor.name, baseURL: URL(string: "https://\(host):8443")!,
+              certFingerprint: "sha256:test", credentialIdentifier: "test-\(host)")
+    }
+
+    @Test("Local and remote pairings survive repeated switches and relaunch with colliding IDs")
+    func switchAndRelaunch() throws {
+        let store = makeStore()
+        let local = other("localhost")
+        let remote = other("second.example")
+        try store.sealNewPairing(local)
+        try store.activate(sensor, from: local, adding: true)
+        try store.activate(remote, from: sensor, adding: true)
+        let controller = makeController()
+        controller.evaluate()
+        #expect(controller.savedSensors == [remote, sensor, local])
+        var resets = 0
+        controller.onReset = { resets += 1 }
+        try controller.switchSensor(to: local)
+        try controller.switchSensor(to: local)
+        try controller.switchSensor(to: sensor)
+        #expect(resets == 2)
+        let relaunched = makeController()
+        relaunched.evaluate()
+        #expect(relaunched.sensorToConnect == sensor)
+        #expect(relaunched.savedSensors == [sensor, local, remote])
+        try relaunched.switchSensor(to: remote)
+        #expect(relaunched.sensorToConnect == remote)
+    }
+
+    @Test("Lock changes preserve all pairings and a switch clears prior confirmation")
+    func switchRelocks() async throws {
+        let store = makeStore()
+        let local = other("localhost")
+        try store.sealNewPairing(local)
+        try store.activate(sensor, from: local, adding: true)
+        let controller = makeController()
+        controller.evaluate()
+        try await controller.enrollTouchID()
+        try await controller.setEnabled(true)
+        #expect(controller.hasFreshConfirmation)
+        try controller.switchSensor(to: local)
+        #expect(controller.state == .open)
+        #expect(!controller.hasFreshConfirmation)
+        #expect(!controller.isLockEnabled)
+        try controller.switchSensor(to: sensor)
+        #expect(controller.state == .locked)
+        #expect(controller.takeAutomaticUnlock(isActive: true) == .touchID)
+        #expect(throws: AppLockControllerError.self) { try controller.switchSensor(to: local) }
+        #expect(controller.sensorToConnect == sensor)
+        await controller.unlockWithTouchID()
+        #expect(controller.state == .unlocked)
+    }
+
+    @Test("A missing lock on an inactive pairing blocks selection without dropping the active sensor")
+    func refuseBrokenTarget() async throws {
+        let controller = try await lockedWithTouchID()
+        let local = other("localhost")
+        await controller.unlockWithTouchID()
+        try makeStore().activate(local, from: sensor, adding: true)
+        controller.evaluate()
+        keychain.setLockRecord(nil, for: sensor.credentialIdentifier)
+        #expect(throws: AppLockStoreError.lockRecordInvalid) { try controller.switchSensor(to: sensor) }
+        #expect(controller.sensorToConnect == local)
+        #expect(makeStore().evaluate() == .open(local))
+    }
+
+    @Test("Failed Keychain replacement restores the active record and saved pairings")
+    func failedSwitch() throws {
+        let store = makeStore()
+        let local = other("localhost")
+        try store.sealNewPairing(sensor)
+        try store.activate(local, from: sensor, adding: true)
+        keychain.interruptNextPairingWrite = true
+        #expect(throws: AppLockStoreError.self) { try store.activate(sensor, from: local, adding: false) }
+        #expect(try store.savedSensors() == [local, sensor])
+        #expect(store.evaluate() == .open(local))
+    }
+
+    @Test("Aliased and duplicate enrollment cannot overwrite saved keys")
+    func duplicatePairings() throws {
+        let local = other("localhost")
+        #expect(throws: PairingError.self) {
+            try PairingManager.checkNewSensor(self.other("127.0.0.1").baseURL, against: [local])
+        }
+        #expect(throws: PairingError.self) {
+            try PairingManager.checkNewSensor(
+                self.other("alias.example").baseURL, identifier: self.sensor.credentialIdentifier,
+                against: [self.sensor]
+            )
+        }
+        let store = makeStore()
+        try store.sealNewPairing(local)
+        try store.activate(sensor, from: local, adding: true)
+        #expect(throws: PairingError.self) { try store.activate(local, from: self.sensor, adding: true) }
+        #expect(try store.savedSensors() == [sensor, local])
+    }
+
+    @Test("Reset removes only the active identity and rechecks the remaining lock")
+    func resetOne() async throws {
+        let controller = try await lockedWithTouchID()
+        let local = other("localhost")
+        await controller.unlockWithTouchID()
+        try makeStore().activate(local, from: sensor, adding: true)
+        controller.evaluate()
+        try controller.resetThisMac()
+        #expect(controller.savedSensors == [sensor])
+        #expect(controller.sensorToConnect == sensor)
+        #expect(controller.state == .locked)
     }
 
     // MARK: Reset

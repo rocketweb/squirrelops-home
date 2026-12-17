@@ -1756,6 +1756,62 @@ public struct DeepDecoyStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct SensorHost: Codable, Sendable {
+    public struct Readiness: Codable, Sendable {
+        public let verdict: String
+        public let connection: String
+    }
+
+    public let platform: String
+    public let architecture: String
+    public let installation: String
+    public let capabilities: [String]
+    public let readiness: Readiness?
+    public let firewallOK: Bool?
+    public let firewallRepairs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case platform, architecture, installation, capabilities, readiness
+        case firewallOK = "firewall_ok"
+        case firewallRepairs = "firewall_repairs"
+    }
+
+    var upgradeCommand: String? {
+        guard platform == "Linux" else { return nil }
+        switch installation {
+        case "native": return "sudo apt install ./squirrelops-sensor_*.deb"
+        case "compose": return "sudo bash install.sh --upgrade"
+        default: return nil
+        }
+    }
+}
+
+public struct SensorCoverage: Codable, Sendable {
+    public let days: Int
+    public let sleepSeconds: Int
+    public let gapSeconds: Int
+    public let gapCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case days
+        case sleepSeconds = "sleep_seconds"
+        case gapSeconds = "gap_seconds"
+        case gapCount = "gap_count"
+    }
+
+    private func duration(_ seconds: Int) -> String {
+        seconds < 60 ? "\(seconds) s" : "\(seconds / 3600) h \(seconds / 60 % 60) m"
+    }
+
+    var summary: String {
+        if gapCount == 0 { return "No coverage gaps recorded in the last \(days) days." }
+        if gapSeconds == sleepSeconds {
+            return "This sensor’s host slept for \(duration(sleepSeconds)) in the last \(days) days."
+        }
+        return "Coverage gaps totaled \(duration(gapSeconds)) in the last \(days) days, including \(duration(sleepSeconds)) of sleep."
+    }
+}
+
 public struct StatusResponse: Codable, Sendable {
     public let version: String?
     public let apiProtocolVersion: Int?
@@ -1771,6 +1827,8 @@ public struct StatusResponse: Codable, Sendable {
     /// When detection was last proven end to end. `nil` from a sensor that
     /// predates the tripwire self-test.
     public let tripwire: TripwireStatus?
+    public let host: SensorHost?
+    public let coverage: SensorCoverage?
 
     public init(
         profile: String,
@@ -1783,7 +1841,9 @@ public struct StatusResponse: Codable, Sendable {
         eventSeq: Int? = nil,
         deepDecoy: DeepDecoyStatus? = nil,
         alertDelivery: [AlertDeliveryStatus]? = nil,
-        tripwire: TripwireStatus? = nil
+        tripwire: TripwireStatus? = nil,
+        host: SensorHost? = nil,
+        coverage: SensorCoverage? = nil
     ) {
         self.version = version
         self.apiProtocolVersion = apiProtocolVersion
@@ -1796,6 +1856,8 @@ public struct StatusResponse: Codable, Sendable {
         self.deepDecoy = deepDecoy
         self.alertDelivery = alertDelivery
         self.tripwire = tripwire
+        self.host = host
+        self.coverage = coverage
     }
 
     /// The same status with a different profile or alert count; everything
@@ -1812,7 +1874,9 @@ public struct StatusResponse: Codable, Sendable {
             eventSeq: eventSeq,
             deepDecoy: deepDecoy,
             alertDelivery: alertDelivery,
-            tripwire: tripwire
+            tripwire: tripwire,
+            host: host,
+            coverage: coverage
         )
     }
 
@@ -1827,7 +1891,7 @@ public struct StatusResponse: Codable, Sendable {
         case eventSeq = "event_seq"
         case deepDecoy = "deep_decoy"
         case alertDelivery = "alert_delivery"
-        case tripwire
+        case tripwire, host, coverage
     }
 }
 
@@ -2168,6 +2232,20 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
     public let hostname: String?
     public let serviceProtocol: String?
     public let serviceName: String?
+    public let depth: Int?
+    public let gateReason: String?
+
+    public var responseLabel: String? {
+        switch depth {
+        case 0: return "Not listening"
+        case 1: return "Listening"
+        case 2: return "Replays first response"
+        case 3: return "Holds a conversation"
+        case 4: return "Real service"
+        case 5: return "Interactive session"
+        default: return nil
+        }
+    }
 
     public init(
         id: Int,
@@ -2183,7 +2261,9 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
         hostId: Int? = nil,
         hostname: String? = nil,
         serviceProtocol: String? = nil,
-        serviceName: String? = nil
+        serviceName: String? = nil,
+        depth: Int? = nil,
+        gateReason: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -2199,6 +2279,8 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
         self.hostname = hostname
         self.serviceProtocol = serviceProtocol
         self.serviceName = serviceName
+        self.depth = depth
+        self.gateReason = gateReason
     }
 
     public var displayHostname: String? {
@@ -2244,7 +2326,9 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
             hostId: hostId,
             hostname: hostname,
             serviceProtocol: serviceProtocol,
-            serviceName: serviceName
+            serviceName: serviceName,
+            depth: depth,
+            gateReason: gateReason
         )
     }
 
@@ -2263,7 +2347,9 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
             hostId: hostId,
             hostname: hostname,
             serviceProtocol: serviceProtocol,
-            serviceName: serviceName
+            serviceName: serviceName,
+            depth: depth,
+            gateReason: gateReason
         )
     }
 
@@ -2282,6 +2368,8 @@ public struct MimicDecoySummary: Codable, Sendable, Identifiable, Equatable, Has
         case hostname
         case serviceProtocol = "protocol"
         case serviceName = "service_name"
+        case depth
+        case gateReason = "gate_reason"
     }
 }
 
@@ -2295,6 +2383,10 @@ public struct MimicHostGroup: Sendable, Identifiable, Equatable, Hashable {
 
     public var connectionCount: Int {
         services.reduce(into: 0) { $0 += $1.connectionCount }
+    }
+
+    public var copiedCount: Int {
+        services.filter { $0.depth != 0 }.count
     }
 
     public static func grouping(_ mimics: [MimicDecoySummary]) -> [MimicHostGroup] {
@@ -2324,9 +2416,9 @@ public struct MimicHostGroup: Sendable, Identifiable, Equatable, Hashable {
     ) -> [MimicHostGroup] {
         grouping(
             mimics.filter {
-                $0.status == "active" || $0.status == "degraded"
+                $0.status == "active" || $0.status == "degraded" || $0.status == "withheld"
             }
-        )
+        ).filter { $0.copiedCount > 0 }
     }
 
     private static func groupingKey(_ mimic: MimicDecoySummary) -> String {

@@ -551,6 +551,12 @@ struct TestFromThisMacTests {
 
 @Suite("BSD probe socket")
 struct BSDProbeSocketTests {
+    @Test("Allows six seconds to connect over Wi-Fi and two seconds per read")
+    func lanTimeouts() {
+        #expect(BSDSelfTestProbeSocket.connectTimeoutMilliseconds == 6_000)
+        #expect(BSDSelfTestProbeSocket.readTimeoutMilliseconds == 2_000)
+    }
+
     @Test("Binds an ephemeral port before connecting")
     func bindsEphemeralPort() throws {
         let socket = try BSDSelfTestProbeSocketFactory().makeSocket()

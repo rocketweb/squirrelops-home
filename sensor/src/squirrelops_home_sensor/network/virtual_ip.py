@@ -9,6 +9,7 @@ active virtual IPs for self-scan exclusion.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import logging
 import time
@@ -54,7 +55,10 @@ class IPAllocator:
         sensor_ip: str,
         range_start: int = 200,
         range_end: int = 250,
+        *,
+        installation_id: str = "",
     ) -> None:
+        self._installation_id = installation_id.encode()
         self._network = ipaddress.IPv4Network(subnet, strict=False)
         self._gateway_ip = ipaddress.IPv4Address(gateway_ip)
         self._sensor_ip = ipaddress.IPv4Address(sensor_ip)
@@ -86,6 +90,13 @@ class IPAllocator:
             candidate = ipaddress.IPv4Address(base + host_part)
             if candidate in self._network and candidate not in excluded:
                 candidates.append(candidate)
+
+        if self._installation_id:
+            # Keep eligibility and ownership checks independent of placement.
+            # Sensors sharing a LAN should not race for the same first slot.
+            candidates.sort(key=lambda address: hashlib.blake2s(
+                self._installation_id + address.packed, digest_size=16, usedforsecurity=False
+            ).digest())
 
         allocated: list[str] = []
         for candidate in candidates:

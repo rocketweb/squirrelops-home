@@ -20,6 +20,7 @@ from enum import Enum
 from functools import wraps
 from typing import Any
 
+from squirrelops_home_sensor.network.host_policy import HostPolicy
 from squirrelops_home_sensor.privileged.helper import (
     HelperOutcomeUnknownError,
     PrivilegedOperations,
@@ -57,7 +58,7 @@ def _serialized_mutation(method: Any) -> Any:
 
 
 def remap_port(port: int) -> int:
-    """Return the high port a mimic endpoint should bind to.
+    """Legacy mapping for older callers. Live mimics use OS-assigned ports.
 
     Ports below 1024 are remapped to port + 10000.
     Ports 1024+ are returned unchanged.
@@ -138,6 +139,8 @@ class PortForwardManager:
         bind_ip: str,
         port_remaps: dict[int, int],
         exposed_ports: Iterable[int] | None = None,
+        *,
+        policy: HostPolicy = HostPolicy(),
     ) -> bool:
         """Add forwarding and host-isolation rules for a decoy.
 
@@ -218,6 +221,7 @@ class PortForwardManager:
         self._protected_endpoints[decoy_id] = {
             "ip": bind_ip,
             "direct_ports": list(NO_DIRECT_PORTS),
+            **policy.fields(),
         }
 
         outcome = await self._sync_outcome()
@@ -236,6 +240,24 @@ class PortForwardManager:
             outcome, context=f"after rejecting decoy {decoy_id}",
         )
         return False
+
+    @_serialized_mutation
+    async def transfer_owner(self, old: int, new: int, address: str) -> None:
+        """Rekey one host without touching the verified kernel mapping."""
+        if (
+            self._protected_endpoints.get(old, {}).get("ip") != address
+            or old not in self._rules
+            or new in self._protected_endpoints
+            or new in self._rules
+        ):
+            raise ValueError("Unexpected forwarding owner during service promotion")
+        self._protected_endpoints[new] = self._protected_endpoints.pop(old)
+        self._rules[new] = self._rules.pop(old)
+
+    @_serialized_mutation
+    async def republish(self) -> bool:
+        """Reload all private listeners after a verified alias withdrawal."""
+        return await self._sync_rules()
 
     @_serialized_mutation
     async def quarantine_endpoints(self, endpoints: dict[int, str]) -> bool:
@@ -456,6 +478,10 @@ class PortForwardManager:
             context,
             attempts,
         )
+
+    def policy_changed(self, decoy_id: int, policy: HostPolicy) -> bool:
+        endpoint = self._protected_endpoints.get(decoy_id, {})
+        return endpoint.get("policy") != policy.fields().get("policy")
 
     @property
     def active_rule_count(self) -> int:

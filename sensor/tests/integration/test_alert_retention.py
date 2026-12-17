@@ -148,6 +148,8 @@ CREATE TABLE canary_observations (
     observed_at TEXT NOT NULL
 );
 
+CREATE TABLE service_captures (captured_at TEXT, attempted_at TEXT);
+CREATE TABLE host_observations (observed_at TEXT);
 CREATE TABLE name_probe_observations (
     id INTEGER PRIMARY KEY,
     probed_at TEXT NOT NULL,

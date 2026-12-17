@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -31,14 +33,67 @@ def _server(operations: LinuxPrivilegedOps | None = None) -> LinuxNetworkHelperS
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "uid,method,read,dispatch",
+    [(10002, "ping", False, False), (0, "ping", True, True),
+     (0, "lan_context", True, False), (10001, "lan_context", True, True)],
+)
+async def test_peer_authorization_before_read(uid, method, read, dispatch):
+    server = _server()
+    reader = AsyncMock()
+    reader.readline.return_value = (
+        '{"jsonrpc":"2.0","id":1,"method":"' + method + '"}\n'
+    ).encode()
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+    with patch.object(server, "_peer_uid", return_value=uid), patch.object(
+        server, "dispatch", new=AsyncMock(return_value={})
+    ) as rpc:
+        await server._handle(reader, writer)
+    assert reader.readline.await_count == int(read)
+    assert rpc.await_count == int(dispatch)
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
+    if not read:
+        writer.write.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_ping_exposes_only_reviewed_capabilities() -> None:
     result = await _server().dispatch("ping", {})
 
     assert result == {
         "status": "ok",
         "protocol_version": 1,
-        "capabilities": [*CAPABILITIES, "name_probe", "name_listener", "network_identity"],
+        "capabilities": [*CAPABILITIES, "lan_context", "name_probe", "name_listener", "network_identity"],
     }
+
+
+@pytest.mark.asyncio
+async def test_ping_completes_while_network_operations_are_serialized() -> None:
+    server = _server()
+
+    async def request(method: str) -> dict:
+        reader = asyncio.StreamReader()
+        reader.feed_data(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}).encode() + b"\n")
+        writer = MagicMock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        await server._handle(reader, writer)
+        return json.loads(writer.write.call_args.args[0])
+
+    # Discovery can hold the dispatch lock longer than the ping deadline.
+    with patch.object(server, "_peer_uid", return_value=server.allowed_uid):
+        async with server._dispatch_lock:
+            pending = asyncio.create_task(request("arp_scan"))
+            try:
+                reply = await asyncio.wait_for(request("ping"), timeout=1)
+                assert reply["result"]["status"] == "ok"
+                assert not pending.done()
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -898,3 +953,87 @@ async def test_the_sensor_counts_and_logs_lookups_the_helper_overwrote(
     assert getattr(listener, "dropped", 0) == 44
     messages = [r.getMessage() for r in caplog.records]
     assert any("44" in message and "honey-name lookups" in message for message in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False])
+async def test_native_cleanup_releases_aliases_before_backend_discovery(tmp_path, saved):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    def make_server():
+        return LinuxNetworkHelperServer(
+            native=True,
+            socket_path=str(tmp_path / "helper"),
+            allowed_subnet="192.168.50.0/24",
+            interface="eth9",
+        )
+
+    original = make_server()
+    original._owned_aliases = {"192.168.50.200"}
+    if saved:
+        original.operations.iptables = "iptables-nft"
+    original._persist_state()
+    server = make_server()
+    if saved:
+        server.interface = "eth10"
+    server.operations.remove_ip_alias = AsyncMock(return_value=True)
+    server.operations.clear_port_forwards = AsyncMock(return_value=True)
+    with (
+        patch.object(Path, "lstat", return_value=MagicMock(st_mode=0o100600, st_uid=0)),
+        patch.object(sidecar, "alias_present", return_value=True),
+        patch.object(sidecar, "address_absent", side_effect=[False, True]),
+        patch.object(
+            sidecar, "firewall_backend", side_effect=RuntimeError("split backend")
+        ) as probe,
+    ):
+        if saved:
+            await server.cleanup()
+            probe.assert_not_called()
+            assert server.operations.iptables == "iptables-nft"
+            server.operations.clear_port_forwards.assert_awaited_once()
+            assert not server.state_path.exists()
+        else:
+            with pytest.raises(RuntimeError, match="split backend"):
+                await server.cleanup()
+            assert server.state_path.exists()
+            server.operations.clear_port_forwards.assert_not_awaited()
+    server.operations.remove_ip_alias.assert_awaited_once_with("192.168.50.200", "eth9")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("on_original", [False, True])
+async def test_cleanup_retains_protection_until_alias_absent(tmp_path, version, on_original):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    server = LinuxNetworkHelperServer(
+        native=True, socket_path=str(tmp_path / "helper"), interface="eth0",
+        allowed_subnet="192.0.2.0/24",
+    )
+    server.operations.iptables = "iptables-nft"
+    server.operations.remove_ip_alias = AsyncMock(return_value=True)
+    server.operations.clear_port_forwards = AsyncMock(return_value=True)
+    server._owned_aliases = {"192.0.2.200"}
+    payload = server._state_payload()
+    if version == 3:
+        payload.pop("interface")
+        payload["schema_version"] = 3
+    server.state_path.write_text(json.dumps(payload))
+    server.interface = "eth1"
+    with (
+        patch.object(Path, "lstat", return_value=MagicMock(st_mode=0o100600, st_uid=0)),
+        patch.object(sidecar, "alias_present", return_value=on_original),
+        patch.object(sidecar, "address_absent", return_value=False) as absent,
+    ):
+        if version == 4:
+            with pytest.raises(RuntimeError, match="previous LAN interface"):
+                server._load_state()
+        with pytest.raises(RuntimeError, match="Could not withdraw alias"):
+            await server.cleanup()
+        assert server.state_path.exists()
+        assert server.operations.remove_ip_alias.await_count == int(on_original)
+        server.operations.clear_port_forwards.assert_not_awaited()
+        absent.return_value = True
+        await server.cleanup()
+        server.operations.clear_port_forwards.assert_awaited_once()
+        assert not server.state_path.exists()

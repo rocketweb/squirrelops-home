@@ -6,7 +6,7 @@
 #   docker build --target network-helper -t squirrelops-network-helper .
 
 FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
-FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS app
+FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS app
 
 ARG VERSION=dev
 
@@ -22,7 +22,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock LICENSE NOTICE.txt ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src/ ./src/
@@ -51,7 +51,7 @@ USER root
 LABEL org.opencontainers.image.title="SquirrelOps Home Network Helper" \
       org.opencontainers.image.description="Constrained Linux network companion for SquirrelOps Home" \
       org.opencontainers.image.source="https://github.com/rocketweb/squirrelops-home" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.version="${VERSION}"
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 CMD ["/app/.venv/bin/python", "-m", "squirrelops_home_sensor.privileged.linux_sidecar", "--healthcheck"]
@@ -65,7 +65,7 @@ FROM app AS sensor
 LABEL org.opencontainers.image.title="SquirrelOps Home Sensor" \
       org.opencontainers.image.description="Unprivileged home network security sensor with constrained helper entry point" \
       org.opencontainers.image.source="https://github.com/rocketweb/squirrelops-home" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.version="${VERSION}"
 
 EXPOSE 8443

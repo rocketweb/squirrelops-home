@@ -7,7 +7,7 @@
 #   bash build-app.sh --print-bundle-path  # query an existing build, no rebuild
 #
 # Environment variables:
-#   BUILD_CONFIG  - "debug" (default) or "release"
+#   BUILD_CONFIG  - "debug" (default, isolated Keychain per build) or "release"
 #   BUILD_ARCH    - "arm64", "x86_64", or "universal" (default: current arch)
 #   SQUIRRELOPS_APP_VERSION - optional assertion; must match ../APP_VERSION
 #   SQUIRRELOPS_GUEST_BUNDLE - architecture-specific Studio Mini guest bundle
@@ -243,6 +243,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
 </dict>
 </plist>
 PLIST
+
+if [ "$BUILD_CONFIG" = "debug" ]; then
+    # Rebuilding changes the ad hoc signature. A previous build's login
+    # Keychain ACL can otherwise prompt separately for every certificate
+    # and key. Give this bundle its own namespace before signing it.
+    marker="$APP_BUNDLE/Contents/Resources/com.squirrelops.local-test-build"
+    python3 -c 'import uuid; print(uuid.uuid4())' > "$marker"
+    codesign --force --sign - "$APP_BUNDLE"
+    codesign --verify --strict --deep "$APP_BUNDLE"
+    echo "[+] Debug app uses a fresh test Keychain namespace. Reopen this bundle to reuse its pairings."
+fi
 
 echo "[+] Built: $APP_BUNDLE"
 echo ""

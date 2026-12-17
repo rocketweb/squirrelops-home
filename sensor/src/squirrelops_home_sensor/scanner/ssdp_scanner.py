@@ -33,6 +33,7 @@ SSDP_ADDR = "239.255.255.250"
 SSDP_PORT = 1900
 UPNP_NS = "urn:schemas-upnp-org:device-1-0"
 MAX_SSDP_RESPONSES = 256
+MAX_SSDP_DATAGRAM = 4096
 MAX_LOCATION_URLS = 64
 MAX_XML_BYTES = 1024 * 1024
 # A gateway usually announces one or two description documents (root and
@@ -346,7 +347,7 @@ class SSDPScanner:
                     break
                 try:
                     data, addr = await asyncio.wait_for(
-                        loop.run_in_executor(None, lambda: sock.recvfrom(4096)),
+                        loop.run_in_executor(None, lambda: sock.recvfrom(MAX_SSDP_DATAGRAM)),
                         timeout=min(remaining, 0.5),
                     )
                     responses.append((data.decode("utf-8", errors="replace"), addr[0]))

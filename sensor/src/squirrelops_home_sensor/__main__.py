@@ -54,6 +54,7 @@ from squirrelops_home_sensor.api.listener import (
     record_listener_failure,
 )
 from squirrelops_home_sensor.app import create_app  # noqa: F401 -- patched in tests
+from squirrelops_home_sensor.host import Coverage
 
 logger = logging.getLogger("squirrelops_home_sensor")
 SCAN_STOP_TIMEOUT_SECONDS = 10.0
@@ -209,11 +210,23 @@ async def resolve_runtime_network(config: dict[str, Any]) -> None:
     This is runtime-only discovery. No persisted operator settings are changed.
     A mismatched explicit configuration fails before any network publication.
     """
-    if sys.platform != "darwin":
+    linux = sys.platform == "linux" and os.environ.get("SQUIRRELOPS_NETWORK_HELPER_SOCKET")
+    if sys.platform != "darwin" and not linux:
         return
     from squirrelops_home_sensor.privileged.helper import create_privileged_ops
 
-    context = await create_privileged_ops().lan_context()
+    ops = create_privileged_ops()
+    if linux:
+        host = await ops.host_status()
+        context = host["lan"]
+        if (os.environ.get("SQUIRRELOPS_LAN_IP", context["sensor_ip"]) != context["sensor_ip"]
+                or os.environ.get("SQUIRRELOPS_LAN_SUBNET", context["subnet"]) != context["subnet"]
+                or os.environ.get("SQUIRRELOPS_NETWORK_INTERFACE", "auto") not in ("auto", context["interface"])):
+            raise RuntimeError("Installed LAN pin differs from the helper-verified LAN")
+        config["_host"] = host
+        config["_bridge"] = os.environ.get("SQUIRRELOPS_NATIVE") != "1"
+    else:
+        context = await ops.lan_context()
     network = config.setdefault("network", {})
     if (
         network.get("interface", "auto") not in ("auto", context["interface"])
@@ -500,6 +513,7 @@ def create_scan_loop(config: dict[str, Any], db: Any, event_bus: Any) -> Any:
         ),
         llm=llm,
     )
+    wrapper.coverage = wrapper._loop.coverage = Coverage(db)
     wrapper.privileged_ops = priv_ops
     wrapper.network_identity_monitor = network_identity_monitor
     return wrapper
@@ -597,6 +611,7 @@ class _ScanLoopWrapper:
 
     def __init__(self, loop: Any, *, llm: Any = None) -> None:
         self._loop = loop
+        self.coverage: Coverage | None = None
         self._llm = llm
         self._hostname_advisor_target: Any = None
         self._shutdown = asyncio.Event()
@@ -610,6 +625,8 @@ class _ScanLoopWrapper:
     def set_hostname_advisor_target(self, orchestrator: Any) -> None:
         """Share the live optional AI client with fake-host naming."""
         self._hostname_advisor_target = orchestrator
+        if hasattr(orchestrator, "bonjour_names"):
+            orchestrator.bonjour_names = lambda: self._loop.bonjour_names
         setter = getattr(orchestrator, "set_hostname_advisor", None)
         if callable(setter):
             setter(self._llm)
@@ -736,6 +753,8 @@ class _ScanLoopWrapper:
             raise
         finally:
             await self._close_classifier_clients()
+            if self.coverage is not None:
+                await self.coverage.tick(self._loop.scan_interval, clean=True)
 
 
 def create_name_probe(
@@ -936,6 +955,7 @@ def create_orchestrator(
     event_bus: Any,
     deployment_secret: bytes | None = None,
     hardware_sighting: Any | None = None,
+    marker_index: Any | None = None,
 ) -> Any:
     """Create the decoy orchestrator.
 
@@ -959,6 +979,7 @@ def create_orchestrator(
 
     return _OrchestratorWrapper(
         DecoyOrchestrator(
+            marker_index=marker_index,
             event_bus=event_bus,
             db=db,
             max_decoys=max_decoys,
@@ -967,6 +988,8 @@ def create_orchestrator(
             virtual_ip_range_start=scouts_cfg.get("virtual_ip_range_start", 200),
             virtual_ip_range_end=scouts_cfg.get("virtual_ip_range_end", 250),
             network_publisher=network_publisher,
+            bind_address=(network_publisher.listener_bind_address(sensor_ip)
+                          if "_bridge" in config else None),
             deployment_secret=deployment_secret,
             restart_max_attempts=int(decoy_cfg.get("restart_max_attempts", 3)),
             restart_window_seconds=int(decoy_cfg.get("restart_window_seconds", 300)),
@@ -982,6 +1005,8 @@ def create_scouts_subsystem(
     event_bus: Any,
     priv_ops: Any,
     hardware_sighting: Any | None = None,
+    marker_index: Any | None = None,
+    deployment_secret: bytes | None = None,
 ) -> dict[str, Any] | None:
     """Create the Squirrel Scouts subsystem (scout engine, scheduler, IP manager, mimic orchestrator).
 
@@ -1027,6 +1052,7 @@ def create_scouts_subsystem(
         sensor_ip=sensor_ip,
         range_start=scouts_cfg.get("virtual_ip_range_start", 200),
         range_end=scouts_cfg.get("virtual_ip_range_end", 250),
+        installation_id=str(config.get("sensor_id") or ""),
     )
 
     # Build virtual IP manager
@@ -1040,6 +1066,7 @@ def create_scouts_subsystem(
     # Build scout engine
     scout_engine = ScoutEngine(
         db=db,
+        deployment_secret=deployment_secret,
         max_concurrent=scouts_cfg.get("max_concurrent_probes", 20),
     )
 
@@ -1069,6 +1096,10 @@ def create_scouts_subsystem(
         socket.getfqdn(),
     }
     mimic_orchestrator = MimicOrchestrator(
+        native_host=getattr(priv_ops, "native", False) is True,
+        credential_filename=config.get("credential_filename"),
+        marker_index=marker_index,
+        deployment_secret=deployment_secret,
         scout_engine=scout_engine,
         template_generator=template_gen,
         ip_manager=ip_manager,
@@ -1078,6 +1109,7 @@ def create_scouts_subsystem(
         mdns_advertiser=mimic_mdns,
         port_forward_manager=port_fwd,
         sensor_hostnames=sensor_hostnames,
+        installation_id=str(config.get("sensor_id") or ""),
         backend_bind_address_for=priv_ops.listener_bind_address,
         hardware_sighting=hardware_sighting,
     )
@@ -1110,7 +1142,7 @@ def create_exposure_audit(
     """Build the internet exposure audit (squirrelops/docs/home-specs/2026-12-02-internet-exposure-audit.md).
 
     The audit trusts only the gateway the privileged helper verified
-    (``_lan_context``). Without one, as on the Linux deployment today, it
+    (``_lan_context``). Without one, it
     records ``no_gateway`` and sends nothing. With one, Router Guard must also
     vouch for it (``RouterGuardGatewayCheck``): while the gateway pin is
     missing, contested, or changed, the audit records ``gateway_unverified``
@@ -1330,7 +1362,7 @@ def _display_pairing_code(code: str, config: dict[str, Any]) -> None:
     if sys.stdout.isatty():
         print(banner, flush=True)
 
-    # Also log it so it appears in structured logs / journald
+    # Refresh the administrator-only recovery file without logging the key.
     key_file = _pairing_key_file(config)
     atomic_write_private_text(key_file, code + "\n")
     logger.info("Pairing setup key stored privately at %s", key_file)
@@ -1799,7 +1831,11 @@ async def run_sensor(
         )
 
         deployment_secret = await load_or_create_deployment_secret(secret_store)
+        from squirrelops_home_sensor.decoys.markers import MarkerIndex
+
+        markers = MarkerIndex(deployment_secret)
         orchestrator = create_orchestrator(
+            marker_index=markers,
             config=config,
             db=db,
             event_bus=event_bus,
@@ -1812,7 +1848,9 @@ async def run_sensor(
         # manager, mimics).
         priv_ops = scan_loop.privileged_ops
         scouts = create_scouts_subsystem(
+            marker_index=markers,
             config=config,
+            deployment_secret=deployment_secret,
             db=db,
             event_bus=event_bus,
             priv_ops=priv_ops,
@@ -1835,6 +1873,12 @@ async def run_sensor(
         from squirrelops_home_sensor.selftest.registry import ProbeRegistry
 
         probe_registry = ProbeRegistry()
+        if mimic_orchestrator is not None:
+            from squirrelops_home_sensor.decoys.deep.campaign_store import NarrativeStore
+
+            mimic_orchestrator.campaigns = NarrativeStore(
+                db, exclude_from_grading=probe_registry.expects,
+            )
         deep_orchestrator = None
         if (
             scouts is not None
@@ -2329,7 +2373,12 @@ async def run_sensor(
             )
 
         lan_watch: asyncio.Task[None] | None = None
-        if listen_plan.follows_verified_lan and listen_plan.lan_address:
+        if "_bridge" in config:
+            lan_watch = asyncio.create_task(
+                _monitor_linux_host(config, runtime, server, pairing_state),
+                name="linux-host-watch",
+            )
+        elif listen_plan.follows_verified_lan and listen_plan.lan_address:
             lan_watch = asyncio.create_task(
                 _watch_verified_lan(listen_plan.lan_address, runtime, server),
                 name="api-lan-watch",
@@ -2355,6 +2404,44 @@ async def run_sensor(
         cleanup_errors = await _cleanup_runtime(runtime)
         if cleanup_errors and not startup_or_run_failed:
             raise RuntimeError("Sensor shutdown did not complete cleanly") from cleanup_errors[0]
+
+
+async def _monitor_linux_host(config: dict, runtime: _RuntimeResources, server: Any, pairing: dict) -> None:
+    """Recheck the full route even when the old address is still assigned."""
+    from squirrelops_home_sensor.api.routes_pairing import _maybe_regenerate_code
+    from squirrelops_home_sensor.cli import write_status
+    from squirrelops_home_sensor.privileged.helper import create_privileged_ops
+
+    ops = create_privileged_ops()
+    expected = config["_lan_context"]
+    helper_id = config["_host"].get("helper_instance")
+    failures = 0
+    while True:
+        try:
+            _maybe_regenerate_code(pairing)
+            host = await ops.host_status()
+            config["_host"] = host
+            failures = 0
+            changed = host["lan"] != expected or (
+                not config["_bridge"] and host.get("helper_instance") != helper_id
+            )
+        except Exception:
+            failures += 1
+            logger.exception("Unable to revalidate the installed LAN")
+            config["_host"]["firewall_ok"] = False
+            changed = failures >= 2
+        try:
+            write_status(config)
+        except OSError:
+            logger.exception("Cannot refresh local sensor status")
+        if changed:
+            logger.error("LAN or native helper changed or is unavailable. Re-verifying on restart.")
+            runtime.exit_reason = LanAddressChangedError(
+                expected["sensor_ip"], config["_host"]["lan"]["sensor_ip"] if not failures else "unknown",
+            )
+            server.should_exit = True
+            return
+        await asyncio.sleep(30)
 
 
 async def _watch_verified_lan(

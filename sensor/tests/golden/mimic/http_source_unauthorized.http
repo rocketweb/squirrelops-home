@@ -1,0 +1,7 @@
+HTTP/1.1 401 Unauthorized
+www-authenticate: Basic realm="Storage"
+content-type: text/html
+Content-Length: 12
+Connection: close
+
+Unauthorized

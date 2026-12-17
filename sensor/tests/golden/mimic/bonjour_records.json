@@ -1,0 +1,100 @@
+[
+  {
+    "port": 21,
+    "service_name": "ftp",
+    "configured_type": null,
+    "service_type": "_ftp._tcp",
+    "txt": {}
+  },
+  {
+    "port": 22,
+    "service_name": "ssh",
+    "configured_type": null,
+    "service_type": "_ssh._tcp",
+    "txt": {}
+  },
+  {
+    "port": 80,
+    "service_name": "http",
+    "configured_type": null,
+    "service_type": "_http._tcp",
+    "txt": {}
+  },
+  {
+    "port": 443,
+    "service_name": "https",
+    "configured_type": null,
+    "service_type": "_https._tcp",
+    "txt": {}
+  },
+  {
+    "port": 445,
+    "service_name": "smb",
+    "configured_type": null,
+    "service_type": "_smb._tcp",
+    "txt": {}
+  },
+  {
+    "port": 548,
+    "service_name": "afp",
+    "configured_type": null,
+    "service_type": "_afpovertcp._tcp",
+    "txt": {}
+  },
+  {
+    "port": 554,
+    "service_name": "rtsp",
+    "configured_type": null,
+    "service_type": null,
+    "txt": null
+  },
+  {
+    "port": 631,
+    "service_name": "ipp",
+    "configured_type": null,
+    "service_type": null,
+    "txt": null
+  },
+  {
+    "port": 631,
+    "service_name": "ipp",
+    "configured_type": "_ipp._tcp",
+    "service_type": "_ipp._tcp",
+    "txt": {}
+  },
+  {
+    "port": 5900,
+    "service_name": "vnc",
+    "configured_type": null,
+    "service_type": null,
+    "txt": null
+  },
+  {
+    "port": 8080,
+    "service_name": "http-alt",
+    "configured_type": null,
+    "service_type": "_http._tcp",
+    "txt": {}
+  },
+  {
+    "port": 8123,
+    "service_name": "home-assistant",
+    "configured_type": null,
+    "service_type": "_home-assistant._tcp",
+    "txt": {}
+  },
+  {
+    "port": 9100,
+    "service_name": "jetdirect",
+    "configured_type": null,
+    "service_type": "_pdl-datastream._tcp",
+    "txt": {}
+  },
+  {
+    "port": 32400,
+    "service_name": "plex",
+    "configured_type": null,
+    "service_type": "_plexmediasvr._tcp",
+    "txt": {}
+  }
+]

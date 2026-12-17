@@ -45,12 +45,17 @@ public enum WSEventProcessor {
     private static var pendingAlertEvents: [SequencedAlert] = []
     private static var pendingDecoys: [DecoyMutation] = []
     private static var pendingSystemStatus: StatusResponse?
+    private static weak var batchOwner: AppState?
     private static var flushTask: Task<Void, Never>?
 
     /// Process a single WebSocket frame, queuing changes for batched flush.
     public static func process(_ frame: WSFrame, into state: AppState) {
         guard case .event(let seq, let eventType, let payload) = frame else { return }
 
+        if batchOwner !== state {
+            discardAllPending()
+            batchOwner = state
+        }
         switch eventType {
         case "device.new", "device.updated":
             if let device = decodeDevice(from: payload) {
@@ -143,12 +148,14 @@ public enum WSEventProcessor {
         guard flushTask == nil else { return }
         flushTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
             flushAll(into: state)
         }
     }
 
     /// Immediately flush any pending updates. Used by tests.
     public static func flushPendingUpdates(into state: AppState) {
+        guard batchOwner === state else { return }
         flushTask?.cancel()
         flushAll(into: state)
     }
@@ -156,6 +163,7 @@ public enum WSEventProcessor {
     /// Drop every queued event, for example when this Mac's pairing is reset
     /// and nothing from the old sensor session may reach the state again.
     public static func discardAllPending() {
+        batchOwner = nil
         flushTask?.cancel()
         flushTask = nil
         pendingDeviceUpdates.removeAll()
@@ -170,7 +178,8 @@ public enum WSEventProcessor {
     /// A nil sequence is used for a local REST clear, where all queued alert
     /// mutations are stale. A WebSocket marker clears only events at or before
     /// its sequence so an interleaved newer live event remains queued.
-    public static func discardPendingAlertUpdates(throughSequence: Int? = nil) {
+    public static func discardPendingAlertUpdates(throughSequence: Int? = nil, for state: AppState? = nil) {
+        if let state, batchOwner !== state { return }
         guard let throughSequence else {
             pendingAlertEvents.removeAll()
             return
@@ -182,6 +191,7 @@ public enum WSEventProcessor {
     /// Because this runs in one synchronous MainActor block, SwiftUI
     /// coalesces the @Observable notifications into a single layout pass.
     private static func flushAll(into state: AppState) {
+        guard batchOwner === state else { return }
         let deviceUpdates = pendingDeviceUpdates
         let onlineChanges = pendingOnlineChanges
         let alertEvents = pendingAlertEvents

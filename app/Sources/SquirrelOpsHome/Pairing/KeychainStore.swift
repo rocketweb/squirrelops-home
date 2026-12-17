@@ -77,7 +77,13 @@ public struct KeychainStore {
     }
 
     private static func keyApplicationTag(_ label: String) -> Data {
-        Data("io.squirrelops.home.identity.\(label)".utf8)
+        Data("\(service).identity.\(label)".utf8)
+    }
+
+    // Unlike generic passwords, certificates have no Keychain service field.
+    // Preserve the installed app's labels and isolate local test identities.
+    static func identityLabel(_ label: String, serviceName: String) -> String {
+        serviceName == productionService ? label : "\(serviceName).\(label)"
     }
 
     // MARK: - Certificate Data Operations (stored as generic password for reliability)
@@ -187,7 +193,7 @@ public struct KeychainStore {
             kSecAttrKeySizeInBits as String: 256,
             kSecAttrIsPermanent as String: true,
             kSecAttrApplicationTag as String: keyTag,
-            kSecAttrLabel as String: privateKeyLabel,
+            kSecAttrLabel as String: identityLabel(privateKeyLabel, serviceName: service),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
 
@@ -228,7 +234,7 @@ public struct KeychainStore {
 
         let certificateQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: certificateLabel,
+            kSecAttrLabel as String: identityLabel(certificateLabel, serviceName: service),
         ]
         let certificateDeleteStatus = SecItemDelete(certificateQuery as CFDictionary)
         guard certificateDeleteStatus == errSecSuccess || certificateDeleteStatus == errSecItemNotFound else {
@@ -237,7 +243,7 @@ public struct KeychainStore {
 
         let certificateAddQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: certificateLabel,
+            kSecAttrLabel as String: identityLabel(certificateLabel, serviceName: service),
             kSecValueRef as String: certificate,
         ]
         let certificateAddStatus = SecItemAdd(certificateAddQuery as CFDictionary, nil)
@@ -279,7 +285,7 @@ public struct KeychainStore {
 
         let certificateQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: certificateLabel,
+            kSecAttrLabel as String: identityLabel(certificateLabel, serviceName: service),
         ]
         let certificateStatus = SecItemDelete(certificateQuery as CFDictionary)
         if certificateStatus != errSecSuccess && certificateStatus != errSecItemNotFound {

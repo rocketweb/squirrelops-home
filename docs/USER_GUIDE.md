@@ -22,7 +22,7 @@ Cloud AI, Slack, the Automation Webhook, Home Assistant Events, and manually
 configured APNs relay delivery are optional;
 update checks contact GitHub when requested.
 
-This guide describes the Home 2.3 feature set. Home, app, and sensor versions
+This guide describes the Home 2.4 feature set. Home, app, and sensor versions
 are independent. Use the attested release document from the selected
 [Home release](https://github.com/rocketweb/squirrelops-home/releases) for exact
 component versions, package verification, and installation.
@@ -30,6 +30,12 @@ component versions, package verification, and installation.
 ---
 
 ## System Requirements
+
+### Native Linux sensor
+
+Use a dedicated, always-on 64-bit Debian-based host with systemd, amd64 or
+arm64, on your trusted LAN. The package includes its own Python runtime.
+Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
 
 ### Docker on Linux/NAS (publication on hold)
 
@@ -60,21 +66,39 @@ component versions, package verification, and installation.
 
 Intel Macs are not supported. This applies to both the app and the native
 sensor. Linux x86_64 requirements above are separate from
-macOS support; Linux publication remains on hold.
+macOS support.
 
 ---
 
 ## Installation
 
-The supported release installation is the signed macOS package.
+Install the signed Home package on the Mac. For an always-on Linux
+sensor, install the Debian package separately on the Linux host.
+
+### Pair a native Linux sensor
+
+Choose the published `sensor-vX.Y.Z` release for your Linux host from
+[GitHub Releases](https://github.com/rocketweb/squirrelops-home/releases).
+Follow the [verification steps](RELEASE_SECURITY.md#verify-a-native-linux-installer)
+and the installation instructions in the verified
+`SENSOR-RELEASE-VERIFICATION.md`. See the [Linux guide](LINUX_INSTALLER_TESTING.md)
+for network requirements, backup and recovery.
+
+Check `squirrelops status`, then run `sudo squirrelops setup-key` on
+the host. Keep the one-time key private. On the Mac, select **Connect to
+Another Sensor** during setup or **Add Sensor…** in the dashboard sidebar.
+
+Use the same menu to return to **This Mac** or a saved remote sensor. The app
+remembers the last selection. Each pairing has its own app lock settings.
+With one unlock method enabled, the app opens that prompt automatically.
 
 ### Path A: Docker on Linux/NAS
 
-Linux release installation is paused. The source architecture now isolates
+Docker release installation is paused. The source architecture now isolates
 host networking and network-administration capabilities in a constrained
 network-helper companion; the sensor itself is unprivileged. Publication
 remains blocked pending independent review and real-LAN acceptance of that
-boundary. Its presence in source does not mean a Linux release is approved.
+boundary. Its presence in source does not mean a container release is approved.
 Existing experimental operators should stop the container when it is not
 needed and follow [Release security](RELEASE_SECURITY.md) before upgrading.
 
@@ -198,6 +222,19 @@ remain separate processes with narrow permissions.
 3. Select a sensor and enter its one-time setup key
 4. The app and sensor exchange TLS certificates
 5. The setup key is invalidated and the authenticated connection opens
+
+### Switching sensors
+
+The menu at the bottom of the dashboard sidebar shows the selected sensor and
+its address. **This Mac** identifies a local sensor. Choose **Add Sensor…** to
+pair another one. If this Mac already has a local pairing, the app takes you
+straight to network discovery. Otherwise, you can choose local or remote setup.
+
+Select a saved sensor from the same menu, even when the current one is offline.
+The dashboard, menu bar and Mac notifications follow the selected sensor.
+The other sensors keep monitoring independently. The app remembers your last
+selection when you quit. Each pairing has its own app lock, so returning to a
+locked sensor requires unlocking it again.
 
 ### Finding Your Setup Key
 
@@ -1000,11 +1037,11 @@ Click a decoy card to open its detail sheet:
 
 ## Squirrel Scouts
 
-Squirrel Scouts is an advanced reconnaissance and deception subsystem that makes your network defenses significantly more convincing. It's available on **Standard** and **Full** profiles.
+Squirrel Scouts creates fake hosts from services it observes on your network. It's available on **Standard** and **Full** profiles.
 
 ### How Squirrel Scouts Works
 
-1. The **Scout Engine** probes open ports on discovered devices to collect bounded HTTP samples, TLS certificate metadata, protocol banners, and mDNS service types
+1. The **Scout Engine** collects bounded HTTP samples, TLS certificate metadata and protocol greetings. The sensor also listens for Bonjour announcements.
 2. **Fake-host templates** group the services observed on one source device under one virtual IP and hostname. Every port remains a separate service-decoy record with its own behavior and evidence.
 3. **Virtual IPs** are allocated from verified-free addresses in your subnet and published with proxy ARP. On macOS, the privileged helper independently limits candidates to offsets 200 through 250 from the observed network base. Custom sensor ranges outside that root-enforced pool fail closed.
 
@@ -1074,10 +1111,39 @@ Shows all deployed fake hosts in a card grid. Each card displays:
 - **Name:** An ordinary generated hostname, such as `automation.local`, with optional validated AI naming for some new hosts
 - **Status badge**: Active, Stopped, or Degraded
 - **Virtual IP**: The allocated IP address on your subnet
-- **Services**: Every observed port and protocol advertised by the fake host
+- **Services** shows which ports the host offers and why Scouts left any out.
 - **Hits**: Connection count (highlighted in yellow when > 0, meaning something probed the mimic)
 - **Category**: Device type being mimicked (Smart Home, Camera, NAS, Media, Printer, Router, Dev Server)
 - **Hostname**: The persistent, editable hostname used by all services in the group
+
+On the native Linux sensor, expand a host to see how each service responds.
+
+| Service label | What to expect |
+|---|---|
+| Not copied | The sensor has no supported response or its local comparison failed. There is no listener on this port. |
+| Listening | A connection can trigger an alert. The service may still be waiting for matching observations. |
+| Replays first response | The sensor checked the first reply against saved observations. |
+| Holds a conversation | The sensor checked a supported exchange, such as an HTTP challenge and a second denial. |
+
+For example, a host with four services can show three copied. The fourth
+stays in the list with its reason. You can still see past activity on that
+service. A new host waits for at least one verified response before it takes
+an address. Running Scouts twice in a row won't shorten the daily interval
+between observations. Allow at least 24 hours and the next scheduled
+check while the source device and sensor are both awake.
+
+Scouts provide partial service emulation. A service can stay at **Not
+copied** if the sensor gets an incomplete response or can’t verify a file
+the service needs. For example, a web page can depend on a style sheet
+that loads its own images.
+
+The sensor keeps a few details about a connection, such as the client
+software it recognizes and which fake host the client asked for. A client
+can report any name it likes. Treat the name as a clue when you review
+the alert.
+
+On Wi-Fi, the fake hosts share the sensor's hardware address. This Linux
+build also shares the sensor's hardware address on Ethernet.
 
 Each card has host-level **Remove** and, for stopped or degraded hosts,
 **Restart** buttons. A scheduled restart can fail partway, for example when a
@@ -1091,9 +1157,8 @@ persists across sensor restarts. A hostname can be a bare label such as
 exactly. Bonjour still advertises the corresponding single label under
 `.local`, because mDNS does not advertise the `.localdomain` namespace.
 
-The **Fill Capacity** button deploys one fake host for each eligible source that
-is not represented yet, up to the active profile ceiling. It does not create
-repeated clones of already represented sources simply to fill every slot.
+**Fill Capacity** selects up to one fake host per eligible source. The count
+can stay below the profile limit while Scouts checks the services.
 
 #### Service Profiles
 
@@ -1108,23 +1173,15 @@ Lists all collected service fingerprints in a scrollable table:
 
 ### Fake-host credential routes
 
-The mimic system adds synthetic bait files to one observed HTTP service per
-host. Without a supported HTTP route, no credential bait is planted. A generic
-mimic's SSH banner does not implement SSH negotiation or authentication, and
-its FTP banner does not implement FTP login. A source whose FTP greeting spans
-several lines gets no FTP service on its mimic. The Studio Build Mac's separate
-guest provides real SSH/SFTP and SMB.
+For new fake hosts, Scouts can add synthetic files to one HTTP service
+on a file share or development server. A file share can have a password
+file and a synthetic SSH key. A development server can have a `.env`
+file. Existing hosts keep their saved paths. Scouts leaves the device's
+login form alone.
 
-| Category | Credential Strategy |
-|----------|-------------------|
-| Smart Home | HA-style token at the generated token's bait-file path |
-| NAS / File Share | `passwords.txt` and `/.ssh/id_rsa` bait routes |
-| Dev Server | `.env` files with API keys |
-| Camera | Password pairs in `passwords.txt`; recognized when submitted through supported authentication requests |
-| Generic, Media, Printer, Router | Password pairs in `passwords.txt` on a supported HTTP service |
+A greeting on a fake host doesn't give you an SSH session or an FTP login.
+The Studio Build Mac has its own guest for SSH, SFTP and SMB.
 
-These are added text-file routes; the runtime does not insert secrets into the
-copied source page's login form, camera configuration, or JSON error response.
 Classic `.env` detection compares the generated credential value, which is
 the whole file; reuse of an individual key from that file is not guaranteed
 to be recognized. Use the exact supported bait/request format when testing.
@@ -1278,8 +1335,8 @@ PostgreSQL), so FTP, Telnet, MySQL, and PostgreSQL security insights can now
 fire. After upgrading, expect a first round of those insights on devices that
 already offered them. New-service alerts stay quiet for ports the sensor had
 not scanned before: those are learned silently. Of the newly
-scanned ports, Squirrel Scouts copies only FTP onto mimic decoys, so a mimic of
-a device that offers FTP now offers FTP too. Telnet, MySQL, PostgreSQL, and
+scanned ports, only FTP is eligible for copying. The service still has to
+pass the checks for that host. Telnet, MySQL, PostgreSQL, and
 Android Debug Bridge are not copied.
 
 Once MySQL (port 3306) is found open on a device, the sensor checks that port
@@ -1647,7 +1704,17 @@ Dismissing a grouped security alert is like saying "I've seen this, I know about
 
 ## Settings
 
-The Settings tab contains the following configuration sections.
+Select **Settings** in the sidebar, then choose a tab.
+
+| Tab | What you can change or check |
+|---|---|
+| General | Appearance, App lock and software updates on this Mac |
+| Alerts | Notification channels and minimum severity for each |
+| Protection | Router Guard, device matching, tripwires and credential decoys |
+| Integrations | Home Assistant and optional AI classification and decoy naming |
+| Sensor | Resource profile, sensor address, component versions and uptime |
+
+To switch sensors, use the sensor menu at the bottom of the sidebar. Choose a saved sensor or **Add Sensor…** to pair another one.
 
 ### Appearance
 
@@ -1655,19 +1722,17 @@ Choose between **System** (follows macOS setting), **Light**, and **Dark** appea
 
 ### App Lock
 
-An optional lock for this Mac's copy of the app. When **Require Touch ID or a
-security key to open SquirrelOps Home** is on, nobody can see the app without
-Touch ID or one of your security keys, at every launch and again after the Mac
-sleeps or the screen locks.
+Turn on **Lock SquirrelOps Home on this Mac** to require Touch ID or a
+security key when the app launches, after the Mac sleeps and when the screen locks.
 
-**Set it up.** In Settings, under **App Lock**:
+Open **Settings > General > App lock**.
 
 1. Click **Set Up** next to Touch ID and touch the sensor, or click **Add
    Security Key…**, give the key a name, and touch it when asked: once to
    create its credential and once to prove it unlocks. If the key has a PIN,
    you enter it first. If several keys are plugged in, you first touch the one
    to add. A key with its own fingerprint reader and no PIN uses that reader.
-2. Turn on **Require Touch ID or a security key to open SquirrelOps Home**. If
+2. Turn on **Lock SquirrelOps Home on this Mac**. If
    more than a minute has passed since you last confirmed with Touch ID or a
    key, confirm once more.
 
@@ -1684,9 +1749,13 @@ Adding a key that is already added is refused, before any PIN is asked for,
 however many keys you have. Removing Touch ID or a key only stops it unlocking
 SquirrelOps Home on this Mac; to use it again, set it up or add it again.
 
-**Unlock.** The lock screen shows **Unlock with Touch ID** and **Use security
-key** for the methods you set up. With a key: insert it, enter its PIN if it has
-one, and touch it. If several keys are plugged in, touch the one you want. The
+**Unlock.** If you set up only Touch ID or only security keys, the prompt opens
+automatically when the lock screen comes forward. The same applies when Settings
+asks you to confirm an App Lock change. If you use both, choose **Unlock with
+Touch ID** or **Use security key**. Canceling an unlock leaves the app locked.
+Use the button on the lock screen to try again.
+
+To use a security key, insert it, enter its PIN if it has one, and touch it. If several keys are plugged in, touch the one you want. The
 menu bar's **Unlock** brings the lock screen forward.
 
 **When it locks.** At every launch, when the Mac goes to sleep, when the screen
@@ -1722,7 +1791,8 @@ adding their own finger.
 
 **If you lose your key or Touch ID stops working.** Choose **Reset This Mac** on
 the lock screen. It deletes this Mac's pairing with the sensor and its lock
-settings, and the app returns to pairing. Pairing with a sensor on another
+settings. The app opens the last other sensor you used, or returns to setup if
+there are no other pairings. Pairing with a sensor on another
 machine needs its setup key (see [Finding Your Setup Key](#finding-your-setup-key));
 pairing with a sensor on this Mac is automatic. Nothing on the sensor is lost,
 and the old pairing stays recorded there.
@@ -2185,7 +2255,7 @@ clients do). `sudo lsof -nP -iTCP:8443 -sTCP:LISTEN` shows which.
 
 **Possible causes:**
 - **Filtered by design:** Device alerts do not fire for approved devices, and decoy activity from trusted scanners is kept as evidence without an alert. Behavioral and rejected-device-reappearance alerts are not connected to the runtime.
-- **Minimum severity:** Check each alert method's minimum severity in Settings > Alert Methods. The app sets new methods to High.
+- **Minimum severity:** Check each alert method's minimum severity in Settings > Alerts. The app sets new methods to High.
 - **Decoys haven't been deployed**: Check the Decoys tab. If no decoys are deployed, the sensor may not have found suitable ports or addresses.
 
 ### Decoy Shows "Degraded"
@@ -2275,7 +2345,7 @@ not a VPN's default-route address.
 **Symptoms:** Devices show as "Unknown Device" even in Standard mode.
 
 **Possible causes:**
-- No API key configured: go to Settings > Optional AI Device Classification and Decoy Naming and enter your API key
+- No API key configured: go to Settings > Integrations > AI classification and decoy naming and enter your API key
 - Invalid API key: the sensor falls back silently to the local signature database
 - No model configured: enter the provider's exact model identifier
 - The cloud AI endpoint is unreachable: check your internet connection
@@ -2366,9 +2436,9 @@ After pairing, app management traffic uses mutual TLS over your local network.
 |---------|-----------|-------------|----------------|
 | **Manually configured APNs relay** | Device token, alert title/body, type, and severity. Push has no Include Device Identifiers setting and never carries a MAC address; the body carries no IP address either. Nothing is sent unless both a relay URL and a device token are configured | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
 | **Cloud AI Classification and Decoy Naming** | Classification: OUI prefix, sanitized DNS and mDNS names, open port numbers, detected services, mDNS service types, and available UPnP metadata. DHCP option codes are supported if supplied, but are not collected by the current scanner. Naming: a bounded, sanitized hostname sample. No fingerprint hashes, connection destinations, device IPs, full MAC addresses, packet contents, alerts, or credentials. | Your selected cloud or custom AI provider, using your own API key | Choose **None** or switch to Lite |
-| **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alert Methods |
-| **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alert Methods |
-| **Home Assistant Events** | The same `squirrelops.alert/1` event, including source MAC and device id (the app has no toggle for this method) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alert Methods |
+| **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alerts |
+| **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alerts |
+| **Home Assistant Events** | The same `squirrelops.alert/1` event, including source MAC and device id (the app has no toggle for this method) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alerts |
 | **Update Checks** | Standard request metadata, such as your public IP address and HTTP headers | GitHub Releases API | Don't click "Check for Updates" |
 
 With LM Studio or Ollama on the local network, classification and naming data

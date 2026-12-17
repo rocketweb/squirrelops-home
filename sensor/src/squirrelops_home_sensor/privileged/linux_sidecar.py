@@ -1,7 +1,7 @@
 """Constrained Linux network-helper RPC.
 
-The normal sensor process runs without host networking or Linux capabilities.
-Only this companion process enters the host network namespace and receives
+The sensor has no Linux capabilities. Compose also isolates its network namespace.
+Only the companion receives
 ``CAP_NET_RAW`` and ``CAP_NET_ADMIN``.  The two processes communicate over a
 Unix-domain socket shared read-only with the sensor container.
 
@@ -11,7 +11,8 @@ The RPC is deliberately not a shell or arbitrary command channel:
 * Linux peer credentials must match the configured sensor UID;
 * methods and parameters are allow-listed;
 * all addresses must be inside the configured LAN subnet; and
-* packet-filter destinations are rewritten to the configured sensor address.
+* packet-filter destinations are pinned to the Compose bridge or a native
+  sensor-owned listener on the same helper-managed alias.
 """
 
 from __future__ import annotations
@@ -49,11 +50,19 @@ from squirrelops_home_sensor.decoys.name_listener import (
     QueryCollector,
 )
 from squirrelops_home_sensor.netvalidation import is_valid_ipv4
+from squirrelops_home_sensor.network.host_policy import HostPolicy
 from squirrelops_home_sensor.privileged.helper import (
     DNSQuery,
     LinuxPrivilegedOps,
     PrivilegedOperations,
     ServiceResult,
+)
+from squirrelops_home_sensor.privileged.linux_host import (
+    address_absent,
+    alias_present,
+    discover_lan,
+    firewall_backend,
+    validate_lan,
 )
 from squirrelops_home_sensor.privileged.network_identity_probe import (
     NetworkIdentityProbe,
@@ -92,7 +101,7 @@ CAPABILITIES = (
 # an older helper keeps every required feature: it has no name-probe
 # transport or name listener, and it treats a missing network identity
 # observation as unknown.
-OPTIONAL_CAPABILITIES = ("name_probe", "name_listener", "network_identity")
+OPTIONAL_CAPABILITIES = ("lan_context", "name_probe", "name_listener", "network_identity")
 MAX_NAME_PROBE_ANSWERS = 64
 MAX_CONNECT_OWN_ADDRESSES = 64
 
@@ -108,6 +117,20 @@ _WATCH_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class SidecarProtocolError(RuntimeError):
     """The helper request or response violated the constrained protocol."""
+
+
+def _reply_limit(method: str) -> int:
+    """Allow a full bounded SSDP batch without enlarging requests or other RPCs."""
+    if method == "ssdp_msearch":
+        from squirrelops_home_sensor.scanner.ssdp_scanner import (
+            MAX_SSDP_DATAGRAM,
+            MAX_SSDP_RESPONSES,
+        )
+
+        # JSON can expand each input byte into a six-byte escape. Reserve
+        # space for each IPv4 address, field names and the RPC envelope.
+        return MAX_REQUEST_BYTES + MAX_SSDP_RESPONSES * (6 * MAX_SSDP_DATAGRAM + 64)
+    return MAX_REQUEST_BYTES
 
 
 def _strict_json_loads(raw: bytes) -> dict[str, Any]:
@@ -145,6 +168,7 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
         rpc_timeout: float = RPC_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.native = os.environ.get("SQUIRRELOPS_NATIVE") == "1"
         self._socket_path = socket_path
         # The sensor's monotonic clock, which its ARP sightings are kept on.
         self._clock = clock
@@ -181,12 +205,13 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             raise ValueError("network-helper request is too large")
 
         async def exchange() -> Any:
-            reader, writer = await asyncio.open_unix_connection(self._socket_path)
+            limit = _reply_limit(method)
+            reader, writer = await asyncio.open_unix_connection(self._socket_path, limit=limit)
             try:
                 writer.write(payload)
                 await writer.drain()
                 response_line = await reader.readline()
-                if not response_line or len(response_line) > MAX_REQUEST_BYTES:
+                if not response_line.endswith(b"\n") or len(response_line) > limit:
                     raise SidecarProtocolError("invalid network-helper response size")
                 response = _strict_json_loads(response_line)
                 if (
@@ -226,10 +251,20 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
             and set(result.get("capabilities", ())) >= set(CAPABILITIES)
         )
 
+    async def host_status(self) -> dict[str, Any]:
+        result = await self._call("lan_context")
+        if not isinstance(result, dict) or not isinstance(result.get("lan"), dict):
+            raise SidecarProtocolError("Missing helper LAN context")
+        validate_lan(result["lan"])
+        return result
+
+    async def lan_context(self) -> dict[str, str]:
+        return (await self.host_status())["lan"]
+
     def listener_bind_address(self, advertised_ip: str) -> str:
-        """Bind private backends only on the fixed sensor bridge address."""
+        """Use the native alias or the fixed Compose bridge address."""
         ipaddress.IPv4Address(advertised_ip)
-        return self._sensor_ip
+        return advertised_ip if self.native else self._sensor_ip
 
     async def arp_scan(self, subnet: str) -> list[tuple[str, str]]:
         result = await self._call("arp_scan", {"subnet": subnet})
@@ -346,7 +381,7 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                     "from_ip": rule.get("from_ip"),
                     "from_port": rule.get("from_port"),
                     # The caller cannot choose a host-side forwarding target.
-                    "to_ip": self._sensor_ip,
+                    "to_ip": rule.get("from_ip") if self.native else self._sensor_ip,
                     "to_port": rule.get("to_port"),
                 }
             )
@@ -603,10 +638,20 @@ class LinuxNetworkHelperServer:
         interface: str = "auto",
         operations: LinuxPrivilegedOps | None = None,
         network_identity: NetworkIdentityProbe | None = None,
+        native: bool = False,
     ) -> None:
         if allowed_uid <= 0:
             raise ValueError("sensor UID must be non-root")
+        self.native = native
+        self._verified: dict[str, str] | None = None
+        self._expected_rules: tuple | None = None
+        self._monitor: asyncio.Task | None = None
+        self._instance_id = secrets.token_hex(16)
+        self._drift_count = 0
+        self._firewall_ok = True
         self.socket_path = Path(socket_path)
+        self._saved_backend: str | None = None
+        self._saved_interface: str | None = None
         self.state_path = self.socket_path.with_name("network-helper-state.json")
         self.allowed_uid = allowed_uid
         self.allowed_subnet = ipaddress.IPv4Network(allowed_subnet, strict=False)
@@ -713,6 +758,20 @@ class LinuxNetworkHelperServer:
                 "protocol_version": PROTOCOL_VERSION,
                 "capabilities": [*CAPABILITIES, *OPTIONAL_CAPABILITIES],
             }
+        if method == "lan_context":
+            if params:
+                raise ValueError("lan_context does not accept parameters")
+            from squirrelops_home_sensor.host import readiness
+            context = await asyncio.to_thread(discover_lan, self.interface)
+            if self.native and str(self.allowed_subnet) == context["subnet"]:
+                self._verified = context
+            return {
+                "lan": context,
+                "helper_instance": self._instance_id,
+                "readiness": await asyncio.to_thread(readiness, context["interface"]),
+                "firewall_ok": self._firewall_ok,
+                "firewall_repairs": self._drift_count,
+            }
         if method == "arp_scan":
             subnet = self._lan_subnet(params.get("subnet"))
             return [
@@ -726,19 +785,44 @@ class LinuxNetworkHelperServer:
             mask = params.get("mask", "255.255.255.255")
             if mask != "255.255.255.255":
                 raise ValueError("only host-route aliases are allowed")
+            if self.native:
+                if not self._safe_alias(ip) or len(self._owned_aliases) >= MAX_PROTECTED_ENDPOINTS:
+                    raise ValueError("Invalid native alias")
+                if ip in self._owned_aliases:
+                    return {"success": await asyncio.to_thread(alias_present, interface, ip)}
+                # Protect every alias before the address becomes reachable.
+                self._owned_aliases.add(ip)
+                if not await self._sync_forwards():
+                    self._owned_aliases.remove(ip)
+                    return {"success": False}
             success = await self.operations.add_ip_alias(ip, interface, mask)
+            if self.native and not success:
+                self._owned_aliases.discard(ip)
+                await self._sync_forwards()
             if success:
                 self._owned_aliases.add(ip)
                 self._persist_state()
             return {"success": success}
         if method == "remove_ip_alias":
             ip = self._lan_ip(params.get("ip"), "ip")
+            # A clean stop withdraws the OS address while the database
+            # retains the host identity for resume. Never delete an unknown
+            # address, even if it is in the verified subnet.
+            absent = self._verified is not None and await asyncio.to_thread(address_absent, ip)
             if ip not in self._owned_aliases:
+                if absent:
+                    return {"success": True}
                 raise ValueError("cannot remove an alias not owned by this helper")
             interface = self._effective_interface(params.get("interface"))
-            success = await self.operations.remove_ip_alias(ip, interface)
+            success = absent or await self.operations.remove_ip_alias(ip, interface)
             if success:
                 self._owned_aliases.discard(ip)
+                if self.native:
+                    self._mimic_rules = [r for r in self._mimic_rules if r["from_ip"] != ip]
+                    for endpoint in self._protected_endpoints:
+                        if endpoint["ip"] == ip:
+                            endpoint.pop("policy", None)
+                    await self._sync_forwards()
                 self._persist_state()
             return {"success": success}
         if method == "setup_port_forwards":
@@ -768,6 +852,9 @@ class LinuxNetworkHelperServer:
             port = self._port(params.get("port"), "port")
             if port < 1024:
                 raise ValueError("classic listener backends must be unprivileged")
+            if self.native:
+                # Native classic listeners already bind the verified host address.
+                return {"success": True}
             previous = self._classic_listeners.get(listener_id)
             self._classic_listeners[listener_id] = port
             success = await self._sync_forwards()
@@ -800,6 +887,8 @@ class LinuxNetworkHelperServer:
             if params:
                 raise ValueError("observe_network_identity does not accept parameters")
             interface = self._effective_interface(None)
+            if self.native and self._verified and isinstance(self.network_identity, NetworkIdentityProbe):
+                self.network_identity.limit_replies_to(self._verified["sensor_ip"])
             return await self.network_identity.observe(interface, self.allowed_subnet)
         if method == "mdns_browse":
             return await self._mdns_browse(params)
@@ -843,27 +932,39 @@ class LinuxNetworkHelperServer:
                 "to_port",
             }:
                 raise ValueError("invalid port-forward rule")
-            if rule["to_ip"] != self.sensor_ip:
+            if not self._valid_target(rule) or (
+                self.native and rule["from_ip"] not in self._owned_aliases
+            ):
                 raise ValueError("forward target must be the configured sensor")
             validated_rules.append(
                 {
                     "from_ip": self._lan_ip(rule["from_ip"], "from_ip"),
                     "from_port": self._port(rule["from_port"], "from_port"),
-                    "to_ip": self.sensor_ip,
+                    "to_ip": rule["to_ip"],
                     "to_port": self._port(rule["to_port"], "to_port"),
                 }
             )
 
         validated_endpoints: list[dict[str, Any]] = []
         for endpoint in endpoints:
-            if not isinstance(endpoint, dict) or set(endpoint) != {"ip", "direct_ports"}:
+            if not isinstance(endpoint, dict) or set(endpoint) not in (
+                {"ip", "direct_ports"}, {"ip", "direct_ports", "policy"}
+            ):
                 raise ValueError("invalid protected endpoint")
+            settings = {}
+            if "policy" in endpoint:
+                if not self.native or endpoint["ip"] not in self._owned_aliases:
+                    raise ValueError("Policy requires an owned native alias")
+                settings = HostPolicy.parse(endpoint["policy"]).fields()
             direct_ports = endpoint["direct_ports"]
+            if self.native and (direct_ports or not self._safe_alias(endpoint["ip"])):
+                raise ValueError("Native endpoints require alias isolation")
             if not isinstance(direct_ports, list):
                 raise ValueError("direct_ports must be a list")
             validated_endpoints.append(
                 {
                     "ip": self._lan_ip(endpoint["ip"], "protected endpoint"),
+                    **settings,
                     "direct_ports": [
                         self._port(port, "direct port") for port in direct_ports
                     ],
@@ -871,11 +972,21 @@ class LinuxNetworkHelperServer:
             )
 
         interface = self._effective_interface(params.get("interface"))
+        if self.native and validated_rules:
+            from squirrelops_home_sensor.privileged.linux_host import sensor_listeners
+
+            listeners = await asyncio.to_thread(sensor_listeners, self.allowed_uid)
+            protected = {item["ip"] for item in validated_endpoints}
+            if any(
+                rule["from_ip"] not in protected or (rule["to_ip"], rule["to_port"]) not in listeners
+                for rule in validated_rules
+            ):
+                raise ValueError("Expected a protected, sensor-owned listener on the alias")
         previous_rules = self._mimic_rules
         previous_endpoints = self._protected_endpoints
         self._mimic_rules = validated_rules
         self._protected_endpoints = validated_endpoints
-        success = await self._sync_forwards(interface=interface)
+        success = await self._sync_forwards(interface=interface, live_rules=validated_rules)
         if not success:
             self._mimic_rules = previous_rules
             self._protected_endpoints = previous_endpoints
@@ -883,7 +994,27 @@ class LinuxNetworkHelperServer:
             self._persist_state()
         return {"success": success}
 
+    def _safe_alias(self, ip: str) -> bool:
+        address = ipaddress.IPv4Address(ip)
+        return (
+            address in self.allowed_subnet
+            and address not in (self.allowed_subnet.broadcast_address, self.allowed_subnet.network_address)
+            and (not self._verified or ip not in (self._verified["sensor_ip"], self._verified["gateway_ip"]))
+        )
+
+    def _valid_target(self, rule: dict[str, Any]) -> bool:
+        if not self.native:
+            return rule["to_ip"] == self.sensor_ip
+        return (
+            rule["to_ip"] == rule["from_ip"]
+            and self._safe_alias(rule["from_ip"])
+            and self._port(rule["to_port"], "to_port") >= 1024
+            and rule["from_port"] != rule["to_port"]
+        )
+
     def _host_lan_ip(self) -> str:
+        if self._verified:
+            return self._verified["sensor_ip"]
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             probe.connect(("8.8.8.8", 80))
@@ -894,7 +1025,25 @@ class LinuxNetworkHelperServer:
             raise ValueError("host route address is outside the configured LAN subnet")
         return address
 
-    async def _sync_forwards(self, *, interface: str | None = None) -> bool:
+    async def _live_mimic_rules(self) -> list[dict[str, Any]]:
+        """A saved forward is never proof that the sensor still owns its socket."""
+        if not self.native or not self._mimic_rules:
+            return self._mimic_rules
+        from squirrelops_home_sensor.privileged.linux_host import sensor_listeners
+
+        try:
+            listeners = await asyncio.to_thread(sensor_listeners, self.allowed_uid)
+        except (OSError, IndexError, ValueError):
+            logger.exception("Cannot verify native listeners, withdrawing forwards")
+            return []
+        return [
+            rule for rule in self._mimic_rules
+            if (rule["to_ip"], rule["to_port"]) in listeners
+        ]
+
+    async def _sync_forwards(
+        self, *, interface: str | None = None, live_rules: list[dict[str, Any]] | None = None
+    ) -> bool:
         classic_rules: list[dict[str, Any]] = []
         if self._classic_listeners:
             host_ip = self._host_lan_ip()
@@ -907,18 +1056,87 @@ class LinuxNetworkHelperServer:
                 }
                 for port in sorted(set(self._classic_listeners.values()))
             ]
-        all_rules = [*self._mimic_rules, *classic_rules]
-        if not all_rules and not self._protected_endpoints:
-            return await self.operations.clear_port_forwards()
-        return await self.operations.setup_port_forwards(
-            all_rules,
-            interface=interface or self._effective_interface("eth0"),
-            protected_endpoints=self._protected_endpoints,
-        )
+        if live_rules is None:
+            live_rules = await self._live_mimic_rules()
+        all_rules = [*live_rules, *classic_rules]
+        endpoints = list(self._protected_endpoints)
+        if self.native:
+            protected = {entry["ip"] for entry in endpoints}
+            endpoints.extend({"ip": ip, "direct_ports": []}
+                             for ip in sorted(self._owned_aliases - protected))
+            if any(rule["from_ip"] not in protected for rule in all_rules):
+                raise ValueError("Native forwarding requires a protected alias")
+        if not all_rules and not endpoints:
+            success = await self.operations.clear_port_forwards()
+        else:
+            success = await self.operations.setup_port_forwards(
+                all_rules,
+                interface=interface or self._effective_interface("eth0"),
+                protected_endpoints=endpoints,
+            )
+        if success:
+            self._mimic_rules = live_rules
+        if self._verified:
+            if success:
+                self._expected_rules = (
+                    await self.operations.owned_snapshot() if endpoints or all_rules else None
+                )
+            self._firewall_ok = success
+        return success
+
+    async def reconcile(self) -> None:
+        async with self._dispatch_lock:
+            if self._expected_rules is None:
+                return
+            live_rules = await self._live_mimic_rules()
+            stale = live_rules != self._mimic_rules
+            if stale or await self.operations.owned_snapshot() != self._expected_rules:
+                self._firewall_ok = False
+                if not await self._sync_forwards(live_rules=live_rules):
+                    raise RuntimeError("Could not restore owned firewall rules")
+                if stale:
+                    self._persist_state()
+                self._drift_count += 1
+                logger.warning("Reconciled firewall rules after listener or ruleset change")
+            self._firewall_ok = True
+
+    async def _monitor_firewall(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await self.reconcile()
+            except Exception:
+                self._firewall_ok = False
+                logger.exception("Firewall reconciliation failed")
+
+    async def cleanup(self) -> None:
+        """Native ExecStopPost runs after the sensor and helper have exited."""
+        self._load_state(cleanup=True)
+        interface = self._saved_interface or self.interface
+        for ip in sorted(self._owned_aliases):
+            if await asyncio.to_thread(address_absent, ip):
+                continue
+            # Never delete an address found only on a different interface or
+            # with a different prefix. Keep isolation until absence is proven.
+            if (
+                not await asyncio.to_thread(alias_present, interface, ip)
+                or not await self.operations.remove_ip_alias(ip, interface)
+                or not await asyncio.to_thread(address_absent, ip)
+            ):
+                raise RuntimeError(f"Could not withdraw alias {ip} from {interface}")
+        # A changed default or a split ruleset must not strand owned aliases.
+        # Only pre-v3 journals need discovery, after address withdrawal.
+        self.operations.iptables = self._saved_backend or await asyncio.to_thread(firewall_backend)
+        if not await self.operations.clear_port_forwards():
+            raise RuntimeError("Could not withdraw owned firewall rules")
+        self.state_path.unlink(missing_ok=True)
 
     def _state_payload(self) -> dict[str, Any]:
+        backend = self.operations.iptables if self.native else None
+        pinned = backend in ("iptables-nft", "iptables-legacy")
         return {
-            "schema_version": 2,
+            "schema_version": 4 if pinned else 2,
+            **({"firewall_backend": backend, "interface": self.interface} if pinned else {}),
             "owned_aliases": sorted(self._owned_aliases),
             "mimic_rules": self._mimic_rules,
             "protected_endpoints": self._protected_endpoints,
@@ -958,7 +1176,7 @@ class LinuxNetworkHelperServer:
         os.replace(temporary, self.state_path)
         os.chmod(self.state_path, 0o600)
 
-    def _load_state(self) -> None:
+    def _load_state(self, *, cleanup: bool = False) -> None:
         """Load and revalidate state that only the helper could write."""
         try:
             metadata = self.state_path.lstat()
@@ -981,10 +1199,32 @@ class LinuxNetworkHelperServer:
         }
         schema_version = state.get("schema_version")
         expected_keys = required_keys | (
-            {"mdns_registrations"} if schema_version == 2 else set()
+            {"mdns_registrations"} if schema_version in (2, 3, 4) else set()
         )
-        if set(state) != expected_keys or schema_version not in {1, 2}:
+        if schema_version in (3, 4):
+            expected_keys.add("firewall_backend")
+        if schema_version == 4:
+            expected_keys.add("interface")
+        if set(state) != expected_keys or schema_version not in (1, 2, 3, 4) or (
+            schema_version in (3, 4) and not self.native
+        ):
             raise RuntimeError("network-helper state schema is invalid")
+        if schema_version == 4:
+            interface = state["interface"]
+            if not isinstance(interface, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", interface
+            ):
+                raise RuntimeError("network-helper state interface is invalid")
+            if not cleanup and interface != self.interface:
+                raise RuntimeError("Clean up the previous LAN interface before startup")
+            self._saved_interface = interface
+        if schema_version in (3, 4):
+            backend = state["firewall_backend"]
+            if backend not in ("iptables-nft", "iptables-legacy"):
+                raise RuntimeError("network-helper state backend is invalid")
+            if not cleanup and backend != self.operations.iptables:
+                raise RuntimeError("Clean up the previous firewall backend before startup")
+            self._saved_backend = backend
 
         aliases = state["owned_aliases"]
         if not isinstance(aliases, list) or len(aliases) > MAX_PROTECTED_ENDPOINTS:
@@ -992,6 +1232,11 @@ class LinuxNetworkHelperServer:
         self._owned_aliases = {
             self._lan_ip(value, "owned alias") for value in aliases
         }
+
+        if cleanup:
+            # Only owned addresses are needed for withdrawal. A missing
+            # default route must not prevent shutdown after a network change.
+            return
 
         rules = state["mimic_rules"]
         endpoints = state["protected_endpoints"]
@@ -1009,26 +1254,38 @@ class LinuxNetworkHelperServer:
                 "to_port",
             }:
                 raise RuntimeError("network-helper forwarding rule is invalid")
-            if rule["to_ip"] != self.sensor_ip:
+            if not self._valid_target(rule) or (
+                self.native and rule["from_ip"] not in self._owned_aliases
+            ):
                 raise RuntimeError("network-helper forwarding target is invalid")
             validated_rules.append(
                 {
                     "from_ip": self._lan_ip(rule["from_ip"], "from_ip"),
                     "from_port": self._port(rule["from_port"], "from_port"),
-                    "to_ip": self.sensor_ip,
+                    "to_ip": rule["to_ip"],
                     "to_port": self._port(rule["to_port"], "to_port"),
                 }
             )
         validated_endpoints: list[dict[str, Any]] = []
         for endpoint in endpoints:
-            if not isinstance(endpoint, dict) or set(endpoint) != {"ip", "direct_ports"}:
+            if not isinstance(endpoint, dict) or set(endpoint) not in (
+                {"ip", "direct_ports"}, {"ip", "direct_ports", "policy"}
+            ):
                 raise RuntimeError("network-helper protected endpoint is invalid")
+            settings = {}
+            if "policy" in endpoint:
+                if not self.native or endpoint["ip"] not in self._owned_aliases:
+                    raise ValueError("Policy requires an owned native alias")
+                settings = HostPolicy.parse(endpoint["policy"]).fields()
             direct_ports = endpoint["direct_ports"]
+            if self.native and (direct_ports or not self._safe_alias(endpoint["ip"])):
+                raise ValueError("Native endpoints require alias isolation")
             if not isinstance(direct_ports, list):
                 raise RuntimeError("network-helper direct ports are invalid")
             validated_endpoints.append(
                 {
                     "ip": self._lan_ip(endpoint["ip"], "protected endpoint"),
+                    **settings,
                     "direct_ports": [
                         self._port(port, "direct port") for port in direct_ports
                     ],
@@ -1110,16 +1367,24 @@ class LinuxNetworkHelperServer:
             browse_timeout=timeout,
             service_types=validated,
             delegate_to_helper=False,
+            multicast_interface_ip=self._host_lan_ip(),
         ).browse()
-        return [
-            {
-                "ip": item.ip,
-                "hostname": item.hostname,
-                "service_types": sorted(item.service_types),
-            }
+        batch = [
+            {"ip": item.ip, "hostname": item.hostname,
+             "service_types": sorted(item.service_types)}
             for item in results
             if ipaddress.IPv4Address(item.ip) in self.allowed_subnet
         ]
+        # Preserve room for the RPC envelope and every discovery result.
+        remaining = MAX_REQUEST_BYTES - 1024 - len(json.dumps(batch))
+        for entry, item in zip(batch, (item for item in results
+                if ipaddress.IPv4Address(item.ip) in self.allowed_subnet), strict=True):
+            records = [record.as_dict() for record in item.records]
+            cost = len(json.dumps(records)) + 32
+            if records and cost <= remaining:
+                entry["records"] = records
+                remaining -= cost
+        return batch
 
     def _name_probe_protocols(self) -> frozenset[str]:
         """What this host's own resolver sends, so the probe matches it.
@@ -1162,7 +1427,7 @@ class LinuxNetworkHelperServer:
         # The container's /etc is not the host's, so the host's hosts line is
         # unknown here.
         transport = await linux_local_transport(
-            host_ip, protocols, host_root=None, lan=str(self.allowed_subnet)
+            host_ip, protocols, host_root=Path("/") if self.native else None, lan=str(self.allowed_subnet)
         )
         answers = await transport.probe(name, protocols, connect)
         results: list[dict[str, str]] = []
@@ -1283,6 +1548,7 @@ class LinuxNetworkHelperServer:
 
         responses = await SSDPScanner(
             collect_timeout=timeout,
+            multicast_interface_ip=self._verified["sensor_ip"] if self._verified else None,
         )._send_msearch_local()
         return [
             {"raw": raw, "source_ip": source_ip}
@@ -1340,19 +1606,32 @@ class LinuxNetworkHelperServer:
         spec: dict[str, Any],
     ) -> None:
         if self._zeroconf is None:
-            self._zeroconf = AsyncZeroconf()
+            self._zeroconf = (
+                AsyncZeroconf(interfaces=[self._verified["sensor_ip"]])
+                if self._verified else AsyncZeroconf()
+            )
         existing = self._mdns_services.pop(registration_id, None)
         if existing is not None:
             await self._zeroconf.async_unregister_service(existing)
+        sensor = registration_id == "sensor" and spec["service_type"] == "_squirrelops._tcp.local."
+        instance = spec["instance_name"]
+        # Two default installations can coalesce in a browser's cache even
+        # when no conflict was detected during probing. The host label is
+        # already public in the SRV record. Keep custom and mimic names.
+        if self.native and sensor and instance == "SquirrelOps Home Sensor":
+            instance = f"{instance} - {spec['hostname']}"[:63]
+        service_name = f"{instance}.{spec['service_type']}"
         info = ServiceInfo(
             type_=spec["service_type"],
-            name=f"{spec['instance_name']}.{spec['service_type']}",
+            name=service_name,
             addresses=[socket.inet_aton(spec["virtual_ip"])],
             port=spec["port"],
             server=f"{spec['hostname']}.local.",
             properties=spec["properties"],
         )
-        await self._zeroconf.async_register_service(info)
+        await self._zeroconf.async_register_service(info, allow_name_change=sensor)
+        if sensor and info.name != service_name:
+            logger.info("Resolved a Bonjour name conflict for sensor discovery")
         self._mdns_services[registration_id] = info
 
     async def _register_mdns(self, params: dict[str, Any]) -> dict[str, bool]:
@@ -1386,8 +1665,16 @@ class LinuxNetworkHelperServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         request_id: Any = None
+        limit = MAX_REQUEST_BYTES
         try:
             peer_uid = self._peer_uid(writer)
+            # Do not reserve a request timeout or parse input for other local users.
+            # Root still needs the method check below for the health probe.
+            if peer_uid not in (self.allowed_uid, 0):
+                writer.close()
+                with contextlib.suppress(ConnectionError):
+                    await writer.wait_closed()
+                return
             raw = await asyncio.wait_for(
                 reader.readline(),
                 timeout=RPC_TIMEOUT_SECONDS,
@@ -1411,15 +1698,20 @@ class LinuxNetworkHelperServer:
                 peer_uid == 0 and request["method"] == "ping"
             ):
                 raise PermissionError("unauthorized network-helper peer")
-            async with self._dispatch_lock:
+            # Ping returns only constants. Discovery can hold the lock longer
+            # than the client's two-second availability deadline.
+            guard = contextlib.nullcontext() if request["method"] == "ping" else self._dispatch_lock
+            async with guard:
                 result = await self.dispatch(request["method"], params)
+            limit = _reply_limit(request["method"])
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
         except Exception as exc:
-            logger.warning("Rejected network-helper request: %s", exc)
+            reason = str(exc) or type(exc).__name__
+            logger.warning("Rejected network-helper request: %s", reason)
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "error": {"code": -32602, "message": str(exc)},
+                "error": {"code": -32602, "message": reason},
             }
         try:
             encoded = json.dumps(
@@ -1427,21 +1719,35 @@ class LinuxNetworkHelperServer:
                 allow_nan=False,
                 separators=(",", ":"),
             ).encode("utf-8") + b"\n"
-            writer.write(encoded[:MAX_REQUEST_BYTES])
+            if len(encoded) > limit:
+                # Never leave the client with a partial JSON document.
+                encoded = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request_id if isinstance(request_id, int) else None,
+                    "error": {"code": -32603, "message": "network-helper reply too large"},
+                }, separators=(",", ":")).encode("utf-8") + b"\n"
+            writer.write(encoded)
             await writer.drain()
+        except ConnectionError:
+            logger.debug("Network helper client disconnected before reply")
         finally:
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
 
     async def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         self._load_state()
+        saved_rules = self._mimic_rules
         if (
-            self._mimic_rules
+            (self.native and self._owned_aliases)
+            or self._mimic_rules
             or self._protected_endpoints
             or self._classic_listeners
         ) and not await self._sync_forwards():
             raise RuntimeError("could not restore persisted network-helper state")
+        if saved_rules != self._mimic_rules:
+            self._persist_state()
         for registration_id, spec in self._mdns_registrations.items():
             try:
                 await self._publish_mdns(registration_id, spec)
@@ -1462,9 +1768,15 @@ class LinuxNetworkHelperServer:
         # the dedicated volume, while SO_PEERCRED remains the authorization
         # boundary and accepts only the fixed sensor UID.
         os.chmod(self.socket_path, 0o666)
+        if self._verified:
+            self._monitor = asyncio.create_task(self._monitor_firewall())
         logger.info("Linux network helper listening on %s", self.socket_path)
 
     async def stop(self) -> None:
+        if self._monitor:
+            self._monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._monitor
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -1508,12 +1820,19 @@ def _server_from_environment() -> LinuxNetworkHelperServer:
     subnet = os.environ.get("SQUIRRELOPS_LAN_SUBNET", "").strip()
     if not subnet:
         raise RuntimeError("SQUIRRELOPS_LAN_SUBNET is required")
+    native = os.environ.get("SQUIRRELOPS_NATIVE") == "1"
+    if native:
+        import pwd
+        uid = pwd.getpwnam("squirrelops").pw_uid
+    else:
+        uid = int(os.environ.get("SQUIRRELOPS_SENSOR_UID", "10001"))
     return LinuxNetworkHelperServer(
+        native=native,
         socket_path=os.environ.get(
             "SQUIRRELOPS_NETWORK_HELPER_SOCKET",
             DEFAULT_SOCKET_PATH,
         ),
-        allowed_uid=int(os.environ.get("SQUIRRELOPS_SENSOR_UID", "10001")),
+        allowed_uid=uid,
         allowed_subnet=subnet,
         sensor_ip=os.environ.get("SQUIRRELOPS_SENSOR_BRIDGE_IP", "172.30.0.2"),
         interface=os.environ.get("SQUIRRELOPS_NETWORK_INTERFACE", "auto"),
@@ -1523,6 +1842,7 @@ def _server_from_environment() -> LinuxNetworkHelperServer:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SquirrelOps constrained Linux helper")
     parser.add_argument("--healthcheck", action="store_true")
+    parser.add_argument("--cleanup", action="store_true")
     args = parser.parse_args(argv)
     socket_path = os.environ.get(
         "SQUIRRELOPS_NETWORK_HELPER_SOCKET",
@@ -1534,7 +1854,22 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    asyncio.run(_server_from_environment().serve_forever())
+    server = _server_from_environment()
+    server.operations.native = server.native
+    if args.cleanup:
+        if not server.native:
+            parser.error("cleanup requires native installation")
+        asyncio.run(server.cleanup())
+        return 0
+    server.operations.iptables = firewall_backend()
+    context = discover_lan(server.interface)
+    if context["subnet"] != str(server.allowed_subnet) or (
+        os.environ.get("SQUIRRELOPS_LAN_IP", context["sensor_ip"]) != context["sensor_ip"]
+    ):
+        raise RuntimeError("Configured network differs from the routed LAN. Check the LAN pin.")
+    server.interface = server.operations.interface = context["interface"]
+    server._verified = context
+    asyncio.run(server.serve_forever())
     return 0
 
 

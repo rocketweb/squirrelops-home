@@ -25,14 +25,9 @@ struct RouterGuardSettingsSection: View {
     @State private var busyKind: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("ROUTER GUARD")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
+        SettingsPanel("Router Guard", symbol: "wifi.router") {
             Text("The sensor alerts when the router, DHCP server, DNS resolvers or IPv6 routers change from what you accepted.")
-                .font(Typography.bodySmall)
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -40,15 +35,11 @@ struct RouterGuardSettingsSection: View {
 
             if let actionError {
                 Text(actionError)
-                    .font(Typography.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(Theme.statusError(colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
         .task(id: appState.connectionState.isUsable) {
             guard appState.connectionState.isUsable else {
                 state = .waitingForSensor
@@ -102,7 +93,7 @@ struct RouterGuardSettingsSection: View {
         HStack(alignment: .top, spacing: Spacing.sm) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(pin.title)
-                    .font(Typography.bodySmall)
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textPrimary(colorScheme))
                 Text(pin.summary)
                     .font(Typography.mono)
@@ -111,7 +102,7 @@ struct RouterGuardSettingsSection: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(pin.status)
-                    .font(Typography.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(
                         pin.needsConfirmation
                             ? Theme.statusWarning(colorScheme)
@@ -128,7 +119,7 @@ struct RouterGuardSettingsSection: View {
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(Typography.caption)
+            .font(.system(size: 12))
             .foregroundStyle(Theme.textTertiary(colorScheme))
             .fixedSize(horizontal: false, vertical: true)
     }

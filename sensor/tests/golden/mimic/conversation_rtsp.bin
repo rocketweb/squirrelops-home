@@ -1,0 +1,8 @@
+RTSP/1.0 200 OK
+CSeq: 11
+Public: OPTIONS, DESCRIBE
+
+RTSP/1.0 401 Unauthorized
+CSeq: 12
+WWW-Authenticate: Basic realm="test"
+

@@ -1,0 +1,23 @@
+{
+  "certificate": {
+    "subject": "CN=files.local",
+    "issuer": "CN=files.local",
+    "key": "ec:secp256r1",
+    "signature_hash": "sha256",
+    "subject_alternative_names": [
+      "dns:files.local",
+      "ip:192.0.2.200"
+    ],
+    "ca": false,
+    "lifetime_days": 825,
+    "extensions": [
+      "2.5.29.17",
+      "2.5.29.19"
+    ]
+  },
+  "negotiated": {
+    "version": "TLSv1.3",
+    "cipher": "TLS_AES_256_GCM_SHA384",
+    "alpn": null
+  }
+}

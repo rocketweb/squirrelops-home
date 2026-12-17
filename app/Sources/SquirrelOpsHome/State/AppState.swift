@@ -531,7 +531,7 @@ public final class AppState {
     }
 
     public func applyAlertHistoryClearedEvent(throughSequence: Int? = nil) {
-        WSEventProcessor.discardPendingAlertUpdates(throughSequence: throughSequence)
+        WSEventProcessor.discardPendingAlertUpdates(throughSequence: throughSequence, for: self)
         alerts.removeAll()
         appliedAlertEventSequences.removeAll()
         incidents.removeAll()

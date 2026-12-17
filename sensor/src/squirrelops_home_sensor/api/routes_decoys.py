@@ -198,7 +198,8 @@ def _decoy_summary(
         decoy_type=row["decoy_type"],
         bind_address=row["bind_address"],
         port=row["port"],
-        status=effective_status or row["status"],
+        status=("stopped" if row["depth"] == 0 and row["decoy_type"] == "mimic"
+                else effective_status or row["status"]),
         connection_count=row["connection_count"],
         credential_trip_count=row["credential_trip_count"],
         created_at=row["created_at"],

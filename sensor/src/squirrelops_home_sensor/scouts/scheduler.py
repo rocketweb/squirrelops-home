@@ -338,7 +338,7 @@ class ScoutScheduler:
                FROM devices d
                JOIN device_open_ports p ON p.device_id = d.id
                WHERE d.is_online = 1
-                 AND p.port IN ({placeholders})
+                 AND p.protocol = 'tcp' AND p.port IN ({placeholders})
                ORDER BY d.id, p.port""",
             allowed,
         )

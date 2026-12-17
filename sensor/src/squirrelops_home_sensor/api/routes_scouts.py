@@ -72,6 +72,10 @@ class MimicDecoySummary(BaseModel):
     hostname: str | None = None
     protocol: str | None = None
     service_name: str | None = None
+    depth: int | None = None
+    fidelity_tier: str | None = None
+    gate_reason: str | None = None
+    fidelity_checked: str | None = None
 
 
 # ---------- Dependency stubs ----------
@@ -119,7 +123,7 @@ async def get_scout_status(
         """SELECT COUNT(*)
            FROM decoys
            WHERE decoy_type = 'mimic'
-             AND status = 'active'
+             AND status = 'active' AND coalesce(depth, 1) > 0
              AND retired_at IS NULL"""
     )
     service_row = await service_cursor.fetchone()
@@ -280,6 +284,7 @@ async def list_mimics(
             bind_address=row["bind_address"],
             port=row["port"],
             status=(
+                "withheld" if row["depth"] == 0 and row["status"] == "active" else
                 orchestrator.effective_mimic_status(
                     row["id"],
                     row["status"],
@@ -296,6 +301,10 @@ async def list_mimics(
             hostname=row["hostname"],
             protocol=row["protocol"],
             service_name=row["service_name"],
+            depth=row["depth"],
+            fidelity_tier=row["fidelity_tier"],
+            gate_reason=row["gate_reason"],
+            fidelity_checked=row["fidelity_checked"],
         )
         for row in rows
     ]

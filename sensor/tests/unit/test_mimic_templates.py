@@ -81,11 +81,11 @@ class TestMimicTemplateGenerator:
         assert template.server_header is None
 
     def test_smart_home_credential_strategy(self) -> None:
-        """Smart home devices should get ha_token credentials."""
+        """Appliances do not serve loose files."""
         gen = MimicTemplateGenerator()
         profiles = [_make_profile()]
-        template = gen.generate(profiles, "smart_home")
-        assert template.credential_types == ["ha_token"]
+        for kind in ("camera", "smart_home", "printer", "media", "router"):
+            assert gen.generate(profiles, kind).credential_types == []
 
     def test_nas_credential_strategy(self) -> None:
         """NAS devices should get password and ssh_key credentials."""
@@ -102,12 +102,12 @@ class TestMimicTemplateGenerator:
         template = gen.generate(profiles, "computer")
         assert template.credential_types == ["env_file"]
 
-    def test_generic_device_gets_password(self) -> None:
-        """Unknown device types should fallback to password credentials."""
+    def test_generic_device_has_no_loose_files(self) -> None:
+        """A generic profile cannot establish whether a file belongs here."""
         gen = MimicTemplateGenerator()
         profiles = [_make_profile()]
         template = gen.generate(profiles, "thermostat")
-        assert template.credential_types == ["password"]
+        assert template.credential_types == []
 
     def test_mdns_service_type_for_smart_home(self) -> None:
         """Smart home devices should get _home-assistant._tcp mDNS type."""

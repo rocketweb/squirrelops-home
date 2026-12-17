@@ -119,6 +119,8 @@ Release commit: `{commit}`
 Container: `{image}@{digest}`
 Sensor API protocol: `{sensor_api_protocol()}`
 
+[Source code for this release](https://github.com/{repository}/tree/{commit}) · [MPL 2.0](https://github.com/{repository}/blob/{commit}/LICENSE)
+
 ```bash
 gh release verify {tag} --repo {repository}
 gh attestation verify {VERIFICATION_NAME} \\

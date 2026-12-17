@@ -1,9 +1,9 @@
 [project]
 name = "squirrelops-home-sensor"
-version = "2.3.0"
+version = "2.4.0"
 description = "SquirrelOps Home network security sensor"
-license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
-license-files = ["LICENSE"]
+license = "MPL-2.0"
+license-files = ["LICENSE", "NOTICE.txt"]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.139.2",
@@ -24,6 +24,9 @@ dependencies = [
     "pyyaml>=6.0.0",
     "defusedxml>=0.7.1",
 ]
+
+[project.scripts]
+squirrelops = "squirrelops_home_sensor.cli:main"
 
 [dependency-groups]
 build = [
@@ -55,6 +58,7 @@ include = [
     "src",
     "pyproject.toml",
     "LICENSE",
+    "NOTICE.txt",
 ]
 
 [tool.pytest.ini_options]

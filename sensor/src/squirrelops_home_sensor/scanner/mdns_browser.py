@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from zeroconf import IPVersion, ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
+from squirrelops_home_sensor.scanner.bonjour import ServiceRecord
+
 logger = logging.getLogger(__name__)
 
 # Common service types to browse
@@ -36,6 +38,7 @@ class MDNSResult:
     ip: str
     hostname: str | None = None
     service_types: frozenset[str] = frozenset()
+    records: tuple[ServiceRecord, ...] = ()
 
 
 def extract_result_from_info(info) -> dict | None:
@@ -62,13 +65,15 @@ class MDNSBrowseCollector:
     def __init__(self) -> None:
         self.discovered: dict[str, dict] = {}  # ip -> {hostname, service_types}
 
-    def add(self, ip: str, hostname: str | None, service_type: str) -> None:
+    def add(self, ip: str, hostname: str | None, service_type: str, record: ServiceRecord | None = None) -> None:
         if ip not in self.discovered:
-            self.discovered[ip] = {"hostname": hostname, "service_types": set()}
+            self.discovered[ip] = {"hostname": hostname, "service_types": set(), "records": set()}
         # Update hostname if we got a better one
         if hostname and not self.discovered[ip]["hostname"]:
             self.discovered[ip]["hostname"] = hostname
         self.discovered[ip]["service_types"].add(service_type)
+        if record and len(self.discovered[ip]["records"]) < 12:
+            self.discovered[ip]["records"].add(record)
 
     def results(self) -> list[MDNSResult]:
         return [
@@ -76,6 +81,7 @@ class MDNSBrowseCollector:
                 ip=ip,
                 hostname=data["hostname"],
                 service_types=frozenset(data["service_types"]),
+                records=tuple(sorted(data["records"], key=lambda r: (r.port, r.kind, r.properties))),
             )
             for ip, data in self.discovered.items()
         ]
@@ -98,10 +104,14 @@ class MDNSBrowser:
         service_types: list[str] | None = None,
         *,
         delegate_to_helper: bool = True,
+        multicast_interface_ip: str | None = None,
     ) -> None:
         self._browse_timeout = browse_timeout
         self._service_types = service_types or BROWSE_SERVICE_TYPES
+        if service_types is None and os.environ.get("SQUIRRELOPS_NATIVE") == "1":
+            self._service_types = [*BROWSE_SERVICE_TYPES, "_https._tcp.local.", "_mqtt._tcp.local."]
         self._delegate_to_helper = delegate_to_helper
+        self._multicast_interface_ip = multicast_interface_ip
 
     async def browse(self) -> list[MDNSResult]:
         """Browse for mDNS services and return results."""
@@ -118,6 +128,7 @@ class MDNSBrowser:
             return [
                 MDNSResult(
                     ip=str(item["ip"]),
+                    records=ServiceRecord.unpack(item.get("records")),
                     hostname=(
                         str(item["hostname"])
                         if item.get("hostname") is not None
@@ -134,7 +145,12 @@ class MDNSBrowser:
         pending: set[asyncio.Task[None]] = set()
 
         try:
-            aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+            if self._multicast_interface_ip is None:
+                aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+            else:
+                aiozc = AsyncZeroconf(
+                    ip_version=IPVersion.V4Only, interfaces=[self._multicast_interface_ip]
+                )
 
             async def handle_service_added(
                 zeroconf: Zeroconf,
@@ -149,6 +165,7 @@ class MDNSBrowser:
                         extracted["ip"],
                         extracted["hostname"],
                         extracted["service_type"],
+                        ServiceRecord.parse(info.type, info.port, info.properties),
                     )
 
             def on_service_state_change(
