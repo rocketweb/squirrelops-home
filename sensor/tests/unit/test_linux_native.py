@@ -42,6 +42,11 @@ def test_routing_filters_aliases_and_rejects_ambiguous_lan(monkeypatch):
         linux_host, "output", lambda *args: json.dumps(routes if "route" in args else addresses)
     )
     assert linux_host.discover_lan() == LAN
+    # iproute2 on Ubuntu 24.04 emits an empty object for a down interface
+    # in the output of "ip -j -4 addr show up".
+    addresses.insert(0, {})
+    assert linux_host.discover_lan() == LAN
+    assert linux_host.discover_lan("eth0") == LAN
     routes.append(dict(dev="eth0", gateway="192.168.2.2"))
     with pytest.raises(ValueError):
         linux_host.discover_lan()

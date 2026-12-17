@@ -58,7 +58,8 @@ def discover_lan(interface: str = "auto") -> dict[str, str]:
             continue
         gateway = ipaddress.IPv4Address(route["gateway"])
         for link in addresses:
-            if link["ifname"] != dev or "BROADCAST" not in link.get("flags", []):
+            # Some iproute2 versions leave {} for interfaces filtered out by "up".
+            if link.get("ifname") != dev or "BROADCAST" not in link.get("flags", []):
                 continue
             for addr in link["addr_info"]:
                 if addr["scope"] != "global" or addr["prefixlen"] == 32:
