@@ -23,7 +23,9 @@ final class RuntimeOutput: @unchecked Sendable {
               let json = String(data: data, encoding: .utf8) else { return }
         // A separate pipe and queue: diagnostic backpressure cannot take the
         // stdout telemetry lock. The nonce is not transferred into the guest.
-        diagnosticHandle.write(Data("SQUIRRELOPS_RELAY_DIAGNOSTIC \(diagnosticNonce) \(json)\n".utf8))
+        // The guest console also writes stderr and may leave a partial line.
+        // Frame both boundaries in the same write so the parser sees the prefix.
+        diagnosticHandle.write(Data("\nSQUIRRELOPS_RELAY_DIAGNOSTIC \(diagnosticNonce) \(json)\n".utf8))
     }
 
     func write(_ value: [String: Any]) {

@@ -18,6 +18,8 @@ struct RuntimeDiagnosticsTests {
         let output = RuntimeOutput(diagnosticNonce: nonce, telemetryHandle: telemetry.fileHandleForWriting,
                                    diagnosticHandle: diagnostic.fileHandleForWriting)
         output.write(["status": "ready"])
+        // The guest serial console can leave an unterminated line on stderr.
+        diagnostic.fileHandleForWriting.write(Data("guest console".utf8))
         output.writeDiagnostic(RelayDiagnostic(stage: .accepted, servicePort: 22, connectionID: 1,
                                                sequence: 1, errorNumber: 0, direction: .none))
         try telemetry.fileHandleForWriting.close()
@@ -26,7 +28,9 @@ struct RuntimeDiagnosticsTests {
         let object = try JSONSerialization.jsonObject(with: publicData) as? [String: String]
         #expect(object == ["status": "ready"])
         let privateData = diagnostic.fileHandleForReading.readDataToEndOfFile()
-        let line = try #require(String(data: privateData, encoding: .utf8))
+        let lines = try #require(String(data: privateData, encoding: .utf8)).split(separator: "\n")
+        #expect(lines.first == "guest console")
+        let line = try #require(lines.dropFirst().first)
         #expect(line.hasPrefix("SQUIRRELOPS_RELAY_DIAGNOSTIC \(nonce) "))
         #expect(!String(decoding: publicData, as: UTF8.self).contains(nonce))
         let json = try #require(line.split(separator: " ", maxSplits: 2).last)
