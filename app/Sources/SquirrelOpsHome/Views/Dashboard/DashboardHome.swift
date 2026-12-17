@@ -5,29 +5,39 @@ struct DashboardHome: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xl) {
-                DeliveryHealthBanner(appState: appState)
-                RouterGuardFirstRunBanner(appState: appState)
-                SystemHealthView(appState: appState)
-
-                InternetExposureCard(appState: appState)
-
-                VStack(alignment: .leading, spacing: Spacing.sm) {
-                    Text("NETWORK MAP")
-                        .font(Typography.caption)
-                        .tracking(Typography.captionTracking)
-                        .foregroundStyle(Theme.textTertiary(colorScheme))
-
-                    NetworkMapView(devices: appState.devices)
-                }
+        VStack(spacing: 0) {
+            PageHeader(title: "Dashboard") {
+                SensorConnectionStatus(appState: appState)
             }
-            .padding(Spacing.lg)
+            Divider()
+            ScrollView {
+                dashboardContent.padding(Spacing.lg)
+            }
         }
         .background(Theme.background(colorScheme))
     }
-}
 
+    private var dashboardContent: some View {
+        VStack(alignment: .leading, spacing: Spacing.lg) {
+            VStack(spacing: 0) {
+                DeliveryHealthBanner(appState: appState)
+                RouterGuardFirstRunBanner(appState: appState)
+                SystemHealthView(appState: appState)
+            }
+
+            InternetExposureCard(appState: appState)
+
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                Text("NETWORK MAP")
+                    .font(Typography.caption)
+                    .tracking(Typography.captionTracking)
+                    .foregroundStyle(Theme.textTertiary(colorScheme))
+
+                NetworkMapView(devices: appState.devices)
+            }
+        }
+    }
+}
 
 /// Warns when the sensor has been failing to deliver alerts to a method for
 /// more than ten minutes. The app itself always receives alerts; this is
@@ -63,6 +73,7 @@ struct DeliveryHealthBanner: View {
         .padding(lines.isEmpty ? 0 : Spacing.md)
         .background(lines.isEmpty ? Color.clear : Theme.backgroundSecondary(colorScheme))
         .clipShape(RoundedRectangle(cornerRadius: Spacing.radiusMd))
+        .padding(.bottom, lines.isEmpty ? 0 : Spacing.md)
         .task {
             // Status is otherwise fetched at connect; keep delivery health current
             // while the dashboard is on screen.
@@ -100,6 +111,7 @@ struct RouterGuardFirstRunBanner: View {
                 RouterGuardFirstRunPromptCard(prompt: prompt) {
                     appState.openRouterGuardSettings()
                 }
+                .padding(.bottom, Spacing.md)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

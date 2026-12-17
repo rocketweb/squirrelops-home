@@ -607,6 +607,8 @@ private struct DecoyToggle: View {
                     }
                 }
             ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
             .labelsHidden()
             .disabled(isToggling)
         }

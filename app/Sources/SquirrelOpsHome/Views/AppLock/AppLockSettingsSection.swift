@@ -47,33 +47,28 @@ struct AppLockSettingsSection: View {
     private let touchID = TouchIDAuthenticator()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("APP LOCK")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
+        SettingsPanel("App lock", symbol: "lock") {
             Toggle(isOn: Binding(
                 get: { lock.isLockEnabled },
                 set: { request($0 ? .enable : .disable) }
             )) {
-                Text("Require Touch ID or a security key to open SquirrelOps Home")
-                    .font(Typography.body)
+                Text("Lock SquirrelOps Home on this Mac")
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Theme.textPrimary(colorScheme))
             }
-            .toggleStyle(.switch)
+            .toggleStyle(SettingsSwitch())
             .disabled(working || !(lock.configuration?.hasEnrolledMethod ?? false))
 
             Text(lock.configuration?.hasEnrolledMethod == true
                 ? "Locks at every launch, when this Mac sleeps, and when the screen locks. Monitoring and alerts continue while locked; notifications only say that an alert arrived."
-                : "Set up Touch ID or add a security key below, then turn the lock on.")
-                .font(Typography.bodySmall)
+                : "Set up Touch ID or add a security key to enable the lock.")
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
                 .fixedSize(horizontal: false, vertical: true)
 
-            Divider()
+            Theme.borderDefault(colorScheme).frame(height: 1).accessibilityHidden(true)
             touchIDRow
-            Divider()
+            Theme.borderDefault(colorScheme).frame(height: 1).accessibilityHidden(true)
             securityKeysList
 
             if enrolPrompt.isActive {
@@ -82,20 +77,16 @@ struct AppLockSettingsSection: View {
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(Typography.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(Theme.statusError(colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("The lock is a privacy screen for this app on this Mac. It does not stop someone who knows this Mac's login password or has an administrator account, and it does not change what other paired Macs or alert channels receive.")
-                .font(Typography.caption)
+            Text("App lock protects this window only. Administrators and anyone with your Mac login password can bypass it. Other paired Macs and alert channels are unaffected.")
+                .font(.system(size: 12))
                 .foregroundStyle(Theme.textTertiary(colorScheme))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
         .sheet(isPresented: Binding(
             get: { pendingConfirmation != nil },
             set: { if !$0 { cancelConfirmation() } }
@@ -129,10 +120,10 @@ struct AppLockSettingsSection: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Touch ID")
-                    .font(Typography.bodySmall)
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textPrimary(colorScheme))
                 Text(touchIDStatus)
-                    .font(Typography.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(lock.touchIDInvalidated ? Theme.statusWarning(colorScheme) : Theme.textTertiary(colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -165,18 +156,26 @@ struct AppLockSettingsSection: View {
     @ViewBuilder
     private var securityKeysList: some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
-            Text("Security keys")
-                .font(Typography.bodySmall)
-                .foregroundStyle(Theme.textPrimary(colorScheme))
+            HStack {
+                Text("Security keys")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textPrimary(colorScheme))
+                Spacer()
+                Button("Add Security Key…") {
+                    newKeyName = ""
+                    namingKey = true
+                }
+                .disabled(working)
+            }
             ForEach(lock.configuration?.securityKeys ?? []) { key in
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(key.name)
-                            .font(Typography.bodySmall)
+                            .font(.system(size: 13))
                             .foregroundStyle(Theme.textPrimary(colorScheme))
                         Text("Added \(key.enrolledAt.formatted(date: .abbreviated, time: .omitted))"
                             + (key.requiresUserVerification ? ", PIN required" : ""))
-                            .font(Typography.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(Theme.textTertiary(colorScheme))
                     }
                     Spacer()
@@ -184,13 +183,8 @@ struct AppLockSettingsSection: View {
                         .disabled(working)
                 }
             }
-            Button("Add Security Key…") {
-                newKeyName = ""
-                namingKey = true
-            }
-            .disabled(working)
-            Text("Use a FIDO2 security key plugged in over USB. Older U2F-only keys, NFC, and Bluetooth are not supported. If the key has a PIN, you enter it each time you unlock.")
-                .font(Typography.caption)
+            Text("Use a USB FIDO2 key. If it has a PIN, enter it each time you unlock. U2F-only keys, NFC and Bluetooth are unsupported.")
+                .font(.system(size: 12))
                 .foregroundStyle(Theme.textTertiary(colorScheme))
         }
     }

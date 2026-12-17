@@ -1697,7 +1697,17 @@ Dismissing a grouped security alert is like saying "I've seen this, I know about
 
 ## Settings
 
-The Settings tab contains the following configuration sections.
+Select **Settings** in the sidebar, then choose a tab.
+
+| Tab | What you can change or check |
+|---|---|
+| General | Appearance, App lock and software updates on this Mac |
+| Alerts | Notification channels and minimum severity for each |
+| Protection | Router Guard, device matching, tripwires and credential decoys |
+| Integrations | Home Assistant and optional AI classification and decoy naming |
+| Sensor | Resource profile, sensor address, component versions and uptime |
+
+To switch sensors, use the sensor menu at the bottom of the sidebar. Choose a saved sensor or **Add Sensor…** to pair another one.
 
 ### Appearance
 
@@ -1705,19 +1715,17 @@ Choose between **System** (follows macOS setting), **Light**, and **Dark** appea
 
 ### App Lock
 
-An optional lock for this Mac's copy of the app. When **Require Touch ID or a
-security key to open SquirrelOps Home** is on, nobody can see the app without
-Touch ID or one of your security keys, at every launch and again after the Mac
-sleeps or the screen locks.
+Turn on **Lock SquirrelOps Home on this Mac** to require Touch ID or a
+security key when the app launches, after the Mac sleeps and when the screen locks.
 
-**Set it up.** In Settings, under **App Lock**:
+Open **Settings > General > App lock**.
 
 1. Click **Set Up** next to Touch ID and touch the sensor, or click **Add
    Security Key…**, give the key a name, and touch it when asked: once to
    create its credential and once to prove it unlocks. If the key has a PIN,
    you enter it first. If several keys are plugged in, you first touch the one
    to add. A key with its own fingerprint reader and no PIN uses that reader.
-2. Turn on **Require Touch ID or a security key to open SquirrelOps Home**. If
+2. Turn on **Lock SquirrelOps Home on this Mac**. If
    more than a minute has passed since you last confirmed with Touch ID or a
    key, confirm once more.
 
@@ -2240,7 +2248,7 @@ clients do). `sudo lsof -nP -iTCP:8443 -sTCP:LISTEN` shows which.
 
 **Possible causes:**
 - **Filtered by design:** Device alerts do not fire for approved devices, and decoy activity from trusted scanners is kept as evidence without an alert. Behavioral and rejected-device-reappearance alerts are not connected to the runtime.
-- **Minimum severity:** Check each alert method's minimum severity in Settings > Alert Methods. The app sets new methods to High.
+- **Minimum severity:** Check each alert method's minimum severity in Settings > Alerts. The app sets new methods to High.
 - **Decoys haven't been deployed**: Check the Decoys tab. If no decoys are deployed, the sensor may not have found suitable ports or addresses.
 
 ### Decoy Shows "Degraded"
@@ -2330,7 +2338,7 @@ not a VPN's default-route address.
 **Symptoms:** Devices show as "Unknown Device" even in Standard mode.
 
 **Possible causes:**
-- No API key configured: go to Settings > Optional AI Device Classification and Decoy Naming and enter your API key
+- No API key configured: go to Settings > Integrations > AI classification and decoy naming and enter your API key
 - Invalid API key: the sensor falls back silently to the local signature database
 - No model configured: enter the provider's exact model identifier
 - The cloud AI endpoint is unreachable: check your internet connection
@@ -2421,9 +2429,9 @@ After pairing, app management traffic uses mutual TLS over your local network.
 |---------|-----------|-------------|----------------|
 | **Manually configured APNs relay** | Device token, alert title/body, type, and severity. Push has no Include Device Identifiers setting and never carries a MAC address; the body carries no IP address either. Nothing is sent unless both a relay URL and a device token are configured | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
 | **Cloud AI Classification and Decoy Naming** | Classification: OUI prefix, sanitized DNS and mDNS names, open port numbers, detected services, mDNS service types, and available UPnP metadata. DHCP option codes are supported if supplied, but are not collected by the current scanner. Naming: a bounded, sanitized hostname sample. No fingerprint hashes, connection destinations, device IPs, full MAC addresses, packet contents, alerts, or credentials. | Your selected cloud or custom AI provider, using your own API key | Choose **None** or switch to Lite |
-| **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alert Methods |
-| **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alert Methods |
-| **Home Assistant Events** | The same `squirrelops.alert/1` event, including source MAC and device id (the app has no toggle for this method) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alert Methods |
+| **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alerts |
+| **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alerts |
+| **Home Assistant Events** | The same `squirrelops.alert/1` event, including source MAC and device id (the app has no toggle for this method) | Your Home Assistant instance, LAN addresses only | Toggle off in Settings > Alerts |
 | **Update Checks** | Standard request metadata, such as your public IP address and HTTP headers | GitHub Releases API | Don't click "Check for Updates" |
 
 With LM Studio or Ollama on the local network, classification and naming data

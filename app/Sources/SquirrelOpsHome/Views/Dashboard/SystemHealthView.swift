@@ -8,39 +8,6 @@ struct SystemHealthView: View {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
     }()
 
-    private var connectionDotColor: Color {
-        switch appState.connectionState {
-        case .live:
-            return Theme.statusSuccess(colorScheme)
-        case .connected, .syncing:
-            return Theme.statusWarning(colorScheme)
-        case .connecting:
-            return Theme.statusInfo(colorScheme)
-        case .disconnected:
-            return Theme.textTertiary(colorScheme)
-        case .authFailed:
-            return Theme.statusWarning(colorScheme)
-        case .incompatible:
-            return Theme.statusWarning(colorScheme)
-        }
-    }
-
-    private var connectionLabel: String {
-        switch appState.connectionState {
-        case .live: return "Live"
-        case .connected: return "Connected"
-        case .syncing: return "Syncing"
-        case .connecting: return "Connecting"
-        case .disconnected: return "Disconnected"
-        case .authFailed: return "Auth Failed"
-        case .incompatible: return "Update Required"
-        }
-    }
-
-    private var profileLabel: String {
-        (appState.resourceProfile?.profile ?? appState.systemStatus?.profile)?.capitalized ?? "Unknown"
-    }
-
     private var unreadAlertCount: Int {
         appState.alerts.filter { $0.readAt == nil }.count
     }
@@ -71,39 +38,12 @@ struct SystemHealthView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.lg) {
-            // MARK: - Connection Status Row
-            HStack(spacing: Spacing.sm) {
-                Circle()
-                    .fill(connectionDotColor)
-                    .frame(width: 10, height: 10)
-
-                Text(connectionLabel)
-                    .font(Typography.body)
-                    .foregroundStyle(Theme.textPrimary(colorScheme))
-
-                Spacer()
-
-                StatusBadge(label: profileLabel, style: .active)
-            }
-
+        VStack(alignment: .leading, spacing: Spacing.md) {
             // MARK: - Metrics Row
             HStack(spacing: Spacing.md) {
-                MetricCard(
-                    title: "Devices",
-                    value: "\(appState.devices.count)",
-                    icon: "desktopcomputer"
-                )
-                MetricCard(
-                    title: "Active Decoy Deployments",
-                    value: decoyMetricValue,
-                    icon: "ant"
-                )
-                MetricCard(
-                    title: "Unread Alerts",
-                    value: "\(unreadAlertCount)",
-                    icon: "bell.badge"
-                )
+                metric("Devices", value: "\(appState.devices.count)", icon: "desktopcomputer", section: .devices)
+                metric("Active deployments", value: decoyMetricValue, icon: "ant", section: .decoys)
+                metric("Unread alerts", value: "\(unreadAlertCount)", icon: "bell.badge", section: .alerts)
             }
 
             if !appState.decoys.isEmpty {
@@ -140,6 +80,7 @@ struct SystemHealthView: View {
                         .font(Typography.bodySmall)
                         .foregroundStyle(Theme.textSecondary(colorScheme))
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Spacing.md)
                 .background(Theme.backgroundSecondary(colorScheme))
                 .cornerRadius(Spacing.radiusLg)
@@ -148,42 +89,14 @@ struct SystemHealthView: View {
             // MARK: - Sensor Info
             if appState.sensorInfo != nil {
                 VStack(alignment: .leading, spacing: Spacing.sm) {
-                    Text("SENSOR")
-                        .font(Typography.caption)
-                        .tracking(Typography.captionTracking)
-                        .foregroundStyle(Theme.textTertiary(colorScheme))
-
                     HStack(spacing: Spacing.lg) {
-                        VStack(alignment: .leading, spacing: Spacing.xs) {
-                            Text("App")
-                                .font(Typography.bodySmall)
-                                .foregroundStyle(Theme.textSecondary(colorScheme))
-                            Text(Self.appVersion)
-                                .font(Typography.mono)
-                                .tracking(Typography.monoTracking)
-                                .foregroundStyle(Theme.textPrimary(colorScheme))
-                        }
-
-                        VStack(alignment: .leading, spacing: Spacing.xs) {
-                            Text("Sensor")
-                                .font(Typography.bodySmall)
-                                .foregroundStyle(Theme.textSecondary(colorScheme))
-                            Text(appState.sensorInfo?.version ?? "--")
-                                .font(Typography.mono)
-                                .tracking(Typography.monoTracking)
-                                .foregroundStyle(Theme.textPrimary(colorScheme))
-                        }
-
-                        VStack(alignment: .leading, spacing: Spacing.xs) {
-                            Text("Uptime")
-                                .font(Typography.bodySmall)
-                                .foregroundStyle(Theme.textSecondary(colorScheme))
-                            Text(formattedUptime)
-                                .font(Typography.mono)
-                                .tracking(Typography.monoTracking)
-                                .foregroundStyle(Theme.textPrimary(colorScheme))
-                        }
+                        sensorDetail("App version", Self.appVersion)
+                        Divider()
+                        sensorDetail("Sensor version", appState.sensorInfo?.version ?? "--")
+                        Divider()
+                        sensorDetail("Uptime", formattedUptime)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
 
                     if let host = appState.systemStatus?.host {
                         Text("\(host.platform) · \(host.architecture)")
@@ -205,11 +118,31 @@ struct SystemHealthView: View {
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Spacing.md)
                 .background(Theme.backgroundSecondary(colorScheme))
                 .cornerRadius(Spacing.radiusLg)
             }
         }
+    }
+
+    private func metric(_ title: String, value: String, icon: String, section: DashboardSection) -> some View {
+        Button {
+            appState.selectedDashboardSection = section
+        } label: {
+            MetricCard(title: title, value: value, icon: icon)
+        }
+        .buttonStyle(.plain)
+        .help("Open \(section.rawValue)")
+    }
+
+    private func sensorDetail(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            Text(title).font(.system(size: 12)).foregroundStyle(Theme.textSecondary(colorScheme))
+            Text(value).font(Typography.mono).foregroundStyle(Theme.textPrimary(colorScheme))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Learning Helpers
@@ -231,5 +164,54 @@ struct SystemHealthView: View {
             return "\(minutes)m remaining"
         }
         return "\(Int(remaining))h remaining"
+    }
+}
+
+struct SensorConnectionStatus: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let appState: AppState
+
+    private var connectionDotColor: Color {
+        switch appState.connectionState {
+        case .live:
+            return Theme.statusSuccess(colorScheme)
+        case .connected, .syncing:
+            return Theme.statusWarning(colorScheme)
+        case .connecting:
+            return Theme.statusInfo(colorScheme)
+        case .disconnected:
+            return Theme.textTertiary(colorScheme)
+        case .authFailed:
+            return Theme.statusWarning(colorScheme)
+        case .incompatible:
+            return Theme.statusWarning(colorScheme)
+        }
+    }
+
+    private var connectionLabel: String {
+        switch appState.connectionState {
+        case .live: return "Live"
+        case .connected: return "Connected"
+        case .syncing: return "Syncing"
+        case .connecting: return "Connecting"
+        case .disconnected: return "Disconnected"
+        case .authFailed: return "Auth Failed"
+        case .incompatible: return "Update Required"
+        }
+    }
+
+    private var profileLabel: String {
+        (appState.resourceProfile?.profile ?? appState.systemStatus?.profile)?.capitalized ?? "Unknown"
+    }
+
+    var body: some View {
+        HStack(spacing: Spacing.sm) {
+            Circle().fill(connectionDotColor).frame(width: 8, height: 8)
+            Text(connectionLabel).foregroundStyle(Theme.textPrimary(colorScheme))
+            Divider().frame(height: 14)
+            Text("\(profileLabel) profile").foregroundStyle(Theme.textSecondary(colorScheme))
+        }
+        .font(.system(size: 13, weight: .medium))
+        .accessibilityElement(children: .combine)
     }
 }

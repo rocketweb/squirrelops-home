@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SensorSwitcher: View {
+    @Environment(\.colorScheme) private var colorScheme
     let lock: AppLockController
     let current: PairingManager.PairedSensor
     @State private var enrollment: Enrollment?
@@ -35,17 +36,19 @@ struct SensorSwitcher: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: icon(current))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 18)
+                        .foregroundStyle(Theme.accentText(colorScheme))
+                        .frame(width: 28, height: 28)
+                        .background(Theme.accentMuted(colorScheme), in: RoundedRectangle(cornerRadius: 7))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(location(current)).font(.system(size: 12, weight: .semibold))
-                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                        Text(subtitle).font(.caption).foregroundStyle(Theme.textSecondary(colorScheme))
                     }
                     .lineLimit(1)
                     .truncationMode(.middle)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.up.chevron.down").font(.caption)
                 }
+                .foregroundStyle(Theme.textPrimary(colorScheme))
                 .contentShape(Rectangle())
                 .accessibilityElement(children: .ignore)
             }

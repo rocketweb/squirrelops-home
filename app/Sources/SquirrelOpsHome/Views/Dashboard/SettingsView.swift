@@ -10,7 +10,7 @@ public enum AppearanceMode {
     }
 }
 
-/// Settings view with resource profile, sensor info, and alert methods.
+/// Keep drafts and sensor configuration alive across category changes.
 struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(AppLockController.self) private var lockController: AppLockController?
@@ -64,94 +64,169 @@ struct SettingsView: View {
         case idle, testing, success(deviceCount: Int), failed
     }
 
+    @State private var page: SettingsPage
+    @State private var edits: [Draft: Int] = [:]
+
+    init(appState: AppState, initialPage: SettingsPage = .general) {
+        self.appState = appState
+        _page = State(initialValue: initialPage)
+    }
+
     var body: some View {
-        ScrollViewReader { proxy in
-            settingsBody
-                // Reveal a requested section after the config loads: the
-                // sections above it change height once their values arrive.
-                // Loads when the sensor answers, and again if it comes back:
-                // while it is starting, the local sections still work and
-                // the dashboard's banner says what is happening.
-                .task(id: appState.connectionState.isUsable) {
-                    guard appState.connectionState.isUsable else {
-                        isLoading = false
-                        return
-                    }
-                    await loadConfig()
-                    revealPendingSection(proxy)
-                }
-                .onChange(of: appState.pendingSettingsAnchor) { _, anchor in
-                    if anchor != nil, !isLoading { revealPendingSection(proxy) }
-                }
-        }
-    }
-
-    private func revealPendingSection(_ proxy: ScrollViewProxy) {
-        guard let anchor = appState.takePendingSettingsAnchor() else { return }
-        withAnimation { proxy.scrollTo(anchor, anchor: .top) }
-    }
-
-    private var settingsBody: some View {
         VStack(spacing: 0) {
-            PageHeader(title: "Settings") { EmptyView() }
+            PageHeader(title: "Settings") {
+                if isLoading {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading settings")
+                }
+            }
+            SettingsNavigation(selection: $page)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Spacing.lg)
             Divider()
             ScrollView {
-                settingsContent
-                    .frame(maxWidth: 760)
-                    .padding(Spacing.lg)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: Spacing.md) {
+                    if let saveError {
+                        settingsNotice(saveError, icon: "exclamationmark.triangle.fill",
+                                       color: Theme.statusError(colorScheme))
+                    }
+                    settingsContent
+                }
+                .frame(maxWidth: 720)
+                .padding(Spacing.lg)
+                .frame(maxWidth: .infinity)
             }
+            .id(page)
+            .background(Theme.backgroundSecondary(colorScheme))
         }
         .background(Theme.background(colorScheme))
-        .onDisappear { invalidateAIConnection() }
-        .onChange(of: appState.connectionState) { _, _ in invalidateAIConnection() }
-        .overlay {
-            if isLoading {
-                ProgressView("Loading settings...")
-                    .padding()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .task(id: appState.connectionState.isUsable) {
+            guard appState.connectionState.isUsable else {
+                isLoading = false
+                return
+            }
+            isLoading = true
+            await loadConfig()
+        }
+        .onChange(of: appState.pendingSettingsAnchor, initial: true) { _, anchor in
+            if anchor == .routerGuard {
+                _ = appState.takePendingSettingsAnchor()
+                page = .protection
             }
         }
+        .onDisappear { invalidateAIConnection() }
+        .onChange(of: appState.connectionState) { _, _ in invalidateAIConnection() }
+        .task(id: edits[.slack]) { await saveDraft(.slack) }
+        .task(id: edits[.webhook]) { await saveDraft(.webhook) }
+        .task(id: edits[.filename]) { await saveDraft(.filename) }
+        .task(id: edits[.homeAssistant]) { await saveDraft(.homeAssistant) }
     }
 
+    @ViewBuilder
     private var settingsContent: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            if let saveError {
-                settingsNotice(
-                    saveError,
-                    icon: "exclamationmark.triangle.fill",
-                    color: Theme.statusError(colorScheme)
-                )
+        switch page {
+        case .general:
+            SettingsPanel("Appearance", symbol: "circle.lefthalf.filled") {
+                AppearanceOptions(mode: $appearanceMode)
             }
-
-            appearanceSection
             if let lockController {
                 AppLockSettingsSection(lock: lockController)
             }
-            profileSection
-            alertMethodsSection
-            RouterGuardSettingsSection(appState: appState)
-                .id(SettingsAnchor.routerGuard)
-            fingerprintSection
-            credentialSection
-            tripwireSection
-            if selectedProfile == "standard" || selectedProfile == "full" {
-                llmConfigSection
-            }
-            homeAssistantSection
-            sensorSection
             updatesSection
+        case .alerts:
+            alertMethodsSection
+        case .protection:
+            RouterGuardSettingsSection(appState: appState)
+            Group {
+                fingerprintSection
+                tripwireSection
+                credentialSection
+            }
+            .disabled(!appState.connectionState.isUsable)
+        case .integrations:
+            Group {
+                homeAssistantSection
+                if selectedProfile == "standard" || selectedProfile == "full" {
+                    llmConfigSection
+                } else {
+                    Text("Select Standard or Full under Sensor to configure AI classification.")
+                        .foregroundStyle(Theme.textSecondary(colorScheme))
+                }
+            }
+            .disabled(!appState.connectionState.isUsable)
+        case .sensor:
+            profileSection.disabled(!appState.connectionState.isUsable)
+            sensorSection
+        }
+    }
+
+    // Only user edits start a save. Loading the redacted configuration or displaying
+    // a tab must never re-submit a secret. Each destination has its own debounce.
+    private enum Draft { case slack, webhook, filename, homeAssistant }
+
+    // Loading configuration changes the backing state directly. Only an edit
+    // from a control can run a save or request notification permissions.
+    private func onEdit<Value: Equatable>(
+        _ value: Binding<Value>, perform action: @escaping (Value, Value) -> Void
+    ) -> Binding<Value> {
+        Binding(get: { value.wrappedValue }, set: { newValue in
+            let oldValue = value.wrappedValue
+            guard oldValue != newValue else { return }
+            value.wrappedValue = newValue
+            action(oldValue, newValue)
+        })
+    }
+
+    private func editing(_ value: Binding<String>, _ draft: Draft) -> Binding<String> {
+        onEdit(value) { _, _ in edits[draft, default: 0] += 1 }
+    }
+
+    private func saveDraft(_ draft: Draft) async {
+        guard edits[draft] != nil else { return }
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        guard !isLoading, appState.connectionState.isUsable else { return }
+        switch draft {
+        case .slack:
+            guard slackEnabled else { return }
+            saveAlertMethod("slack", config: [
+                "enabled": .bool(true),
+                "webhook_url": .string(slackWebhookURL),
+                "min_severity": .string(slackMinSeverity),
+                "include_device_info": .bool(slackIncludeDeviceInfo),
+            ])
+        case .webhook:
+            guard webhookEnabled else { return }
+            saveAlertMethod("webhook", config: webhookConfig(enabled: true))
+        case .homeAssistant:
+            guard haEnabled else { return }
+            saveHAConfig()
+        case .filename:
+            guard !credentialFilename.isEmpty else { return }
+            saveError = nil
+            do {
+                try await appState.sensorClient?.request(.updateConfig(body: [
+                    "credential_filename": .string(credentialFilename)
+                ]))
+            } catch {
+                saveError = "Failed to save: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Resource profile
+
+    private var selectedProfileInput: Binding<String> {
+        onEdit($selectedProfile) { _, newValue in
+            guard !isLoading, !isUpdatingProfile else { return }
+            isUpdatingProfile = true
+            Task {
+                await updateProfile(newValue)
+            }
         }
     }
 
     private var profileSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("RESOURCE PROFILE")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
-            Picker("Profile", selection: $selectedProfile) {
+        SettingsPanel("Resource profile", symbol: "slider.horizontal.3") {
+            Picker("Profile", selection: selectedProfileInput) {
                 Text("Lite").tag("lite")
                 Text("Standard").tag("standard")
                 Text("Full").tag("full")
@@ -159,26 +234,15 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(isLoading || isUpdatingProfile)
-            .onChange(of: selectedProfile) { _, newValue in
-                guard !isLoading, !isUpdatingProfile else { return }
-                isUpdatingProfile = true
-                Task {
-                    await updateProfile(newValue)
-                }
-            }
 
             profileDescription
 
             if let profileSaveMessage {
                 Label(profileSaveMessage, systemImage: "checkmark.circle.fill")
-                    .font(Typography.bodySmall)
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.statusSuccess(colorScheme))
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
     }
 
     @ViewBuilder
@@ -189,61 +253,97 @@ struct SettingsView: View {
                     .controlSize(.small)
                 Text("Applying \(selectedProfile.capitalized) profile...")
             }
-            .font(Typography.bodySmall)
+            .font(.system(size: 13))
             .foregroundStyle(Theme.textSecondary(colorScheme))
         } else if let profileDetails, profileDetails.profile == selectedProfile {
             Text(profileDetails.userSummary)
-                .font(Typography.bodySmall)
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
         } else {
-            Text("Loading profile limits...")
-                .font(Typography.bodySmall)
+            Text(isLoading ? "Loading profile limits…" : "Profile limits unavailable.")
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textTertiary(colorScheme))
         }
     }
 
-    private var appearanceSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("APPEARANCE")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
+    // MARK: - Alert delivery
 
-            Picker("Appearance", selection: $appearanceMode) {
-                Text("System").tag("system")
-                Text("Light").tag("light")
-                Text("Dark").tag("dark")
+    private var haEventsEnabledInput: Binding<Bool> {
+        onEdit($haEventsEnabled) { _, newValue in
+            guard !isLoading else { return }
+            saveAlertMethod("home_assistant", config: [
+                "enabled": .bool(newValue),
+                "min_severity": .string(haEventsMinSeverity),
+                "include_device_info": .bool(true),
+            ])
+        }
+    }
+
+    private var webhookIncludeDeviceInfoInput: Binding<Bool> {
+        onEdit($webhookIncludeDeviceInfo) { _, _ in
+            guard !isLoading else { return }
+            saveAlertMethod("webhook", config: webhookConfig(enabled: webhookEnabled))
+        }
+    }
+
+    private var webhookEnabledInput: Binding<Bool> {
+        onEdit($webhookEnabled) { _, newValue in
+            guard !isLoading else { return }
+            saveAlertMethod("webhook", config: webhookConfig(enabled: newValue))
+        }
+    }
+
+    private var slackIncludeDeviceInfoInput: Binding<Bool> {
+        onEdit($slackIncludeDeviceInfo) { _, newValue in
+            guard !isLoading else { return }
+            saveAlertMethod("slack", config: [
+                "enabled": .bool(slackEnabled),
+                "webhook_url": .string(slackWebhookURL),
+                "min_severity": .string(slackMinSeverity),
+                "include_device_info": .bool(newValue),
+            ])
+        }
+    }
+
+    private var slackEnabledInput: Binding<Bool> {
+        onEdit($slackEnabled) { _, newValue in
+            guard !isLoading else { return }
+            saveAlertMethod("slack", config: [
+                "enabled": .bool(newValue),
+                "webhook_url": .string(slackWebhookURL),
+                "min_severity": .string(slackMinSeverity),
+                "include_device_info": .bool(slackIncludeDeviceInfo),
+            ])
+        }
+    }
+
+    private var menuBarEnabledInput: Binding<Bool> {
+        onEdit($menuBarEnabled) { _, newValue in
+            guard !isLoading else { return }
+            saveAlertMethod("menu_bar", config: ["enabled": .bool(newValue), "min_severity": .string(menuBarMinSeverity)])
+        }
+    }
+
+    private var pushEnabledInput: Binding<Bool> {
+        onEdit($pushEnabled) { _, newValue in
+            guard !isLoading else { return }
+            saveAlertMethod("push", config: ["enabled": .bool(newValue), "min_severity": .string(pushMinSeverity)])
+            Task {
+                await MacNotificationService.shared.updatePreferences(
+                    enabled: newValue,
+                    minimumSeverity: pushMinSeverity
+                )
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
     }
 
+    @ViewBuilder
     private var alertMethodsSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("ALERT METHODS")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
-            Toggle("macOS Notifications", isOn: $pushEnabled)
-                .font(Typography.body)
+        SettingsPanel("On this Mac", symbol: "bell") {
+            Toggle("macOS Notifications", isOn: pushEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: pushEnabled) { _, newValue in
-                    guard !isLoading else { return }
-                    saveAlertMethod("push", config: ["enabled": .bool(newValue), "min_severity": .string(pushMinSeverity)])
-                    Task {
-                        await MacNotificationService.shared.updatePreferences(
-                            enabled: newValue,
-                            minimumSeverity: pushMinSeverity
-                        )
-                    }
-                }
 
             if pushEnabled {
                 severityPicker(
@@ -252,57 +352,33 @@ struct SettingsView: View {
                     method: "push",
                     enabled: pushEnabled
                 )
-                Text("Shows standard macOS banners with sound. You can also manage permission in System Settings → Notifications.")
-                    .font(Typography.bodySmall)
+                Text("Manage banners and sounds in System Settings → Notifications.")
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textTertiary(colorScheme))
             }
 
-            Toggle("Menu Bar Alerts", isOn: $menuBarEnabled)
-                .font(Typography.body)
+            Theme.borderDefault(colorScheme).frame(height: 1).accessibilityHidden(true)
+            Toggle("Menu Bar Alerts", isOn: menuBarEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: menuBarEnabled) { _, newValue in
-                    guard !isLoading else { return }
-                    saveAlertMethod("menu_bar", config: ["enabled": .bool(newValue), "min_severity": .string(menuBarMinSeverity)])
-                }
 
             if menuBarEnabled {
                 severityPicker(label: "Menu Bar Severity", selection: $menuBarMinSeverity, method: "menu_bar", enabled: menuBarEnabled)
             }
+        }
 
-            Toggle("Slack Webhook", isOn: $slackEnabled)
-                .font(Typography.body)
+        SettingsPanel("External delivery", symbol: "paperplane") {
+            Toggle("Slack Webhook", isOn: slackEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: slackEnabled) { _, newValue in
-                    guard !isLoading else { return }
-                    saveAlertMethod("slack", config: [
-                        "enabled": .bool(newValue),
-                        "webhook_url": .string(slackWebhookURL),
-                        "min_severity": .string(slackMinSeverity),
-                        "include_device_info": .bool(slackIncludeDeviceInfo),
-                    ])
-                }
 
             if slackEnabled {
-                SecureField("Webhook URL", text: $slackWebhookURL)
+                SecureField("Webhook URL", text: editing($slackWebhookURL, .slack))
                     .textFieldStyle(.roundedBorder)
                     .font(Typography.mono)
-                    .task(id: slackWebhookURL) {
-                        guard !isLoading else { return }
-                        do {
-                            try await Task.sleep(for: .seconds(1))
-                        } catch { return }
-                        saveAlertMethod("slack", config: [
-                            "enabled": .bool(slackEnabled),
-                            "webhook_url": .string(slackWebhookURL),
-                            "min_severity": .string(slackMinSeverity),
-                            "include_device_info": .bool(slackIncludeDeviceInfo),
-                        ])
-                    }
-            }
 
-            if slackEnabled {
                 severityPicker(
                     label: "Slack Severity",
                     selection: $slackMinSeverity,
@@ -310,65 +386,37 @@ struct SettingsView: View {
                     enabled: slackEnabled,
                     extraConfig: ["webhook_url": .string(slackWebhookURL), "include_device_info": .bool(slackIncludeDeviceInfo)]
                 )
-            }
 
-            if slackEnabled {
                 VStack(alignment: .leading, spacing: Spacing.xs) {
-                    Toggle("Include Device Identifiers", isOn: $slackIncludeDeviceInfo)
-                        .font(Typography.body)
+                    Toggle("Include Device Identifiers", isOn: slackIncludeDeviceInfoInput)
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.textPrimary(colorScheme))
                         .disabled(isLoading)
-                        .onChange(of: slackIncludeDeviceInfo) { _, newValue in
-                            guard !isLoading else { return }
-                            saveAlertMethod("slack", config: [
-                                "enabled": .bool(slackEnabled),
-                                "webhook_url": .string(slackWebhookURL),
-                                "min_severity": .string(slackMinSeverity),
-                                "include_device_info": .bool(newValue),
-                            ])
-                        }
 
                     if slackIncludeDeviceInfo {
                         Text("MAC addresses and device IDs will be sent to your Slack webhook. This data will leave your local network.")
-                            .font(Typography.bodySmall)
+                            .font(.system(size: 13))
                             .foregroundStyle(Theme.statusWarning(colorScheme))
                     }
                 }
             }
 
-            Toggle("Automation Webhook", isOn: $webhookEnabled)
-                .font(Typography.body)
+            Theme.borderDefault(colorScheme).frame(height: 1).accessibilityHidden(true)
+            Toggle("Automation Webhook", isOn: webhookEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: webhookEnabled) { _, newValue in
-                    guard !isLoading else { return }
-                    saveAlertMethod("webhook", config: webhookConfig(enabled: newValue))
-                }
 
             if webhookEnabled {
-                Text("Posts one signed JSON event per alert (schema squirrelops.alert/1) to an endpoint you run, with the source MAC and IP, the decoy, and the campaign intent and stage, so your router or Home Assistant can act. The sensor never blocks anything itself. See docs/ALERT_WEBHOOK.md for the contract.")
-                    .font(Typography.bodySmall)
+                Text("Send one JSON event per alert to your endpoint. Set a signing secret to verify events. The sensor never blocks devices. See docs/ALERT_WEBHOOK.md for the event format.")
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textTertiary(colorScheme))
-                SecureField("Endpoint URL", text: $webhookURL)
+                SecureField("Endpoint URL", text: editing($webhookURL, .webhook))
                     .textFieldStyle(.roundedBorder)
                     .font(Typography.mono)
-                    .task(id: webhookURL) {
-                        guard !isLoading else { return }
-                        do {
-                            try await Task.sleep(for: .seconds(1))
-                        } catch { return }
-                        saveAlertMethod("webhook", config: webhookConfig(enabled: webhookEnabled))
-                    }
-                SecureField("Signing Secret (optional)", text: $webhookSigningSecret)
+                SecureField("Signing Secret (optional)", text: editing($webhookSigningSecret, .webhook))
                     .textFieldStyle(.roundedBorder)
                     .font(Typography.mono)
-                    .task(id: webhookSigningSecret) {
-                        guard !isLoading else { return }
-                        do {
-                            try await Task.sleep(for: .seconds(1))
-                        } catch { return }
-                        saveAlertMethod("webhook", config: webhookConfig(enabled: webhookEnabled))
-                    }
                 severityPicker(
                     label: "Webhook Severity",
                     selection: $webhookMinSeverity,
@@ -380,37 +428,26 @@ struct SettingsView: View {
                         "include_device_info": .bool(webhookIncludeDeviceInfo),
                     ]
                 )
-                Toggle("Include Device Identifiers", isOn: $webhookIncludeDeviceInfo)
-                    .font(Typography.body)
+                Toggle("Include Device Identifiers", isOn: webhookIncludeDeviceInfoInput)
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Theme.textPrimary(colorScheme))
                     .disabled(isLoading)
-                    .onChange(of: webhookIncludeDeviceInfo) { _, _ in
-                        guard !isLoading else { return }
-                        saveAlertMethod("webhook", config: webhookConfig(enabled: webhookEnabled))
-                    }
-                Text("On by default: the MAC address is what a controller blocks on. Turn it off if the endpoint is outside your network.")
-                    .font(Typography.bodySmall)
+                Text("Controllers use the MAC address to block devices. Turn this off for endpoints outside your network.")
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textTertiary(colorScheme))
             }
 
-            Toggle("Home Assistant Events", isOn: $haEventsEnabled)
-                .font(Typography.body)
+            Theme.borderDefault(colorScheme).frame(height: 1).accessibilityHidden(true)
+            Toggle("Home Assistant Events", isOn: haEventsEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: haEventsEnabled) { _, newValue in
-                    guard !isLoading else { return }
-                    saveAlertMethod("home_assistant", config: [
-                        "enabled": .bool(newValue),
-                        "min_severity": .string(haEventsMinSeverity),
-                        "include_device_info": .bool(true),
-                    ])
-                }
 
             if haEventsEnabled {
                 Text(haEnabled
-                     ? "Fires a squirrelops_alert event in Home Assistant with the same payload as the automation webhook, using the integration configured below."
-                     : "Requires the Home Assistant integration below to be enabled with a URL and token. Nothing is sent until it is.")
-                    .font(Typography.bodySmall)
+                     ? "Fires a squirrelops_alert event in Home Assistant with the same payload as the automation webhook, using your settings in Integrations."
+                     : "Requires Home Assistant in Integrations to be enabled with a URL and token. Nothing is sent until it is.")
+                    .font(.system(size: 13))
                     .foregroundStyle(haEnabled ? Theme.textTertiary(colorScheme) : Theme.statusWarning(colorScheme))
                 severityPicker(
                     label: "Home Assistant Severity",
@@ -420,31 +457,56 @@ struct SettingsView: View {
                     extraConfig: ["include_device_info": .bool(true)]
                 )
             }
-
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
+        .disabled(!appState.connectionState.isUsable)
+    }
+
+    private var llmApiKeyInput: Binding<String> {
+        onEdit($llmApiKey) { _, _ in
+            guard !isLoading else { return }
+            scheduleLLMConfigSave()
+        }
+    }
+
+    private var llmModelInput: Binding<String> {
+        onEdit($llmModel) { _, _ in
+            guard !isLoading else { return }
+            scheduleLLMConfigSave(clearModels: false)
+        }
+    }
+
+    private var llmEndpointInput: Binding<String> {
+        onEdit($llmEndpoint) { oldValue, newValue in
+            guard !isLoading else { return }
+            if llmProvider == "custom" && oldValue != newValue {
+                // A custom endpoint is the credential boundary.
+                // Require a new key when its recipient changes.
+                llmApiKey = ""
+            }
+            scheduleLLMConfigSave()
+        }
+    }
+
+    private var llmProviderInput: Binding<String> {
+        onEdit($llmProvider) { oldValue, newValue in
+            guard !isLoading else { return }
+            updateLLMProvider(from: oldValue, to: newValue)
+        }
     }
 
     private var llmConfigSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("OPTIONAL AI DEVICE CLASSIFICATION AND DECOY NAMING")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
+        SettingsPanel("AI classification and decoy naming", symbol: "sparkles") {
             Text(llmProviderDescription)
-                .font(Typography.bodySmall)
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
 
-            VStack(alignment: .leading, spacing: Spacing.sm) {
+            HStack {
                 Text("Provider")
-                    .font(Typography.bodySmall)
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                Picker("Provider", selection: $llmProvider) {
+                Spacer()
+                Picker("Provider", selection: llmProviderInput) {
                     Text("None").tag("none")
                     Text("LM Studio").tag("lmstudio")
                     Text("Ollama").tag("ollama")
@@ -455,95 +517,84 @@ struct SettingsView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .disabled(isLoading)
-                .onChange(of: llmProvider) { oldValue, newValue in
-                    guard !isLoading else { return }
-                    updateLLMProvider(from: oldValue, to: newValue)
-                }
             }
 
             if llmProvider != "none" {
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("Endpoint")
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                    TextField(llmEndpointPlaceholder, text: $llmEndpoint)
+                    TextField(llmEndpointPlaceholder, text: llmEndpointInput)
                         .textFieldStyle(.roundedBorder)
                         .font(Typography.mono)
                         .disabled(isLoading || isFixedCloudLLMProvider)
-                        .onChange(of: llmEndpoint) { oldValue, newValue in
-                            guard !isLoading else { return }
-                            if llmProvider == "custom" && oldValue != newValue {
-                                // A custom endpoint is the credential boundary.
-                                // Require a new key when its recipient changes.
-                                llmApiKey = ""
-                            }
-                            scheduleLLMConfigSave()
-                        }
                 }
 
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("Model ID (choose below or enter manually)")
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                    TextField(llmModelPlaceholder, text: $llmModel)
+                    TextField(llmModelPlaceholder, text: llmModelInput)
                         .textFieldStyle(.roundedBorder)
                         .font(Typography.mono)
                         .accessibilityLabel("AI model ID, manual entry")
                         .disabled(isLoading)
-                        .onChange(of: llmModel) { _, _ in
-                            guard !isLoading else { return }
-                            scheduleLLMConfigSave(clearModels: false)
-                        }
                 }
 
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("API Key")
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                    SecureField("Provider API key", text: $llmApiKey)
+                    SecureField("Provider API key", text: llmApiKeyInput)
                         .textFieldStyle(.roundedBorder)
                         .font(Typography.mono)
                         .disabled(isLoading)
-                        .onChange(of: llmApiKey) { _, _ in
-                            guard !isLoading else { return }
-                            scheduleLLMConfigSave()
-                        }
 
                     Text(
                         llmAPIKeyHelp
                     )
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.textTertiary(colorScheme))
                 }
                 AIConnectionControls(
                     state: aiConnection,
-                    model: $llmModel,
+                    model: llmModelInput,
                     disabled: isLoading || appState.sensorClient == nil || !appState.connectionState.isUsable,
                     run: runAIProbe
                 )
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
+    }
+
+    private var autoApproveThresholdInput: Binding<String> {
+        onEdit($autoApproveThreshold) { _, newValue in
+            guard !isLoading else { return }
+            saveError = nil
+            Task {
+                do {
+                    let body: [String: AnyCodableValue] = [
+                        "fingerprint": .object([
+                            "auto_approve_threshold": .double(Double(newValue) ?? 0.75)
+                        ])
+                    ]
+                    try await appState.sensorClient?.request(.updateConfig(body: body))
+                } catch {
+                    saveError = "Failed to save threshold: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private var fingerprintSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("DEVICE MATCHING")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
+        SettingsPanel("Device matching", symbol: "desktopcomputer") {
             Text("How strictly devices must match their fingerprint to be auto-approved.")
-                .font(Typography.bodySmall)
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
 
-            Picker("Threshold", selection: $autoApproveThreshold) {
+            Picker("Threshold", selection: autoApproveThresholdInput) {
                 Text("Relaxed (0.60)").tag("0.60")
                 Text("Standard (0.75)").tag("0.75")
                 Text("Strict (0.90)").tag("0.90")
@@ -551,160 +602,92 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(isLoading)
-            .onChange(of: autoApproveThreshold) { _, newValue in
-                guard !isLoading else { return }
-                saveError = nil
-                Task {
-                    do {
-                        let body: [String: AnyCodableValue] = [
-                            "fingerprint": .object([
-                                "auto_approve_threshold": .double(Double(newValue) ?? 0.75)
-                            ])
-                        ]
-                        try await appState.sensorClient?.request(.updateConfig(body: body))
-                    } catch {
-                        saveError = "Failed to save threshold: \(error.localizedDescription)"
-                    }
-                }
-            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
     }
 
     private var credentialSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("CREDENTIAL DECOYS")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
-            Text("Filename for new HTTP File Share decoys after the sensor restarts. Existing decoys keep their filenames. This does not change Studio Build Mac’s SMB or SSH files.")
-                .font(Typography.bodySmall)
+        SettingsPanel("Credential decoys", symbol: "doc.text") {
+            Text("New HTTP File Share decoys use this filename after a sensor restart. Existing decoys and Studio Build Mac files stay the same.")
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
 
-            TextField("passwords.txt", text: $credentialFilename)
+            TextField("passwords.txt", text: editing($credentialFilename, .filename))
+                .accessibilityLabel("Credential filename")
                 .textFieldStyle(.roundedBorder)
                 .font(Typography.mono)
                 .disabled(isLoading)
-                .task(id: credentialFilename) {
-                    guard !isLoading else { return }
-                    do {
-                        try await Task.sleep(for: .seconds(1))
-                    } catch { return }
-                    guard !credentialFilename.isEmpty else { return }
-                    saveError = nil
-                    Task {
-                        do {
-                            let body: [String: AnyCodableValue] = [
-                                "credential_filename": .string(credentialFilename)
-                            ]
-                            try await appState.sensorClient?.request(.updateConfig(body: body))
-                        } catch {
-                            saveError = "Failed to save: \(error.localizedDescription)"
-                        }
-                    }
-                }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
+    }
+
+    private var namePoisoningEnabledInput: Binding<Bool> {
+        onEdit($namePoisoningEnabled) { _, newValue in
+            guard !isLoading else { return }
+            saveError = nil
+            Task {
+                do {
+                    let body: [String: AnyCodableValue] = [
+                        "tripwires": .object(["name_poisoning": .bool(newValue)])
+                    ]
+                    try await appState.sensorClient?.request(.updateConfig(body: body))
+                } catch {
+                    saveError = "Failed to save tripwire setting: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private var tripwireSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("TRIPWIRES")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
-            Text("Detect a device that answers name lookups meant for other devices, a common first step for an attacker on a home network. Off by default because it adds a small amount of network traffic from the sensor.")
-                .font(Typography.bodySmall)
+        SettingsPanel("Tripwires", symbol: "waveform.path.ecg") {
+            Text("Alert when a device answers name lookups for another device. This adds a small amount of network traffic and is off by default.")
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
 
-            Toggle("Detect name poisoning", isOn: $namePoisoningEnabled)
-                .font(Typography.body)
+            Toggle("Detect name poisoning", isOn: namePoisoningEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: namePoisoningEnabled) { _, newValue in
-                    guard !isLoading else { return }
-                    saveError = nil
-                    Task {
-                        do {
-                            let body: [String: AnyCodableValue] = [
-                                "tripwires": .object(["name_poisoning": .bool(newValue)])
-                            ]
-                            try await appState.sensorClient?.request(.updateConfig(body: body))
-                        } catch {
-                            saveError = "Failed to save tripwire setting: \(error.localizedDescription)"
-                        }
-                    }
-                }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
+    }
+
+    private var haEnabledInput: Binding<Bool> {
+        onEdit($haEnabled) { _, _ in
+            guard !isLoading else { return }
+            saveHAConfig()
+        }
     }
 
     private var homeAssistantSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("HOME ASSISTANT")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
-            Text("Connect to a local Home Assistant instance for richer device data (names, manufacturers, models, areas).")
-                .font(Typography.bodySmall)
+        SettingsPanel("Home Assistant", symbol: "house") {
+            Text("Use names, manufacturers, models and areas from your local Home Assistant instance.")
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
 
-            Toggle("Enable Home Assistant", isOn: $haEnabled)
-                .font(Typography.body)
+            Toggle("Enable Home Assistant", isOn: haEnabledInput)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
                 .disabled(isLoading)
-                .onChange(of: haEnabled) { _, _ in
-                    guard !isLoading else { return }
-                    saveHAConfig()
-                }
 
             if haEnabled {
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("URL")
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                    TextField("http://homeassistant.local:8123", text: $haURL)
+                    TextField("http://homeassistant.local:8123", text: editing($haURL, .homeAssistant))
                         .textFieldStyle(.roundedBorder)
                         .font(Typography.mono)
                         .disabled(isLoading)
-                        .task(id: haURL) {
-                            guard !isLoading else { return }
-                            do {
-                                try await Task.sleep(for: .seconds(1))
-                            } catch { return }
-                            saveHAConfig()
-                        }
                 }
 
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("Long-Lived Access Token")
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                    SecureField("Paste token here", text: $haToken)
+                    SecureField("Paste token here", text: editing($haToken, .homeAssistant))
                         .textFieldStyle(.roundedBorder)
                         .font(Typography.mono)
                         .disabled(isLoading)
-                        .task(id: haToken) {
-                            guard !isLoading else { return }
-                            do {
-                                try await Task.sleep(for: .seconds(1))
-                            } catch { return }
-                            saveHAConfig()
-                        }
                 }
 
                 Button {
@@ -732,10 +715,6 @@ struct SettingsView: View {
                 .disabled(haURL.isEmpty || haToken.isEmpty || haTestStatus == .testing)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
     }
 
     private static let appVersion: String = {
@@ -747,12 +726,7 @@ struct SettingsView: View {
     }()
 
     private var sensorSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("SENSOR")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
+        SettingsPanel("Sensor details", symbol: "server.rack") {
             infoRow("Home Distribution", value: Self.distributionVersion)
             infoRow("App Version", value: Self.appVersion)
             if let sensor = appState.pairedSensor {
@@ -766,10 +740,6 @@ struct SettingsView: View {
                 infoRow("Uptime", value: formatUptime(info.uptimeSeconds))
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
     }
 
     private func formatUptime(_ seconds: Double) -> String {
@@ -787,30 +757,32 @@ struct SettingsView: View {
     }
 
     private var updatesSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.s12) {
-            Text("UPDATES")
-                .font(Typography.caption)
-                .tracking(Typography.captionTracking)
-                .foregroundStyle(Theme.textTertiary(colorScheme))
-
-            Button {
-                Task { await appState.updateChecker.check(force: true) }
-            } label: {
-                HStack {
-                    if appState.updateChecker.isChecking {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                    Text("Check for Updates")
+        SettingsPanel("Software updates", symbol: "arrow.triangle.2.circlepath") {
+            HStack {
+                Text("SquirrelOps Home")
+                if Self.distributionVersion != "unknown" {
+                    Text(Self.distributionVersion).foregroundStyle(Theme.textSecondary(colorScheme))
                 }
+                Spacer()
+                Button {
+                    Task { await appState.updateChecker.check(force: true) }
+                } label: {
+                    HStack {
+                        if appState.updateChecker.isChecking {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text("Check for Updates")
+                    }
+                }
+                .disabled(appState.updateChecker.isChecking)
             }
-            .disabled(appState.updateChecker.isChecking)
 
             switch appState.updateChecker.result {
             case .available(let update):
                 VStack(alignment: .leading, spacing: Spacing.sm) {
                     Text("Update available: v\(update.version) (you have v\(Self.distributionVersion))")
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.statusWarning(colorScheme))
 
                     Link(destination: update.url) {
@@ -818,31 +790,27 @@ struct SettingsView: View {
                             Image(systemName: "arrow.down.circle")
                             Text("Download from GitHub")
                         }
-                        .font(Typography.bodySmall)
+                        .font(.system(size: 13))
                     }
                 }
             case .upToDate(let current):
                 Text("You're up to date (v\(current)).")
-                    .font(Typography.bodySmall)
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textSecondary(colorScheme))
             case .failed(let message):
                 Text(message)
-                    .font(Typography.bodySmall)
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textSecondary(colorScheme))
             case .skipped, .none:
                 EmptyView()
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Spacing.md)
-        .background(Theme.backgroundSecondary(colorScheme))
-        .cornerRadius(Spacing.radiusLg)
     }
 
     private func infoRow(_ label: String, value: String) -> some View {
         HStack {
             Text(label)
-                .font(Typography.bodySmall)
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
             Spacer()
             Text(value)
@@ -858,7 +826,7 @@ struct SettingsView: View {
 
     private func settingsNotice(_ message: String, icon: String, color: Color) -> some View {
         Label(message, systemImage: icon)
-            .font(Typography.bodySmall)
+            .font(.system(size: 13))
             .foregroundStyle(color)
             .padding(Spacing.s12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -871,39 +839,41 @@ struct SettingsView: View {
     }
 
     private func severityPicker(label: String, selection: Binding<String>, method: String, enabled: Bool, extraConfig: [String: AnyCodableValue] = [:]) -> some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            Text("Minimum Severity")
-                .font(Typography.bodySmall)
+        let severity = onEdit(selection) { _, newValue in
+            guard !isLoading else { return }
+            var config: [String: AnyCodableValue] = [
+                "enabled": .bool(enabled),
+                "min_severity": .string(newValue),
+            ]
+            for (key, value) in extraConfig {
+                config[key] = value
+            }
+            saveAlertMethod(method, config: config)
+            if method == "push" {
+                Task {
+                    await MacNotificationService.shared.updatePreferences(
+                        enabled: enabled,
+                        minimumSeverity: newValue
+                    )
+                }
+            }
+        }
+        return HStack {
+            Text("Minimum severity")
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary(colorScheme))
 
-            Picker(label, selection: selection) {
+            Spacer()
+            Picker(label, selection: severity) {
                 Text("All").tag("low")
                 Text("Medium+").tag("medium")
                 Text("High+").tag("high")
                 Text("Critical").tag("critical")
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             .labelsHidden()
+            .frame(width: 142, alignment: .trailing)
             .disabled(!enabled || isLoading)
-            .onChange(of: selection.wrappedValue) { _, newValue in
-                guard !isLoading else { return }
-                var config: [String: AnyCodableValue] = [
-                    "enabled": .bool(enabled),
-                    "min_severity": .string(newValue),
-                ]
-                for (key, value) in extraConfig {
-                    config[key] = value
-                }
-                saveAlertMethod(method, config: config)
-                if method == "push" {
-                    Task {
-                        await MacNotificationService.shared.updatePreferences(
-                            enabled: enabled,
-                            minimumSeverity: newValue
-                        )
-                    }
-                }
-            }
         }
     }
 
@@ -1217,7 +1187,7 @@ struct SettingsView: View {
         case "custom":
             return "Use another OpenAI-compatible endpoint for both optional AI features."
         default:
-            return "Disabled. Local signatures classify devices and deterministic home and business names are used for fake hosts."
+            return "With AI off, the sensor identifies devices using local signatures and names fake hosts using built-in patterns."
         }
     }
 
