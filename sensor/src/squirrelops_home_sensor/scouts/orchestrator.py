@@ -2445,13 +2445,14 @@ class MimicOrchestrator:
                      BETWEEN julianday('now','-2 days') AND julianday('now')))""",
             (decoy_id, int(self._native_host)),
         )
-        if not rows or not rows[0][1]:
+        row = next(iter(rows), None)
+        if row is None or not row[1]:
             return []
         try:
-            observed = json.loads(rows[0][1])
+            observed = json.loads(row[1])
         except (ValueError, TypeError, RecursionError):
             return []
-        if not isinstance(observed, dict) or observed.get("ip") != rows[0][0]:
+        if not isinstance(observed, dict) or observed.get("ip") != row[0]:
             return []
         identity = await self._identity_for(decoy_id)
         if identity is None:
@@ -2810,10 +2811,11 @@ class MimicOrchestrator:
                  AND julianday(o.observed_at) BETWEEN julianday('now','-2 days') AND julianday('now')""",
             (device_id, ip),
         )
-        if not rows or not rows[0][0]:
+        row = next(iter(rows), None)
+        if row is None or not row[0]:
             return False
         try:
-            data = json.loads(rows[0][0])
+            data = json.loads(row[0])
         except (TypeError, ValueError, RecursionError):
             return False
         if not isinstance(data, dict) or data.get("ip") != ip:
@@ -3264,9 +3266,10 @@ class MimicOrchestrator:
                LEFT JOIN devices d ON d.id=h.source_device_id
                WHERE s.id=?""", (decoy_id,)
         )
-        if not rows:
+        row = next(iter(rows), None)
+        if row is None:
             return None
-        host_id, mac = rows[0]
+        host_id, mac = row
         return HostIdentity(derive_key(self._deployment_secret, "host", str(host_id)), mac)
 
     def _generate_credentials(

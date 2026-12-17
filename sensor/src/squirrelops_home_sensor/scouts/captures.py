@@ -142,7 +142,8 @@ async def record_sample(
                    GROUP BY port, transport, probe)""",
                 (target.device_id,),
             )
-            if rows[0][0] >= MAX_HOST_RESOURCES:
+            (count_row,) = rows
+            if count_row[0] >= MAX_HOST_RESOURCES:
                 return False
         # Never persist request headers, cookies, or visitor-supplied payloads.
         request = None
@@ -157,7 +158,7 @@ async def record_sample(
                    FROM service_captures""",
                 (target.device_id,),
             )
-            total, host = totals[0]
+            ((total, host),) = totals
             ok = total + size <= MAX_INSTALL_BYTES and host + size <= MAX_HOST_BYTES
         if not ok or response is None:
             await db.execute(
@@ -230,10 +231,11 @@ async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: byt
             (target.device_id,target.ip,target.port,target.transport,probe),
         )
         stamp = datetime.now(UTC).isoformat()
-        spans = None
+        promotion = None
         matched = None
-        if rows:
-            reference, digest, observed_at = rows[0]
+        row = next(iter(rows), None)
+        if row is not None:
+            reference, digest, observed_at = row
             if observed_at and hashlib.sha256(reference).hexdigest() == digest:
                 # Earlier versions kept bytes following the SSH line. Verify
                 # the entire original first, then compare only its first frame.
@@ -241,11 +243,14 @@ async def observe(db: aiosqlite.Connection, target: Target, probe: str, raw: byt
                     reference = greeting_frame(reference)
                 spans = compare(probe, reference, raw, times=(observed_at, stamp))
                 matched = spans is not None
+                if spans is not None:
+                    promotion = (reference, spans, observed_at)
         if not await record_sample(
             db, target, probe, raw, sample=2, captured_at=stamp, pair_matches=matched,
         ):
             return False
-        if spans is not None:
+        if promotion is not None:
+            reference, spans, observed_at = promotion
             # Retain the distinct inputs. Span offsets are identical in both
             # observations, and sample 1 remains the verified replay base.
             return await record_sample(
