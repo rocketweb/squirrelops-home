@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -66,6 +68,32 @@ async def test_ping_exposes_only_reviewed_capabilities() -> None:
         "protocol_version": 1,
         "capabilities": [*CAPABILITIES, "lan_context", "name_probe", "name_listener", "network_identity"],
     }
+
+
+@pytest.mark.asyncio
+async def test_ping_completes_while_network_operations_are_serialized() -> None:
+    server = _server()
+
+    async def request(method: str) -> dict:
+        reader = asyncio.StreamReader()
+        reader.feed_data(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}).encode() + b"\n")
+        writer = MagicMock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        await server._handle(reader, writer)
+        return json.loads(writer.write.call_args.args[0])
+
+    # Discovery can hold the dispatch lock longer than the ping deadline.
+    with patch.object(server, "_peer_uid", return_value=server.allowed_uid):
+        async with server._dispatch_lock:
+            pending = asyncio.create_task(request("arp_scan"))
+            try:
+                reply = await asyncio.wait_for(request("ping"), timeout=1)
+                assert reply["result"]["status"] == "ok"
+                assert not pending.done()
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.asyncio

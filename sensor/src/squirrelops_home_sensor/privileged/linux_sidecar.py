@@ -1649,7 +1649,10 @@ class LinuxNetworkHelperServer:
                 peer_uid == 0 and request["method"] == "ping"
             ):
                 raise PermissionError("unauthorized network-helper peer")
-            async with self._dispatch_lock:
+            # Ping returns only constants. Discovery can hold the lock longer
+            # than the client's two-second availability deadline.
+            guard = contextlib.nullcontext() if request["method"] == "ping" else self._dispatch_lock
+            async with guard:
                 result = await self.dispatch(request["method"], params)
             limit = _reply_limit(request["method"])
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
