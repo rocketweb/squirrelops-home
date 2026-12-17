@@ -31,7 +31,7 @@ def test_sensor_sdist_allowlists_source_and_package_metadata() -> None:
     )
     sdist = pyproject["tool"]["hatch"]["build"]["targets"]["sdist"]
 
-    assert set(sdist["include"]) == {"src", "pyproject.toml", "LICENSE"}
+    assert set(sdist["include"]) == {"src", "pyproject.toml", "LICENSE", "NOTICE.txt"}
     assert (REPO_ROOT / "sensor/LICENSE").read_bytes() == (REPO_ROOT / "LICENSE").read_bytes()
 
 

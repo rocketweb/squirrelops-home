@@ -1,16 +1,22 @@
 # Third-party software in the macOS installer
 
-SquirrelOps Home remains licensed under PolyForm Noncommercial 1.0.0. That
-license does not replace the licenses of the third-party components distributed
-alongside it. Their original license, copyright and notice texts are retained.
+SquirrelOps Home code is licensed under the Mozilla Public License 2.0
+(MPL-2.0). Third-party components retain their own licenses and notices.
 
 The installer places `LICENSE`, `THIRD-PARTY-NOTICES.txt` and
 `THIRD-PARTY-INVENTORY.json` in `/Library/SquirrelOps/sensor/third-party/`.
 Python wheels also retain their original `.dist-info` license directories.
-The Space Grotesk and Space Mono fonts retain their embedded copyright,
-SIL Open Font License notice and license URL.
+The app bundles the Space Grotesk and Space Mono copyrights and the full SIL
+Open Font License 1.1 in `Fonts/OFL.txt`. The consolidated notices include
+that text and the sensor's `NOTICE.txt` with IEEE data provenance and the
+Next.js and React notices for the captured templates.
 
 ## Source access
+
+For the MPL-covered files in a published release, follow the source link in the installed
+`THIRD-PARTY-NOTICES.txt` or the release's `RELEASE-VERIFICATION.md`.
+Both point to the exact release commit. The third-party archive below
+covers the dependencies.
 
 Download `THIRD-PARTY-SOURCES.tar` from the **same Home release as the installer**.
 The release also provides the inventory and consolidated notice file separately.
@@ -58,7 +64,10 @@ those modifications, are not restricted by SquirrelOps' project terms.
 
 ## Maintainer verification
 
-`scripts/prepare-third-party.py` compares the guest's installed APK database
+`scripts/prepare-third-party.py` checks the staged app's font license, the
+sensor wheel's MPL expression and its copies of `LICENSE` and `NOTICE.txt`.
+For release builds it uses the verified GitHub Actions commit SHA to link to
+the corresponding source. It compares the guest's installed APK database
 with source origin, version, recipe commit and license metadata. It selects
 Python source distributions by the staged wheel inventory and committed
 `sensor/uv.lock`, not by an unbounded package-index resolution. It rejects

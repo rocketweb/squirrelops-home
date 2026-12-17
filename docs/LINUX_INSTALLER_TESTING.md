@@ -25,8 +25,18 @@ requires hashes for the wheel-only runtime and build dependencies exported
 from the lock. The sensor wheel is built locally. The private runtime lives
 at `/opt/squirrelops/python`.
 
-For release rehearsals, use revision `1` in a separate output directory.
-This includes production database migrations. Keep local `~test` packages,
+For release rehearsals, use revision `1` in a separate output directory
+with a clean sensor tree and project license. This includes production
+database migrations and records the Git commit in `SOURCE.txt`. The native
+release check rejects a package built from a different commit. For an
+unpublished build, get the corresponding source from the builder.
+
+The package puts the Mozilla Public License 2.0 in
+`/usr/share/doc/squirrelops-sensor/copyright` alongside `NOTICE.txt` and
+`SOURCE.txt`. The installed sensor wheel also keeps its license and notices.
+Third-party packages retain their own terms.
+
+Keep local `~test` packages,
 which use reserved test migration numbers, out of that directory. Test
 upgrade and rollback on a disposable copy before moving a live sensor.
 Never install an unsigned candidate from an untrusted source.

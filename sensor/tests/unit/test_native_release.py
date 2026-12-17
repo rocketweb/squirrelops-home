@@ -69,6 +69,16 @@ def test_only_verified_builds_reach_protected_publisher():
     assert build["needs"] == "verify-release"
     assert build["strategy"]["matrix"]["arch"] == ["amd64", "arm64"]
     assert "environment" not in build
+    args = [
+        step["with"]["build-args"]
+        for step in build["steps"]
+        if "build-args" in step.get("with", {})
+    ]
+    assert len(args) == 1
+    assert args[0].splitlines() == [
+        "REVISION=1",
+        "SOURCE_COMMIT=${{ needs.verify-release.outputs.commit_sha }}",
+    ]
     publish = jobs["publish-release"]
     assert set(publish["needs"]) == {"build-debs", "verify-release"}
     assert publish["environment"] == "release"
@@ -113,6 +123,12 @@ def archive(files):
     "change,reason",
     [
         ("none", None),
+        ("notice", "Source mismatch"),
+        ("wheel-license", "Source mismatch"),
+        ("wheel-notice", "Missing package files"),
+        ("expression", "Wrong License-Expression"),
+        ("declaration", "Wrong wheel license files"),
+        ("source", "Wrong project source notice"),
         ("arch", "architecture"),
         ("link", "runtime link"),
         ("path", "archive path"),
@@ -157,6 +173,10 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"{}")
     (sensor / "LICENSE").write_bytes(b"license")
+    (sensor / "NOTICE.txt").write_bytes(b"notice")
+    doc = "usr/share/doc/squirrelops-sensor/"
+    dist = assets["LIB"] + "squirrelops_home_sensor-1.0.0.dist-info/"
+    commit = "a" * 40
     (sensor / "config").mkdir()
     (sensor / "config/home_defaults.yaml").write_bytes(b"{}")
     (sensor / "signatures").mkdir()
@@ -166,19 +186,40 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
     payload = {
         "usr/bin/squirrelops": (packaging / "squirrelops").read_bytes(),
         "usr/lib/tmpfiles.d/squirrelops.conf": (packaging / "tmpfiles.conf").read_bytes(),
-        "usr/share/doc/squirrelops-sensor/copyright": b"license",
+        doc + "copyright": b"license",
+        doc + "NOTICE.txt": b"notice",
+        doc + "SOURCE.txt": (
+            f"Project source (MPL-2.0): https://github.com/rocketweb/squirrelops-home/tree/{commit}\n"
+            "For unpublished builds, obtain this revision from the builder.\n"
+        ).encode(),
+        dist + "licenses/LICENSE": b"license",
+        dist + "licenses/NOTICE.txt": b"notice",
         **{f"lib/systemd/system/{p.name}": p.read_bytes() for p in packaging.glob("*.service")},
         "opt/squirrelops/python/bin/python3": "python3.12",
         "opt/squirrelops/python/lib/python3.12/config/home_defaults.yaml": b"{}",
         "opt/squirrelops/signatures/device_signatures.json": b"{}",
         module: (source / "versions.py").read_bytes(),
         runtime: b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00",
-        assets["LIB"]
-        + "squirrelops_home_sensor-1.0.0.dist-info/METADATA": b"Name: squirrelops-home-sensor\nVersion: 1.0.0\n",
+        dist + "METADATA": (
+            b"Name: squirrelops-home-sensor\nVersion: 1.0.0\nLicense-Expression: MPL-2.0\n"
+            b"License-File: LICENSE\nLicense-File: NOTICE.txt\n"
+        ),
     }
     payload.update({assets["LIB"] + key: b"{}" for key in resources.values()})
     if change in resources:
         payload[assets["LIB"] + resources[change]] = b"changed"
+    elif change == "notice":
+        payload[doc + "NOTICE.txt"] = b"stale"
+    elif change == "wheel-license":
+        payload[dist + "licenses/LICENSE"] = b"stale"
+    elif change == "wheel-notice":
+        del payload[dist + "licenses/NOTICE.txt"]
+    elif change == "expression":
+        payload[dist + "METADATA"] = payload[dist + "METADATA"].replace(b"MPL-2.0", b"MIT")
+    elif change == "declaration":
+        payload[dist + "METADATA"] = payload[dist + "METADATA"].replace(b"NOTICE.txt", b"OTHER")
+    elif change == "source":
+        commit = "b" * 40
     elif change == "hook-package":
         payload[assets["LIB"] + "sitecustomize/__init__.py"] = b""
     elif change == "hook":
@@ -218,9 +259,9 @@ def test_archive_checks_actual_bytes(tmp_path, monkeypatch, change, reason):
     monkeypatch.setattr(assets["subprocess"], "check_output", lambda *a, **k: "\n".join(parts))
     if reason:
         with pytest.raises(ValueError, match=reason):
-            inspect_package(tmp_path / "pkg", "amd64", "1.0.0")
+            inspect_package(tmp_path / "pkg", "amd64", "1.0.0", commit)
     else:
-        inspect_package(tmp_path / "pkg", "amd64", "1.0.0")
+        inspect_package(tmp_path / "pkg", "amd64", "1.0.0", commit)
 
 
 @pytest.mark.parametrize("op", ["remove", "upgrade", "deconfigure"])

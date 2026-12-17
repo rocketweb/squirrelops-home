@@ -26,6 +26,9 @@ def sha256(path: Path) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--local-test", action="store_true", help="Expect local builder notices for an unpublished rehearsal."
+    )
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--third-party", type=Path, required=True)
     parser.add_argument("--tag", required=True)
@@ -97,6 +100,8 @@ immutable release asset. GitHub's release title and description are editable
 convenience pointers and are not authoritative.
 
 Release commit: `{commit}`
+
+[Source code for this release](https://github.com/{repository}/tree/{commit}) · [MPL 2.0](https://github.com/{repository}/blob/{commit}/LICENSE)
 
 Included components:
 
@@ -231,6 +236,19 @@ def main() -> None:
     }, "Third-party source archive checksum mismatch.")
     require(inventory.get("notices_sha256") == sha256(args.third_party / "THIRD-PARTY-NOTICES.txt"),
             "Third-party notices checksum mismatch.")
+
+    repo = f"https://github.com/{args.repository}"
+    source_notice = (
+        "Local build. Obtain the corresponding project source from the builder."
+        if args.local_test
+        else (
+            f"Project source (MPL-2.0): {repo}/tree/{args.commit}\n"
+            f"Third-party source archive: {repo}/releases/download/{args.tag}/{source.name}"
+        )
+    )
+    with (args.third_party / "THIRD-PARTY-NOTICES.txt").open("rb") as notices:
+        prefix = (source_notice + "\n\n").encode()
+        require(notices.read(len(prefix)) == prefix, "Project source notice does not match this build.")
 
     expected_package_name = f"SquirrelOpsHome-{distribution_version}.pkg"
     require(

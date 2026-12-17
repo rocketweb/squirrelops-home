@@ -998,12 +998,18 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
     third_party = tmp_path / "third-party"
     third_party.mkdir()
     (third_party / "THIRD-PARTY-SOURCES.tar").write_bytes(b"retained-sources")
-    (third_party / "THIRD-PARTY-NOTICES.txt").write_bytes(b"original-notices")
+    commit = "b" * 40
+    repo = "https://github.com/rocketweb/squirrelops-home"
+    notices = (
+        f"Project source (MPL-2.0): {repo}/tree/{commit}\n"
+        f"Third-party source archive: {repo}/releases/download/home-v{version}/THIRD-PARTY-SOURCES.tar\n\n"
+    ).encode()
+    (third_party / "THIRD-PARTY-NOTICES.txt").write_bytes(notices)
     (third_party / "THIRD-PARTY-INVENTORY.json").write_text(json.dumps({
         "schema_version": 1, "distribution_version": version,
         "source_archive": {"name": "THIRD-PARTY-SOURCES.tar", "size": len(b"retained-sources"),
                            "sha256": hashlib.sha256(b"retained-sources").hexdigest()},
-        "notices_sha256": hashlib.sha256(b"original-notices").hexdigest(),
+        "notices_sha256": hashlib.sha256(notices).hexdigest(),
     }))
     output_dir = tmp_path / "release-assets"
     root_manifest = b'{"manifests":[],"schemaVersion":2}'
@@ -1034,7 +1040,6 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
         archive.add(oci_layout, arcname="oci-layout")
         archive.add(oci_index, arcname="index.json")
         archive.add(oci_blob, arcname=f"blobs/sha256/{digest_hex}")
-    commit = "b" * 40
     command = [
         "python3",
         str(REPO_ROOT / "scripts/prepare-release-assets.py"),
@@ -1081,6 +1086,7 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
     assert metadata["release"]["verification_sha256"] == verification_sha
     assert metadata["release"]["verification_url"].endswith("/RELEASE-VERIFICATION.md")
     assert f"Release commit: `{commit}`" in verification
+    assert f"https://github.com/rocketweb/squirrelops-home/tree/{commit}" in verification
     assert "canonical release-notes and verification document" in verification
     assert "GitHub's release title and description are editable" in verification
     assert "gh release verify" in verification
@@ -1151,6 +1157,10 @@ def test_release_asset_preparer_renders_and_checksums_pinned_inputs(
     assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == {
         path.name: path.read_bytes() for path in repeat_output.iterdir()
     }
+    for stale in ([arg if arg != commit else "a" * 40 for arg in command], [*command, "--local-test"]):
+        invalid = subprocess.run(stale, capture_output=True, text=True)
+        assert invalid.returncode != 0
+        assert "Project source notice" in invalid.stderr
     # Source/notice companions are not optional and cannot drift after packaging.
     for name in ("THIRD-PARTY-SOURCES.tar", "THIRD-PARTY-NOTICES.txt"):
         path = third_party / name
@@ -1237,6 +1247,8 @@ def test_sensor_release_assets_are_independent_and_digest_pinned(
     installer = (output_dir / "install.sh").read_text(encoding="utf-8")
     assert "__RELEASE_IMAGE_DIGEST__" not in installer
     assert f'SQUIRRELOPS_IMAGE_DIGEST="{digest}"' in installer
+    verification = (output_dir / "SENSOR-RELEASE-VERIFICATION.md").read_text()
+    assert f"https://github.com/rocketweb/squirrelops-home/tree/{commit}" in verification
     metadata = json.loads((output_dir / "sensor-release-metadata.json").read_text(encoding="utf-8"))
     assert metadata["release"] == {
         "commit": commit,

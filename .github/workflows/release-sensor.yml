@@ -133,7 +133,9 @@ jobs:
           context: sensor
           file: sensor/packaging/linux/build.Dockerfile
           platforms: linux/${{ matrix.arch }}
-          build-args: REVISION=1
+          build-args: |
+            REVISION=1
+            SOURCE_COMMIT=${{ needs.verify-release.outputs.commit_sha }}
           outputs: type=local,dest=packages
           no-cache: true
           pull: true

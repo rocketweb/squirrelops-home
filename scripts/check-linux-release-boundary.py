@@ -172,9 +172,9 @@ def _require_no_linux_release(repo_root: Path) -> None:
 
 # Re-review every change to the root-run scripts, build inputs or systemd sandbox.
 NATIVE_INPUTS = {
-    "build.Dockerfile": "166abf6d29e4cb15a671f0a636b3f6893e4aedc8fcc658d32368d05ae5f29421",
+    "build.Dockerfile": "57ed901d7bce61d3d5e65a1ef760e3d39b925aed9704b3288f8b6b4f5b3eda71",
     "control.in": "f78e59df661270519401467608e420cc66494b9d012a2887165ce59d07df6f98",
-    "package.sh": "da243eb4d2b9aa44130ea4ebb8c69f6461aabf691c54209dfb8c26281b58af41",
+    "package.sh": "b4e24ce8efdaa6fa918840c3a9ff2f26d951072d2c0bed36421cd8b2852d86d6",
     "postinst": "a0f2b8daf1b54625ed825289ee71c9fb00ea70fb84106b58268845db836e731d",
     "postrm": "0b7615ccd0190cc1ce05f828553ccf5720bca421d4d01cf215be67932a52d663",
     "preinst": "eb7c729b18ac4de7414a60458386dec6afef7c270c7f0eecb4599dcb60811e75",

@@ -22,7 +22,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock LICENSE ./
+COPY pyproject.toml uv.lock LICENSE NOTICE.txt ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src/ ./src/
@@ -51,7 +51,7 @@ USER root
 LABEL org.opencontainers.image.title="SquirrelOps Home Network Helper" \
       org.opencontainers.image.description="Constrained Linux network companion for SquirrelOps Home" \
       org.opencontainers.image.source="https://github.com/rocketweb/squirrelops-home" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.version="${VERSION}"
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 CMD ["/app/.venv/bin/python", "-m", "squirrelops_home_sensor.privileged.linux_sidecar", "--healthcheck"]
@@ -65,7 +65,7 @@ FROM app AS sensor
 LABEL org.opencontainers.image.title="SquirrelOps Home Sensor" \
       org.opencontainers.image.description="Unprivileged home network security sensor with constrained helper entry point" \
       org.opencontainers.image.source="https://github.com/rocketweb/squirrelops-home" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.version="${VERSION}"
 
 EXPOSE 8443

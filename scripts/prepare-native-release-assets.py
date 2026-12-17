@@ -38,12 +38,14 @@ def member(deb: Path, name: str) -> bytes:
     return subprocess.check_output(["ar", "p", str(deb), name])
 
 
-def inspect_package(deb: Path, arch: str, version: str) -> None:
+def inspect_package(deb: Path, arch: str, version: str, commit: str) -> None:
     """Check a package without installing, extracting or executing its contents."""
     members = subprocess.check_output(["ar", "t", str(deb)], text=True).splitlines()
     require(members == ["debian-binary", "control.tar.xz", "data.tar.xz"], "Unexpected deb layout")
     require(member(deb, "debian-binary") == b"2.0\n", "Bad Debian archive version")
     scripts = {name: PACKAGING / name for name in ("preinst", "postinst", "prerm", "postrm")}
+    dist = LIB + f"squirrelops_home_sensor-{version}.dist-info/"
+    doc = f"usr/share/doc/{NAME}/"
     payload = {
         "opt/squirrelops/python/lib/python3.12/config/home_defaults.yaml": SENSOR
         / "config/home_defaults.yaml",
@@ -51,7 +53,10 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
         / "signatures/device_signatures.json",
         "usr/bin/squirrelops": PACKAGING / "squirrelops",
         "usr/lib/tmpfiles.d/squirrelops.conf": PACKAGING / "tmpfiles.conf",
-        "usr/share/doc/squirrelops-sensor/copyright": SENSOR / "LICENSE",
+        doc + "copyright": SENSOR / "LICENSE",
+        doc + "NOTICE.txt": SENSOR / "NOTICE.txt",
+        dist + "licenses/LICENSE": SENSOR / "LICENSE",
+        dist + "licenses/NOTICE.txt": SENSOR / "NOTICE.txt",
         **{f"lib/systemd/system/{unit.name}": unit for unit in PACKAGING.glob("*.service")},
     }
     source = SENSOR / "src"
@@ -77,10 +82,10 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
         .replace(b"@ARCH@", arch.encode())
     )
     executable = "opt/squirrelops/python/bin/python3.12"
-    metadata = LIB + f"squirrelops_home_sensor-{version}.dist-info/METADATA"
+    metadata = dist + "METADATA"
     for section, required, extra in (
         ("control", scripts, {"control"}),
-        ("data", payload, {executable, metadata}),
+        ("data", payload, {executable, metadata, doc + "SOURCE.txt"}),
     ):
         seen = set()
         directories = {
@@ -150,6 +155,14 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
                         "Runtime architecture mismatch",
                     )
                     require(bool(item.mode & 0o111), "Python is not executable")
+                elif name == doc + "SOURCE.txt":
+                    expected_source = (
+                        f"Project source (MPL-2.0): https://github.com/rocketweb/squirrelops-home/tree/{commit}\n"
+                        "For unpublished builds, obtain this revision from the builder.\n"
+                    )
+                    require(
+                        stream.read() == expected_source.encode(), "Wrong project source notice"
+                    )
                 elif name in required:
                     require(
                         stream.read() == required[name].read_bytes(), f"Source mismatch for {name}"
@@ -164,8 +177,17 @@ def inspect_package(deb: Path, arch: str, version: str) -> None:
                     expected = (
                         {"Package": NAME, "Version": version + "-1", "Architecture": arch}
                         if name == "control"
-                        else {"Name": "squirrelops-home-sensor", "Version": version}
+                        else {
+                            "Name": "squirrelops-home-sensor",
+                            "Version": version,
+                            "License-Expression": "MPL-2.0",
+                        }
                     )
+                    if name == metadata:
+                        require(
+                            sorted(fields.get_all("License-File", [])) == ["LICENSE", "NOTICE.txt"],
+                            "Wrong wheel license files",
+                        )
                     for field, value in expected.items():
                         require(fields.get_all(field) == [value], f"Wrong {field} in {name}")
         for name in seen:
@@ -195,6 +217,8 @@ def render_guide(repository: str, tag: str, commit: str, version: str) -> str:
 These packages install the sensor and its network helper on a Debian-based
 system with systemd. Choose a dedicated, always-on computer on your trusted
 LAN. Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
+
+[Source code for this release](https://github.com/{repository}/tree/{commit}) · [MPL 2.0](https://github.com/{repository}/blob/{commit}/LICENSE)
 
 Download the package for your architecture and SHA256SUMS from the same
 immutable release. Verify both with GitHub CLI before installing.
@@ -232,6 +256,12 @@ def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) 
     require(tag == "sensor-v" + version, "Sensor tag mismatch")
     require(bool(re.fullmatch("[0-9a-f]{40}", commit)), "Invalid commit")
     require(bool(re.fullmatch(r"[\w.-]+/[\w.-]+", repository, re.ASCII)), "Invalid repository")
+    license_text = (ROOT / "LICENSE").read_bytes()
+    require(
+        license_text.startswith(b"Mozilla Public License Version 2.0")
+        and license_text == (SENSOR / "LICENSE").read_bytes(),
+        "Sensor and project licenses must match MPL-2.0",
+    )
     files = {arch: f"{NAME}_{version}-1_{arch}.deb" for arch in ARCHES}
     require(
         {p.name for p in packages.iterdir()} == set(files.values()),
@@ -248,7 +278,7 @@ def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) 
             require(src.is_file() and not src.is_symlink(), "Package must be a regular file")
             target = dest / filename
             shutil.copyfile(src, target)
-            inspect_package(target, arch, version)
+            inspect_package(target, arch, version, commit)
             inventory[arch] = {
                 "filename": filename,
                 "sha256": digest(target),
@@ -267,6 +297,8 @@ def stage(packages: Path, output: Path, tag: str, commit: str, repository: str) 
                 "tag": tag,
                 "commit": commit,
                 "sensor_version": version,
+                "license": "MPL-2.0",
+                "source": f"https://github.com/{repository}/tree/{commit}",
                 "sensor_api_protocol": int(protocol[1]),
             },
             "debian": {"revision": 1, "packages": inventory},

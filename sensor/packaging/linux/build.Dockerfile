@@ -5,7 +5,7 @@ FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /build
 ENV UV_PYTHON_INSTALL_DIR=/opt/squirrelops/runtime
-COPY pyproject.toml uv.lock LICENSE ./
+COPY pyproject.toml uv.lock LICENSE NOTICE.txt ./
 RUN uv python install 3.12.12 --no-bin && \
     mv /opt/squirrelops/runtime/cpython-3.12.12-linux-$(uname -m)-gnu /opt/squirrelops/python && \
     /opt/squirrelops/python/bin/python3 -I -V
@@ -24,6 +24,7 @@ RUN python -m hatchling build -t wheel && \
     uv pip install --break-system-packages --python /opt/squirrelops/python/bin/python3 --no-deps dist/*.whl && \
     /opt/squirrelops/python/bin/python3 -I -c 'import squirrelops_home_sensor.__main__, squirrelops_home_sensor.privileged.linux_sidecar'
 COPY packaging/linux/ linux/
+ARG SOURCE_COMMIT
 RUN sh linux/package.sh "$REVISION" && dpkg-deb --info /out/*.deb
 FROM scratch
 COPY --from=build /out/ /

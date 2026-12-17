@@ -296,6 +296,12 @@ sensor/src/squirrelops_home_sensor/
 
 ## License
 
-SquirrelOps Home is source-available under the [PolyForm Noncommercial 1.0.0
-license](LICENSE). Bundled third-party components retain their respective licenses;
-see [third-party distribution notes](docs/THIRD_PARTY.md).
+SquirrelOps Home is open source under the [Mozilla Public License 2.0](LICENSE)
+(`MPL-2.0`). You can run it at home or at work without a license fee. If you
+distribute a build, tell recipients where to get the source for the MPL-covered
+files, including any changes you made to them.
+
+This license applies to the project code in this revision. For an earlier
+release, see the license distributed with that version. Bundled components
+retain their [own licenses](docs/THIRD_PARTY.md). The [trademark policy](TRADEMARK_POLICY.md)
+covers the SquirrelOps name, logo and app icon.
