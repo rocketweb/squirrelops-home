@@ -219,6 +219,24 @@ class TestGetDevice:
 class TestUpdateDevice:
     """PUT /devices/{id} -- update custom name and notes."""
 
+    def test_conditional_device_edits_do_not_lose_newer_changes(self, client, db):
+        ids = asyncio.get_event_loop().run_until_complete(seed_devices(db, count=2))
+        url = f"/devices/{ids[0]}"
+        initial = client.get(url)
+        tag = initial.headers["etag"]
+        assert initial.headers["cache-control"] == "no-store"
+        assert client.get(f"/devices/{ids[1]}").headers["etag"] != tag
+        first = client.put(url, json={"notes": "office"}, headers={"If-Match": tag})
+        assert first.status_code == 200 and first.headers["etag"] != tag
+        assert client.put(url, json={"notes": "stale"}, headers={"If-Match": tag}).status_code == 412
+        legacy = client.put(url, json={"custom_name": "Printer"})
+        assert legacy.status_code == 200
+        for invalid in (first.headers["etag"], "*", "W/" + legacy.headers["etag"]):
+            assert client.put(url, json={"notes": "late"}, headers={"If-Match": invalid}).status_code == 412
+        final = client.get(url)
+        assert final.json()["custom_name"] == "Printer" and final.json()["notes"] == "office"
+        assert final.headers["etag"] == legacy.headers["etag"]
+
     def test_update_custom_name(self, client, db):
         ids = asyncio.get_event_loop().run_until_complete(seed_devices(db, count=1))
         response = client.put(

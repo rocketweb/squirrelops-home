@@ -156,7 +156,9 @@ A dedicated Debian-based host with systemd can keep monitoring while your Mac
 sleeps. The amd64 and arm64 Debian packages include Python and install two
 services. The sensor runs without capabilities. Only its network helper
 receives `NET_RAW` and `NET_ADMIN`. Pair from the Mac app and use the
-sidebar to switch sensors. Studio Build Mac requires a Mac.
+sidebar to switch sensors. If you’re testing SquirrelOps 2.5, you can also
+[pair an iPhone](docs/USER_GUIDE.md#pair-an-iphone-with-a-linux-sensor).
+Phone alerts require separate enrollment. Studio Build Mac requires a Mac.
 
 For a published build, find the `sensor-vX.Y.Z` release in
 [GitHub Releases](https://github.com/rocketweb/squirrelops-home/releases).

@@ -1,0 +1,84 @@
+name: Notification relay CI
+on:
+  pull_request:
+    paths:
+      - "relay/**"
+      - "wire/**"
+      - "sensor/src/squirrelops_home_sensor/phone/**"
+      - "sensor/src/squirrelops_home_sensor/api/routes_system.py"
+      - "sensor/src/squirrelops_home_sensor/api/routes_phones.py"
+      - "sensor/src/squirrelops_home_sensor/db/migrations.py"
+      - "sensor/src/squirrelops_home_sensor/recovery.py"
+      - "sensor/tests/unit/test_phone_wire.py"
+      - "sensor/tests/integration/test_phone_delivery.py"
+      - "sensor/tests/integration/test_managed_phones.py"
+      - "sensor/tests/integration/test_upgrade_from_v2_4_0.py"
+      - ".github/workflows/notification-relay.yml"
+  push:
+    branches: [main]
+    paths:
+      - "relay/**"
+      - "wire/**"
+      - "sensor/src/squirrelops_home_sensor/phone/**"
+      - "sensor/src/squirrelops_home_sensor/api/routes_system.py"
+      - "sensor/src/squirrelops_home_sensor/api/routes_phones.py"
+      - "sensor/src/squirrelops_home_sensor/db/migrations.py"
+      - "sensor/src/squirrelops_home_sensor/recovery.py"
+      - "sensor/tests/unit/test_phone_wire.py"
+      - "sensor/tests/integration/test_phone_delivery.py"
+      - "sensor/tests/integration/test_managed_phones.py"
+      - "sensor/tests/integration/test_upgrade_from_v2_4_0.py"
+      - ".github/workflows/notification-relay.yml"
+permissions:
+  contents: read
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26.12.0"
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.10.2"
+      - name: Type-check and test with a fake provider
+        working-directory: relay
+        run: |
+          npm ci --ignore-scripts
+          node --check ops/verify-replica.mjs
+          python3 test/verify-production.py
+          npm run typecheck
+          npm test
+          npm audit --omit=dev
+      - name: Verify the packaged production relay offline
+        run: |
+          docker build --platform linux/amd64 -t squirrelops-relay:check relay
+          bash relay/test/check-image.sh squirrelops-relay:check
+          docker run --rm --network none --user 1000:1000 --entrypoint node \
+            --mount "type=bind,src=$PWD/relay/test/replica-drill.ts,dst=/srv/relay/test/replica-drill.ts,readonly" \
+            squirrelops-relay:check test/replica-drill.ts
+          docker run --rm --network none --user 1000:1000 --entrypoint node \
+            --mount "type=bind,src=$PWD/relay/test/retention-drill.mjs,dst=/srv/relay/test/retention-drill.mjs,readonly" \
+            squirrelops-relay:check test/retention-drill.mjs
+      - name: Verify the independent JVM wire consumer
+        run: bash wire/jvm/check.sh
+      - name: Exercise the Python vectors and loopback sender
+        working-directory: sensor
+        run: |
+          uv sync --locked --python 3.12
+          uv run --locked pytest tests/unit/test_phone_wire.py tests/integration/test_phone_delivery.py tests/integration/test_managed_phones.py tests/integration/test_upgrade_from_v2_4_0.py
+          uv run --locked python ../relay/test/loopback.py
+          uv run --locked python ../relay/test/loopback.py --production-fixture
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift test --package-path wire/swift

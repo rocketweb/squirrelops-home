@@ -1,10 +1,12 @@
 """Device routes: list, get, update, trust actions, fingerprint history."""
 from __future__ import annotations
 
+import hmac
+import secrets
 from datetime import UTC, datetime
 
 import aiosqlite
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel
 
 from squirrelops_home_sensor.alerts.device_handler import refresh_device_alert_titles
@@ -237,13 +239,35 @@ async def list_devices(
     return PaginatedDevices(items=items, total=total, limit=limit, offset=offset)
 
 
+# An opaque validator for the exact representation each manager reviewed.
+# Restarting the process invalidates outstanding edits. Do not expose a
+# predictable digest of a device's name or notes.
+_DEVICE_TAG_KEY = secrets.token_bytes(32)
+
+
+def _device_tag(detail: DeviceDetail) -> str:
+    digest = hmac.digest(_DEVICE_TAG_KEY, detail.model_dump_json().encode(), "sha256")
+    return '"' + digest[:24].hex() + '"'
+
+
 @router.get("/{device_id}", response_model=DeviceDetail)
 async def get_device(
     device_id: int,
+    response: Response,
     db: aiosqlite.Connection = Depends(get_db),
     _auth: dict = Depends(verify_client_cert),
 ):
     """Get device detail with latest fingerprint and trust status."""
+    return _with_revision(await _device_detail(db, device_id), response)
+
+
+def _with_revision(detail: DeviceDetail, response: Response) -> DeviceDetail:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["ETag"] = _device_tag(detail)
+    return detail
+
+
+async def _device_detail(db: aiosqlite.Connection, device_id: int) -> DeviceDetail:
     device = await _get_device_or_404(db, device_id)
     trust_status, trust_updated_at = await _get_trust(db, device_id)
     latest_fp = await _get_latest_fingerprint(db, device_id)
@@ -269,15 +293,33 @@ async def get_device(
     )
 
 
-@router.put("/{device_id}", response_model=DeviceDetail)
-async def update_device(
+@router.put("/{device_id}", response_model=DeviceDetail, name="update_device")
+async def put_device(
     device_id: int,
     body: DeviceUpdateRequest,
+    request: Request,
+    response: Response,
     db: aiosqlite.Connection = Depends(get_db),
     event_bus=Depends(get_event_bus),
     _auth: dict = Depends(verify_client_cert),
 ):
     """Update device custom name and/or notes."""
+    detail = await update_device(
+        device_id, body, db=db, event_bus=event_bus, _auth=_auth,
+        expected=request.headers.getlist("if-match"),
+    )
+    return _with_revision(detail, response)
+
+
+async def update_device(
+    device_id: int,
+    body: DeviceUpdateRequest,
+    *,
+    db: aiosqlite.Connection,
+    _auth: dict,
+    event_bus=None,
+    expected: list[str] | None = None,
+) -> DeviceDetail:
     updates = []
     params = []
     if body.custom_name is not None:
@@ -294,7 +336,12 @@ async def update_device(
         params.append(int(body.trusted_scanner))
 
     async with transaction(db):
-        await _get_device_or_404(db, device_id)
+        if expected:
+            current = await _device_detail(db, device_id)
+            if expected != [_device_tag(current)]:
+                raise HTTPException(status_code=412, detail="Reload the current device before editing")
+        else:
+            await _get_device_or_404(db, device_id)
         if updates:
             params.append(device_id)
             await db.execute(
@@ -305,7 +352,7 @@ async def update_device(
         # The device's alerts are titled with its name; they follow it.
         await refresh_device_alert_titles(db, event_bus, device_id=device_id)
 
-    return await get_device(device_id, db=db, _auth=None)
+    return await _device_detail(db, device_id)
 
 
 @router.post("/{device_id}/approve", response_model=TrustActionResponse)

@@ -198,12 +198,14 @@ async def test_configured_attempts_decide_when_quick_retries_end(db, event_bus):
     await orchestrator.check_health()
     record = orchestrator.get_decoy(1)
     assert record.health == DecoyHealth.DEGRADED
+    assert record.next_retry_at is not None and record.last_failure_at is not None
     first_wait = record.next_retry_at - record.last_failure_at
     assert first_wait == timedelta(seconds=30)
 
     _make_retry_due(orchestrator)
     await orchestrator.check_degraded()
     assert record.failure_count == 2
+    assert record.next_retry_at is not None and record.last_failure_at is not None
     assert record.next_retry_at - record.last_failure_at == timedelta(minutes=30)
 
 

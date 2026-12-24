@@ -32,9 +32,11 @@ from squirrelops_home_sensor.db.versions import (
     CAPTURES_VERSION,
     CLIENT_VERSION,
     DEPTH_VERSION,
+    PHONES_VERSION,
     POLICY_VERSION,
     REPLIES_VERSION,
     SCHEDULE_VERSION,
+    TAILSCALE_VERSION,
 )
 
 logger = logging.getLogger(__name__)
@@ -3635,6 +3637,52 @@ async def _apply_service_fields(db: aiosqlite.Connection) -> None:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+async def _probe_tailscale(db: aiosqlite.Connection) -> list[str]:
+    return await _need_columns(db, "pairing", ("tailscale_enabled",))
+
+
+@_migration(version=TAILSCALE_VERSION, name="tailscale_access", probe=_probe_tailscale)
+async def _apply_tailscale(db: aiosqlite.Connection) -> None:
+    if not await _column_exists(db, "pairing", "tailscale_enabled"):
+        await db.execute(
+            "ALTER TABLE pairing ADD COLUMN tailscale_enabled INTEGER NOT NULL "
+            "DEFAULT 0 CHECK (tailscale_enabled IN (0,1))"
+        )
+
+
+async def _probe_phones(db: aiosqlite.Connection) -> list[str]:
+    missing = await _need_columns(db, "phone_recipients", (
+        "id", "route", "device", "owner_id", "owner", "actor", "enrollment", "label",
+        "minimum", "silence", "revision", "state", "created", "after_seq", "platform",
+        "transport", "test_id", "test_state", "accepted", "checked", "error",
+    ))
+    missing += await _need_columns(db, "phone_requests", ("actor", "request_id", "digest", "created"))
+    missing += await _need_indexes(db, "phone_owner")
+    keys = await db.execute_fetchall("PRAGMA foreign_key_list(phone_recipients)")
+    if not any(k[2:5] == ("pairing", "owner_id", "id") and k[6] == "SET NULL" for k in keys):
+        missing.append("unlink phone owner")
+    return missing
+
+
+@_migration(version=PHONES_VERSION, name="phone_recipients", probe=_probe_phones)
+async def _apply_phones(db: aiosqlite.Connection) -> None:
+    await db.execute("""CREATE TABLE IF NOT EXISTS phone_recipients (
+        id TEXT PRIMARY KEY NOT NULL, route BLOB NOT NULL UNIQUE, device BLOB NOT NULL,
+        owner_id INTEGER REFERENCES pairing(id) ON DELETE SET NULL, owner TEXT,
+        actor TEXT NOT NULL, enrollment TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT 'ios', transport TEXT NOT NULL DEFAULT 'apns_relay',
+        minimum TEXT NOT NULL DEFAULT 'high', silence INTEGER NOT NULL DEFAULT 600,
+        revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL
+            CHECK (state IN ('activating','active','cleanup')),
+        created INTEGER NOT NULL, after_seq INTEGER NOT NULL DEFAULT 0,
+        test_id TEXT, test_state TEXT, accepted INTEGER, checked INTEGER, error TEXT)""")
+    await db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS phone_owner
+        ON phone_recipients(owner) WHERE state != 'cleanup'""")
+    await db.execute("""CREATE TABLE IF NOT EXISTS phone_requests (
+        actor TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+        created INTEGER NOT NULL, PRIMARY KEY(actor,request_id))""")
+
+
 async def _probe_schedule(db: aiosqlite.Connection) -> list[str]:
     missing = await _need_columns(db, "capture_schedule", ("device_id", "started_at"))
     missing += await _need_columns(db, "service_captures", ("pair_matches",))
@@ -3815,6 +3863,8 @@ _MIGRATIONS: list[tuple[int, Migration]] = [
     (REPLIES_VERSION, _apply_replies),
     (CLIENT_VERSION, _apply_client),
     (SCHEDULE_VERSION, _apply_schedule),
+    (PHONES_VERSION, _apply_phones),
+    (TAILSCALE_VERSION, _apply_tailscale),
 ]
 
 

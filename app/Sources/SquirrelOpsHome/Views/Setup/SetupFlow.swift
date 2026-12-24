@@ -464,6 +464,13 @@ struct ScanningView: View {
     @Environment(\.colorScheme) private var colorScheme
     let pairingManager: PairingManager
     let onSensorSelected: (PairingManager.DiscoveredSensor) -> Void
+    @State private var manual = false
+    @State private var address = ""
+    @State private var port = "8443"
+
+    private var manualTarget: PairingManager.DiscoveredSensor? {
+        .manual(address: address.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+    }
 
     var body: some View {
         VStack(spacing: Spacing.lg) {
@@ -488,8 +495,40 @@ struct ScanningView: View {
                     .controlSize(.large)
                     .padding(.top, Spacing.md)
             } else {
-                sensorList
+                ScrollView { sensorList }
+                    .frame(maxHeight: 180)
             }
+
+            Button("Enter sensor address manually") { manual = true }
+                .buttonStyle(.link)
+                .sheet(isPresented: $manual) {
+                    VStack(alignment: .leading, spacing: Spacing.md) {
+                        Text("Connect by address").font(Typography.h3)
+                        Text("Enter the sensor’s private IPv4 address on this network. You’ll need its one-time setup key next.")
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(.secondary)
+                        LabeledContent("LAN address") {
+                            TextField("192.168.0.20", text: $address)
+                                .accessibilityLabel("LAN address")
+                                .frame(width: 200)
+                        }
+                        LabeledContent("Port") {
+                            TextField("8443", text: $port)
+                                .accessibilityLabel("Port")
+                                .frame(width: 200)
+                        }
+                        HStack {
+                            Spacer()
+                            Button("Cancel") { manual = false }.keyboardShortcut(.cancelAction)
+                            Button("Continue") {
+                                guard let target = manualTarget else { return }
+                                manual = false
+                                pairingManager.stopDiscovery()
+                                onSensorSelected(target)
+                            }.disabled(manualTarget == nil).keyboardShortcut(.defaultAction)
+                        }
+                    }.padding(Spacing.xl).frame(width: 420)
+                }
 
             Spacer()
         }

@@ -2590,7 +2590,7 @@ class TestMigrationV26:
             cursor = await db.execute("PRAGMA foreign_keys")
             assert (await cursor.fetchone())[0] == 1
             cursor = await db.execute("SELECT MAX(version) FROM schema_version")
-            assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 34
+            assert (await cursor.fetchone())[0] == SCHEMA_VERSION == 36
         finally:
             await db.close()
 
@@ -2709,7 +2709,7 @@ class TestMigrationV26:
         try:
             await apply_migrations(db)
 
-            async def alert() -> int:
+            async def alert() -> tuple[int, int, int]:
                 async with transaction(db):
                     cursor = await db.execute(
                         "INSERT INTO home_alerts (alert_type, severity, title, detail, "

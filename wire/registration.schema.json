@@ -1,0 +1,72 @@
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "platform",
+        "transport",
+        "registration"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "platform": {
+          "const": "ios"
+        },
+        "transport": {
+          "const": "apns_relay"
+        },
+        "registration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "token"
+          ],
+          "properties": {
+            "token": {
+              "type": "string",
+              "pattern": "^(?:[0-9a-f]{2}){1,256}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "platform",
+        "transport",
+        "registration"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "platform": {
+          "const": "android"
+        },
+        "transport": {
+          "const": "fcm_relay"
+        },
+        "registration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "token"
+          ],
+          "properties": {
+            "token": {
+              "type": "string",
+              "pattern": "^[!-~]{1,4096}$"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

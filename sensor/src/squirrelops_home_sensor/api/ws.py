@@ -63,6 +63,7 @@ class WebSocketClient:
         self.ws = ws
         self.client_name = client_name
         self.fingerprint = fingerprint
+        self.revoked = False
         self.last_pong: float = time.time()
         self.missed_pongs: int = 0
         # Held from registration: the app asks for replay right after
@@ -90,6 +91,8 @@ class WebSocketClient:
 
         Returns False only if a send failed.
         """
+        if self.revoked:
+            return False
         if self._holding:
             if len(self._held) >= _MAX_HELD_EVENTS:
                 self._held.clear()
@@ -122,6 +125,8 @@ class WebSocketClient:
 
     async def send_event(self, seq: int, event_type: str, payload: dict) -> bool:
         """Send an event to the client. Returns False if send fails."""
+        if self.revoked:
+            return False
         try:
             await self.ws.send_json({
                 "type": "event",
@@ -136,6 +141,34 @@ class WebSocketClient:
 
 # Module-level set of connected clients
 _connected_clients: set[WebSocketClient] = set()
+
+
+_revocation_epoch = 0
+
+
+_closing_sessions: set[asyncio.Task[None]] = set()
+
+
+def disconnect_manager(fingerprint: str) -> list[asyncio.Task[None]]:
+    """Mark all matching sessions closed before yielding to the network."""
+    global _revocation_epoch
+    _revocation_epoch += 1
+    removed = [c for c in _connected_clients if c.fingerprint == fingerprint]
+    for client in removed:
+        _connected_clients.discard(client)
+        client.revoked = True
+
+    async def close(client: WebSocketClient) -> None:
+        try:
+            await asyncio.wait_for(client.ws.close(code=1008), timeout=1)
+        except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
+            logger.debug("Revoked socket already closed")
+
+    tasks = [asyncio.create_task(close(client)) for client in removed]
+    _closing_sessions.update(tasks)
+    for task in tasks:
+        task.add_done_callback(_closing_sessions.discard)
+    return tasks
 
 
 async def broadcast_event(seq: int, event_type: str, payload: dict) -> None:
@@ -268,14 +301,14 @@ async def _replay_events(
     """
     if client is not None:
         client.hold()
-    last_seq = await _replay_pass(ws, db, since_seq)
+    last_seq = await _replay_pass(ws, db, since_seq, client)
     if client is not None:
         passes = 1
         while client.take_overflow():
             if passes >= _MAX_REPLAY_PASSES:
                 raise _ResyncRequiredError
             passes += 1
-            last_seq = await _replay_pass(ws, db, last_seq)
+            last_seq = await _replay_pass(ws, db, last_seq, client)
 
     await ws.send_json({
         "type": "replay_complete",
@@ -286,7 +319,9 @@ async def _replay_events(
     return last_seq
 
 
-async def _replay_pass(ws: WebSocket, db: aiosqlite.Connection, since_seq: int) -> int:
+async def _replay_pass(
+    ws: WebSocket, db: aiosqlite.Connection, since_seq: int, client: WebSocketClient | None = None
+) -> int:
     """Send the logged events above ``since_seq`` up to the highest committed
     when the pass began. Returns the last sequence sent (or, on an empty
     replay from zero, that highest sequence)."""
@@ -307,6 +342,8 @@ async def _replay_pass(ws: WebSocket, db: aiosqlite.Connection, since_seq: int) 
             break
         # Columns: seq(0), event_type(1), payload(2)
         for row in rows:
+            if client is not None and client.revoked:
+                raise _ClientGoneError
             payload = row[2]
             if isinstance(payload, str):
                 try:
@@ -393,6 +430,7 @@ async def ws_events(ws: WebSocket):
 
     try:
         # Step 1: Authenticate
+        epoch = _revocation_epoch
         auth_result = await _authenticate(ws, db)
         if auth_result is None:
             try:
@@ -405,7 +443,29 @@ async def ws_events(ws: WebSocket):
             return
 
         client_name, fingerprint = auth_result
+        if client_cert_fingerprint_from_scope(ws.scope):
+            from squirrelops_home_sensor.db.coordinator import transaction
+
+            # Record one successful connection, never every HTTP request.
+            async with transaction(db):
+                await db.execute(
+                    """UPDATE pairing SET last_connected_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                       WHERE client_cert_fingerprint = ? AND status = 'active'""",
+                    (fingerprint,),
+                )
         await ws.send_json({"type": "auth_ok"})
+
+        # A revoke may have committed during authentication or the reply.
+        # Nothing can interleave between the final check and registration.
+        while epoch != _revocation_epoch:
+            epoch = _revocation_epoch
+            cursor = await db.execute(
+                "SELECT 1 FROM pairing WHERE client_cert_fingerprint = ? AND status = 'active'",
+                (fingerprint,),
+            )
+            if not await cursor.fetchone():
+                await ws.close(code=1008)
+                return
 
         # Create client and register
         client = WebSocketClient(ws, client_name, fingerprint)
@@ -441,6 +501,8 @@ async def ws_events(ws: WebSocket):
                     await ws.close(code=1007, reason="Invalid JSON message.")
                     break
 
+                if client.revoked:
+                    break
                 if not isinstance(raw, dict):
                     await ws.close(code=1008, reason="Expected a JSON object.")
                     break

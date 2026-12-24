@@ -11,6 +11,23 @@ struct ConnectionOwnershipTests {
               certFingerprint: "sha256:synthetic-\(id)")
     }
 
+    @Test("Settings keeps its page across reconnects only for the current session")
+    func settingsPageDuringReconnect() {
+        let state = AppState()
+        state.selectedDashboardSection = .settings
+        state.settingsPage = .sensor
+        state.connectionState = .disconnected
+        state.connectionState = .connecting
+        state.connectionState = .live
+        #expect(state.settingsPage == .sensor)
+        state.selectedDashboardSection = .devices
+        #expect(state.settingsPage == .general)
+        state.selectedDashboardSection = .settings
+        state.settingsPage = .integrations
+        state.clearSensorSession()
+        #expect(state.settingsPage == .general)
+    }
+
     @Test("Window reopening reuses one connection service")
     func reopeningReusesConnection() throws {
         let owner = SensorConnectionOwner()
@@ -57,6 +74,14 @@ struct ConnectionOwnershipTests {
                 "Sources/SquirrelOpsHome/Views/Dashboard/\(file)"), encoding: .utf8)
             #expect(!source.contains("sensorClient!"), "Unchecked client in \(file)")
         }
+    }
+
+    @Test("Keychain ownership failure explains how to retry without changing permissions")
+    func removalOwnershipGuidance() {
+        let reason = KeychainRemovalError(item: "sensor CA", status: -25244).localizedDescription
+        #expect(reason.contains("original location"))
+        #expect(reason.contains("sensor CA"))
+        #expect(reason.contains("-25244"))
     }
 
     @Test("Missing credentials preserve repair state and throw a normal request error")

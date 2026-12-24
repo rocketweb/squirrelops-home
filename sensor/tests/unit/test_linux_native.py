@@ -88,6 +88,7 @@ async def test_verified_bind_and_mismatch(monkeypatch, native):
 
 
 async def test_native_targets_and_drift(tmp_path, monkeypatch):
+    monkeypatch.setattr("squirrelops_home_sensor.privileged.linux_sidecar.address_absent", lambda _: True)
     monkeypatch.setenv("SQUIRRELOPS_NATIVE", "1")
     alias = "192.168.2.200"
     assert LinuxNetworkHelperClient().listener_bind_address(alias) == alias
@@ -502,3 +503,18 @@ async def test_native_rechecks_listener_ownership_without_ruleset_drift(
     assert json.loads(server.state_path.read_text())["mimic_rules"] == expected
     assert server._firewall_ok
     ops.clear_port_forwards.assert_not_awaited()
+
+
+def test_status_never_prints_unexpected_health_text(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "status.json"
+    path.write_text(json.dumps({"port": 8443, "firewall_ok": True}))
+    monkeypatch.setattr(cli, "status_path", lambda: path)
+    with patch.object(cli.httpx, "Client") as client:
+        response = client.return_value.__enter__.return_value.get.return_value
+        response.json.return_value = {"status": "untrusted\x1b[2J"}
+        with pytest.raises(ValueError, match="Unexpected sensor health response"):
+            cli.status()
+        assert not capsys.readouterr().out
+        response.json.return_value = {"status": "ok"}
+        assert cli.status() == 0
+        assert capsys.readouterr().out.startswith("Health ok\n")

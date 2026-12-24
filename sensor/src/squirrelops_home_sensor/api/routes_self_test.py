@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from squirrelops_home_sensor.api.deps import verify_client_cert
+from squirrelops_home_sensor.api.settings_revision import delivery_guard, delivery_revision
 from squirrelops_home_sensor.selftest.registry import TicketError
 from squirrelops_home_sensor.selftest.service import (
     SelfTestBusyError,
@@ -80,8 +81,9 @@ class TicketRequest(BaseModel):
     source_port: int = Field(ge=1024, le=65535, strict=True)
 
 
-@router.post("")
+@router.post("", dependencies=[Depends(delivery_revision)])
 async def run_self_test(
+    request: Request,
     body: RunRequest | None = None,
     service: Any | None = Depends(get_self_test_service),
     _auth: dict = Depends(verify_client_cert),
@@ -91,7 +93,10 @@ async def run_self_test(
     if methods is not None:
         methods = [name[:32] for name in methods]
     try:
-        result = await service.run(mode="on_demand", delivery_methods=methods)
+        options: dict[str, Any] = {}
+        if "if-match" in request.headers:
+            options["delivery_guard"] = delivery_guard(request)
+        result = await service.run(mode="on_demand", delivery_methods=methods, **options)
     except SelfTestBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result.to_dict()

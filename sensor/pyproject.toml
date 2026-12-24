@@ -1,6 +1,6 @@
 [project]
 name = "squirrelops-home-sensor"
-version = "2.4.0"
+version = "2.5.0"
 description = "SquirrelOps Home network security sensor"
 license = "MPL-2.0"
 license-files = ["LICENSE", "NOTICE.txt"]
@@ -23,6 +23,7 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "pyyaml>=6.0.0",
     "defusedxml>=0.7.1",
+    "segno==1.6.6 ; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -39,6 +40,7 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.25.0",
     "pytest-httpx>=0.35.0",
+    "segno==1.6.6",
     "httpx>=0.28.0",
     "ruff>=0.9.0",
     "smbprotocol==1.17.0",

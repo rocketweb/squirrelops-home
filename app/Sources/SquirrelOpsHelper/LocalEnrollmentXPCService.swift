@@ -32,6 +32,18 @@ private func consoleUserUID() -> uid_t? {
 }
 
 private final class LocalEnrollmentService: NSObject, LocalEnrollmentXPCProtocol {
+    func localDeviceInvitation(withReply reply: @escaping (Data?, NSError?) -> Void) {
+        guard let peer = NSXPCConnection.current(),
+              isAuthorizedEnrollmentConsolePeer(uid: peer.effectiveUserIdentifier, consoleUID: consoleUserUID()),
+              let data = try? LocalSensorEnrollmentClient().invitation(),
+              let invitation = try? JSONDecoder().decode(DeviceInvitation.self, from: data),
+              invitation.valid else {
+            reply(nil, NSError(domain: enrollmentErrorDomain, code: 3))
+            return
+        }
+        reply(data, nil)
+    }
+
     func enrollLocalApp(
         request: Data,
         withReply reply: @escaping (Data?, NSError?) -> Void

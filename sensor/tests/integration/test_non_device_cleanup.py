@@ -125,8 +125,8 @@ async def _seed_device(db: aiosqlite.Connection, device_id: int, ip: str, mac: s
 
 
 async def _count(db: aiosqlite.Connection, sql: str, *params: Any) -> int:
-    rows = await db.execute_fetchall(sql, params)
-    return int(rows[0][0])
+    (row,) = await db.execute_fetchall(sql, params)
+    return int(row[0])
 
 
 async def _device_row_counts(db: aiosqlite.Connection, device_id: int) -> dict[str, int]:
@@ -166,10 +166,10 @@ class TestStartupCleanup:
         assert await _count(
             db, "SELECT COUNT(*) FROM home_alerts WHERE id = ?", bogus["alert_id"]
         ) == 0
-        mapping = await db.execute_fetchall(
+        (mapping,) = await db.execute_fetchall(
             "SELECT device_id FROM port_mappings WHERE id = ?", (bogus["mapping_id"],)
         )
-        assert mapping[0]["device_id"] is None
+        assert mapping["device_id"] is None
 
         remaining = await _event_seqs(db)
         assert not bogus["seqs"] & remaining

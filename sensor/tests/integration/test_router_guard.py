@@ -431,6 +431,22 @@ class TestHostObservations:
         await monitor.evaluate(Observation.unknown(DHCP_SERVER, "no lease"))
         assert await _active_pin(db, DHCP_SERVER) is None
 
+    async def test_resolved_upstream_change_raises_alert_behind_stable_stub(
+        self, monitor, db, tmp_path
+    ) -> None:
+        from squirrelops_home_sensor.privileged.network_identity_probe import read_resolvers
+
+        stub, upstream = tmp_path / "resolv.conf", tmp_path / "upstream"
+        stub.write_text("nameserver 127.0.0.53\n")
+        for resolver in (GATEWAY_IP, "198.51.100.53"):
+            upstream.write_text(f"nameserver {resolver}\n")
+            servers = read_resolvers(stub, upstream=upstream)
+            assert servers is not None and servers == [resolver]
+            await monitor.evaluate(_dns(*servers))
+        (alert,) = await _alerts(db, "security.dns_changed")
+        assert alert["severity"] == "high"
+        assert alert["title"] == "DNS resolver changed to 198.51.100.53"
+
     async def test_resolver_change_raises_high_alert(self, monitor, db) -> None:
         await monitor.evaluate(_dns(GATEWAY_IP))
         await monitor.evaluate(_dns("198.51.100.53"))

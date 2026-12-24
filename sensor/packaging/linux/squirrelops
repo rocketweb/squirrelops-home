@@ -3,12 +3,26 @@ set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 case "${1:-}" in
     status|doctor) ;;
+    phones)
+        [ "$(id -u)" = 0 ] || { echo "Run sudo squirrelops phones" >&2; exit 1; }
+        shift
+        exec /usr/bin/env -i PATH="$PATH" /opt/squirrelops/python/bin/python3 -IB \
+            -m squirrelops_home_sensor.phone.console "$@" ;;
+    clients)
+        [ "$(id -u)" = 0 ] || { echo "Run sudo squirrelops clients" >&2; exit 1; }
+        shift
+        exec /usr/bin/env -i PATH="$PATH" /opt/squirrelops/python/bin/python3 -IB \
+            -m squirrelops_home_sensor.recovery "$@" ;;
     setup-key)
+        if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "--qr" ]; }; then
+            echo "usage: squirrelops setup-key [--qr]" >&2
+            exit 2
+        fi
         [ "$(id -u)" = 0 ] || { echo "Run sudo squirrelops setup-key" >&2; exit 1; }
         systemctl is-active --quiet squirrelops-sensor.service || { echo "Sensor is stopped" >&2; exit 1; }
         exec /usr/sbin/runuser -u squirrelops -- /usr/bin/env -i PATH="$PATH" \
-            SQUIRRELOPS_NATIVE=1 /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli setup-key ;;
-    *) echo "usage: squirrelops status|doctor|setup-key" >&2; exit 2 ;;
+            SQUIRRELOPS_NATIVE=1 /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli "$@" ;;
+    *) echo "usage: squirrelops status|doctor|setup-key [--qr]|clients list|clients revoke ID|phones list|phones confirm|phones remove ID|phones cleanup|phones identity" >&2; exit 2 ;;
 esac
 export SQUIRRELOPS_NATIVE=1
 exec /opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.cli "$@"

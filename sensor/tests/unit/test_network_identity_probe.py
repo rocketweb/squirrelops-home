@@ -25,6 +25,7 @@ from scapy.all import (
     IPv6,
     Raw,
 )
+from scapy.packet import Packet
 
 from squirrelops_home_sensor.privileged.linux_sidecar import LinuxNetworkHelperServer
 from squirrelops_home_sensor.privileged.network_identity_probe import (
@@ -97,7 +98,7 @@ class Rig:
 
     def __init__(self, *, link_local: str | None = SENSOR_LINK_LOCAL) -> None:
         self.clock = Clock()
-        self.sent: list[object] = []
+        self.sent: list[Packet] = []
         self.sniffers: list[FakeSniffer] = []
         self.probe = NetworkIdentityProbe(
             clock=self.clock,

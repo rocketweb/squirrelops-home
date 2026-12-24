@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from squirrelops_home_sensor.db.coordinator import transaction
 from tests.integration.conftest import seed_decoys
 
 
@@ -134,6 +135,26 @@ def test_remove_mimic_reports_busy_scout_lifecycle(client, app):
 
     assert response.status_code == 409
     assert "current network update" in response.json()["detail"]
+
+
+def test_stored_profiles_remain_visible_without_a_scheduler(client, db):
+    async def seed():
+        async with transaction(db):
+            stamp = "2026-01-01T00:00:00Z"
+            device = await db.execute(
+                "INSERT INTO devices(ip_address, first_seen, last_seen) VALUES (?, ?, ?)",
+                ("192.0.2.44", stamp, stamp),
+            )
+            await db.execute(
+                "INSERT INTO service_profiles(device_id, ip_address, port, scouted_at) "
+                "VALUES (?, ?, ?, ?)",
+                (device.lastrowid, "192.0.2.44", 443, stamp),
+            )
+
+    asyncio.get_event_loop().run_until_complete(seed())
+    status = client.get("/scouts/status").json()
+    assert status["enabled"] is False
+    assert status["total_profiles"] == len(client.get("/scouts/profiles").json()) == 1
 
 
 def test_scout_status_reports_protected_lifecycle_work(client, app):

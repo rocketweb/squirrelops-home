@@ -928,6 +928,7 @@ async def test_deep_trips_keep_the_hardware_seen_when_their_telemetry_arrived(tm
             GuestConnectionTelemetry(peer, 51001, 22, "tcp", "ssh.connect", arrived)
         )
         guest.kwargs["on_authentication"](_auth(source_ip=peer, timestamp=arrived))
+        assert ais[0].on_connection is not None
         ais[0].on_connection(
             DecoyConnectionEvent(
                 source_ip=peer, source_port=51002, dest_port=ai_port, protocol="tcp",

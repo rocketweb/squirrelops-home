@@ -2,11 +2,24 @@
   "name": "squirrelops-apns-relay",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
-    "@types/node": "^26.1.1",
-    "typescript": "^7.0.2"
+    "@types/node": "26.1.1",
+    "@types/ws": "8.18.2",
+    "typescript": "7.0.2",
+    "@hpke/chacha20poly1305": "1.8.1",
+    "@hpke/core": "1.10.1",
+    "@hpke/dhkem-x25519": "1.8.1"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "drizzle-orm": "0.45.4",
+    "hono": "5.0.3",
+    "ws": "8.23.3",
+    "zod": "4.6.7"
   }
 }

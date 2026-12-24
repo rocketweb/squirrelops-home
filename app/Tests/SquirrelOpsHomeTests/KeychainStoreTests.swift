@@ -148,5 +148,11 @@ struct KeychainStoreTests {
 
         #expect(status == errSecSuccess)
         #expect(result != nil)
+
+        try KeychainStore.deleteClientIdentity(
+            certificateLabel: certificateLabel,
+            privateKeyLabel: privateKeyLabel
+        )
+        #expect(SecItemCopyMatching(query as CFDictionary, nil) == errSecItemNotFound)
     }
 }

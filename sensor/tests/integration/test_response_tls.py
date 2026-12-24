@@ -16,6 +16,7 @@ def test_structural_copy():
         shape = Shape(kind, "sha384", 86400, 16, "ID", "TLSv1.3", "TLS_AES_128_GCM_SHA256")
         leaf, key = generate_host_tls_identity("fixture", "192.0.2.66", shape=shape)
         raw = describe(x509.load_pem_x509_certificate(leaf.encode()), shape.version, shape.cipher)
+        assert raw is not None
         assert raw == shape.encode() and b"fixture" not in raw and b"192.0.2." not in raw
         assert compare(TLS_SHAPE, raw, raw) == []
         assert compare(TLS_SHAPE, raw, b"{}") is None

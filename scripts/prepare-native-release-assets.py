@@ -281,7 +281,13 @@ def render_guide(repository: str, tag: str, commit: str, version: str) -> str:
 
 These packages install the sensor and its network helper on a Debian-based
 system with systemd. Choose a dedicated, always-on computer on your trusted
-LAN. Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
+LAN. Pair a Mac or use the 2.5 iPhone test build on the same network.
+Studio Build Mac requires a Mac.
+
+Before upgrading, back up your configuration, identity, encrypted vault and
+passphrase together with a consistent SQLite backup. Version 2.5 removes
+the old manually configured APNs credentials and cancels queued deliveries
+for that method. See the [upgrade and recovery guide](https://github.com/{repository}/blob/{commit}/docs/LINUX_INSTALLER_TESTING.md#before-testing-a-25-upgrade).
 
 [Source code for this release](https://github.com/{repository}/tree/{commit}) · [MPL 2.0](https://github.com/{repository}/blob/{commit}/LICENSE)
 
@@ -309,13 +315,21 @@ squirrelops status
 squirrelops doctor
 ~~~
 
-Run `sudo squirrelops setup-key` on the Linux host. In the Mac app, choose
-**Connect to Another Sensor**, or **Add Sensor** from the dashboard sidebar.
-Keep the one-time key private. Existing pairings survive an upgrade.
+Existing pairings survive an upgrade. For a new pairing, confirm the host
+address in `squirrelops status`. Keep the one-time key and QR code private.
+
+- On iPhone, choose **Connect to a sensor** and **Scan a pairing QR code**.
+  Run `sudo squirrelops setup-key --qr` on the Linux host. If the terminal is
+  on this iPhone, use `sudo squirrelops setup-key` instead and enter the
+  address, port and key manually.
+- On Mac, choose **Connect to Another Sensor** or **Add Sensor** and enter
+  the key from `sudo squirrelops setup-key`.
+
+[Phone alerts](https://github.com/{repository}/blob/{commit}/docs/USER_GUIDE.md#pair-an-iphone-with-a-linux-sensor)
+require separate approval. Local management works without notifications.
 
 The installer leaves power settings alone. A sleeping host cannot monitor
 the network. Do not install alongside a Compose sensor in the same prefix.
-Back up configuration, identity files and the SQLite database before upgrading.
 See the [installation and recovery guide](https://github.com/{repository}/blob/{commit}/docs/LINUX_INSTALLER_TESTING.md).
 """
 

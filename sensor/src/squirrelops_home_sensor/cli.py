@@ -17,6 +17,7 @@ import httpx
 
 from squirrelops_home_sensor import __version__
 from squirrelops_home_sensor.host import readiness
+from squirrelops_home_sensor.secure_io import read_status_file
 
 NATIVE_DATA = Path("/var/lib/squirrelops")
 STATUS = Path("/run/squirrelops-sensor/status.json")
@@ -43,20 +44,20 @@ def write_status(config: dict) -> None:
 
 
 def status() -> int:
-
-    path = status_path()
-    data = json.loads(path.read_text())
-    if time.time() - path.stat().st_mtime > 90:
+    data, updated = read_status_file(status_path())
+    if not 0 <= time.time() - updated <= 90:
         raise ValueError("Sensor status is stale")
     with httpx.Client(verify=False, trust_env=False, timeout=3) as client:
         response = client.get(f"https://127.0.0.1:{int(data['port'])}/system/health")
         response.raise_for_status()
-    print("Health", response.json()["status"])
+    if response.json().get("status") != "ok":
+        raise ValueError("Unexpected sensor health response")
+    print("Health ok")
     print(json.dumps(data, indent=2))
     return 0 if data["firewall_ok"] else 1
 
 
-def setup_key(path: Path) -> int:
+def setup_key(path: Path, *, qr: bool = False) -> int:
     from squirrelops_home_sensor.api.routes_pairing import CODE_EXPIRY_SECONDS
 
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
@@ -66,7 +67,15 @@ def setup_key(path: Path) -> int:
         expires = info.st_mtime + CODE_EXPIRY_SECONDS
         if expires <= time.time():
             raise ValueError("Setup key expired. Retry in 30 seconds.")
-        print(stream.read(128).strip())
+        key = stream.read(128).strip()
+        if qr:
+            from squirrelops_home_sensor.setup_qr import display
+
+            display(status_path(), path.parent, key, expires)
+            return 0
+        if not key.isascii() or not key.isprintable():
+            raise ValueError("Invalid setup key")
+        print(key)
         print("Expires", datetime.fromtimestamp(expires, UTC).isoformat())
     return 0
 
@@ -88,7 +97,10 @@ def main() -> int:
         choices=["setup-key", "doctor", "status", "detect-lan", "wait-helper", "wait-ready"],
     )
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--qr", action="store_true", help="Show a temporary pairing QR in this terminal")
     args = parser.parse_args()
+    if args.qr and (args.command != "setup-key" or sys.platform != "linux"):
+        parser.error("--qr is only available for setup-key on Linux")
     if args.apply and (args.command != "doctor" or sys.platform != "darwin"):
         parser.error("--apply is only available for doctor on macOS")
     try:
@@ -117,7 +129,7 @@ def main() -> int:
                 if os.environ.get("SQUIRRELOPS_NATIVE") == "1"
                 else Path(os.environ.get("SQUIRRELOPS_DATA_DIR", "./data"))
             )
-            return setup_key(data / "pairing-key")
+            return setup_key(data / "pairing-key", qr=args.qr)
         if args.command == "status":
             return status()
         if sys.platform == "darwin":
@@ -132,10 +144,12 @@ def main() -> int:
             lan = discover_lan()
             print(json.dumps({"lan": lan, "readiness": readiness(lan["interface"])}, indent=2))
         else:
-            print(json.dumps(json.loads(status_path().read_text())["readiness"], indent=2))
+            data, _ = read_status_file(status_path())
+            print(json.dumps(data["readiness"], indent=2))
         return 0
-    except (ValueError, OSError, KeyError, httpx.HTTPError, subprocess.SubprocessError) as error:
-        print(f"squirrelops: {error}", file=sys.stderr)
+    except (ValueError, OSError, KeyError, httpx.HTTPError, subprocess.SubprocessError,
+            TypeError, AttributeError, ImportError) as error:
+        print(f"squirrelops: {str(error)!a}", file=sys.stderr)
         return 1
 
 

@@ -125,7 +125,8 @@ async def test_real_loopback_bundle():
     )
     assert samples[cap.NOT_FOUND].endswith(b"fixture missing")
     assert samples["http:GET /dir/bg.png"].endswith(b"\x00\xff\x18")
-    assert b"X-Origin: metadata" in samples["http:HEAD /site.js"]
+    head = samples["http:HEAD /site.js"]
+    assert head is not None and b"X-Origin: metadata" in head
     assert samples["http:GET /redirect.png"] is None
     assert len(calls) == 10
 

@@ -64,9 +64,31 @@ public struct LocalEnrollmentConfirmResponse: Decodable, Sendable {
 
 // MARK: - Endpoint
 
+/// Phone identifiers come from the selected sensor and occupy one path segment.
+public struct PhoneIdentifier: Hashable, Sendable, Decodable {
+    let value: String
+
+    init?(_ value: String) {
+        guard value.utf8.count == 32, value.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0)
+        }) else { return nil }
+        self.value = value
+    }
+
+    public init(from decoder: Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        guard let identifier = Self(try field.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: field, debugDescription: "Invalid phone identifier")
+        }
+        self = identifier
+    }
+}
+
 public enum Endpoint: Sendable {
     // System
     case health
+    case tailnet
+    case setTailnet(Bool)
     case status
     case profile
     case learning
@@ -126,6 +148,13 @@ public enum Endpoint: Sendable {
     case config
     case updateConfig(body: [String: AnyCodableValue])
     case alertMethods
+    case phones
+    case pendingPhones
+    case inspectPhone(PhoneIdentifier)
+    case confirmPhone(PhoneIdentifier, claim: String, requestID: UUID)
+    case cancelPhone(PhoneIdentifier, requestID: UUID)
+    case testPhone(PhoneIdentifier, requestID: UUID)
+    case removePhone(PhoneIdentifier, requestID: UUID)
     case updateAlertMethods(body: [String: AnyCodableValue])
     case haStatus
     case aiModels
@@ -152,6 +181,7 @@ public enum Endpoint: Sendable {
 
     public var path: String {
         switch self {
+        case .tailnet, .setTailnet: return "/system/tailscale"
         case .health:
             return "/system/health"
         case .status:
@@ -234,6 +264,12 @@ public enum Endpoint: Sendable {
             return "/decoys/\(id)/disable"
         case .config, .updateConfig:
             return "/config"
+        case .phones: return "/phones"
+        case .pendingPhones: return "/phones/enrollments"
+        case .inspectPhone(let id), .cancelPhone(let id, _): return "/phones/enrollments/\(id.value)"
+        case .confirmPhone(let id, _, _): return "/phones/enrollments/\(id.value)/confirm"
+        case .testPhone(let id, _): return "/phones/\(id.value)/test"
+        case .removePhone(let id, _): return "/phones/\(id.value)"
         case .alertMethods, .updateAlertMethods:
             return "/config/alert-methods"
         case .haStatus:
@@ -273,13 +309,13 @@ public enum Endpoint: Sendable {
 
     public var method: String {
         switch self {
-        case .health, .status, .profile, .learning, .selfTest,
+        case .health, .status, .tailnet, .profile, .learning, .selfTest,
              .devices, .device, .deviceFingerprints, .devicePorts, .devicePortEvents,
              .internetExposure,
              .alerts, .alert, .incident,
              .exportAlerts, .networkPins,
              .decoys, .decoy, .decoyCredentials, .decoyConnections,
-             .config, .alertMethods, .haStatus,
+             .config, .alertMethods, .haStatus, .phones, .pendingPhones, .inspectPhone,
              .networkPorts,
              .pairingChallenge,
              .scoutStatus, .scoutProfiles, .scoutProfile, .mimicDecoys:
@@ -287,17 +323,17 @@ public enum Endpoint: Sendable {
         case .approveDevice, .rejectDevice, .ignoreDevice, .verifyDevice, .acceptDevicePorts,
              .markMappingExpected,
              .restartDecoy, .enableDecoy, .disableDecoy,
-             .probePorts, .acceptNetworkPin,
+             .probePorts, .acceptNetworkPin, .confirmPhone, .testPhone,
              .pairingVerify, .pairingComplete, .confirmLocalEnrollment,
              .runScout, .deployMimics, .restartMimic, .aiModels, .aiTest,
              .runSelfTest, .selfTestTicket, .selfTestTicketResult:
             return "POST"
-        case .updateProfile, .updateDevice, .readAlert, .actionAlert,
+        case .setTailnet, .updateProfile, .updateDevice, .readAlert, .actionAlert,
              .readIncident,
              .updateDecoyHostname, .updateDecoyConfig,
              .updateConfig, .updateAlertMethods:
             return "PUT"
-        case .unpair, .removeMimic, .clearAlertHistory:
+        case .unpair, .removeMimic, .clearAlertHistory, .cancelPhone, .removePhone:
             return "DELETE"
         }
     }
@@ -305,6 +341,9 @@ public enum Endpoint: Sendable {
     public var body: Data? {
         let encoder = JSONEncoder()
         switch self {
+        case .setTailnet(let value): return try? encoder.encode(["enabled": value])
+        case .confirmPhone(_, let claim, _):
+            return try? encoder.encode(["claim": claim])
         case .updateProfile(let profile):
             return try? encoder.encode(["profile": profile])
         case .updateDevice(_, let body):
@@ -377,6 +416,7 @@ public enum Endpoint: Sendable {
 
     public var timeoutInterval: TimeInterval {
         switch self {
+        case .tailnet, .setTailnet, .pairingChallenge: return 6
         case .runScout, .deployMimics:
             return 600
         case .clearAlertHistory:
@@ -397,11 +437,53 @@ public enum Endpoint: Sendable {
         request.httpMethod = method
         request.httpBody = body
         request.timeoutInterval = timeoutInterval
+        switch self {
+        case .confirmPhone(_, _, let id), .cancelPhone(_, let id),
+             .testPhone(_, let id), .removePhone(_, let id):
+            request.setValue(id.uuidString, forHTTPHeaderField: "Idempotency-Key")
+        default: break
+        }
 
         if body != nil {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
         return request
+    }
+}
+
+
+struct TailnetStatus: Codable, Equatable, Sendable {
+    let sensor_id: String
+    let address: String?
+    let port: Int
+    let enabled: Bool
+    let remote: Bool
+
+    // Never interpret a sensor-supplied string as a URL, name or route prefix.
+    func candidate(port expected: Int, sensorID: String? = nil) -> URL? {
+        guard let address, !sensor_id.isEmpty, sensor_id.utf8.count <= 128,
+              sensorID == nil || sensorID == sensor_id,
+              port == expected, (1...65535).contains(port) else { return nil }
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        let bytes = parts.compactMap { UInt8($0) }
+        guard parts.count == 4, bytes.count == 4, bytes[0] == 100,
+              (64...127).contains(bytes[1]), bytes.map(String.init).joined(separator: ".") == address
+        else { return nil }
+        return URL(string: "https://\(address):\(port)")
+    }
+
+    func confirmsLAN(sensorID: String, port expected: Int) -> Bool {
+        !remote && !sensorID.isEmpty && sensor_id == sensorID && port == expected
+    }
+
+    func confirms(_ candidate: URL, sensorID: String) -> Bool {
+        enabled && remote && self.candidate(port: candidate.port ?? 0, sensorID: sensorID) == candidate
+    }
+
+    static func unreachable(_ error: Error) -> Bool {
+        guard let e = error as? URLError else { return false }
+        return [.timedOut, .cannotConnectToHost, .cannotFindHost, .networkConnectionLost,
+                .notConnectedToInternet, .dnsLookupFailed, .dataNotAllowed].contains(e.code)
     }
 }

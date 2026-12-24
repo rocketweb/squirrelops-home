@@ -137,7 +137,7 @@ class FingerprintConfig(StrictConfigModel):
 
 class ScoutsConfig(StrictConfigModel):
     enabled: bool = True
-    interval_minutes: int = Field(default=30, ge=1, le=1440)
+    interval_minutes: int = Field(default=30, ge=0, le=1440)
     max_concurrent_probes: int = Field(default=20, ge=1, le=64)
     max_mimic_decoys: int = Field(default=5, ge=0, le=64)
     max_virtual_ips: int = Field(default=5, ge=0, le=51)
@@ -240,6 +240,14 @@ class Settings(BaseModel):
     learning_mode: LearningModeConfig = Field(default_factory=LearningModeConfig)
     pairing: PairingConfig = Field(default_factory=PairingConfig)
     alert_methods: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_scout_schedule(self) -> Settings:
+        # Lite persists the same zero that stops the live scheduler. Reject
+        # an accidental zero for profiles that actually schedule Scouts.
+        if self.scouts.interval_minutes == 0 and self.profile != "lite":
+            raise ValueError("Only the Lite profile permits a zero Scout interval")
+        return self
 
 
 # ---------------------------------------------------------------------------

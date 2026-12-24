@@ -1381,6 +1381,7 @@ class _RuntimeResources:
         self.db: Any | None = None
         self.retention_scheduler: Any | None = None
         self.retention_start_attempted = False
+        self.phones: Any | None = None
         self.alert_dispatcher: Any | None = None
         self.alert_dispatcher_start_attempted = False
         self.self_test: Any | None = None
@@ -1410,6 +1411,8 @@ class _RuntimeResources:
         self.port_fwd: Any | None = None
         self.mdns: Any | None = None
         self.mdns_start_attempted = False
+        self.tailnet: Any | None = None
+        self.recovery: Any | None = None
         self.local_pairing: Any | None = None
         self.local_pairing_start_attempted = False
         self.local_enrollment: Any | None = None
@@ -1530,6 +1533,13 @@ async def _cleanup_runtime(runtime: _RuntimeResources) -> list[BaseException]:
             "Stopping alert delivery",
             runtime.alert_dispatcher.stop,
         )
+
+    if runtime.tailnet is not None:
+        await stop_step("Stopping remote management", runtime.tailnet.stop)
+    if runtime.recovery is not None:
+        await stop_step("Stopping Linux recovery socket", runtime.recovery.stop)
+    if runtime.phones is not None:
+        await stop_step("Stopping phone alerts", runtime.phones.stop)
 
     if runtime.local_pairing is not None and runtime.local_pairing_start_attempted:
         await stop_step(
@@ -1727,10 +1737,16 @@ async def run_sensor(
         # them, and the legacy YAML copy is scrubbed atomically.
         from squirrelops_home_sensor.config_vault import (
             hydrate_vaulted_config_secrets,
+            retire_legacy_push,
             scrub_persisted_config_file,
         )
 
         secret_store = create_secret_store(config)
+        if await retire_legacy_push(config, secret_store):
+            logger.warning(
+                "Manual APNs delivery retired. Enroll a phone to receive alerts. "
+                "Mac notification preferences are unchanged."
+            )
         await hydrate_vaulted_config_secrets(config, secret_store)
         config_data_dir = Path(
             config.get("sensor", {}).get("data_dir", "./data")
@@ -2058,8 +2074,15 @@ async def run_sensor(
 
         # The response contract names the sensor that observed the alert so a
         # receiver with several sensors can tell them apart.
+        if sys.platform == "linux" and config.get("_bridge") is False:
+            from squirrelops_home_sensor.phone.management import ManagedPhones
+
+            runtime.phones = ManagedPhones(secret_store, db, event_bus)
+            app.state.phones = runtime.phones
+            await runtime.phones.restore()
         alert_dispatcher = ConfigurableAlertDispatcher(
             config,
+            phone_methods=runtime.phones.methods if runtime.phones else list,
             db=db,
             sensor_id=str(config.get("sensor", {}).get("id") or "") or None,
             sensor_version=sensor_version,
@@ -2284,6 +2307,8 @@ async def run_sensor(
         )
 
         pairing_state = _init_pairing_state(app.state, config)
+        if runtime.phones:
+            pairing_state["phones"] = runtime.phones
 
         # Display the pairing setup key and store a private recovery copy.
         pairing_code = getattr(app.state, "pairing_code", None)
@@ -2318,10 +2343,18 @@ async def run_sensor(
                     or "SquirrelOps Home Sensor"
                 ),
             )
+            async def invite_device() -> dict:
+                from squirrelops_home_sensor.api.routes_pairing import local_device_invitation
+
+                return await local_device_invitation(
+                    pairing_state, config, listen_plan.lan_address, port
+                )
+
             app.state.local_enrollment_authority = authority
             local_enrollment = LocalEnrollmentServer(
                 str(_local_enrollment_socket(config)),
                 authority,
+                invitation=invite_device if sys.platform == "darwin" else None,
             )
             runtime.local_enrollment = local_enrollment
             runtime.local_enrollment_start_attempted = True
@@ -2372,6 +2405,27 @@ async def run_sensor(
                 "with --show-pairing-code"
             )
 
+        if sys.platform == "linux" and config.get("_bridge") is False:
+            from squirrelops_home_sensor.recovery import RecoveryServer
+
+            if uvicorn_kwargs and not no_tls:
+                from squirrelops_home_sensor.api.tailnet import Tailnet
+
+                runtime.tailnet = Tailnet(app, db, port, uvicorn_kwargs)
+                runtime.tailnet.start()
+            runtime.recovery = RecoveryServer(db, pairing_state, event_bus=event_bus)
+            runtime.recovery.phones = runtime.phones
+            try:
+                await runtime.recovery.start()
+            except OSError:
+                logger.exception("Linux client recovery unavailable. Check the runtime directory.")
+                runtime.recovery = None
+
+        key_watch = None
+        if sys.platform == "darwin":
+            key_watch = asyncio.create_task(
+                _maintain_setup_key(pairing_state), name="mac-setup-key"
+            )
         lan_watch: asyncio.Task[None] | None = None
         if "_bridge" in config:
             lan_watch = asyncio.create_task(
@@ -2393,6 +2447,10 @@ async def run_sensor(
         except asyncio.CancelledError:
             logger.info("Shutdown signal received -- stopping sensor")
         finally:
+            if key_watch is not None:
+                key_watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await key_watch
             if lan_watch is not None:
                 lan_watch.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -2404,6 +2462,16 @@ async def run_sensor(
         cleanup_errors = await _cleanup_runtime(runtime)
         if cleanup_errors and not startup_or_run_failed:
             raise RuntimeError("Sensor shutdown did not complete cleanly") from cleanup_errors[0]
+
+
+async def _maintain_setup_key(state: dict) -> None:
+    """A Mac can be paired remotely after days of unattended operation."""
+    from squirrelops_home_sensor.api.routes_pairing import _maybe_regenerate_code
+
+    while True:
+        await asyncio.sleep(5)
+        async with state["lifecycle_lock"]:
+            _maybe_regenerate_code(state)
 
 
 async def _monitor_linux_host(config: dict, runtime: _RuntimeResources, server: Any, pairing: dict) -> None:
@@ -2511,10 +2579,16 @@ def main() -> None:
         config = load_config(args.config)
         key_file = _pairing_key_file(config)
         try:
-            code = key_file.read_text(encoding="utf-8").strip()
+            from squirrelops_home_sensor.api.routes_pairing import CODE_EXPIRY_SECONDS
+
+            with key_file.open(encoding="utf-8") as stream:
+                remaining = os.fstat(stream.fileno()).st_mtime + CODE_EXPIRY_SECONDS - time.time()
+                if remaining < 30 or remaining > CODE_EXPIRY_SECONDS:
+                    sys.exit("Setup key is rotating. Run the command again in 35 seconds.")
+                code = stream.read(128).strip()
             print(f"Current pairing setup key: {code}")
         except FileNotFoundError:
-            print("No pairing setup key found. Is the sensor running?")
+            sys.exit("No current setup key. Check the service and retry in a few seconds.")
         except PermissionError:
             print(f"Permission denied reading {key_file}; run as the sensor service user or root.")
         sys.exit(0)

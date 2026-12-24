@@ -157,10 +157,10 @@ struct SquirrelOpsHomeApp: App {
         do {
             try lockController.resetThisMac()
         } catch {
-            // Keep the previous repair behaviour if the Keychain refuses:
-            // drop the in-memory session regardless.
-            let alert = NSAlert(error: error)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
             alert.messageText = "Couldn’t remove this pairing"
+            alert.informativeText = error.localizedDescription
             alert.runModal()
         }
     }
@@ -188,19 +188,16 @@ struct SquirrelOpsHomeApp: App {
             baseURL: sensor.baseURL,
             certFingerprint: sensor.certFingerprint,
             caCertData: caCertData,
-            clientIdentity: clientIdentity
+            clientIdentity: clientIdentity, pairing: sensor
         )
         appState.sensorClient = client
-        // WebSocket requires wss:// scheme instead of https://
-        var wsComponents = URLComponents(url: sensor.baseURL.appendingPathComponent("ws/events"), resolvingAgainstBaseURL: false)!
-        wsComponents.scheme = "wss"
-        let wsURL = wsComponents.url!
         let wsDelegate = TLSPinningDelegate(
             serverTrustMode: .pinnedCA(caCertData),
             clientIdentity: clientIdentity
         )
-        let wsSession = URLSession(configuration: .default, delegate: wsDelegate, delegateQueue: nil)
-        let wsManager = WebSocketManager(url: wsURL, session: wsSession)
+        let wsSession = URLSession(configuration: SensorClient.nonPersistentConfiguration(),
+                                   delegate: wsDelegate, delegateQueue: nil)
+        let wsManager = WebSocketManager(client: client, session: wsSession)
 
         return SensorConnectionService(
             sensorClient: client,

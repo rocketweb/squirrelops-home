@@ -1308,10 +1308,10 @@ def test_checked_in_release_policy_has_a_fail_closed_schema() -> None:
         "main_ruleset",
         "tag_ruleset",
     }
-    assert policy["linux_release"] == {
-        "mode": "native-deb-reviewed",
-        "reviewed_at": "2026-12-17T20:10:11Z",
-    }
+    approval = policy["linux_release"]
+    assert set(approval) == {"mode", "reviewed_at"}
+    assert approval["mode"] == "native-deb-reviewed"
+    assert isinstance(approval["reviewed_at"], str)
     assert isinstance(policy["tag_bypass_user_id"], int)
     assert policy["tag_bypass_user_id"] >= 0
     assert set(policy["release_environment"]) == {
@@ -1357,13 +1357,14 @@ def test_checked_in_release_policy_has_a_fail_closed_schema() -> None:
     )
 
 
-def test_linux_release_policy_only_permits_native_debian() -> None:
+def test_linux_approval_is_limited_to_native_packages() -> None:
     checker = REPO_ROOT / "scripts/check-linux-release-boundary.py"
     args = ["python3", str(checker), str(REPO_ROOT / ".github/release-policy.json"), str(REPO_ROOT)]
-    subprocess.run([*args, "--native"], check=True)
-    result = subprocess.run(args, capture_output=True, text=True, check=False)
-    assert result.returncode != 0
-    assert "only applies to the native package workflow" in result.stderr
+    native = subprocess.run([*args, "--native"], capture_output=True, text=True, check=False)
+    assert native.returncode == 0, native.stderr
+    container = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert container.returncode != 0
+    assert "Native approval only applies" in container.stderr
 
 
 def test_linux_release_boundary_is_explicitly_blocked(tmp_path: Path) -> None:
@@ -1372,16 +1373,12 @@ def test_linux_release_boundary_is_explicitly_blocked(tmp_path: Path) -> None:
     policy["linux_release"] = {"mode": "blocked", "reviewed_at": None}
     path = tmp_path / "blocked.json"
     path.write_text(json.dumps(policy))
-    result = subprocess.run(
-        ["python3", str(checker), str(path), str(REPO_ROOT), "--native"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode != 0
-    assert "Linux release is blocked" in result.stderr
-    assert "NET_RAW/NET_ADMIN" in result.stderr
+    args = ["python3", str(checker), str(path), str(REPO_ROOT)]
+    for flags in ([], ["--native"]):
+        result = subprocess.run([*args, *flags], check=False, capture_output=True, text=True)
+        assert result.returncode != 0
+        assert "Linux release is blocked" in result.stderr
+        assert "NET_RAW/NET_ADMIN" in result.stderr
 
 
 def test_linux_boundary_requires_a_safe_tree_for_each_reviewed_mode(

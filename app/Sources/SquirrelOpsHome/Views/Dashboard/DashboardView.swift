@@ -39,7 +39,7 @@ struct DashboardView: View {
         HStack(spacing: Spacing.md) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.black)
-            Text("Connection to \(appState.pairedSensor?.name ?? "sensor") lost. Sensor was reset or pairing expired.")
+            Text("This Mac’s pairing with \(appState.pairedSensor?.name ?? "the sensor") is no longer valid. Pair again to restore access.")
                 .font(Typography.body)
                 .foregroundStyle(.black)
             Spacer()
@@ -125,21 +125,16 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var detailView: some View {
-        switch appState.connectionState {
-        case .disconnected, .connecting:
-            // Sections load from the sensor when they appear; until it
-            // answers, say what is happening instead of failing each load.
-            // Settings stays open for its local sections (appearance, app
-            // lock, macOS notifications) under a slim status banner.
-            if appState.selectedDashboardSection == .settings {
-                VStack(spacing: 0) {
+        if appState.selectedDashboardSection == .settings {
+            VStack(spacing: 0) {
+                if appState.connectionState == .disconnected || appState.connectionState == .connecting {
                     SensorWaitBanner(appState: appState)
-                    sectionView
                 }
-            } else {
-                SensorWaitView(appState: appState)
+                sectionView
             }
-        case .connected, .syncing, .live, .authFailed, .incompatible:
+        } else if appState.connectionState == .disconnected || appState.connectionState == .connecting {
+            SensorWaitView(appState: appState)
+        } else {
             sectionView
         }
     }
@@ -158,7 +153,7 @@ struct DashboardView: View {
         case .scouts:
             SquirrelScoutsView(appState: appState)
         case .settings:
-            SettingsView(appState: appState)
+            SettingsView(appState: appState).id(appState.clientGeneration)
         case nil:
             DashboardHome(appState: appState)
         }

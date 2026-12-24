@@ -6,11 +6,15 @@ on:
       - main
     paths:
       - "sensor/**"
+      - "wire/management.py"
+      - "wire/management-v2.openapi.json"
       - ".github/workflows/sensor-ci.yml"
 
   pull_request:
     paths:
       - "sensor/**"
+      - "wire/management.py"
+      - "wire/management-v2.openapi.json"
       - ".github/workflows/sensor-ci.yml"
 
 permissions:
@@ -41,6 +45,9 @@ jobs:
 
       - name: Install dependencies
         run: uv sync
+
+      - name: Verify the paired management API snapshot
+        run: uv run python ../wire/management.py --check
 
       - name: Lint with ruff
         run: uv run ruff check src/ tests/

@@ -26,7 +26,11 @@ struct SettingsView: View {
     @State private var menuBarEnabled = true
     @State private var slackEnabled = false
     @State private var isLoading = true
-    @State private var saveError: String?
+    private let writes: SettingsWrites
+    private var saveError: String? {
+        get { writes.error }
+        nonmutating set { writes.error = newValue }
+    }
     @State private var slackWebhookURL: String = ""
     @AppStorage(MacNotificationPreferences.minimumSeverityKey)
     private var pushMinSeverity: String = "low"
@@ -36,11 +40,10 @@ struct SettingsView: View {
     @State private var llmEndpoint: String = ""
     @State private var llmModel: String = ""
     @State private var llmApiKey: String = ""
-    @State private var llmSaveCoordinator = LLMConfigSaveCoordinator()
+    private var llmSaveCoordinator: LLMConfigSaveCoordinator { writes.ai }
     @State private var aiConnection = AIConnectionState()
     @State private var aiProbeTask: Task<Void, Never>?
     @State private var llmSaveError: String?
-    @State private var llmSaveRevision = UUID()
     @State private var autoApproveThreshold: String = "0.75"
     @State private var slackIncludeDeviceInfo = false
     // Response contract: the operator's own automation endpoint and HA events.
@@ -65,11 +68,15 @@ struct SettingsView: View {
     }
 
     @State private var page: SettingsPage
-    @State private var edits: [Draft: Int] = [:]
+    @State private var edits: [Draft: Task<Void, Never>] = [:]
+    @State private var configTag: String?
+    @State private var configLoaded = false
+    @State private var configEpoch = UUID()
 
-    init(appState: AppState, initialPage: SettingsPage = .general) {
+    init(appState: AppState, initialPage: SettingsPage? = nil) {
         self.appState = appState
-        _page = State(initialValue: initialPage)
+        self.writes = appState.settingsWrites
+        _page = State(initialValue: initialPage ?? appState.settingsPage)
     }
 
     var body: some View {
@@ -90,6 +97,7 @@ struct SettingsView: View {
                                        color: Theme.statusError(colorScheme))
                     }
                     settingsContent
+                        .disabled(isUpdatingProfile || (isLoading && page != .alerts && page != .general))
                 }
                 .frame(maxWidth: 720)
                 .padding(Spacing.lg)
@@ -105,7 +113,12 @@ struct SettingsView: View {
                 return
             }
             isLoading = true
+            await writes.waitForIdle()
+            guard !Task.isCancelled, writes === appState.settingsWrites else { return }
             await loadConfig()
+        }
+        .onChange(of: page) { _, next in
+            if appState.selectedDashboardSection == .settings { appState.settingsPage = next }
         }
         .onChange(of: appState.pendingSettingsAnchor, initial: true) { _, anchor in
             if anchor == .routerGuard {
@@ -113,12 +126,15 @@ struct SettingsView: View {
                 page = .protection
             }
         }
-        .onDisappear { invalidateAIConnection() }
-        .onChange(of: appState.connectionState) { _, _ in invalidateAIConnection() }
-        .task(id: edits[.slack]) { await saveDraft(.slack) }
-        .task(id: edits[.webhook]) { await saveDraft(.webhook) }
-        .task(id: edits[.filename]) { await saveDraft(.filename) }
-        .task(id: edits[.homeAssistant]) { await saveDraft(.homeAssistant) }
+        .onDisappear {
+            invalidateAIConnection()
+            // A navigation change must not cancel a paste awaiting debounce.
+            flushDrafts()
+        }
+        .onChange(of: appState.connectionState) { _, next in
+            invalidateAIConnection()
+            if !next.isUsable { configLoaded = false }
+        }
     }
 
     @ViewBuilder
@@ -155,13 +171,18 @@ struct SettingsView: View {
             .disabled(!appState.connectionState.isUsable)
         case .sensor:
             profileSection.disabled(!appState.connectionState.isUsable)
+            if let client = appState.sensorClient as? SensorClient, let route = client.route {
+                MacRemoteAccess(client: client, route: route, online: appState.connectionState.isUsable)
+                    .id(appState.clientGeneration)
+                    .disabled(!appState.connectionState.isUsable)
+            }
             sensorSection
         }
     }
 
     // Only user edits start a save. Loading the redacted configuration or displaying
     // a tab must never re-submit a secret. Each destination has its own debounce.
-    private enum Draft { case slack, webhook, filename, homeAssistant }
+    private enum Draft { case slack, webhook, signingSecret, filename, homeAssistant, homeAssistantToken }
 
     // Loading configuration changes the backing state directly. Only an edit
     // from a control can run a save or request notification permissions.
@@ -177,38 +198,54 @@ struct SettingsView: View {
     }
 
     private func editing(_ value: Binding<String>, _ draft: Draft) -> Binding<String> {
-        onEdit(value) { _, _ in edits[draft, default: 0] += 1 }
+        onEdit(value) { _, _ in
+            edits[draft]?.cancel()
+            let connection = writes.connection
+            edits[draft] = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                edits[draft] = nil
+                guard connection == writes.connection else {
+                    saveError = "The connection changed. Your edit wasn’t sent."
+                    return
+                }
+                saveDraft(draft)
+            }
+        }
     }
 
-    private func saveDraft(_ draft: Draft) async {
-        guard edits[draft] != nil else { return }
-        do { try await Task.sleep(for: .seconds(1)) } catch { return }
-        guard !isLoading, appState.connectionState.isUsable else { return }
+    private func flushDrafts() {
+        let pending = edits
+        edits.removeAll()
+        for (draft, task) in pending {
+            task.cancel()
+            saveDraft(draft)
+        }
+    }
+
+    private func saveDraft(_ draft: Draft) {
+        guard !isLoading, configLoaded, appState.connectionState.isUsable else {
+            saveError = "The connection changed before your edit was sent. Check the settings and try again."
+            return
+        }
         switch draft {
         case .slack:
             guard slackEnabled else { return }
-            saveAlertMethod("slack", config: [
-                "enabled": .bool(true),
-                "webhook_url": .string(slackWebhookURL),
-                "min_severity": .string(slackMinSeverity),
-                "include_device_info": .bool(slackIncludeDeviceInfo),
-            ])
+            saveAlertMethod("slack", config: ["webhook_url": .string(slackWebhookURL)])
         case .webhook:
             guard webhookEnabled else { return }
-            saveAlertMethod("webhook", config: webhookConfig(enabled: true))
+            saveAlertMethod("webhook", config: ["webhook_url": .string(webhookURL)])
+        case .signingSecret:
+            guard webhookEnabled else { return }
+            saveAlertMethod("webhook", config: ["signing_secret": .string(webhookSigningSecret)])
         case .homeAssistant:
             guard haEnabled else { return }
-            saveHAConfig()
+            saveConfig(["home_assistant": .object(["url": .string(haURL)])])
+        case .homeAssistantToken:
+            guard haEnabled else { return }
+            saveConfig(["home_assistant": .object(["token": .string(haToken)])])
         case .filename:
             guard !credentialFilename.isEmpty else { return }
-            saveError = nil
-            do {
-                try await appState.sensorClient?.request(.updateConfig(body: [
-                    "credential_filename": .string(credentialFilename)
-                ]))
-            } catch {
-                saveError = "Failed to save: \(error.localizedDescription)"
-            }
+            saveConfig(["credential_filename": .string(credentialFilename)])
         }
     }
 
@@ -217,8 +254,17 @@ struct SettingsView: View {
     private var selectedProfileInput: Binding<String> {
         onEdit($selectedProfile) { _, newValue in
             guard !isLoading, !isUpdatingProfile else { return }
+            flushDrafts()
             isUpdatingProfile = true
-            Task {
+            let connection = writes.connection
+            let epoch = configEpoch
+            writes.submit {
+                guard epoch == configEpoch, connection == writes.connection,
+                      writes === appState.settingsWrites, appState.connectionState.isUsable else {
+                    isUpdatingProfile = false
+                    saveError = "The settings changed. Check the profile before trying again."
+                    return
+                }
                 await updateProfile(newValue)
             }
         }
@@ -271,63 +317,47 @@ struct SettingsView: View {
     private var haEventsEnabledInput: Binding<Bool> {
         onEdit($haEventsEnabled) { _, newValue in
             guard !isLoading else { return }
-            saveAlertMethod("home_assistant", config: [
-                "enabled": .bool(newValue),
-                "min_severity": .string(haEventsMinSeverity),
-                "include_device_info": .bool(true),
-            ])
+            saveAlertMethod("home_assistant", config: ["enabled": .bool(newValue)])
         }
     }
 
     private var webhookIncludeDeviceInfoInput: Binding<Bool> {
-        onEdit($webhookIncludeDeviceInfo) { _, _ in
+        onEdit($webhookIncludeDeviceInfo) { _, newValue in
             guard !isLoading else { return }
-            saveAlertMethod("webhook", config: webhookConfig(enabled: webhookEnabled))
+            saveAlertMethod("webhook", config: ["include_device_info": .bool(newValue)])
         }
     }
 
     private var webhookEnabledInput: Binding<Bool> {
         onEdit($webhookEnabled) { _, newValue in
             guard !isLoading else { return }
-            saveAlertMethod("webhook", config: webhookConfig(enabled: newValue))
+            saveAlertMethod("webhook", config: ["enabled": .bool(newValue)])
         }
     }
 
     private var slackIncludeDeviceInfoInput: Binding<Bool> {
         onEdit($slackIncludeDeviceInfo) { _, newValue in
             guard !isLoading else { return }
-            saveAlertMethod("slack", config: [
-                "enabled": .bool(slackEnabled),
-                "webhook_url": .string(slackWebhookURL),
-                "min_severity": .string(slackMinSeverity),
-                "include_device_info": .bool(newValue),
-            ])
+            saveAlertMethod("slack", config: ["include_device_info": .bool(newValue)])
         }
     }
 
     private var slackEnabledInput: Binding<Bool> {
         onEdit($slackEnabled) { _, newValue in
             guard !isLoading else { return }
-            saveAlertMethod("slack", config: [
-                "enabled": .bool(newValue),
-                "webhook_url": .string(slackWebhookURL),
-                "min_severity": .string(slackMinSeverity),
-                "include_device_info": .bool(slackIncludeDeviceInfo),
-            ])
+            saveAlertMethod("slack", config: ["enabled": .bool(newValue)])
         }
     }
 
     private var menuBarEnabledInput: Binding<Bool> {
         onEdit($menuBarEnabled) { _, newValue in
             guard !isLoading else { return }
-            saveAlertMethod("menu_bar", config: ["enabled": .bool(newValue), "min_severity": .string(menuBarMinSeverity)])
+            saveAlertMethod("menu_bar", config: ["enabled": .bool(newValue)])
         }
     }
 
     private var pushEnabledInput: Binding<Bool> {
         onEdit($pushEnabled) { _, newValue in
-            guard !isLoading else { return }
-            saveAlertMethod("push", config: ["enabled": .bool(newValue), "min_severity": .string(pushMinSeverity)])
             Task {
                 await MacNotificationService.shared.updatePreferences(
                     enabled: newValue,
@@ -343,7 +373,6 @@ struct SettingsView: View {
             Toggle("macOS Notifications", isOn: pushEnabledInput)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
-                .disabled(isLoading)
 
             if pushEnabled {
                 severityPicker(
@@ -361,11 +390,16 @@ struct SettingsView: View {
             Toggle("Menu Bar Alerts", isOn: menuBarEnabledInput)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary(colorScheme))
-                .disabled(isLoading)
+                .disabled(isLoading || !configLoaded || !appState.connectionState.isUsable)
 
             if menuBarEnabled {
                 severityPicker(label: "Menu Bar Severity", selection: $menuBarMinSeverity, method: "menu_bar", enabled: menuBarEnabled)
             }
+        }
+
+        if appState.connectionState.isUsable, let client = appState.sensorClient {
+            PhoneSettingsSection(appState: appState, client: client, generation: appState.clientGeneration)
+                .id(appState.clientGeneration)
         }
 
         SettingsPanel("External delivery", symbol: "paperplane") {
@@ -383,8 +417,7 @@ struct SettingsView: View {
                     label: "Slack Severity",
                     selection: $slackMinSeverity,
                     method: "slack",
-                    enabled: slackEnabled,
-                    extraConfig: ["webhook_url": .string(slackWebhookURL), "include_device_info": .bool(slackIncludeDeviceInfo)]
+                    enabled: slackEnabled
                 )
 
                 VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -414,19 +447,14 @@ struct SettingsView: View {
                 SecureField("Endpoint URL", text: editing($webhookURL, .webhook))
                     .textFieldStyle(.roundedBorder)
                     .font(Typography.mono)
-                SecureField("Signing Secret (optional)", text: editing($webhookSigningSecret, .webhook))
+                SecureField("Signing Secret (optional)", text: editing($webhookSigningSecret, .signingSecret))
                     .textFieldStyle(.roundedBorder)
                     .font(Typography.mono)
                 severityPicker(
                     label: "Webhook Severity",
                     selection: $webhookMinSeverity,
                     method: "webhook",
-                    enabled: webhookEnabled,
-                    extraConfig: [
-                        "webhook_url": .string(webhookURL),
-                        "signing_secret": .string(webhookSigningSecret),
-                        "include_device_info": .bool(webhookIncludeDeviceInfo),
-                    ]
+                    enabled: webhookEnabled
                 )
                 Toggle("Include Device Identifiers", isOn: webhookIncludeDeviceInfoInput)
                     .font(.system(size: 13, weight: .medium))
@@ -453,12 +481,11 @@ struct SettingsView: View {
                     label: "Home Assistant Severity",
                     selection: $haEventsMinSeverity,
                     method: "home_assistant",
-                    enabled: haEventsEnabled,
-                    extraConfig: ["include_device_info": .bool(true)]
+                    enabled: haEventsEnabled
                 )
             }
         }
-        .disabled(!appState.connectionState.isUsable)
+        .disabled(!appState.connectionState.isUsable || !configLoaded || isLoading)
     }
 
     private var llmApiKeyInput: Binding<String> {
@@ -572,19 +599,7 @@ struct SettingsView: View {
     private var autoApproveThresholdInput: Binding<String> {
         onEdit($autoApproveThreshold) { _, newValue in
             guard !isLoading else { return }
-            saveError = nil
-            Task {
-                do {
-                    let body: [String: AnyCodableValue] = [
-                        "fingerprint": .object([
-                            "auto_approve_threshold": .double(Double(newValue) ?? 0.75)
-                        ])
-                    ]
-                    try await appState.sensorClient?.request(.updateConfig(body: body))
-                } catch {
-                    saveError = "Failed to save threshold: \(error.localizedDescription)"
-                }
-            }
+            saveConfig(["fingerprint": .object(["auto_approve_threshold": .double(Double(newValue) ?? 0.75)])])
         }
     }
 
@@ -622,17 +637,7 @@ struct SettingsView: View {
     private var namePoisoningEnabledInput: Binding<Bool> {
         onEdit($namePoisoningEnabled) { _, newValue in
             guard !isLoading else { return }
-            saveError = nil
-            Task {
-                do {
-                    let body: [String: AnyCodableValue] = [
-                        "tripwires": .object(["name_poisoning": .bool(newValue)])
-                    ]
-                    try await appState.sensorClient?.request(.updateConfig(body: body))
-                } catch {
-                    saveError = "Failed to save tripwire setting: \(error.localizedDescription)"
-                }
-            }
+            saveConfig(["tripwires": .object(["name_poisoning": .bool(newValue)])])
         }
     }
 
@@ -652,7 +657,7 @@ struct SettingsView: View {
     private var haEnabledInput: Binding<Bool> {
         onEdit($haEnabled) { _, _ in
             guard !isLoading else { return }
-            saveHAConfig()
+            saveConfig(["home_assistant": .object(["enabled": .bool(haEnabled)])])
         }
     }
 
@@ -684,7 +689,7 @@ struct SettingsView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.textSecondary(colorScheme))
 
-                    SecureField("Paste token here", text: editing($haToken, .homeAssistant))
+                    SecureField("Paste token here", text: editing($haToken, .homeAssistantToken))
                         .textFieldStyle(.roundedBorder)
                         .font(Typography.mono)
                         .disabled(isLoading)
@@ -838,18 +843,12 @@ struct SettingsView: View {
             .clipShape(RoundedRectangle(cornerRadius: Spacing.radiusMd))
     }
 
-    private func severityPicker(label: String, selection: Binding<String>, method: String, enabled: Bool, extraConfig: [String: AnyCodableValue] = [:]) -> some View {
+    private func severityPicker(label: String, selection: Binding<String>, method: String, enabled: Bool) -> some View {
         let severity = onEdit(selection) { _, newValue in
-            guard !isLoading else { return }
-            var config: [String: AnyCodableValue] = [
-                "enabled": .bool(enabled),
-                "min_severity": .string(newValue),
-            ]
-            for (key, value) in extraConfig {
-                config[key] = value
-            }
-            saveAlertMethod(method, config: config)
-            if method == "push" {
+            if method != "push" {
+                guard !isLoading else { return }
+                saveAlertMethod(method, config: ["min_severity": .string(newValue)])
+            } else {
                 Task {
                     await MacNotificationService.shared.updatePreferences(
                         enabled: enabled,
@@ -873,49 +872,71 @@ struct SettingsView: View {
             .pickerStyle(.menu)
             .labelsHidden()
             .frame(width: 142, alignment: .trailing)
-            .disabled(!enabled || isLoading)
+            .disabled(!enabled || (method != "push" && (isLoading || !configLoaded || !appState.connectionState.isUsable)))
         }
     }
 
     private func loadConfig() async {
+        let epoch = UUID()
+        configEpoch = epoch
+        if !edits.isEmpty {
+            for task in edits.values { task.cancel() }
+            edits.removeAll()
+            saveError = "Settings reloaded before your edit was sent. Check the settings and try again."
+        }
+        configLoaded = false
+        configTag = nil
         guard let client = appState.sensorClient else {
             saveError = "Sensor is not connected."
             isLoading = false
             return
         }
 
+        let generation = appState.clientGeneration
+        func current() -> Bool {
+            !Task.isCancelled && epoch == configEpoch && generation == appState.clientGeneration
+                && appState.connectionState.isUsable && writes === appState.settingsWrites
+        }
         // Refresh sensor info (version, uptime) each time settings is opened
         if let health: HealthResponse = try? await client.request(.health) {
+            guard current() else { return }
             appState.sensorInfo = HealthResponse(
                 version: appState.sensorInfo?.version,
                 sensorId: health.sensorId,
                 uptimeSeconds: health.uptimeSeconds
             )
         }
+        guard current() else { return }
         try? await appState.refreshSystemStatus()
+        guard current() else { return }
 
         if let profile: ResourceProfileResponse = try? await client.request(.profile) {
+            guard current() else { return }
             profileDetails = profile
             selectedProfile = profile.profile
             appState.applyResourceProfile(profile)
         }
 
         do {
-            let config: [String: AnyCodableValue] = try await client.request(.config)
+            guard current() else { return }
+            let config: [String: AnyCodableValue]
+            if let transport = client as? SensorClient {
+                let snapshot = try await transport.settings(.config)
+                guard current() else { return }
+                configTag = snapshot.tag
+                config = snapshot.values
+            } else {
+                config = try await client.request(.config)
+                guard current() else { return }
+            }
+            configLoaded = true
 
             if profileDetails == nil, case .string(let profile) = config["profile"] {
                 selectedProfile = profile
             }
 
+            // Notification permission and severity are local to this Mac.
             if case .object(let methods) = config["alert_methods"] {
-                if case .object(let push) = methods["push"] {
-                    if case .bool(let enabled) = push["enabled"] {
-                        pushEnabled = enabled
-                    }
-                    if case .string(let severity) = push["min_severity"] {
-                        pushMinSeverity = severity
-                    }
-                }
                 if case .object(let menuBar) = methods["menu_bar"] {
                     if case .bool(let enabled) = menuBar["enabled"] {
                         menuBarEnabled = enabled
@@ -1026,6 +1047,7 @@ struct SettingsView: View {
                 }
             }
         } catch {
+            guard current() else { return }
             saveError = "Failed to load settings: \(error.localizedDescription)"
         }
         isLoading = false
@@ -1047,35 +1069,20 @@ struct SettingsView: View {
             let updated: ResourceProfileResponse = try await client.request(
                 .updateProfile(profile: newValue)
             )
+            guard writes === appState.settingsWrites else { return }
             profileDetails = updated
             selectedProfile = updated.profile
             appState.applyResourceProfile(updated)
             try? await appState.refreshSystemStatus()
             await appState.refreshDecoys()
             profileSaveMessage = "\(updated.profile.capitalized) profile is active."
+            isLoading = true
+            await loadConfig()
         } catch {
             selectedProfile = previousProfile
             saveError = "Failed to change resource profile: \(error.localizedDescription)"
         }
         isUpdatingProfile = false
-    }
-
-    private func saveHAConfig() {
-        saveError = nil
-        Task {
-            do {
-                let body: [String: AnyCodableValue] = [
-                    "home_assistant": .object([
-                        "enabled": .bool(haEnabled),
-                        "url": .string(haURL),
-                        "token": .string(haToken),
-                    ])
-                ]
-                try await appState.sensorClient?.request(.updateConfig(body: body))
-            } catch {
-                saveError = "Failed to save HA config: \(error.localizedDescription)"
-            }
-        }
     }
 
     private func testHAConnection() {
@@ -1128,8 +1135,6 @@ struct SettingsView: View {
     private func scheduleLLMConfigSave(clearModels: Bool = true) {
         invalidateAIConnection(clearModels: clearModels)
         llmSaveError = nil
-        llmSaveRevision = UUID()
-        let revision = llmSaveRevision
         saveError = nil
         guard let client = appState.sensorClient else {
             llmSaveError = "Sensor is not connected. Save the AI settings after reconnecting."
@@ -1148,21 +1153,26 @@ struct SettingsView: View {
             "classifier": .object(classifierDict)
         ]
 
+        let epoch = configEpoch
+        let connection = writes.connection
         llmSaveCoordinator.submit {
-            do {
-                try await client.request(.updateConfig(body: body))
-                guard !Task.isCancelled else { return }
-                if let profile: ResourceProfileResponse = try? await client.request(.profile) {
-                    profileDetails = profile
-                    appState.applyResourceProfile(profile)
-                }
-                try? await appState.refreshSystemStatus()
-            } catch {
-                guard !Task.isCancelled else { return }
-                guard revision == llmSaveRevision else { return }
-                llmSaveError = "Save the AI settings successfully before testing: \(error.localizedDescription)"
-                saveError = "Failed to save AI configuration: \(error.localizedDescription)"
+            guard epoch == configEpoch, connection == writes.connection,
+                  writes === appState.settingsWrites, !isUpdatingProfile else {
+                llmSaveError = "Settings changed before the AI edit was sent. Review it before testing."
+                saveError = llmSaveError
+                return
             }
+            await saveConfig(body).value
+            guard epoch == configEpoch, saveError == nil else {
+                llmSaveError = "Check the current AI settings before testing."
+                return
+            }
+            guard !Task.isCancelled else { return }
+            if let profile: ResourceProfileResponse = try? await client.request(.profile) {
+                profileDetails = profile
+                appState.applyResourceProfile(profile)
+            }
+            try? await appState.refreshSystemStatus()
         }
     }
 
@@ -1278,30 +1288,53 @@ struct SettingsView: View {
         )
     }
 
-    private func webhookConfig(enabled: Bool) -> [String: AnyCodableValue] {
-        [
-            "enabled": .bool(enabled),
-            "webhook_url": .string(webhookURL),
-            "signing_secret": .string(webhookSigningSecret),
-            "min_severity": .string(webhookMinSeverity),
-            "include_device_info": .bool(webhookIncludeDeviceInfo),
-        ]
+    private func saveAlertMethod(_ method: String, config: [String: AnyCodableValue]) {
+        saveConfig(["alert_methods": .object([method: .object(config)])])
     }
 
-    private func saveAlertMethod(_ method: String, config: [String: AnyCodableValue]) {
-        saveError = nil
-        if method == "slack" {
-            // The sensor redacts the webhook on every read, so this save is the
-            // only time the app holds the real URL. Cache it for the alert the
-            // sensor can never send: that it has gone offline.
-            Self.recordSlackDelivery(config)
+    @discardableResult
+    private func saveConfig(_ body: [String: AnyCodableValue]) -> Task<Void, Never> {
+        guard writes === appState.settingsWrites, configLoaded, appState.connectionState.isUsable,
+              let client = appState.sensorClient as? SensorClient else {
+            saveError = "Settings weren’t sent. Reconnect and review them before trying again."
+            return Task {}
         }
-        Task {
+        let generation = appState.clientGeneration
+        let epoch = configEpoch
+        let connection = writes.connection
+        saveError = nil
+        return writes.submit {
+            @MainActor func current() -> Bool {
+                generation == appState.clientGeneration && epoch == configEpoch
+                    && connection == writes.connection && appState.connectionState.isUsable
+            }
+            guard current() else {
+                saveError = "The connection or settings changed. The pending edit wasn’t sent."
+                return
+            }
             do {
-                let body: [String: AnyCodableValue] = [method: .object(config)]
-                try await appState.sensorClient?.request(.updateAlertMethods(body: body))
+                let result = try await client.settings(.updateConfig(body: body), matching: configTag)
+                guard current() else {
+                    saveError = "The connection changed. Check whether the sensor saved your settings."
+                    return
+                }
+                configTag = result.tag
+                if case .object(let patch) = body["alert_methods"], case .object(let change) = patch["slack"],
+                   case .object(let methods) = result.values["alert_methods"], case .object(var slack) = methods["slack"] {
+                    if let url = change["webhook_url"] { slack["webhook_url"] = url }
+                    Self.recordSlackDelivery(slack)
+                }
             } catch {
-                saveError = "Failed to save: \(error.localizedDescription)"
+                guard current() else {
+                    saveError = "The connection changed. Check whether the sensor saved your settings."
+                    return
+                }
+                let conflict = (error as? SensorClientError)?.httpStatusCode == 412
+                isLoading = true
+                await loadConfig()
+                saveError = conflict
+                    ? "Settings changed. Review the current settings before editing again."
+                    : "Couldn’t confirm the save. Review the settings before trying again."
             }
         }
     }

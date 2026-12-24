@@ -9,6 +9,27 @@ struct EndpointTests {
 
     let baseURL = URL(string: "https://192.168.1.50:8443")!
 
+    @Test("Phone changes bind the action to one path segment and one request ID")
+    func phoneControls() throws {
+        let value = String(repeating: "a", count: 32)
+        let id = try #require(PhoneIdentifier(value))
+        #expect(PhoneIdentifier("../" + String(value.dropFirst(3))) == nil)
+        #expect(PhoneIdentifier(value + "/") == nil)
+        #expect(Endpoint.pendingPhones.path == "/phones/enrollments")
+        #expect(Endpoint.inspectPhone(id).method == "GET")
+        let operation = UUID()
+        let confirm = Endpoint.confirmPhone(id, claim: "fixture", requestID: operation)
+        #expect(confirm.path == "/phones/enrollments/\(value)/confirm")
+        let body = try JSONDecoder().decode([String:String].self, from: #require(confirm.body))
+        #expect(body == ["claim": "fixture"])
+        for endpoint in [confirm, .testPhone(id, requestID: operation),
+                         .removePhone(id, requestID: operation), .cancelPhone(id, requestID: operation)] {
+            let request = endpoint.urlRequest(baseURL: baseURL)
+            #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == operation.uuidString)
+            #expect(request.httpMethod != "GET")
+        }
+    }
+
     // MARK: - Health endpoint
 
     @Test("Health produces GET /health with no body")

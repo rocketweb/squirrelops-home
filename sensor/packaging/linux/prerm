@@ -23,11 +23,23 @@ case "$1" in
         systemctl stop squirrelops-sensor.service squirrelops-helper.service
         # A successful stop job alone does not establish ExecStopPost success.
         journal=/run/squirrelops-helper/network-helper-state.json
-        if [ -e "$journal" ] || [ -L "$journal" ] ||
-            ! result=$(systemctl show --property=Result --value squirrelops-helper.service) ||
-            [ "$result" != success ]; then
-            echo "Helper cleanup incomplete. Check squirrelops-helper.service before retrying." >&2
+        incomplete() {
+            echo "Helper cleanup unconfirmed. Check journalctl -u squirrelops-helper.service and follow the failed cleanup recovery guide before retrying." >&2
             exit 1
+        }
+        if [ -e "$journal" ] || [ -L "$journal" ]; then
+            incomplete
+        fi
+        result=$(systemctl show --property=Result --value squirrelops-helper.service) || incomplete
+        if [ "$result" != success ]; then
+            # Result includes startup and runtime failures. Accept only an
+            # explicit successful exit of our single cleanup command.
+            post=$(systemctl show --property=ExecStopPost --value squirrelops-helper.service) || incomplete
+            case "$post" in
+                *"}"*"{"*) incomplete ;;
+                *"squirrelops_home_sensor.privileged.linux_sidecar --cleanup ; "*"code=exited ; status=0 }") ;;
+                *) incomplete ;;
+            esac
         fi
         if [ "$1" = remove ] && [ -f "$state/enabled" ]; then
             systemctl disable squirrelops-sensor.service

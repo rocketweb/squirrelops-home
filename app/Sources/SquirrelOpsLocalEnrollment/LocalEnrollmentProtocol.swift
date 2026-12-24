@@ -11,10 +11,30 @@ public enum LocalEnrollmentXPC {
 }
 
 @objc public protocol LocalEnrollmentXPCProtocol {
+    func localDeviceInvitation(withReply reply: @escaping (Data?, NSError?) -> Void)
     func enrollLocalApp(
         request: Data,
         withReply reply: @escaping (Data?, NSError?) -> Void
     )
+}
+
+public struct DeviceInvitation: Codable, Sendable {
+    public let sensor_id: String
+    public let host: String
+    public let port: Int
+    public let ca_sha256: String
+    public let setup_key: String
+    public let expires_at: Int
+
+    public var valid: Bool {
+        let remaining = TimeInterval(expires_at) - Date().timeIntervalSince1970
+        return remaining > 0 && remaining <= 600 && (1...65535).contains(port)
+            && host.utf8.count <= 15 && !host.isEmpty && host.allSatisfy { "0123456789.".contains($0) }
+            && ca_sha256.utf8.count == 64 && ca_sha256.allSatisfy(\.isHexDigit)
+            && sensor_id.range(of: #"^[a-zA-Z0-9_.-]{1,128}$"#, options: .regularExpression) != nil
+            && setup_key.range(of: #"^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){4}$"#,
+                               options: .regularExpression) != nil
+    }
 }
 
 public struct LocalEnrollmentRequest: Codable, Equatable, Sendable {

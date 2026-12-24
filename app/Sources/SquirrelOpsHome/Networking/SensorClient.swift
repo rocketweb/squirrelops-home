@@ -5,6 +5,7 @@ import Security
 
 public enum SensorClientError: Error, Sendable, Equatable {
     case badResponse(statusCode: Int, detail: String? = nil)
+    case clientCredentialRejected
     case decodingFailed
     case connectionFailed(String)
 
@@ -12,13 +13,35 @@ public enum SensorClientError: Error, Sendable, Equatable {
         switch (lhs, rhs) {
         case (.badResponse(let a, let ad), .badResponse(let b, let bd)):
             return a == b && ad == bd
-        case (.decodingFailed, .decodingFailed):
+        case (.decodingFailed, .decodingFailed), (.clientCredentialRejected, .clientCredentialRejected):
             return true
         case (.connectionFailed(let a), .connectionFailed(let b)):
             return a == b
         default:
             return false
         }
+    }
+
+    var rejectsPairing: Bool {
+        self == .clientCredentialRejected || httpStatusCode == 401 || httpStatusCode == 403
+    }
+
+    static func transport(_ error: Error) -> Self {
+        // URLSession can surface a 403 on a mutual TLS connection as a
+        // client certificate error instead of returning the HTTP response.
+        if let urlError = error as? URLError,
+           [.clientCertificateRequired, .clientCertificateRejected].contains(urlError.code) {
+            return .clientCredentialRejected
+        }
+        if let urlError = error as? URLError, urlError.code == .notConnectedToInternet {
+            return .connectionFailed(
+                "Can’t reach the sensor. Check your network or VPN and allow SquirrelOps in System Settings → Privacy & Security → Local Network."
+            )
+        }
+        if let urlError = error as? URLError, urlError.code == .timedOut {
+            return .connectionFailed("The sensor didn’t respond in time. Check its address, port and network connection.")
+        }
+        return .connectionFailed(error.localizedDescription)
     }
 
     public var httpStatusCode: Int? {
@@ -37,6 +60,8 @@ extension SensorClientError: LocalizedError {
                 return detail
             }
             return "Sensor returned HTTP \(statusCode)"
+        case .clientCredentialRejected:
+            return "The sensor didn’t accept this Mac’s pairing certificate."
         case .decodingFailed:
             return "Sensor returned an unexpected response"
         case .connectionFailed(let message):
@@ -68,11 +93,13 @@ public final class SensorClient: Sendable {
     }
 
     let baseURL: URL
+    let route: MacSensorRoute?
     let session: URLSession
     let certFingerprint: String?
     private let decoder: JSONDecoder
 
     public init(baseURL: URL, session: URLSession = .shared) {
+        self.route = nil
         self.baseURL = baseURL
         self.session = session
         self.certFingerprint = nil
@@ -84,6 +111,7 @@ public final class SensorClient: Sendable {
     /// Pairing-only client with an explicit TOFU trust mode. The authenticated
     /// setup-key transcript establishes the sensor identity before persistence.
     public init(pairingBaseURL: URL) {
+        self.route = nil
         self.baseURL = pairingBaseURL
         self.certFingerprint = nil
         let delegate = TLSPinningDelegate(serverTrustMode: .pairingTOFU)
@@ -102,8 +130,10 @@ public final class SensorClient: Sendable {
         baseURL: URL,
         certFingerprint: String,
         caCertData: Data,
-        clientIdentity: SecIdentity? = nil
+        clientIdentity: SecIdentity? = nil,
+        pairing: PairingManager.PairedSensor? = nil
     ) {
+        self.route = pairing.flatMap { SensorWaitStatus.isLocal($0.baseURL) ? nil : MacSensorRoute(sensor: $0) }
         self.baseURL = baseURL
         self.certFingerprint = certFingerprint
         let delegate = TLSPinningDelegate(
@@ -119,6 +149,7 @@ public final class SensorClient: Sendable {
 
     /// Test-only initializer with explicit fingerprint and session.
     init(baseURL: URL, certFingerprint: String?, session: URLSession) {
+        self.route = nil
         self.baseURL = baseURL
         self.certFingerprint = certFingerprint
         self.session = session
@@ -127,16 +158,40 @@ public final class SensorClient: Sendable {
         self.decoder = decoder
     }
 
+    // Read and patch the same config resource so one manager's successive
+    // edits advance one revision. Older sensors omit the response tag.
+    func settings(_ endpoint: Endpoint, matching tag: String? = nil) async throws
+        -> (values: [String: AnyCodableValue], tag: String?) {
+        var request = endpoint.urlRequest(baseURL: route?.current ?? baseURL)
+        if let tag { request.setValue(tag, forHTTPHeaderField: "If-Match") }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw SensorClientError.transport(error)
+        }
+        guard let http = response as? HTTPURLResponse, response.url == request.url else {
+            throw SensorClientError.connectionFailed("Invalid response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.serverError(statusCode: http.statusCode, data: data)
+        }
+        let next = http.value(forHTTPHeaderField: "ETag")
+        guard tag == nil || next != nil else { throw SensorClientError.decodingFailed }
+        return (try decoder.decode([String: AnyCodableValue].self, from: data), next)
+    }
+
     /// Perform a request and decode the response as `T`.
     public func request<T: Decodable>(_ endpoint: Endpoint) async throws -> T {
-        let urlRequest = endpoint.urlRequest(baseURL: baseURL)
+        let urlRequest = endpoint.urlRequest(baseURL: route?.current ?? baseURL)
 
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
-            throw SensorClientError.connectionFailed(error.localizedDescription)
+            throw SensorClientError.transport(error)
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -159,14 +214,14 @@ public final class SensorClient: Sendable {
 
     /// Perform a request that expects no response body (void).
     public func request(_ endpoint: Endpoint) async throws {
-        let urlRequest = endpoint.urlRequest(baseURL: baseURL)
+        let urlRequest = endpoint.urlRequest(baseURL: route?.current ?? baseURL)
 
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
-            throw SensorClientError.connectionFailed(error.localizedDescription)
+            throw SensorClientError.transport(error)
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {

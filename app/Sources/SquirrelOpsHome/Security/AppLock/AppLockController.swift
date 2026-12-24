@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SquirrelOpsLocalEnrollment
 
 enum AppLockState: Equatable, Sendable {
     /// Launch evaluation has not run yet. Nothing is shown.
@@ -36,6 +37,7 @@ enum AppLockControllerError: Error, Equatable, Sendable, LocalizedError {
     case touchIDUnavailable(String)
     case biometryChanged
     case storage(String)
+    case removal(String)
 
     var errorDescription: String? {
         switch self {
@@ -53,6 +55,8 @@ enum AppLockControllerError: Error, Equatable, Sendable, LocalizedError {
             return reason
         case .biometryChanged:
             return "The fingerprints on this Mac changed after Touch ID was set up for SquirrelOps Home, so Touch ID no longer unlocks it. Unlock with a security key and set up Touch ID again, or reset this Mac."
+        case .removal(let detail):
+            return detail
         case .storage(let detail):
             return "The app lock settings could not be saved (\(detail))."
         }
@@ -211,6 +215,21 @@ final class AppLockController {
         reloadSession()
     }
 
+    func changeLocalAddress(_ host: String, for current: PairingManager.PairedSensor) async throws {
+        let epoch = lockEpoch
+        guard !isBusy, try requirePairing() == current else { throw CancellationError() }
+        let moved = try current.movingToLANHost(host)
+        try PairingManager.checkNewSensor(moved.baseURL, against: savedSensors)
+        isBusy = true
+        defer { isBusy = false }
+        try await moved.verifyLANMove()
+        try Task.checkCancellation()
+        try requireUninterrupted(since: epoch)
+        guard sensor == current else { throw CancellationError() }
+        try store.moveActiveSensor(current, to: host)
+        reloadSession()
+    }
+
     /// Bind enrollment to this unlocked session. A late response must never
     /// change the selection after a lock, reset, or another selection.
     func enrollmentManager() throws -> PairingManager {
@@ -227,6 +246,21 @@ final class AppLockController {
             try self.store.activate(target, from: current, adding: true)
             self.reloadSession()
         }
+    }
+
+    func localInvitation() async throws -> SquirrelOpsLocalEnrollment.DeviceInvitation {
+        let current = try requirePairing()
+        let epoch = lockEpoch
+        guard SensorWaitStatus.isLocal(current.baseURL), !isBusy else {
+            throw AppLockControllerError.notPaired
+        }
+        try await PairingAuthorization.confirm()
+        try requireUninterrupted(since: epoch)
+        guard sensor == current, !Task.isCancelled else { throw CancellationError() }
+        let value = try await PrivilegedLocalEnrollmentProvider().invitation()
+        try requireUninterrupted(since: epoch)
+        guard sensor == current, !Task.isCancelled else { throw CancellationError() }
+        return value
     }
 
     private func reloadSession() {
@@ -403,7 +437,12 @@ final class AppLockController {
             if let saved = try? store.savedSensors(), saved.first != sensor {
                 reloadSession()
             }
-            throw AppLockControllerError.storage(error.localizedDescription)
+            switch error {
+            case AppLockStoreError.notPaired:
+                throw AppLockControllerError.removal("The saved sensor changed. Reopen SquirrelOps and check which sensor is selected.")
+            default:
+                throw AppLockControllerError.removal(error.localizedDescription)
+            }
         }
         reloadSession()
     }

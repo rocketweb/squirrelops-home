@@ -67,7 +67,7 @@ public struct PairingView: View {
                 .font(.system(size: 48))
                 .foregroundStyle(Theme.accentDefault(colorScheme))
 
-            Text("Pair with \(sensor.name)")
+            Text("Pair with \(sensor.pairingLabel)")
                 .font(Typography.h2)
                 .foregroundStyle(Theme.textPrimary(colorScheme))
 

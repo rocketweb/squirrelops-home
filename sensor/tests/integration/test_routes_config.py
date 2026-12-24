@@ -548,13 +548,16 @@ class TestUpdateAlertMethods:
         assert data["log"]["enabled"] is True
 
     def test_update_alert_methods_add_new_method(self, client):
-        response = client.put(
-            "/config/alert-methods",
-            json={"apns": {"enabled": True, "device_token": "abc123"}},
-        )
+        response = client.put("/config/alert-methods", json={"future": {"enabled": True}})
         assert response.status_code == 200
-        data = response.json()
-        assert "apns" in data
+        assert "future" in response.json()
+
+    def test_legacy_push_cannot_be_reintroduced(self, client):
+        for fields in ({"apns": {"enabled": True}}, {"push": {"device_token": "retired"}}):
+            for path, body in (("/config", {"alert_methods": fields}), ("/config/alert-methods", fields)):
+                response = client.put(path, json=body)
+                assert response.status_code == 422
+                assert "Enroll a phone" in response.text
 
 
 class TestHAStatus:
