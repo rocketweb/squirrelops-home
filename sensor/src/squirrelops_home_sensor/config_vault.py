@@ -97,6 +97,58 @@ def _secret_locations(config: Mapping[str, Any]) -> dict[str, tuple[tuple[str, .
     return locations
 
 
+_RETIRED_PUSH_FIELDS = frozenset({"relay_url", "relay_token", "device_token"})
+
+
+def has_legacy_push(methods: Any) -> bool:
+    if not isinstance(methods, Mapping):
+        return False
+    push = methods.get("push")
+    return "apns" in methods or (
+        isinstance(push, Mapping) and bool(_RETIRED_PUSH_FIELDS.intersection(push))
+    )
+
+
+def _remove_legacy_push(config: MutableMapping[str, Any]) -> None:
+    config.pop("apns_relay_url", None)
+    config.pop("apns_relay_token", None)
+    methods = config.get("alert_methods")
+    if isinstance(methods, MutableMapping):
+        methods.pop("apns", None)
+        push = methods.get("push")
+        if isinstance(push, MutableMapping):
+            for field in _RETIRED_PUSH_FIELDS:
+                push.pop(field, None)
+
+
+async def retire_legacy_push(config: MutableMapping[str, Any], store: SecretStore) -> bool:
+    """Remove only the pre-enrollment sender. Repeat safely after interruption."""
+    found = has_legacy_push(config.get("alert_methods")) or any(
+        config.get(key) for key in ("apns_relay_token", "apns_relay_url")
+    )
+    # Probe known keys even if an older installation omitted the YAML markers.
+    keys = {"config.apns_relay_token"}
+    for method in ("push", "apns"):
+        keys.update(_alert_method_key(method, name) for name in _RETIRED_PUSH_FIELDS)
+    for key, (path, _) in _secret_locations(config).items():
+        if path[:2] == ("alert_methods", "apns"):
+            keys.add(key)
+    removed: dict[str, str | None] = {}
+    try:
+        for key in sorted(keys):
+            value = await store.get(key)
+            if value is not None:
+                removed[key] = value
+                await store.delete(key)
+                if await store.get(key) is not None:
+                    raise RuntimeError("Unable to retire obsolete push credential")
+    except Exception:
+        await restore_vaulted_config_secrets(removed, store)
+        raise
+    _remove_legacy_push(config)
+    return bool(removed) or found
+
+
 async def hydrate_vaulted_config_secrets(
     config: MutableMapping[str, Any],
     store: SecretStore,
@@ -188,6 +240,7 @@ def scrub_persisted_config_file(data_dir: Path) -> bool:
     if not isinstance(loaded, dict):
         return False
     clean = strip_vaulted_config_secrets(loaded)
+    _remove_legacy_push(clean)
     if clean == loaded:
         return False
     atomic_write_private_text(

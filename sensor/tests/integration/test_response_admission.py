@@ -287,7 +287,15 @@ async def test_reply_evidence_is_bound_to_source_and_expires_separately(mimic_se
     echo = udp | {"kind": "echo"}
     await record_replies(db, [udp], {source: "00:00:5e:00:53:09"})
     assert await policy_for(db, key) == HostPolicy()
-    await record_replies(db, [udp, echo], {source: mac})
+    from squirrelops_home_sensor.security.network_identity import (
+        NetworkIdentityMonitor,
+        SidecarHostObserver,
+    )
+
+    ops = AsyncMock()
+    ops.observe_network_identity.return_value = {"host_replies": [udp, echo]}
+    monitor = NetworkIdentityMonitor(db, None, SidecarHostObserver(ops))
+    await monitor.observe_cycle(inventory=[(source, mac.upper())], conflicts=[], arp_trusted=True)
     assert await policy_for(db, key) == HostPolicy(udp="unreachable")
     assert tuple(
         (await db.execute_fetchall("SELECT closed_udp,answers_echo FROM host_observations"))[0]

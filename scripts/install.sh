@@ -23,7 +23,7 @@ set -euo pipefail
 # this file. Keep its component version in sync for source verification.
 # A checkout copy fails closed for install and upgrade operations.
 # -----------------------------------------------------------------------
-SQUIRRELOPS_SENSOR_VERSION="2.4.0"
+SQUIRRELOPS_SENSOR_VERSION="2.5.0"
 SQUIRRELOPS_IMAGE_DIGEST="__RELEASE_IMAGE_DIGEST__"
 
 INSTALL_DIR="/opt/squirrelops"

@@ -21,7 +21,7 @@ authorized service rather than moving root privileges into the app or sensor.
 
 ## LAN API exposure
 
-The production sensor's API listens on two addresses only: the physical LAN
+The default macOS sensor API listens on two addresses: the physical LAN
 address the privileged helper verifies at startup, so a paired app elsewhere on
 the LAN can reach it, and `127.0.0.1`, for the app on the sensor's own Mac. It
 never binds the wildcard address, so VPN, tailnet and other interfaces, and the
@@ -38,6 +38,36 @@ loopback. The container binds the bridge address and loopback, and Docker
 publishes only on the host IPv4 address checked by the helper. A pin mismatch
 stops startup. The sensor rechecks the route every 30 seconds and exits for
 restart on a change or two consecutive verification failures.
+
+### Optional native Linux Tailscale access
+
+The 2.5 native service starts without remote grants. Each active manager
+opts in through its own authenticated local connection. The sensor reads
+only the active IPv4 address on tailscale0 in the shared address range.
+Its separate management socket binds both the interface and address,
+requires a client certificate during TLS and checks the pairing's active
+grant before dispatch. Setup is unavailable over that listener. The
+service reconciles grants and interface changes every three seconds,
+closing existing connections on revocation. A listener failure leaves the
+LAN service running. Neither monitoring nor mDNS moves to the tailnet.
+
+Both Apple clients use a scoped ATS exception for the shared IPv4 range
+to permit manual evaluation of the pinned private CA. Sensor routes
+require HTTPS and WSS. Clients refuse redirects, validate the original
+CA, check the authenticated sensor ID on the alternate route, and use
+Keychain to retain the verified destination. A shared-range IP alone
+does not prove Tailscale membership. Administrators must separately limit
+inbound access through their tailnet policy and host firewall.
+
+A local address change keeps the management port and requires an
+authenticated read at the proposed private IPv4 address. The clients
+verify the original CA and sensor ID and reject a response from the
+remote listener. This check cannot fall back to the saved Tailscale
+address. On Mac the app verifies and replaces the active pairing seal,
+retaining the App Lock generation and the other pairings. A session or
+selection change invalidates an outstanding check.
+
+### Listener overrides
 
 Outside managed Linux installs an operator can replace the automatic addresses
 with `sensor.bind_addresses` in the configuration file or
@@ -82,6 +112,103 @@ with a 128-character maximum and no ASCII control characters. The app aborts
 remote pairing if secure nonce generation fails, before sending a proof or
 storing credentials.
 
+## Mobile management and recovery
+
+The iPhone is a full manager. App Lock defaults to on and uses iOS device
+owner authentication on launch and after backgrounding. A failed or cancelled
+prompt leaves the dashboard hidden. An explicit change to that preference
+also requires device authentication. The lock protects the user interface.
+Revoke the certificate on the sensor if the phone is lost.
+
+The QR is a bearer invitation. It contains the address, port, sensor ID, CA
+fingerprint, one-time key and expiry. The holder can obtain full access before
+it expires. Hiding the display does not revoke it. On Linux, an administrator
+requests a QR on an interactive terminal. The service account checks host
+status, address, key age and the live loopback endpoint against its own CA.
+Manual entry uses the same pairing protocol. Once paired, the phone checks
+the pinned sensor identity and authenticates with its individual certificate
+on the LAN or an owner-managed VPN.
+
+The same sensor CA issues both server and client certificates. The Mac
+and iPhone check the server role against the pinned CA. For older server
+certificates without a server authentication extension, the clients also
+recognize the specific sensor subject and extension layout. A manager's
+certificate cannot serve as a sensor certificate. If Mac enrollment is
+interrupted after completion, the Mac checks the current manager and its
+certificate revision over an authenticated connection before requesting
+removal. If the sensor cannot confirm that identity, review the pairing
+from another manager or the host console.
+
+The native Linux sensor owns a private mode 0600 Unix socket at
+`/run/squirrelops-sensor/clients.sock`. The server requires a root peer. The root
+CLI checks socket ownership, mode, type and service peer UID. It lists clients
+and submits a revision-bound revocation after confirmation. It never opens the
+sensor database. Loss of this socket leaves monitoring running. Recovery
+requires repairing the runtime directory or service. The commit callback
+revokes live sessions and invalidates outstanding setup state even when the
+request is cancelled during commit.
+
+Development phone alerts require separate consent. An authenticated manager
+can request a recipient but cannot approve its own linked registration.
+Linux verifies the console peer or rechecks the selected manager certificate.
+The approver must review the exact recipient claim. The relay handles the
+Apple token and an opaque route. It has no sensor management API. The sensor keeps
+pending invitations in memory. Relay-side challenges and invitations
+are temporary SQLite records with a ten-minute expiry. The sensor persists the device public
+key, link, settings and delivery state. The app keeps control credentials
+separate from notification decryption keys shared with the extension.
+
+The production relay can admit an unlisted sensor only during an explicitly
+opened enrollment window with a positive capacity limit. A sender signs
+each request. A challenge to the recipient and the sender's approval are
+required before the relay grants delivery for that route. The relay cannot
+verify the human comparison independently. The sensor enforces it. An
+unlisted sender loses delivery authority with its last route. Closing
+enrollment leaves delivery, token rotation and deletion available.
+
+For the 2.5 candidate, the relay renews route deadlines on authenticated
+sensor contact. Registration expires after 30 days of inactivity, rounded
+up to the next hour. A phone token change cannot extend the deadline.
+Expiry blocks delivery and frees public capacity even before the next
+cleanup sweep. Startup and periodic cleanup remove dependent grants and
+pending replacements. Direct management pairings remain valid.
+
+The public admission switch requires replica credentials. Before accepting
+new grants, the supervisor checks that a synchronous flush confirms matching
+local and remote transaction numbers. A failed or stalled check pauses
+new grants until an operator verifies storage and restarts the service.
+The existing delivery, rotation and revocation paths remain available.
+
+The production relay replicates SQLite to a private US multi-region
+bucket. The backup contains sensitive registration tokens and sealed
+payloads. The relay targets a sync each minute and a snapshot each day.
+Litestream manages a seven-day retention window. Pruning is asynchronous.
+Keep a separate inventory of migration copies and volume snapshots. A replica can lag revocations or token rotations. Restore to
+quarantine and reconcile with a frozen, current registry independently of
+the replica. Without that registry, require fresh enrollment for every
+recipient. Recovery uses the current registry’s expiry deadline and never
+renews an expired grant. Relay recovery confers no sensor management access.
+
+Revoking a manager cancels pending requests involving it, stops its linked
+route and cancels queued sends. Existing independent recipients keep their
+access to future notifications. A committed cleanup record survives a relay
+failure. Cleanup retries after a restart even without any active phones.
+The host console can also retry immediately. Provider-accepted messages
+cannot be recalled. A missed check-in warning can still arrive during cleanup.
+
+Settings writes serialize with reads and compare opaque revisions under the
+lock. A change invalidates all overlapping views. Legacy writes remain
+unconditional. Delivery tests recheck the selected revision after probing
+and before sending. An existing manager can remove another manager only
+with a matching revision. Legacy clients can still remove themselves.
+
+The iPhone notification extension has a separate identity and shares a
+device-only alert Keychain group with the app. Management credentials stay
+in the app's private group. Alert summaries are accessible after first unlock
+and pruned on access. Generic notification text avoids showing alert details
+before authentication. Provider registration is independent of management
+authentication. The relay is under development and has no management role.
+
 ## Automatic local enrollment
 
 The signed macOS package installs the app, unprivileged sensor, and root helper
@@ -108,7 +235,17 @@ removed without following symlinks so an interrupted launch cannot block the
 sensor from restarting. There is no local enrollment HTTP endpoint and no
 enrollment listener on the LAN.
 
-The sensor issues a short-lived pending client certificate. The app must then
+For a local device invitation the same signed XPC client can ask the helper
+to send a fixed pairing request over this socket. The signed app checks that
+the local sensor is selected and unlocked, asks for device authentication
+from an administrator or system administrator authorization, and checks
+its lock state again. The helper authenticates the app and console user.
+The app enforces the interactive prompt. The sensor returns the current
+short-lived invitation only over the private channel. There is no LAN API
+to read the key. The Mac app hides the invitation on deactivation or after
+at most 90 seconds.
+
+For local enrollment the sensor issues a short-lived pending client certificate. The app must then
 connect to the protected API with that certificate and confirm the matching
 fingerprint before the pairing becomes active. Pending enrollments expire
 after five minutes, are capped, and use idempotent request identifiers so a
@@ -487,10 +624,10 @@ method, raises `system.delivery_failed` through the other methods.
 ### Outbound alert destinations
 
 An alert goes only to the destination the operator configured (#114). The
-Automation Webhook, Slack, and APNs relay posts are made with redirect
+Automation Webhook and Slack posts are made with redirect
 following off, and any 3xx answer is a delivery failure (`RedirectRefusedError`)
 that is retried under the method's backoff. A 307 or 308 would otherwise re-post
-the signed event, device identifiers, or the APNs device token to the
+the signed event or device identifiers to the
 `Location` host; the `Location` value is never logged or stored. Home Assistant
 Events use the LAN-pinned client with redirects off, and the app's own Sensor
 Disconnected Slack message refuses redirects in its URLSession delegate.
@@ -499,9 +636,11 @@ Each send reads the method's configuration at that moment. Turning a method
 off, or changing its URL or Include Device Identifiers, takes effect for the
 next row of a backlog already being sent, so an operator who disables a
 misdirected endpoint stops further disclosure after the request in flight.
-Push is sent only when an http(s) relay URL and a device token are both set;
-the app's macOS Notifications toggle alone never makes the sensor report a
-push delivery it did not make.
+In 2.5 the Mac notification toggle controls local banners. The sensor
+removes legacy APNs credentials, cancels pending manual deliveries and
+rejects attempts to set them again. Phone alerts require a separate
+confirmed registration. The relay receives the provider token directly
+from the phone. See the [notification protocol](../wire/FORMAT.md).
 
 ## Deep-decoy guest boundary
 

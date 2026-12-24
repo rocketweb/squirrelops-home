@@ -27,6 +27,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import stat
 import struct
@@ -53,6 +54,7 @@ from squirrelops_home_sensor.netvalidation import is_valid_ipv4
 from squirrelops_home_sensor.network.host_policy import HostPolicy
 from squirrelops_home_sensor.privileged.helper import (
     DNSQuery,
+    HelperOutcomeUnknownError,
     LinuxPrivilegedOps,
     PrivilegedOperations,
     ServiceResult,
@@ -66,6 +68,7 @@ from squirrelops_home_sensor.privileged.linux_host import (
 )
 from squirrelops_home_sensor.privileged.network_identity_probe import (
     NetworkIdentityProbe,
+    read_resolvers,
 )
 from squirrelops_home_sensor.scanner.port_scanner import PortScanner
 from squirrelops_home_sensor.security.name_connect import ConnectPlan
@@ -226,6 +229,13 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                         if isinstance(error, dict)
                         else "unknown helper error"
                     )
+                    if isinstance(error, dict) and method in (
+                        "setup_port_forwards", "clear_port_forwards"
+                    ):
+                        if error.get("code") == -32602:
+                            return {"success": False}
+                        if error.get("code") == -32603:
+                            raise HelperOutcomeUnknownError(f"{method} outcome unknown")
                     raise SidecarProtocolError(str(message))
                 if "result" not in response:
                     raise SidecarProtocolError("network-helper response has no result")
@@ -234,10 +244,21 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                 writer.close()
                 await writer.wait_closed()
 
-        return await asyncio.wait_for(
-            exchange(),
-            timeout=self._rpc_timeout if timeout is None else timeout,
-        )
+        try:
+            return await asyncio.wait_for(
+                exchange(),
+                timeout=self._rpc_timeout if timeout is None else timeout,
+            )
+        except HelperOutcomeUnknownError:
+            raise
+        except TimeoutError as exc:
+            if method in {
+                "add_ip_alias", "remove_ip_alias", "setup_port_forwards", "clear_port_forwards",
+                "publish_listener", "unpublish_listener", "register_mdns", "unregister_mdns",
+                "start_name_listener", "stop_name_listener",
+            }:
+                raise HelperOutcomeUnknownError(f"Timed out waiting for {method}") from exc
+            raise
 
     async def is_available(self) -> bool:
         try:
@@ -385,12 +406,25 @@ class LinuxNetworkHelperClient(PrivilegedOperations):
                     "to_port": rule.get("to_port"),
                 }
             )
+        # Startup quarantine precedes alias allocation. Ask the native helper to
+        # isolate existing aliases only, never to filter an unowned destination.
+        endpoints = protected_endpoints or []
+        quarantine = []
+        if self.native:
+            forwarding = {rule["from_ip"] for rule in rewritten}
+            quarantine = [
+                item["ip"] for item in endpoints
+                if set(item) == {"ip", "direct_ports"} and item["direct_ports"] == []
+                and item["ip"] not in forwarding
+            ]
+            endpoints = [item for item in endpoints if item["ip"] not in quarantine]
         result = await self._call(
             "setup_port_forwards",
             {
                 "rules": rewritten,
                 "interface": interface,
-                "protected_endpoints": protected_endpoints or [],
+                "protected_endpoints": endpoints,
+                **({"quarantine": quarantine} if quarantine else {}),
             },
         )
         return isinstance(result, dict) and result.get("success") is True
@@ -648,7 +682,9 @@ class LinuxNetworkHelperServer:
         self._monitor: asyncio.Task | None = None
         self._instance_id = secrets.token_hex(16)
         self._drift_count = 0
-        self._firewall_ok = True
+        self._rules_ok = True
+        self._journal_pending = False
+        self._withdrawal_pending = False
         self.socket_path = Path(socket_path)
         self._saved_backend: str | None = None
         self._saved_interface: str | None = None
@@ -658,7 +694,11 @@ class LinuxNetworkHelperServer:
         self.sensor_ip = str(ipaddress.IPv4Address(sensor_ip))
         self.interface = interface
         self.operations = operations or LinuxPrivilegedOps()
-        self.network_identity = network_identity or NetworkIdentityProbe()
+        self.network_identity = network_identity or NetworkIdentityProbe(
+            resolver_reader=lambda: read_resolvers(
+                upstream=Path("/run/systemd/resolve/resolv.conf") if native else None
+            )
+        )
         self._server: asyncio.AbstractServer | None = None
         self._owned_aliases: set[str] = set()
         self._mimic_rules: list[dict[str, Any]] = []
@@ -764,6 +804,14 @@ class LinuxNetworkHelperServer:
             from squirrelops_home_sensor.host import readiness
             context = await asyncio.to_thread(discover_lan, self.interface)
             if self.native and str(self.allowed_subnet) == context["subnet"]:
+                if self._verified and self._verified["sensor_ip"] != context["sensor_ip"]:
+                    # The sensor restarts on LAN changes. Its helper may survive
+                    # that restart, so release bindings before reporting the move.
+                    await self._close_lan_bindings()
+                    self._mdns_registrations.clear()
+                    self._persist_state()
+                    # Detect a move and return between two sensor polls as well.
+                    self._instance_id = secrets.token_hex(16)
                 self._verified = context
             return {
                 "lan": context,
@@ -786,19 +834,40 @@ class LinuxNetworkHelperServer:
             if mask != "255.255.255.255":
                 raise ValueError("only host-route aliases are allowed")
             if self.native:
-                if not self._safe_alias(ip) or len(self._owned_aliases) >= MAX_PROTECTED_ENDPOINTS:
+                retry = ip in self._owned_aliases
+                if not self._safe_alias(ip) or (
+                    not retry and len(self._owned_aliases) >= MAX_PROTECTED_ENDPOINTS
+                ):
                     raise ValueError("Invalid native alias")
-                if ip in self._owned_aliases:
-                    return {"success": await asyncio.to_thread(alias_present, interface, ip)}
-                # Protect every alias before the address becomes reachable.
-                self._owned_aliases.add(ip)
+                if retry and await asyncio.to_thread(alias_present, interface, ip):
+                    return {"success": True}
+                # A journaled intent may have been interrupted before the add.
+                # Prove absence on every interface before retrying isolation.
+                if not await asyncio.to_thread(address_absent, ip):
+                    raise ValueError("Address already present on this host")
+                if not retry:
+                    self._owned_aliases.add(ip)
+                    try:
+                        self._persist_state()
+                    except Exception:
+                        self._owned_aliases.remove(ip)
+                        raise
                 if not await self._sync_forwards():
-                    self._owned_aliases.remove(ip)
+                    if not retry:
+                        self._owned_aliases.remove(ip)
+                        self._persist_state()
                     return {"success": False}
+            elif not await asyncio.to_thread(address_absent, ip):
+                # The Compose helper also operates in the host network namespace.
+                # Never try to add an address owned by another interface.
+                return {"success": False}
             success = await self.operations.add_ip_alias(ip, interface, mask)
-            if self.native and not success:
-                self._owned_aliases.discard(ip)
-                await self._sync_forwards()
+            if self.native:
+                # A failed add can be ambiguous. Never drop isolation while
+                # the address may be live.
+                if not success and await asyncio.to_thread(address_absent, ip):
+                    await self._forget_alias(ip)
+                return {"success": success}
             if success:
                 self._owned_aliases.add(ip)
                 self._persist_state()
@@ -816,31 +885,14 @@ class LinuxNetworkHelperServer:
             interface = self._effective_interface(params.get("interface"))
             success = absent or await self.operations.remove_ip_alias(ip, interface)
             if success:
-                self._owned_aliases.discard(ip)
-                if self.native:
-                    self._mimic_rules = [r for r in self._mimic_rules if r["from_ip"] != ip]
-                    for endpoint in self._protected_endpoints:
-                        if endpoint["ip"] == ip:
-                            endpoint.pop("policy", None)
-                    await self._sync_forwards()
-                self._persist_state()
+                await self._forget_alias(ip)
             return {"success": success}
         if method == "setup_port_forwards":
             return await self._setup_port_forwards(params)
         if method == "clear_port_forwards":
             if params:
                 raise ValueError("clear_port_forwards does not accept parameters")
-            previous_rules = self._mimic_rules
-            previous_endpoints = self._protected_endpoints
-            self._mimic_rules = []
-            self._protected_endpoints = []
-            success = await self._sync_forwards()
-            if not success:
-                self._mimic_rules = previous_rules
-                self._protected_endpoints = previous_endpoints
-            else:
-                self._persist_state()
-            return {"success": success}
+            return await self._replace_forwards([], [])
         if method == "publish_listener":
             listener_id = params.get("listener_id")
             if (
@@ -915,6 +967,21 @@ class LinuxNetworkHelperServer:
             return await self._unregister_mdns(params)
         raise ValueError("method is not allowed")
 
+    async def _forget_alias(self, ip: str) -> None:
+        """Withdraw a confirmed absent address and its dependent rules together."""
+        self._owned_aliases.discard(ip)
+        if self.native:
+            self._mimic_rules = [r for r in self._mimic_rules if r["from_ip"] != ip]
+            self._protected_endpoints = [
+                item for item in self._protected_endpoints if item["ip"] != ip
+            ]
+            # A refused load leaves the old kernel snapshot intact. It no longer
+            # describes the desired rules once the address has been removed.
+            self._withdrawal_pending = True
+            self._rules_ok = False
+            await self._sync_forwards()
+        self._persist_state()
+
     async def _setup_port_forwards(self, params: dict[str, Any]) -> dict[str, bool]:
         rules = params.get("rules")
         endpoints = params.get("protected_endpoints", [])
@@ -922,6 +989,24 @@ class LinuxNetworkHelperServer:
             raise ValueError("rules must be a bounded list")
         if not isinstance(endpoints, list) or len(endpoints) > MAX_PROTECTED_ENDPOINTS:
             raise ValueError("protected_endpoints must be a bounded list")
+
+        quarantine = params.get("quarantine", [])
+        if not isinstance(quarantine, list) or len(quarantine) + len(endpoints) > MAX_PROTECTED_ENDPOINTS:
+            raise ValueError("Invalid quarantine list")
+        if quarantine:
+            if not self.native:
+                raise ValueError("Quarantine requires native isolation")
+            endpoints = endpoints.copy()
+            for address in quarantine:
+                ip = self._lan_ip(address, "quarantine")
+                if not self._safe_alias(ip):
+                    raise ValueError("Invalid quarantine address")
+                if ip in self._owned_aliases:
+                    endpoints.append({"ip": ip, "direct_ports": []})
+                elif not await asyncio.to_thread(address_absent, ip):
+                    raise ValueError("Cannot quarantine an address owned by the host")
+                # No rule or journal entry for an absent address. add_ip_alias
+                # installs isolation before the address can become live.
 
         validated_rules: list[dict[str, Any]] = []
         for rule in rules:
@@ -957,7 +1042,10 @@ class LinuxNetworkHelperServer:
                     raise ValueError("Policy requires an owned native alias")
                 settings = HostPolicy.parse(endpoint["policy"]).fields()
             direct_ports = endpoint["direct_ports"]
-            if self.native and (direct_ports or not self._safe_alias(endpoint["ip"])):
+            if self.native and (
+                direct_ports or not self._safe_alias(endpoint["ip"])
+                or endpoint["ip"] not in self._owned_aliases
+            ):
                 raise ValueError("Native endpoints require alias isolation")
             if not isinstance(direct_ports, list):
                 raise ValueError("direct_ports must be a list")
@@ -982,16 +1070,26 @@ class LinuxNetworkHelperServer:
                 for rule in validated_rules
             ):
                 raise ValueError("Expected a protected, sensor-owned listener on the alias")
-        previous_rules = self._mimic_rules
-        previous_endpoints = self._protected_endpoints
-        self._mimic_rules = validated_rules
-        self._protected_endpoints = validated_endpoints
-        success = await self._sync_forwards(interface=interface, live_rules=validated_rules)
-        if not success:
-            self._mimic_rules = previous_rules
-            self._protected_endpoints = previous_endpoints
-        else:
-            self._persist_state()
+        return await self._replace_forwards(validated_rules, validated_endpoints, interface)
+
+    async def _replace_forwards(
+        self,
+        rules: list[dict[str, Any]],
+        endpoints: list[dict[str, Any]],
+        interface: str | None = None,
+    ) -> dict[str, bool]:
+        previous = self._mimic_rules, self._protected_endpoints
+        self._mimic_rules, self._protected_endpoints = rules, endpoints
+        try:
+            success = await self._sync_forwards(interface=interface, live_rules=rules)
+            if success:
+                self._persist_state()
+            else:
+                self._mimic_rules, self._protected_endpoints = previous
+        except Exception as exc:
+            # The kernel may already have committed the load before snapshot
+            # or journal failure. Only an explicit refusal proves rollback.
+            raise HelperOutcomeUnknownError("Forwarding outcome unknown") from exc
         return {"success": success}
 
     def _safe_alias(self, ip: str) -> bool:
@@ -1062,6 +1160,8 @@ class LinuxNetworkHelperServer:
         endpoints = list(self._protected_endpoints)
         if self.native:
             protected = {entry["ip"] for entry in endpoints}
+            if not protected <= self._owned_aliases:
+                raise ValueError("Cannot install rules for an unowned endpoint")
             endpoints.extend({"ip": ip, "direct_ports": []}
                              for ip in sorted(self._owned_aliases - protected))
             if any(rule["from_ip"] not in protected for rule in all_rules):
@@ -1081,24 +1181,37 @@ class LinuxNetworkHelperServer:
                 self._expected_rules = (
                     await self.operations.owned_snapshot() if endpoints or all_rules else None
                 )
-            self._firewall_ok = success
+                self._withdrawal_pending = False
+            self._rules_ok = success
         return success
+
+    @property
+    def _firewall_ok(self) -> bool:
+        return self._rules_ok and not self._journal_pending
 
     async def reconcile(self) -> None:
         async with self._dispatch_lock:
-            if self._expected_rules is None:
+            # A refused native clear has no snapshot to compare. Retry the
+            # current desired state even if a later journal write succeeded.
+            retry_empty = self.native and self._expected_rules is None and not self._rules_ok
+            if self._expected_rules is None and not self._withdrawal_pending and not retry_empty:
+                if self._journal_pending:
+                    self._persist_state()
                 return
+            # Only a failed rule check or update should leave this false.
+            # Journal failures are tracked separately by _journal_pending.
+            self._rules_ok = False
             live_rules = await self._live_mimic_rules()
-            stale = live_rules != self._mimic_rules
-            if stale or await self.operations.owned_snapshot() != self._expected_rules:
-                self._firewall_ok = False
+            stale = self._withdrawal_pending or live_rules != self._mimic_rules
+            if retry_empty or stale or await self.operations.owned_snapshot() != self._expected_rules:
                 if not await self._sync_forwards(live_rules=live_rules):
                     raise RuntimeError("Could not restore owned firewall rules")
-                if stale:
-                    self._persist_state()
                 self._drift_count += 1
                 logger.warning("Reconciled firewall rules after listener or ruleset change")
-            self._firewall_ok = True
+            self._rules_ok = True
+            # The kernel may already be correct even when the last write failed.
+            if stale or self._journal_pending:
+                self._persist_state()
 
     async def _monitor_firewall(self) -> None:
         while True:
@@ -1106,12 +1219,12 @@ class LinuxNetworkHelperServer:
             try:
                 await self.reconcile()
             except Exception:
-                self._firewall_ok = False
                 logger.exception("Firewall reconciliation failed")
 
     async def cleanup(self) -> None:
         """Native ExecStopPost runs after the sensor and helper have exited."""
-        self._load_state(cleanup=True)
+        if not self._load_state(cleanup=True):
+            return
         interface = self._saved_interface or self.interface
         for ip in sorted(self._owned_aliases):
             if await asyncio.to_thread(address_absent, ip):
@@ -1135,8 +1248,9 @@ class LinuxNetworkHelperServer:
         backend = self.operations.iptables if self.native else None
         pinned = backend in ("iptables-nft", "iptables-legacy")
         return {
-            "schema_version": 4 if pinned else 2,
-            **({"firewall_backend": backend, "interface": self.interface} if pinned else {}),
+            "schema_version": 5 if pinned else 2,
+            **({"firewall_backend": backend, "interface": self.interface,
+                "subnet": str(self.allowed_subnet)} if pinned else {}),
             "owned_aliases": sorted(self._owned_aliases),
             "mimic_rules": self._mimic_rules,
             "protected_endpoints": self._protected_endpoints,
@@ -1150,16 +1264,22 @@ class LinuxNetworkHelperServer:
             },
         }
 
-    def _persist_state(self) -> None:
-        """Atomically persist only helper-owned network state."""
+    @staticmethod
+    def _encode_state(state: dict[str, Any]) -> bytes:
         payload = json.dumps(
-            self._state_payload(),
+            state,
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8") + b"\n"
         if len(payload) > MAX_REQUEST_BYTES:
             raise RuntimeError("network-helper state exceeds its safety bound")
+        return payload
+
+    def _persist_state(self) -> None:
+        """Atomically persist only helper-owned network state."""
+        self._journal_pending = self.native
+        payload = self._encode_state(self._state_payload())
         temporary = self.state_path.with_suffix(".tmp")
         descriptor = os.open(
             temporary,
@@ -1175,13 +1295,14 @@ class LinuxNetworkHelperServer:
             os.close(descriptor)
         os.replace(temporary, self.state_path)
         os.chmod(self.state_path, 0o600)
+        self._journal_pending = False
 
-    def _load_state(self, *, cleanup: bool = False) -> None:
+    def _load_state(self, *, cleanup: bool = False) -> bool:
         """Load and revalidate state that only the helper could write."""
         try:
             metadata = self.state_path.lstat()
         except FileNotFoundError:
-            return
+            return False
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
             raise RuntimeError("network-helper state is not a regular file")
         if metadata.st_uid != 0 or metadata.st_mode & 0o022:
@@ -1199,17 +1320,19 @@ class LinuxNetworkHelperServer:
         }
         schema_version = state.get("schema_version")
         expected_keys = required_keys | (
-            {"mdns_registrations"} if schema_version in (2, 3, 4) else set()
+            {"mdns_registrations"} if schema_version in (2, 3, 4, 5) else set()
         )
-        if schema_version in (3, 4):
+        if schema_version in (3, 4, 5):
             expected_keys.add("firewall_backend")
-        if schema_version == 4:
+        if schema_version in (4, 5):
             expected_keys.add("interface")
-        if set(state) != expected_keys or schema_version not in (1, 2, 3, 4) or (
-            schema_version in (3, 4) and not self.native
+        if schema_version == 5:
+            expected_keys.add("subnet")
+        if set(state) != expected_keys or schema_version not in (1, 2, 3, 4, 5) or (
+            schema_version in (3, 4, 5) and not self.native
         ):
             raise RuntimeError("network-helper state schema is invalid")
-        if schema_version == 4:
+        if schema_version in (4, 5):
             interface = state["interface"]
             if not isinstance(interface, str) or not re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", interface
@@ -1218,7 +1341,7 @@ class LinuxNetworkHelperServer:
             if not cleanup and interface != self.interface:
                 raise RuntimeError("Clean up the previous LAN interface before startup")
             self._saved_interface = interface
-        if schema_version in (3, 4):
+        if schema_version in (3, 4, 5):
             backend = state["firewall_backend"]
             if backend not in ("iptables-nft", "iptables-legacy"):
                 raise RuntimeError("network-helper state backend is invalid")
@@ -1229,14 +1352,22 @@ class LinuxNetworkHelperServer:
         aliases = state["owned_aliases"]
         if not isinstance(aliases, list) or len(aliases) > MAX_PROTECTED_ENDPOINTS:
             raise RuntimeError("network-helper aliases are invalid")
-        self._owned_aliases = {
-            self._lan_ip(value, "owned alias") for value in aliases
-        }
+        subnet = self.allowed_subnet
+        if schema_version == 5:
+            saved = state["subnet"]
+            if not isinstance(saved, str) or str(ipaddress.IPv4Network(saved)) != saved:
+                raise RuntimeError("network-helper state subnet is invalid")
+            subnet = ipaddress.IPv4Network(saved)
+            if subnet != self.allowed_subnet and not cleanup:
+                raise RuntimeError("Clean up the previous LAN subnet before startup")
+        if any(not isinstance(ip, str) or ipaddress.IPv4Address(ip) not in subnet for ip in aliases):
+            raise ValueError("owned alias is outside the recorded LAN subnet")
+        self._owned_aliases = set(aliases)
 
         if cleanup:
             # Only owned addresses are needed for withdrawal. A missing
             # default route must not prevent shutdown after a network change.
-            return
+            return True
 
         rules = state["mimic_rules"]
         endpoints = state["protected_endpoints"]
@@ -1278,7 +1409,10 @@ class LinuxNetworkHelperServer:
                     raise ValueError("Policy requires an owned native alias")
                 settings = HostPolicy.parse(endpoint["policy"]).fields()
             direct_ports = endpoint["direct_ports"]
-            if self.native and (direct_ports or not self._safe_alias(endpoint["ip"])):
+            if self.native and (
+                direct_ports or not self._safe_alias(endpoint["ip"])
+                or endpoint["ip"] not in self._owned_aliases
+            ):
                 raise ValueError("Native endpoints require alias isolation")
             if not isinstance(direct_ports, list):
                 raise RuntimeError("network-helper direct ports are invalid")
@@ -1330,6 +1464,7 @@ class LinuxNetworkHelperServer:
             validated_id, validated_spec = self._validated_mdns_registration(params)
             validated_registrations[validated_id] = validated_spec
         self._mdns_registrations = validated_registrations
+        return True
 
     @staticmethod
     def _bounded_timeout(value: Any) -> float:
@@ -1369,16 +1504,21 @@ class LinuxNetworkHelperServer:
             delegate_to_helper=False,
             multicast_interface_ip=self._host_lan_ip(),
         ).browse()
-        batch = [
-            {"ip": item.ip, "hostname": item.hostname,
-             "service_types": sorted(item.service_types)}
-            for item in results
-            if ipaddress.IPv4Address(item.ip) in self.allowed_subnet
-        ]
-        # Preserve room for the RPC envelope and every discovery result.
-        remaining = MAX_REQUEST_BYTES - 1024 - len(json.dumps(batch))
-        for entry, item in zip(batch, (item for item in results
-                if ipaddress.IPv4Address(item.ip) in self.allowed_subnet), strict=True):
+        # Reserve the envelope and prioritize base discovery over optional records.
+        remaining = MAX_REQUEST_BYTES - 1024
+        batch: list[dict[str, Any]] = []
+        included = []
+        for item in results:
+            if ipaddress.IPv4Address(item.ip) not in self.allowed_subnet:
+                continue
+            entry = {"ip": item.ip, "hostname": item.hostname,
+                     "service_types": sorted(item.service_types)}
+            cost = len(json.dumps(entry)) + 2
+            if cost <= remaining:
+                remaining -= cost
+                batch.append(entry)
+                included.append(item)
+        for entry, item in zip(batch, included, strict=True):
             records = [record.as_dict() for record in item.records]
             cost = len(json.dumps(records)) + 32
             if records and cost <= remaining:
@@ -1636,8 +1776,12 @@ class LinuxNetworkHelperServer:
 
     async def _register_mdns(self, params: dict[str, Any]) -> dict[str, bool]:
         registration_id, spec = self._validated_mdns_registration(params)
+        registrations = self._mdns_registrations | {registration_id: spec}
+        if len(registrations) > MAX_PROTECTED_ENDPOINTS:
+            raise ValueError("Too many mDNS registrations")
+        self._encode_state(self._state_payload() | {"mdns_registrations": registrations})
         await self._publish_mdns(registration_id, spec)
-        self._mdns_registrations[registration_id] = spec
+        self._mdns_registrations = registrations
         self._persist_state()
         return {"success": True}
 
@@ -1707,11 +1851,12 @@ class LinuxNetworkHelperServer:
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
-            logger.warning("Rejected network-helper request: %s", reason)
+            code = -32602 if isinstance(exc, ValueError) else -32603
+            logger.warning("Network-helper request failed (%d): %s", code, reason)
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "error": {"code": -32602, "message": reason},
+                "error": {"code": code, "message": reason},
             }
         try:
             encoded = json.dumps(
@@ -1737,10 +1882,15 @@ class LinuxNetworkHelperServer:
 
     async def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        self._load_state()
+        restored = self._load_state()
+        if not restored and self.native:
+            # Never install firewall state without a cleanup journal.
+            self._persist_state()
         saved_rules = self._mimic_rules
         if (
-            (self.native and self._owned_aliases)
+            # An empty journal can follow a refused clear and failed stop cleanup.
+            # Reconcile owned chains before serving, even with no aliases left.
+            (self.native and (restored or self._owned_aliases))
             or self._mimic_rules
             or self._protected_endpoints
             or self._classic_listeners
@@ -1781,6 +1931,11 @@ class LinuxNetworkHelperServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        await self._close_lan_bindings()
+        with contextlib.suppress(FileNotFoundError):
+            self.socket_path.unlink()
+
+    async def _close_lan_bindings(self) -> None:
         await self._stop_name_listener()
         with contextlib.suppress(Exception):
             await self.network_identity.stop()
@@ -1797,17 +1952,25 @@ class LinuxNetworkHelperServer:
             with contextlib.suppress(Exception):
                 await self._zeroconf.async_close()
             self._zeroconf = None
-        with contextlib.suppress(FileNotFoundError):
-            self.socket_path.unlink()
 
-    async def serve_forever(self) -> None:
+    async def serve_forever(self, *, handle_sigterm: bool = False) -> None:
         await self.start()
         server = self._server
         if server is None:
             raise RuntimeError("Network helper server did not start")
+        loop = asyncio.get_running_loop()
+        # A normal systemd stop must withdraw Bonjour records before ExecStopPost.
+        # Register only in the standalone service, never on an embedding loop.
+        if handle_sigterm:
+            loop.add_signal_handler(signal.SIGTERM, server.close)
         try:
             await server.serve_forever()
+        except asyncio.CancelledError:
+            if not handle_sigterm or server.is_serving():
+                raise
         finally:
+            if handle_sigterm:
+                loop.remove_signal_handler(signal.SIGTERM)
             await self.stop()
 
 
@@ -1869,7 +2032,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("Configured network differs from the routed LAN. Check the LAN pin.")
     server.interface = server.operations.interface = context["interface"]
     server._verified = context
-    asyncio.run(server.serve_forever())
+    asyncio.run(server.serve_forever(handle_sigterm=True))
     return 0
 
 

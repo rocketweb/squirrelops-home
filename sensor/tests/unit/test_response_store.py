@@ -328,9 +328,10 @@ async def test_observation_clock_requires_matching_elapsed_time_and_exact_field(
     assert await cap.observe(storage, HOST, cap.ROOT, recent)
     approved = (await cap.approved(storage, 1, HOST.ip))[80]
     resource = approved[cap.ROOT]
-    assert resource.clock_origin_ms == int(prior.timestamp() * 1000)
+    origin = resource.clock_origin_ms
+    assert origin is not None and origin == int(prior.timestamp() * 1000)
     monkeypatch.setattr(
-        replay.time, "time_ns", lambda: (resource.clock_origin_ms + 100_000_001) * 1_000_000
+        replay.time, "time_ns", lambda: (origin + 100_000_001) * 1_000_000
     )
     assert resource.render() == source.replace(b"9900000000", b"10000000001")
     assert (

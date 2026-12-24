@@ -6,6 +6,8 @@ struct SensorSwitcher: View {
     let current: PairingManager.PairedSensor
     @State private var enrollment: Enrollment?
     @State private var failure: String?
+    @State private var inviting = false
+    @State private var editingAddress = false
 
     private struct Enrollment: Identifiable {
         let id = UUID()
@@ -28,6 +30,12 @@ struct SensorSwitcher: View {
                     .disabled(sensor == current)
                 }
                 Divider()
+                if SensorWaitStatus.isLocal(current.baseURL) {
+                    Button("Pair another device…", systemImage: "qrcode") { inviting = true }
+                }
+                if current.supportsLANMove {
+                    Button("Change local address…", systemImage: "network") { editingAddress = true }
+                }
                 Button {
                     perform { enrollment = Enrollment(manager: try lock.enrollmentManager()) }
                 } label: {
@@ -60,6 +68,12 @@ struct SensorSwitcher: View {
             .accessibilityLabel("Switch sensor, \(current.name), \(location(current))")
             .padding(.horizontal, 10)
             .padding(.vertical, 12)
+        }
+        .sheet(isPresented: $editingAddress) {
+            LocalAddressSheet(lock: lock, sensor: current)
+        }
+        .sheet(isPresented: $inviting) {
+            PairDeviceSheet(lock: lock)
         }
         .sheet(item: $enrollment) { item in
             SetupFlow(pairingManager: item.manager) { _ in enrollment = nil }
@@ -104,5 +118,52 @@ struct SensorSwitcher: View {
         let host = sensor.baseURL.host ?? sensor.name
         guard let port = sensor.baseURL.port, port != 8443 else { return host }
         return "\(host):\(port)"
+    }
+}
+
+private struct LocalAddressSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let lock: AppLockController
+    let sensor: PairingManager.PairedSensor
+    @State private var host = ""
+    @State private var failed = false
+    @State private var check: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            Text("Change local address").font(Typography.h3)
+            Text("If your router assigned a new address, enter it here. SquirrelOps verifies the same Linux 2.5 sensor before saving. Your pairing and App Lock settings stay in place.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            LabeledContent("Current address", value: sensor.baseURL.host ?? sensor.name)
+            LabeledContent("Port", value: String(sensor.baseURL.port ?? 8443))
+            TextField("New local IPv4 address", text: $host)
+                .disabled(check != nil)
+                .onChange(of: host) { _, _ in failed = false }
+            if failed {
+                Text("Couldn’t verify this address. Check the local network and the sensor’s address. The saved address hasn’t changed.")
+                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if check != nil { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { check?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Verify and save") {
+                    failed = false
+                    let input = host
+                    check = Task {
+                        defer { check = nil }
+                        do {
+                            try await lock.changeLocalAddress(input, for: sensor)
+                            dismiss()
+                        } catch is CancellationError { dismiss() }
+                        catch { failed = true }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(check != nil || (try? sensor.movingToLANHost(host)) == nil)
+            }
+        }
+        .padding(Spacing.xl).frame(width: 440)
+        .onDisappear { check?.cancel() }
     }
 }

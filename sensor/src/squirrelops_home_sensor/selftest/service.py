@@ -161,6 +161,7 @@ class SelfTestService:
         *,
         mode: RunMode,
         delivery_methods: list[str] | None = None,
+        delivery_guard: contextlib.AbstractAsyncContextManager[None] | None = None,
     ) -> RunResult:
         """Probe every active decoy now. Raises ``SelfTestBusyError`` if one is running."""
         if mode not in ("scheduled", "on_demand"):
@@ -174,7 +175,9 @@ class SelfTestService:
             for target in targets:
                 decoys.append(await self._probe_local(target))
             await self._fail_repeated_skips(decoys)
-            delivery = await self._delivery(mode, delivery_methods)
+            # Recheck the destination after probes without blocking settings during them.
+            async with delivery_guard or contextlib.nullcontext():
+                delivery = await self._delivery(mode, delivery_methods)
             result = RunResult(
                 mode=mode,
                 result=overall_result(decoys, delivery),

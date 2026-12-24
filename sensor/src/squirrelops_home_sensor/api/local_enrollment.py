@@ -14,7 +14,7 @@ import logging
 import os
 import socket
 import stat
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -250,7 +250,11 @@ class LocalEnrollmentAuthority:
 class LocalEnrollmentServer:
     """Expose LocalEnrollmentAuthority only to the root helper over a UDS."""
 
-    def __init__(self, socket_path: str, authority: LocalEnrollmentAuthority) -> None:
+    def __init__(
+        self, socket_path: str, authority: LocalEnrollmentAuthority,
+        invitation: Callable[[], Awaitable[dict]] | None = None,
+    ) -> None:
+        self._invitation = invitation
         self._socket_path = Path(socket_path)
         self._authority = authority
         self._server: asyncio.AbstractServer | None = None
@@ -266,6 +270,11 @@ class LocalEnrollmentServer:
             if not line or len(line) > MAX_REQUEST_BYTES or not line.endswith(b"\n"):
                 raise LocalEnrollmentError("Invalid enrollment request.")
             body = json.loads(line)
+            if body == {"action": "pair_device"} and self._invitation is not None:
+                invite = await self._invitation()
+                writer.write((json.dumps(invite, separators=(",", ":")) + "\n").encode())
+                await writer.drain()
+                return
             if not isinstance(body, dict) or body.get("action") != "enroll":
                 raise LocalEnrollmentError("Invalid enrollment action.")
             request_id = body.get("request_id")

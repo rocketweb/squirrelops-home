@@ -1,8 +1,19 @@
 # Native Linux installation and testing
 
 Use a dedicated Debian-based computer on your trusted private LAN. The
-package includes Python. Keep the Mac app for setup and monitoring. Studio
-Build Mac and local signed-app enrollment require a Mac.
+package includes Python. You can use the Mac app or test the
+[2.5 iPhone build](USER_GUIDE.md#pair-an-iphone-with-a-linux-sensor) on the same network. Studio Build Mac
+and local signed-app enrollment require a Mac.
+
+### Before testing a 2.5 upgrade
+
+Use a disposable installation. Version 2.5 retires manually configured
+APNs delivery. It removes the old relay credentials and cancels pending
+deliveries. It keeps the Mac preference and other alert methods. Back up
+the database with the SQLite backup API and preserve the matching
+configuration, encrypted vault, passphrase and identities. Keep the backup
+private. A rollback requires the matching old state and binaries. Reconcile
+revoked clients before bringing a restored sensor online.
 
 For a published package, start with the [release verification steps](RELEASE_SECURITY.md#verify-a-native-linux-installer).
 Use the verified `SENSOR-RELEASE-VERIFICATION.md` from the same release for
@@ -23,7 +34,7 @@ shasum -a 256 *.deb > SHA256SUMS
 ~~~
 
 The version before the hyphen follows the sensor component in
-`sensor/pyproject.toml`. Home 2.4.0 includes sensor 2.4.0. The builder uses
+`sensor/pyproject.toml`. This branch builds sensor 2.5.0. The builder uses
 the pinned uv distribution manifest for standalone CPython 3.12.12. It
 requires hashes for the wheel-only runtime and build dependencies exported
 from the lock. The sensor wheel is built locally. The private runtime lives
@@ -58,7 +69,7 @@ transfer. They do not authenticate a release.
 
 ~~~sh
 arch=$(dpkg --print-architecture)
-package="squirrelops-sensor_2.4.0-1~test1_${arch}.deb"
+package="squirrelops-sensor_2.5.0-1~test1_${arch}.deb"
 grep -F "  $package" SHA256SUMS | sha256sum --check &&
     sudo apt install "./$package"
 squirrelops status
@@ -73,13 +84,37 @@ route and sleep target masks. An unmasked target means sleep is possible.
 Actual recorded sleep and coverage gaps appear separately in System Health.
 A large wall-clock correction can resemble sleep.
 
-Open SquirrelOps Home on a second Mac on the LAN. Choose **Connect to Another Sensor**,
-select the discovered sensor and enter the key. With the default sensor name,
+On an iPhone with the test build, allow Local Network access and choose
+**Connect to a sensor**. Run `sudo squirrelops setup-key --qr` on the host
+and choose **Scan a pairing QR code**. If your terminal is on the same
+phone, use `sudo squirrelops setup-key` instead and enter the address,
+port and key manually. Check the sensor name on **Overview**.
+[Phone alerts](USER_GUIDE.md#pair-an-iphone-with-a-linux-sensor) require
+separate enrollment. This test build keeps public enrollment closed.
+
+On a Mac, allow Local Network access and choose **Connect to Another Sensor**.
+Select the discovered sensor or choose **Enter sensor address manually**.
+Use its private LAN address and management port, then enter the setup key.
+With the default sensor name,
 the native Linux entry includes its hostname to distinguish it from other sensors. The key
 expires after ten minutes or one use. Allow up to 30 seconds for rotation.
 Keep it out of logs and screenshots. Check System Health and run the local
 self-test, then use Test from this Mac to check the network path separately.
 A local pass alone proves only the local listener path.
+
+### Check remote access in the 2.5 test build
+
+Pair locally first. Tailscale must already be connected on the sensor and
+the client. Restrict inbound access to the intended clients and the sensor
+management port. In SquirrelOps on Mac, choose **Settings → Sensor → Remote
+access**. On iPhone, choose **Settings → Remote access**. Enable and verify
+each client separately. If Local Network permission is off, check Privacy &
+Security on the Mac before retrying the pairing.
+
+Check dashboard data and live events away from the LAN. Confirm the LAN
+connection returns on Wi-Fi. Disable remote access on the last client and
+verify that only local management remains. Repeat the check after a service
+restart. The operator controls network policy and inbound connections.
 
 ### Check switching on the Mac
 
@@ -210,7 +245,15 @@ Purging removes the LAN pin and still retains private sensor data.
 
 The package checks the helper's systemd result and its private journal at
 `/run/squirrelops-helper/network-helper-state.json`. A failed start can leave
-the result set to `exit-code` even when cleanup succeeded.
+the result set to `exit-code` even when cleanup succeeded. Starting with
+2.5, the removal script accepts that result only when the journal is gone
+and systemd reports a successful exit for the single helper cleanup command.
+An upgrade from an earlier release still runs the installed removal script.
+
+The helper records each intended address before adding it. Version 5
+journals include the original subnet and interface. After a LAN change,
+cleanup uses that recorded network and checks the exact host address and
+interface before removal. Normal startup refuses the mismatched journal.
 
 Stop both services before checking. An aborted upgrade can restart them.
 Use the same firewall backend the helper used. On a host with both backends,
@@ -260,6 +303,33 @@ Linux on ARM64 hardware qualifies for the ARM64 check. A Raspberry Pi is
 optional. Record the CPU architecture, OS, package digest and whether the
 test used a host, VM or container. An emulated CPU only covers build and
 smoke tests.
+
+### Verify iPhone setup without a Mac
+
+The architecture check above covers the package. For iPhone acceptance,
+use a physical iPhone and a sensor on the same private LAN. A remote cloud
+VM cannot demonstrate local discovery or the full setup flow.
+
+1. Start with a fresh AMD64 host. Follow the published verification and
+   install steps, then scan the pairing QR code. Record the elapsed time.
+   Check readiness, the device list, trust decisions, a decoy and local
+   detection before enabling phone alerts.
+2. Repeat on native ARM64. Use a terminal on the phone, enter the address
+   and one-time key manually and keep camera access off. After installation,
+   test local management without internet. Check the instructions shown
+   when discovery is unavailable and when notification permission is denied.
+3. For the separate delivery check, restore internet access and use an
+   approved test registration. With the Macs off and the app backgrounded,
+   trigger a controlled decoy event on the lab LAN. Check the saved summary
+   on cellular with the VPN off. Reconnect through the owner VPN or LAN,
+   then check live evidence and read state against the sensor. Record a
+   simulated notification separately from an actual decoy event.
+
+Keep setup keys, QR codes, network identifiers and captures out of the
+test report. Record the app build, package digest, OS versions, hardware
+classes, protocol and relay revision, time and outcome.
+
+### Verify the host lifecycle
 
 Use an isolated private LAN. On a shared server, keep the test services,
 addresses and firewall in their own environment with no route to the

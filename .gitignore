@@ -54,3 +54,6 @@ docs/testing/evidence/
 # private rocketweb/squirrelops repo, never here.
 CODE_REVIEW-*.md
 .impeccable/
+
+# The iPhone app belongs in its separate private checkout.
+/ios/

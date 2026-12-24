@@ -14,8 +14,8 @@ registerMethods(router: router)
 
 // This narrowly scoped Mach service is the only desktop-app entry point. It
 // validates the immutable XPC audit token against the release app signature
-// and forwards only a bounded certificate request, never setup keys or network
-// privileges.
+// and forwards a bounded CSR or a fixed local device invitation request.
+// Neither operation grants access to the network RPC methods.
 let localEnrollmentAppRequirement: String
 do {
     localEnrollmentAppRequirement = try LocalEnrollmentCodeRequirementResolver()

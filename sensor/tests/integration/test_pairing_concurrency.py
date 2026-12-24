@@ -76,20 +76,20 @@ async def test_setup_key_cannot_complete_twice_during_database_await(db, second_
 
 async def test_cancelled_completion_cannot_reuse_a_key_after_database_commit(db):
     request, ps, encrypted = verified_request()
-    committed = asyncio.Event()
+    commit_event = asyncio.Event()
     body = pairing.CompleteRequest(challenge_id="first", encrypted_csr=encrypted)
     task: asyncio.Task | None = None
 
     class CancelAfterCommit(TransactionObserver):
-        def exited(self, transaction, committed_now: bool) -> None:
+        def exited(self, transaction, committed: bool) -> None:
             # The pairing row is committed: the request is cancelled now.
-            if committed_now and task is not None:
-                committed.set()
+            if committed and task is not None:
+                commit_event.set()
                 task.cancel()
 
     db.coordinator.observers.append(CancelAfterCommit())
     task = asyncio.create_task(pairing.complete_pairing(body, request, db, {}))
-    await asyncio.wait_for(committed.wait(), 2)
+    await asyncio.wait_for(commit_event.wait(), 2)
     await asyncio.gather(task, return_exceptions=True)
     db.coordinator.observers.clear()
     with pytest.raises(HTTPException) as rejected:

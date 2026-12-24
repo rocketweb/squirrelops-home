@@ -1,0 +1,7 @@
+*
+!src/
+!src/**
+!package.json
+!package-lock.json
+!entrypoint.mjs
+!Dockerfile

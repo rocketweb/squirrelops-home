@@ -334,7 +334,7 @@ class SSDPScanner:
             return responses
 
         try:
-            sock.settimeout(0)
+            sock.setblocking(False)
 
             sock.sendto(M_SEARCH_REQUEST.encode(), (SSDP_ADDR, SSDP_PORT))
 
@@ -347,18 +347,18 @@ class SSDPScanner:
                     break
                 try:
                     data, addr = await asyncio.wait_for(
-                        loop.run_in_executor(None, lambda: sock.recvfrom(MAX_SSDP_DATAGRAM)),
-                        timeout=min(remaining, 0.5),
+                        loop.sock_recvfrom(sock, MAX_SSDP_DATAGRAM),
+                        timeout=remaining,
                     )
                     responses.append((data.decode("utf-8", errors="replace"), addr[0]))
                     if len(responses) >= MAX_SSDP_RESPONSES:
                         break
-                except (TimeoutError, OSError):
-                    continue
-
-            sock.close()
+                except TimeoutError:
+                    break
         except OSError:
             logger.warning("Failed to send SSDP M-SEARCH", exc_info=True)
+        finally:
+            sock.close()
 
         logger.info("SSDP collected %d responses", len(responses))
         return responses

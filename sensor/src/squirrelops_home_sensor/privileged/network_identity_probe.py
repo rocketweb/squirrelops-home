@@ -283,20 +283,26 @@ def _router_retention(lifetime: int) -> float:
 # -- Host state -------------------------------------------------------
 
 
-def read_resolvers(path: Path = Path("/etc/resolv.conf")) -> list[str] | None:
-    """Resolvers from the helper's resolv.conf.
-
-    The helper runs with host networking, where the container runtime copies
-    the host's resolver list (or, behind systemd-resolved, its upstream
-    list). A list of loopback stubs only says nothing about the LAN.
-    """
+def read_resolvers(
+    path: Path = Path("/etc/resolv.conf"), *, upstream: Path | None = None,
+) -> list[str] | None:
+    """Use resolved's upstream list only for a native systemd-resolved stub."""
     from squirrelops_home_sensor.security.network_identity import parse_resolv_conf
 
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")[:65536]
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            text = stream.read(65536)
+        direct = parse_resolv_conf(text)
+        if direct or upstream is None:
+            return direct
+        servers = {parts[1] for line in text.splitlines()
+                   if len(parts := line.split()) >= 2 and parts[0] == "nameserver"}
+        if not servers or not servers <= {"127.0.0.53", "127.0.0.54"}:
+            return None
+        with upstream.open(encoding="utf-8", errors="replace") as stream:
+            return parse_resolv_conf(stream.read(65536))
     except OSError:
         return None
-    return parse_resolv_conf(text)
 
 
 def default_gateway(interface: str) -> str | None:
@@ -369,7 +375,12 @@ class NetworkIdentityProbe:
 
     def limit_replies_to(self, address: str) -> None:
         # The helper supplies only its own verified primary interface IP.
-        self._listener.local_ipv4 = str(ipaddress.IPv4Address(address))
+        address = str(ipaddress.IPv4Address(address))
+        if self._listener.local_ipv4 and self._listener.local_ipv4 != address:
+            # The helper stopped the previous capture on a LAN address change.
+            # Do not attribute buffered evidence to the new address.
+            self._listener = PassiveIdentityListener(clock=self._clock)
+        self._listener.local_ipv4 = address
 
     async def observe(
         self, interface: str, allowed_subnet: ipaddress.IPv4Network

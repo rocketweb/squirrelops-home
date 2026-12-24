@@ -145,8 +145,10 @@ async def test_full_entity_from_existing_requests_only():
         profile = await ScoutEngine(db=None)._scout_port(1, "192.0.2.1", 80, capture=True)
     assert calls == [("GET", "/"), ("GET", "/favicon.ico")]
     assert len(profile.http_body_snippet) <= 2048
+    assert profile.http_headers is not None
     assert "set-cookie" not in profile.http_headers
     raw = profile._samples[cap.ROOT]
+    assert raw is not None
     assert raw.endswith(body)
     assert b"0123456789123456" not in raw
     assert profile._samples[cap.ICON] is None

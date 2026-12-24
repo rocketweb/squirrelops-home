@@ -103,12 +103,16 @@ async def get_scout_status(
     _auth: dict = Depends(verify_client_cert),
 ):
     """Get scout engine status: last run, next run, profile count."""
+    # Saved profiles remain browsable while scouting is off.
+    cursor = await db.execute("SELECT COUNT(*) FROM service_profiles")
+    row = await cursor.fetchone()
+    total_profiles = int(row[0]) if row else 0
     if scheduler is None:
         return ScoutStatusResponse(
             enabled=False,
             is_running=False,
             lifecycle_busy=False,
-            total_profiles=0,
+            total_profiles=total_profiles,
             interval_minutes=0,
             active_mimics=0,
             max_mimics=0,
@@ -128,9 +132,6 @@ async def get_scout_status(
     )
     service_row = await service_cursor.fetchone()
     service_decoy_count = int(service_row[0]) if service_row else 0
-    cursor = await db.execute("SELECT COUNT(*) FROM service_profiles")
-    row = await cursor.fetchone()
-    total_profiles = int(row[0]) if row else 0
 
     return ScoutStatusResponse(
         enabled=enabled,

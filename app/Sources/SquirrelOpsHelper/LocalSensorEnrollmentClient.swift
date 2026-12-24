@@ -56,6 +56,14 @@ struct LocalSensorEnrollmentClient {
         var encoded = try JSONEncoder().encode(wireRequest)
         encoded.append(0x0A)
 
+        return try exchange(encoded, type: LocalEnrollmentResponse.self)
+    }
+
+    func invitation() throws -> Data {
+        try exchange(Data("{\"action\":\"pair_device\"}\n".utf8), type: DeviceInvitation.self)
+    }
+
+    private func exchange<T: Decodable>(_ encoded: Data, type: T.Type) throws -> Data {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else {
             throw LocalSensorEnrollmentError.sensorUnavailable
@@ -95,7 +103,7 @@ struct LocalSensorEnrollmentClient {
               let response = readLineFromSocket(fd: descriptor),
               response.count <= 65_536,
               (try? JSONDecoder().decode(
-                LocalEnrollmentResponse.self,
+                type,
                 from: response
               )) != nil else {
             throw LocalSensorEnrollmentError.invalidResponse

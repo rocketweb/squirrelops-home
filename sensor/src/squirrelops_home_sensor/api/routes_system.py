@@ -26,6 +26,7 @@ from squirrelops_home_sensor.api.routes_scouts import (
     get_scout_scheduler,
 )
 from squirrelops_home_sensor.api.routes_self_test import get_self_test_service
+from squirrelops_home_sensor.api.settings_revision import settings_revision
 from squirrelops_home_sensor.compatibility import SENSOR_API_PROTOCOL_VERSION
 from squirrelops_home_sensor.devices.decoy_filter import DECOY_DEVICE_FILTER
 from squirrelops_home_sensor.host import coverage_report, host_info, readiness
@@ -108,6 +109,7 @@ class StatusResponse(BaseModel):
     decoy_count: int
     alert_count: int
     event_seq: int
+    last_scan_at: str | None = None
     deep_decoy: DeepDecoyStatus | None = None
     alert_delivery: list[AlertDeliveryStatus] = []
     tripwire: TripwireStatus | None = None
@@ -148,6 +150,46 @@ async def coverage(
     _auth: dict = Depends(verify_client_cert),
 ):
     return await coverage_report(db, details=True)
+
+
+class Capabilities(BaseModel):
+    api_protocol_version: int
+    pairing_protocol_version: int
+    features: dict[str, int | list[str]]
+    limits: dict[str, int]
+
+
+@router.get("/capabilities", response_model=Capabilities)
+async def capabilities(
+    request: Request,
+    config: dict = Depends(get_config),
+    _auth: dict = Depends(verify_client_cert),
+):
+    """Advertise implemented controls independently of their current health."""
+    from squirrelops_home_sensor.api.routes_pairing import PAIRING_PROTOCOL_VERSION
+
+    features = {
+        "managers": 1, "event_replay": 1, "resource_profile": 1,
+        "conditional_settings": 1, "conditional_device_edits": 1,
+    }
+    if sys.platform == "linux" and config.get("_bridge") is False:
+        features.update({"host_recovery": 1, "setup_qr": 1})
+    if getattr(request.app.state, "tailnet", None) is not None:
+        features["tailscale"] = 1
+    limits = {"devices_per_page": 200, "alerts_per_page": 200}
+    phones = getattr(request.app.state, "phones", None)
+    if getattr(phones, "ready", False) and phones.environment in ("production", "sandbox"):
+        features.update({"phone_alerts": 1, "phone_enrollment_modes": ["self", "invite"],
+                         "push_transports": ["apns_relay"], phones.environment + "_push": 1})
+        limits["phone_recipients"] = 8
+    elif getattr(phones, "can_provision", False) and features.get("host_recovery") == 1:
+        features["phone_host_setup"] = 1
+    return Capabilities(
+        api_protocol_version=SENSOR_API_PROTOCOL_VERSION,
+        pairing_protocol_version=PAIRING_PROTOCOL_VERSION,
+        features=features,
+        limits=limits,
+    )
 
 
 @router.get("/status", response_model=StatusResponse)
@@ -206,6 +248,14 @@ async def status(
     row = await cursor.fetchone()
     event_seq = row[0] if row else 0
 
+    # A coverage tick precedes scanning and also runs on shutdown. Only
+    # report a cycle recorded by the scanner, at or before this snapshot.
+    cursor = await db.execute(
+        "SELECT created_at FROM events WHERE event_type = 'system.scan_complete' "
+        "AND seq <= ? ORDER BY seq DESC LIMIT 1",
+        (event_seq,),
+    )
+    last_scan = await cursor.fetchone()
     host = host_info(config)
     if sys.platform == "darwin" and config.get("_lan_context"):
         host["readiness"] = await asyncio.to_thread(readiness, config["_lan_context"]["interface"])
@@ -220,6 +270,7 @@ async def status(
         decoy_count=decoy_count,
         alert_count=alert_count,
         event_seq=event_seq,
+        last_scan_at=last_scan[0] if last_scan else None,
         deep_decoy=deep_status,
         alert_delivery=[
             AlertDeliveryStatus(**entry)
@@ -301,7 +352,10 @@ def _profile_response(profile: ResourceProfile, config: dict) -> ProfileResponse
     )
 
 
-@router.get("/profile", response_model=ProfileResponse)
+@router.get(
+    "/profile", response_model=ProfileResponse,
+    dependencies=[Depends(settings_revision, scope="function")],
+)
 async def get_profile(
     config: dict = Depends(get_config),
     _auth: dict = Depends(verify_client_cert),
@@ -314,7 +368,10 @@ async def get_profile(
     return _profile_response(profile, config)
 
 
-@router.put("/profile", response_model=ProfileResponse)
+@router.put(
+    "/profile", response_model=ProfileResponse,
+    dependencies=[Depends(settings_revision, scope="function")],
+)
 async def set_profile(
     body: ProfileUpdateRequest,
     config: dict = Depends(get_config),
@@ -329,6 +386,16 @@ async def set_profile(
 
     profile = ResourceProfile(body.profile.value)
     settings = PROFILE_SETTINGS[profile]
+    # A legal pool for Lite or Standard can be too small for the next
+    # profile. Reject before touching live listeners or persisting a file
+    # the settings loader would reject on the next start.
+    scouts = config.get("scouts", {})
+    pool_size = scouts.get("virtual_ip_range_end", 250) - scouts.get("virtual_ip_range_start", 200) + 1
+    if pool_size < settings.max_virtual_ips:
+        raise HTTPException(
+            status_code=422,
+            detail=f"This profile needs at least {settings.max_virtual_ips} candidate addresses",
+        )
     old_config = copy.deepcopy(config)
 
     old_scan_interval = (

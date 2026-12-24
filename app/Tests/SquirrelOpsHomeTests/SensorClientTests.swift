@@ -19,6 +19,77 @@ struct SensorClientTests {
 
     let baseURL = URL(string: "https://192.168.1.50:8443")!
 
+    @Test("A reopened settings pane waits for one pending save and sees its failure")
+    @MainActor func settingsNavigation() async {
+        let owner = AppState()
+        let original = owner.settingsWrites
+        var writes = 0
+        original.submit {
+            await Task.yield()
+            writes += 1
+            original.error = "Conflict"
+        }
+        let reopened = owner.settingsWrites
+        await reopened.waitForIdle()
+        #expect(writes == 1)
+        #expect(reopened.error == "Conflict")
+        owner.sensorClient = SensorClient(baseURL: baseURL, certFingerprint: nil, session: mockSession())
+        #expect(owner.settingsWrites !== reopened)
+        #expect(owner.settingsWrites.error == nil)
+    }
+
+    @Test("A fast reconnect invalidates pending edits even for the same sensor")
+    @MainActor func settingsReconnect() {
+        let owner = AppState()
+        owner.connectionState = .live
+        let original = owner.settingsWrites.connection
+        owner.connectionState = .syncing
+        #expect(owner.settingsWrites.connection == original)
+        owner.connectionState = .disconnected
+        owner.connectionState = .live
+        #expect(owner.settingsWrites.connection != original)
+    }
+
+    @Test("Settings retain VPN guidance when offline")
+    func offlineSettings() async throws {
+        let client = SensorClient(baseURL: baseURL, certFingerprint: nil, session: mockSession())
+        await setMockHandler { _ in throw URLError(.notConnectedToInternet) }
+        do {
+            _ = try await client.settings(.config)
+            Issue.record("Expected offline settings request to fail")
+        } catch let error as SensorClientError {
+            #expect(error == .transport(URLError(.notConnectedToInternet)))
+        }
+    }
+
+    @Test("Stale alert settings fail once without resending the destination")
+    func conditionalAlertSettings() async throws {
+        let client = SensorClient(baseURL: baseURL, certFingerprint: nil, session: mockSession())
+        await setMockHandler { request in
+            let read = request.httpMethod == "GET"
+            if !read {
+                #expect(request.value(forHTTPHeaderField: "If-Match") == "\"initial\"")
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: read ? 200 : 412,
+                                    httpVersion: nil, headerFields: ["ETag": "\"initial\""])!,
+                    Data("{}".utf8))
+        }
+        let original = try await client.settings(.config)
+        #expect(original.tag == "\"initial\"")
+        let endpoint = Endpoint.updateConfig(body: [
+            "alert_methods": .object(["slack": .object(["min_severity": .string("high")])])
+        ])
+        let data = try #require(endpoint.urlRequest(baseURL: baseURL).httpBody)
+        let patch = try JSONDecoder().decode([String: [String: [String: String]]].self, from: data)
+        #expect(patch["alert_methods"]?["slack"] == ["min_severity": "high"])
+        do {
+            _ = try await client.settings(endpoint, matching: original.tag)
+            Issue.record("A stale save was accepted")
+        } catch let error as SensorClientError {
+            #expect(error.httpStatusCode == 412)
+        }
+    }
+
     /// Create a URLSession configured to use MockURLProtocol.
     private func mockSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral

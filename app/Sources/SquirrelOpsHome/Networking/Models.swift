@@ -1824,6 +1824,7 @@ public struct StatusResponse: Codable, Sendable {
     public let deepDecoy: DeepDecoyStatus?
     /// Queued delivery methods' health. Absent from sensors before durable delivery.
     public let alertDelivery: [AlertDeliveryStatus]?
+    public let lastScanAt: String?
     /// When detection was last proven end to end. `nil` from a sensor that
     /// predates the tripwire self-test.
     public let tripwire: TripwireStatus?
@@ -1841,6 +1842,7 @@ public struct StatusResponse: Codable, Sendable {
         eventSeq: Int? = nil,
         deepDecoy: DeepDecoyStatus? = nil,
         alertDelivery: [AlertDeliveryStatus]? = nil,
+        lastScanAt: String? = nil,
         tripwire: TripwireStatus? = nil,
         host: SensorHost? = nil,
         coverage: SensorCoverage? = nil
@@ -1855,6 +1857,7 @@ public struct StatusResponse: Codable, Sendable {
         self.eventSeq = eventSeq
         self.deepDecoy = deepDecoy
         self.alertDelivery = alertDelivery
+        self.lastScanAt = lastScanAt
         self.tripwire = tripwire
         self.host = host
         self.coverage = coverage
@@ -1874,6 +1877,7 @@ public struct StatusResponse: Codable, Sendable {
             eventSeq: eventSeq,
             deepDecoy: deepDecoy,
             alertDelivery: alertDelivery,
+            lastScanAt: lastScanAt,
             tripwire: tripwire,
             host: host,
             coverage: coverage
@@ -1891,6 +1895,7 @@ public struct StatusResponse: Codable, Sendable {
         case eventSeq = "event_seq"
         case deepDecoy = "deep_decoy"
         case alertDelivery = "alert_delivery"
+        case lastScanAt = "last_scan_at"
         case tripwire, host, coverage
     }
 }

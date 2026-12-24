@@ -33,12 +33,21 @@ public final class SensorConnectionService: @unchecked Sendable {
     // MARK: - Public Properties
 
     public private(set) var state: ConnectionState = .disconnected
-    public var actionQueue: ActionQueue = ActionQueue()
     public private(set) var lastError: String?
 
     // MARK: - Private Properties
 
     private let sensorClient: any SensorClientProtocol
+    var remoteRoute: MacSensorRoute? { (sensorClient as? SensorClient)?.route }
+    func shouldReturnToLAN() async -> Bool {
+        guard let client = sensorClient as? SensorClient, let route = client.route else { return false }
+        return await route.shouldReturnToLAN(session: client.session)
+    }
+
+    private var usingLAN: Bool {
+        guard let route = remoteRoute else { return true }
+        return route.current == route.lan
+    }
     private let webSocketManager: any WebSocketManagerProtocol
     private let appState: AppState?
     private let localSensorProbe: @Sendable () async -> Bool
@@ -116,11 +125,21 @@ public final class SensorConnectionService: @unchecked Sendable {
 
         // Health check
         let health: HealthResponse
+        var checkingLAN = true
         do {
+            if let client = sensorClient as? SensorClient {
+                try await client.route?.prepare(session: client.session)
+                try Task.checkCancellation()
+            }
+            checkingLAN = usingLAN
             health = try await sensorClient.request(.health)
             try Task.checkCancellation()
         } catch {
             guard !Task.isCancelled else { return }
+            if checkingLAN, let failure = error as? SensorClientError, failure.rejectsPairing {
+                await pairingRejected()
+                return
+            }
             if SensorWaitStatus.isLocal(baseURL), await localSensorProbe() {
                 // A sensor that starts listening between the failed request
                 // and the probe answers the probe too. Ask again with the
@@ -147,6 +166,13 @@ public final class SensorConnectionService: @unchecked Sendable {
         await continueConnecting(health: health, certFingerprint: certFingerprint)
     }
 
+    private func pairingRejected() async {
+        guard !Task.isCancelled else { return }
+        state = .authFailed
+        lastError = "Pairing credentials rejected by sensor"
+        await syncStateAsync()
+    }
+
     /// The rest of `connect` once the paired health check has answered.
     private func continueConnecting(health: HealthResponse, certFingerprint: String) async {
         state = .connected
@@ -156,16 +182,12 @@ public final class SensorConnectionService: @unchecked Sendable {
         state = .syncing
         await syncStateAsync()
         let status: StatusResponse
+        let checkingLAN = usingLAN
         do {
             status = try await sensorClient.request(.status)
             try Task.checkCancellation()
-        } catch let error as SensorClientError where error.httpStatusCode == 403 {
-            guard !Task.isCancelled else { return }
-            // Sensor is reachable but rejected our credentials — pairing is broken.
-            // Don't schedule reconnect; user must re-pair.
-            state = .authFailed
-            lastError = "Pairing credentials rejected by sensor"
-            await syncStateAsync()
+        } catch let error as SensorClientError where checkingLAN && error.rejectsPairing {
+            await pairingRejected()
             return
         } catch {
             guard !Task.isCancelled else { return }
@@ -244,8 +266,10 @@ public final class SensorConnectionService: @unchecked Sendable {
             }
         }
 
-        // WebSocket setup
+        // Capture the stream's route before a disable can clear the saved
+        // address and switch subsequent HTTP requests back to the LAN.
         guard !Task.isCancelled else { return }
+        let streamWasRemote = !usingLAN
         do {
             webSocketManager.connect()
             try await webSocketManager.sendAuth(certFingerprint: certFingerprint, token: nil)
@@ -276,7 +300,6 @@ public final class SensorConnectionService: @unchecked Sendable {
         disconnectAlertTask?.cancel()
         disconnectAlertTask = nil
         reconnectAttempts = 0
-        await replayQueuedActions()
         guard !Task.isCancelled else { return }
 
         // Start learning progress polling if in learning mode
@@ -297,7 +320,7 @@ public final class SensorConnectionService: @unchecked Sendable {
                 self.state = .disconnected
                 self.lastError = "WebSocket connection lost"
                 self.syncState()
-                self.scheduleReconnect()
+                self.scheduleReconnect(tryAlternate: streamWasRemote || self.remoteRoute?.saved != nil)
             }
         }
     }
@@ -316,20 +339,6 @@ public final class SensorConnectionService: @unchecked Sendable {
         lastError = nil
         reconnectAttempts = 0
         syncState()
-    }
-
-    // MARK: - Action Queue
-
-    public func enqueueAction(_ endpoint: Endpoint) {
-        actionQueue.enqueue(endpoint)
-    }
-
-    public func replayQueuedActions() async {
-        let endpoints = actionQueue.dequeueAll()
-        for endpoint in endpoints {
-            guard !Task.isCancelled else { return }
-            try? await sensorClient.request(endpoint)
-        }
     }
 
     // MARK: - Learning Poll
@@ -423,9 +432,9 @@ public final class SensorConnectionService: @unchecked Sendable {
 
     // MARK: - Reconnection
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(tryAlternate: Bool = false) {
         guard let baseURL, let certFingerprint else { return }
-        let delay = reconnectDelay()
+        let delay = Self.reconnectDelaySeconds(for: baseURL, tryAlternate: tryAlternate)
         reconnectAttempts += 1
         reconnectTask = Task { [weak self, baseURL, certFingerprint] in
             do {
@@ -477,14 +486,11 @@ public final class SensorConnectionService: @unchecked Sendable {
         await offlineDelivery(alert)
     }
 
-    private func reconnectDelay() -> Int {
-        baseURL.map(Self.reconnectDelaySeconds(for:)) ?? 30
-    }
-
-    /// A sensor on this Mac is retried every few seconds, so the app connects
-    /// soon after a starting sensor listens; a remote one every 30 seconds.
-    static func reconnectDelaySeconds(for baseURL: URL) -> Int {
-        SensorWaitStatus.isLocal(baseURL)
+    /// A lost live stream can have a working alternate path. Give it one
+    /// early attempt. Failed connection attempts use the normal backoff.
+    static func reconnectDelaySeconds(for baseURL: URL, tryAlternate: Bool = false) -> Int {
+        if tryAlternate { return 1 }
+        return SensorWaitStatus.isLocal(baseURL)
             ? Int(LocalSensorStartupPolicy.retryInterval.components.seconds)
             : 30
     }

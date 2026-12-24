@@ -382,6 +382,25 @@ struct AppLockStore: Sendable {
         return try PairingDirectory(stored).sensors
     }
 
+    func moveActiveSensor(_ current: PairingManager.PairedSensor, to host: String) throws {
+        guard let stored = try keychain.loadPairingRecord() else { throw AppLockStoreError.notPaired }
+        var directory = try PairingDirectory(stored)
+        guard directory.active.sensor == current, let seal = directory.active.seal else {
+            throw AppLockStoreError.notPaired
+        }
+        switch evaluate(directory.active, stored: stored, switching: true) {
+        case .open, .locked: break
+        default: throw AppLockStoreError.lockRecordInvalid
+        }
+        let moved = try current.movingToLANHost(host)
+        try PairingManager.checkNewSensor(moved.baseURL, against: directory.others.map(\.sensor))
+        directory.active = try signedRecord(
+            sensor: moved, identity: identityProvider(current),
+            lockEverEnabled: seal.lockEverEnabled, lockGeneration: seal.lockGeneration ?? 0
+        )
+        try persist(directory, replacing: stored)
+    }
+
     func activate(
         _ target: PairingManager.PairedSensor, from current: PairingManager.PairedSensor, adding: Bool
     ) throws {

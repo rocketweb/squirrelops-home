@@ -34,7 +34,40 @@ def policy(tmp_path, mode="native-deb-reviewed", date="2026-01-01T00:00:00Z"):
     return path
 
 
-def test_native_requires_separate_approval(tmp_path):
+@pytest.fixture
+def reviewed_layout(tmp_path, monkeypatch):
+    """Model a separately reviewed release using synthetic files in tmp_path only."""
+    packages = tmp_path / "sensor/packaging/linux"
+    root = tmp_path / "sensor/src/squirrelops_home_sensor"
+    for name, directory in (
+        ("NATIVE_INPUTS", packages),
+        ("NATIVE_HELPER_INPUTS", root / "privileged"),
+        ("NATIVE_ROOT_INPUTS", root),
+        ("NATIVE_BUILD_INPUTS", tmp_path),
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        for file in boundary[name]:
+            content = f"# fixture for {file}\n".encode()
+            (directory / file).parent.mkdir(parents=True, exist_ok=True)
+            (directory / file).write_bytes(content)
+            monkeypatch.setitem(boundary[name], file, hashlib.sha256(content).hexdigest())
+    workflow = tmp_path / WORKFLOW
+    workflow.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / WORKFLOW, workflow)
+    return tmp_path
+
+
+def test_candidate_matches_reviewed_native_inputs():
+    check(ROOT / ".github/release-policy.json", ROOT, native=True)
+
+
+def test_unset_digest_blocks_native_release(tmp_path, reviewed_layout, monkeypatch):
+    monkeypatch.setitem(boundary["NATIVE_ROOT_INPUTS"], "secure_io.py", None)
+    with pytest.raises(Error, match="secure_io[.]py"):
+        check(policy(tmp_path), reviewed_layout, native=True)
+
+
+def test_native_requires_separate_approval(tmp_path, reviewed_layout):
     for mode in ("blocked", "macos-only-reviewed", "constrained-sidecar-reviewed"):
         with pytest.raises(Error):
             check(policy(tmp_path, mode), ROOT, native=True)
@@ -43,29 +76,41 @@ def test_native_requires_separate_approval(tmp_path):
             check(policy(tmp_path, date=date), ROOT, native=True)
     with pytest.raises(Error):
         check(policy(tmp_path), ROOT)
-    check(policy(tmp_path), ROOT, native=True)
+    check(policy(tmp_path), reviewed_layout, native=True)
 
 
-@pytest.mark.parametrize("file", sorted(boundary["NATIVE_INPUTS"] | boundary["NATIVE_HELPER_INPUTS"]))
-def test_review_does_not_approve_drift(tmp_path, file):
+@pytest.mark.parametrize("file", sorted(
+    boundary["NATIVE_INPUTS"] | boundary["NATIVE_HELPER_INPUTS"]
+    | boundary["NATIVE_ROOT_INPUTS"] | boundary["NATIVE_BUILD_INPUTS"]
+))
+def test_review_does_not_approve_drift(reviewed_layout, file):
+    tmp_path = reviewed_layout
     workflow = tmp_path / WORKFLOW
-    workflow.parent.mkdir(parents=True)
     workflow.write_text("packages: write\n")
     units = tmp_path / "sensor/packaging/linux"
-    units.mkdir(parents=True)
-    for name in boundary["NATIVE_INPUTS"]:
-        shutil.copyfile(ROOT / "sensor/packaging/linux" / name, units / name)
     helper = tmp_path / "sensor/src/squirrelops_home_sensor/privileged"
-    helper.mkdir(parents=True)
-    for name in boundary["NATIVE_HELPER_INPUTS"]:
-        shutil.copyfile(ROOT / helper.relative_to(tmp_path) / name, helper / name)
     with pytest.raises(Error, match="container"):
         check(policy(tmp_path), tmp_path, native=True)
     shutil.copyfile(ROOT / WORKFLOW, workflow)
-    unit = (helper if file in boundary["NATIVE_HELPER_INPUTS"] else units) / file
+    check(policy(tmp_path), tmp_path, native=True)
+    directory = helper if file in boundary["NATIVE_HELPER_INPUTS"] else units
+    if file in boundary["NATIVE_ROOT_INPUTS"]:
+        directory = helper.parent
+    if file in boundary["NATIVE_BUILD_INPUTS"]:
+        directory = tmp_path
+    unit = directory / file
     unit.write_text(unit.read_text() + "\n[Service]\nUser=root\n")
-    with pytest.raises(Error, match="boundary changed"):
+    with pytest.raises(Error, match="boundary changed|requires independent review"):
         check(policy(tmp_path), tmp_path, native=True)
+
+
+def test_root_phone_command_requires_review_even_for_identical_linked_files(reviewed_layout):
+    assert {"phone/__init__.py", "phone/console.py"} <= boundary["NATIVE_ROOT_INPUTS"].keys()
+    phone = reviewed_layout / "sensor/src/squirrelops_home_sensor/phone"
+    moved = phone.rename(phone.with_name("external"))
+    phone.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(Error, match="requires independent review"):
+        check(policy(reviewed_layout), reviewed_layout, native=True)
 
 
 def test_only_verified_builds_reach_protected_publisher():
@@ -340,6 +385,14 @@ case "$1" in
     is-enabled) if [ -e enabled ]; then echo enabled; else echo disabled; exit 1; fi ;;
     stop) rm -f running ;;
     show)
+        if [ "$*" = 'show --property=ExecStopPost --value squirrelops-helper.service' ]; then
+            status=1
+            if [ -e cleaned ]; then status=0; fi
+            if [ -e empty ]; then exit 0; fi
+            if [ -e multiple ]; then echo "{ argv[]=unexpected ; code=exited ; status=1 }"; fi
+            echo "{ argv[]=/opt/squirrelops/python/bin/python3 -IB -m squirrelops_home_sensor.privileged.linux_sidecar --cleanup ; pid=10 ; code=exited ; status=$status }"
+            exit 0
+        fi
         test "$*" = 'show --property=Result --value squirrelops-helper.service' || exit 2
         if [ -e unknown ]; then exit 1; fi
         if [ -e failed ]; then echo exit-code; else echo success; fi ;;
@@ -377,6 +430,14 @@ esac
                 if marker == "journal":
                     with pytest.raises(subprocess.CalledProcessError):
                         invoke("preinst", "upgrade")
+            (tmp_path / marker).unlink()
+        # An earlier startup failure must not override a proven cleanup.
+        (tmp_path / "failed").touch()
+        (tmp_path / "cleaned").touch()
+        for marker in ("empty", "multiple", "journal"):
+            (tmp_path / marker).touch()
+            with pytest.raises(subprocess.CalledProcessError):
+                invoke("prerm", op)
             (tmp_path / marker).unlink()
     invoke("prerm", op)
     assert not (tmp_path / "running").exists()
@@ -436,3 +497,39 @@ esac
     assert (tmp_path / "enable").exists() == (previous == "")
     assert (tmp_path / "start").exists() == (previous == "")
     assert not (tmp_path / "state").exists()
+
+
+def test_unreviewed_root_import_is_rejected(reviewed_layout, monkeypatch):
+    root = reviewed_layout / "sensor/src/squirrelops_home_sensor"
+    source = root / "cli.py"
+    source.write_text("from . import new_dependency\n")
+    (root / "new_dependency.py").write_text("# fixture\n")
+    monkeypatch.setitem(boundary["NATIVE_ROOT_INPUTS"], "cli.py", hashlib.sha256(source.read_bytes()).hexdigest())
+    with pytest.raises(Error, match="Unreviewed root imports"):
+        boundary["check_native_layout"](reviewed_layout)
+
+
+def test_complete_native_root_inventory():
+    reviewed = set(boundary["NATIVE_ROOT_INPUTS"]) | {
+        "privileged/" + f for f in boundary["NATIVE_HELPER_INPUTS"]
+    }
+    imports = boundary["native_imports"](ROOT / "sensor/src/squirrelops_home_sensor")
+    assert {"subprocess_security.py", "network/host_policy.py", "privileged/__init__.py"} <= imports
+    assert imports <= reviewed
+
+
+def test_native_guide_precedes_install_with_backup_and_supports_both_clients():
+    import tomllib
+
+    version = tomllib.loads((ROOT / "sensor/pyproject.toml").read_text())["project"]["version"]
+    commit = "a" * 40
+    guide = assets["render_guide"]("example/sensor", "sensor-v" + version, commit, version)
+    assert guide.index("SQLite backup") < guide.index("sudo apt install")
+    assert guide.index("gh attestation verify") < guide.index("sudo apt install")
+    assert "sudo squirrelops setup-key --qr" in guide
+    assert "manually" in guide and "On Mac" in guide
+    assert "Local management works without notifications" in guide
+    assert f"squirrelops-sensor_{version}-1_$arch.deb" in guide
+    assert f"/blob/{commit}/docs/USER_GUIDE.md" in guide
+    local = (ROOT / "docs/LINUX_INSTALLER_TESTING.md").read_text()
+    assert f"squirrelops-sensor_{version}-1~test1_" in local

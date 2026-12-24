@@ -8,7 +8,11 @@ clear_intent() {
 case "$1" in
     remove|purge)
         clear_intent
-        systemctl daemon-reload
+        # Purge can follow removal in an offline root without a service manager.
+        # Keep failures on a running manager visible to the operator.
+        if [ "$1" = remove ] || { [ -d /run/systemd/system ] && command -v systemctl >/dev/null; }; then
+            systemctl daemon-reload
+        fi
         ;;
     abort-install) clear_intent ;;
     upgrade)

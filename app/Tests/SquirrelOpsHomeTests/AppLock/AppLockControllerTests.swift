@@ -407,6 +407,37 @@ struct AppLockControllerTests {
               certFingerprint: "sha256:test", credentialIdentifier: "test-\(host)")
     }
 
+    @Test("A LAN move preserves lock state, credentials, port and the other saved sensor")
+    func movePairedSensor() async throws {
+        let store = makeStore()
+        let other = other("10.16.8.42")
+        let start = PairingManager.PairedSensor(
+            id: 7, name: "10.16.8.40", baseURL: URL(string: "https://10.16.8.40:8443")!,
+            certFingerprint: "sha256:test", credentialIdentifier: PairingManager.credentialIdentifier(for: "lab")
+        )
+        try store.sealNewPairing(other)
+        try store.activate(start, from: other, adding: true)
+        let controller = makeController()
+        controller.evaluate()
+        try await controller.enrollTouchID()
+        try await controller.setEnabled(true)
+        for bad in ["10.16.8.40", "10.16.8.42", "10.16.8.43:443", "100.88.1.1", "localhost", "192.0.2.1"] {
+            #expect(throws: PairingError.self) { try store.moveActiveSensor(start, to: bad) }
+        }
+        #expect(try store.savedSensors() == [start, other])
+        let moved = try start.movingToLANHost("10.16.8.43")
+        try store.moveActiveSensor(start, to: "10.16.8.43")
+        #expect(moved.baseURL.port == start.baseURL.port && moved.name == "10.16.8.43")
+        #expect(moved.credentialIdentifier == start.credentialIdentifier && moved.id == start.id)
+        #expect(try store.savedSensors() == [moved, other])
+        let next = makeController()
+        next.evaluate()
+        #expect(next.state == .locked)
+        #expect(throws: AppLockStoreError.self) { try store.moveActiveSensor(start, to: "10.16.8.44") }
+        keychain.setLockRecord(nil, for: moved.credentialIdentifier)
+        #expect(throws: AppLockStoreError.self) { try store.moveActiveSensor(moved, to: "10.16.8.44") }
+    }
+
     @Test("Local and remote pairings survive repeated switches and relaunch with colliding IDs")
     func switchAndRelaunch() throws {
         let store = makeStore()

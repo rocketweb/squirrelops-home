@@ -1015,6 +1015,8 @@ async def test_cleanup_retains_protection_until_alias_absent(tmp_path, version, 
     server.operations.clear_port_forwards = AsyncMock(return_value=True)
     server._owned_aliases = {"192.0.2.200"}
     payload = server._state_payload()
+    payload.pop("subnet")
+    payload["schema_version"] = version
     if version == 3:
         payload.pop("interface")
         payload["schema_version"] = 3
@@ -1037,3 +1039,126 @@ async def test_cleanup_retains_protection_until_alias_absent(tmp_path, version, 
         await server.cleanup()
         server.operations.clear_port_forwards.assert_awaited_once()
         assert not server.state_path.exists()
+
+
+def _journal_server(tmp_path, subnet="192.0.2.0/24"):
+    server = LinuxNetworkHelperServer(
+        native=True, socket_path=str(tmp_path / "helper"), interface="eth0",
+        allowed_subnet=subnet, operations=AsyncMock(spec=LinuxPrivilegedOps),
+    )
+    server.operations.iptables = "iptables-nft"
+    server._sync_forwards = AsyncMock(return_value=True)
+    return server
+
+
+@pytest.mark.parametrize("present", [False, True])
+async def test_native_alias_requires_free_address_and_journal(tmp_path, present):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    server = _journal_server(tmp_path)
+    with (
+        patch.object(sidecar, "address_absent", return_value=not present),
+        patch.object(server, "_persist_state", side_effect=OSError("storage unavailable")),
+        pytest.raises(ValueError if present else OSError),
+    ):
+        await server.dispatch("add_ip_alias", {"ip": "192.0.2.200"})
+    server._sync_forwards.assert_not_awaited()
+    server.operations.add_ip_alias.assert_not_awaited()
+    assert not server._owned_aliases
+
+
+async def test_interrupted_alias_cleanup_uses_journal_after_lan_change(tmp_path):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    server = _journal_server(tmp_path)
+    ip = "192.0.2.200"
+
+    async def interrupt(*args):
+        state = json.loads(server.state_path.read_bytes())
+        assert state["owned_aliases"] == [ip] and state["subnet"] == "192.0.2.0/24"
+        raise asyncio.CancelledError
+
+    server.operations.add_ip_alias.side_effect = interrupt
+    with patch.object(sidecar, "address_absent", return_value=True), pytest.raises(asyncio.CancelledError):
+        await server.dispatch("add_ip_alias", {"ip": ip})
+    restored = _journal_server(tmp_path, "198.51.100.0/24")
+    restored.operations.remove_ip_alias.return_value = True
+    restored.operations.clear_port_forwards.return_value = True
+    with (
+        patch.object(Path, "lstat", return_value=MagicMock(st_mode=0o100600, st_uid=0)),
+        patch.object(sidecar, "alias_present", return_value=True),
+        patch.object(sidecar, "address_absent", side_effect=[False, True]),
+    ):
+        with pytest.raises(RuntimeError, match="previous LAN subnet"):
+            restored._load_state()
+        await restored.cleanup()
+    restored.operations.remove_ip_alias.assert_awaited_once_with(ip, "eth0")
+    restored.operations.clear_port_forwards.assert_awaited_once()
+    assert not restored.state_path.exists()
+    with patch.object(sidecar, "firewall_backend", side_effect=AssertionError):
+        await restored.cleanup()
+    restored.operations.clear_port_forwards.assert_awaited_once()
+
+
+@pytest.mark.parametrize("overflow", ["count", "bytes"])
+async def test_mdns_checks_journal_bound_before_publication(tmp_path, overflow):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    server = _journal_server(tmp_path)
+    if overflow == "count":
+        server._mdns_registrations = {str(i): {} for i in range(sidecar.MAX_PROTECTED_ENDPOINTS)}
+    extra = ("new", {"name": "x" * sidecar.MAX_REQUEST_BYTES})
+    with (
+        patch.object(server, "_validated_mdns_registration", return_value=extra),
+        patch.object(server, "_publish_mdns", new_callable=AsyncMock) as publish,
+        pytest.raises(ValueError if overflow == "count" else RuntimeError),
+    ):
+        await server._register_mdns({})
+    publish.assert_not_awaited()
+    assert "new" not in server._mdns_registrations
+
+
+async def test_alias_retry_after_firewall_snapshot_failure(tmp_path):
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    server = _journal_server(tmp_path)
+    del server._sync_forwards  # Use the real firewall bookkeeping.
+    server._verified = {"sensor_ip": "192.0.2.2", "gateway_ip": "192.0.2.1"}
+    ops = server.operations
+    ops.setup_port_forwards.return_value = True
+    ops.owned_snapshot.side_effect = [OSError("snapshot failed"), ("owned",)]
+    ops.add_ip_alias.return_value = True
+    alias = "192.0.2.200"
+    with (
+        patch.object(sidecar, "address_absent", side_effect=[True, False, True]),
+        patch.object(sidecar, "alias_present", side_effect=[False, False, True]),
+    ):
+        with pytest.raises(OSError, match="snapshot failed"):
+            await server.dispatch("add_ip_alias", {"ip": alias})
+        assert json.loads(server.state_path.read_bytes())["owned_aliases"] == [alias]
+        ops.add_ip_alias.assert_not_awaited()
+        with pytest.raises(ValueError, match="already present"):
+            await server.dispatch("add_ip_alias", {"ip": alias})
+        ops.add_ip_alias.assert_not_awaited()
+        for _ in range(2):
+            assert await server.dispatch("add_ip_alias", {"ip": alias}) == {"success": True}
+    assert ops.setup_port_forwards.await_count == 2
+    assert ops.owned_snapshot.await_count == 2
+    ops.add_ip_alias.assert_awaited_once_with(alias, "eth0", "255.255.255.255")
+
+
+async def test_compose_alias_requires_free_host_address():
+    from squirrelops_home_sensor.privileged import linux_sidecar as sidecar
+
+    ops = AsyncMock(spec=LinuxPrivilegedOps)
+    ops.add_ip_alias.return_value = True
+    server = _server(ops)
+    alias = "192.168.50.200"
+    with patch.object(sidecar, "address_absent", side_effect=[False, OSError, True]):
+        assert await server.dispatch("add_ip_alias", {"ip": alias}) == {"success": False}
+        with pytest.raises(OSError):
+            await server.dispatch("add_ip_alias", {"ip": alias})
+        ops.add_ip_alias.assert_not_awaited()
+        assert not server._owned_aliases
+        assert await server.dispatch("add_ip_alias", {"ip": alias}) == {"success": True}
+    ops.add_ip_alias.assert_awaited_once_with(alias, "eth9", "255.255.255.255")

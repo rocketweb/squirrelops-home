@@ -53,6 +53,17 @@ public final class WebSocketManager: @unchecked Sendable {
         if session !== URLSession.shared { ownedSession = session }
     }
 
+    convenience init(client: SensorClient, session: URLSession) {
+        self.init(taskFactory: {
+            let base = client.route?.current ?? client.baseURL
+            var parts = URLComponents(url: base.appendingPathComponent("ws/events"),
+                                      resolvingAgainstBaseURL: false)!
+            parts.scheme = "wss"
+            return session.webSocketTask(with: parts.url!)
+        })
+        ownedSession = session
+    }
+
     deinit { ownedSession?.invalidateAndCancel() }
 
     // MARK: - Connection Lifecycle

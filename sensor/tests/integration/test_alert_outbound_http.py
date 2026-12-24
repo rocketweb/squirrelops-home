@@ -234,7 +234,7 @@ class TestPushWithoutARelay:
     def test_push_needs_both_relay_settings(self, push) -> None:
         assert "apns" not in configured_method_names({"alert_methods": {"push": push}})
 
-    def test_push_with_a_relay_and_device_is_a_delivery_method(self) -> None:
+    def test_legacy_relay_and_device_never_enable_delivery(self) -> None:
         config = {
             "alert_methods": {
                 "push": {
@@ -244,7 +244,7 @@ class TestPushWithoutARelay:
                 }
             }
         }
-        assert [m["name"] for m in build_methods_from_config(config)] == ["log", "apns"]
+        assert [m["name"] for m in build_methods_from_config(config)] == ["log"]
 
     async def test_handler_without_settings_fails_instead_of_reporting_success(self) -> None:
         for relay_url, device_token in (("", "device-test"), ("https://r.invalid/p", "")):

@@ -65,6 +65,7 @@ def mock_subsystems() -> dict[str, Any]:
 
     # Encrypted secret store
     mock_secret_store = AsyncMock()
+    mock_secret_store.get.return_value = None
     mock_create_secret_store = MagicMock(return_value=mock_secret_store)
     mocks["secret_store"] = mock_secret_store
     mocks["create_secret_store"] = mock_create_secret_store

@@ -29,6 +29,38 @@ public enum SettingsAnchor: Hashable, Sendable {
     case routerGuard
 }
 
+// A save outlives the settings pane, but never transfers to another sensor.
+// Only work submitted by an explicit edit enters this chain.
+@MainActor
+@Observable
+final class SettingsWrites {
+    var error: String?
+    let ai = LLMConfigSaveCoordinator()
+    private(set) var connection = UUID()
+
+    func wentOffline() {
+        connection = UUID()
+    }
+
+    @ObservationIgnored private var pending: Task<Void, Never>?
+
+    @discardableResult
+    func submit(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = pending
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        pending = task
+        return task
+    }
+
+    func waitForIdle() async {
+        await ai.waitForIdle()
+        await pending?.value
+    }
+}
+
 // MARK: - AppState
 
 @MainActor
@@ -37,6 +69,7 @@ public final class AppState {
 
     public var connectionState: ConnectionState = .disconnected {
         didSet {
+            if oldValue.isUsable && !connectionState.isUsable { settingsWrites.wentOffline() }
             updateSensorWait()
         }
     }
@@ -68,7 +101,12 @@ public final class AppState {
     public var selfTestProbeSockets: any SelfTestProbeSocketFactory = BSDSelfTestProbeSocketFactory()
     /// True while a "Test from this Mac" run is in flight. One run at a time.
     public private(set) var isTestingFromThisMac = false
-    public var selectedDashboardSection: DashboardSection? = .dashboard
+    // Reconnecting recreates the settings form. Keep only the tab selection,
+    // never the previous form's credentials or unsaved changes.
+    var settingsPage: SettingsPage = .general
+    public var selectedDashboardSection: DashboardSection? = .dashboard {
+        didSet { if selectedDashboardSection != .settings { settingsPage = .general } }
+    }
     /// The Settings section to scroll to when Settings next appears.
     public private(set) var pendingSettingsAnchor: SettingsAnchor?
 
@@ -85,7 +123,14 @@ public final class AppState {
     }
 
     /// The active sensor client, set after connection. Views use this for actions.
-    public var sensorClient: (any SensorClientProtocol)?
+    private(set) var clientGeneration = UUID()
+    private(set) var settingsWrites = SettingsWrites()
+    public var sensorClient: (any SensorClientProtocol)? {
+        didSet {
+            clientGeneration = UUID()
+            settingsWrites = SettingsWrites()
+        }
+    }
 
     /// A persisted pairing can outlive readable Keychain credentials. Actions
     /// must fail normally in that state, while the repair banner stays usable.
@@ -470,7 +515,10 @@ public final class AppState {
         guard let client = sensorClient else {
             throw SensorClientError.connectionFailed("Sensor is not connected")
         }
+        let generation = clientGeneration
         let status: StatusResponse = try await client.request(.status)
+        try Task.checkCancellation()
+        guard generation == clientGeneration else { throw CancellationError() }
         updateSystemStatus(status)
     }
 

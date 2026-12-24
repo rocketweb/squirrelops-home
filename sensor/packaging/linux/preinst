@@ -4,6 +4,10 @@ if [ -e /opt/squirrelops/docker-compose.yml ]; then
     echo "An existing SquirrelOps Compose installation occupies /opt/squirrelops." >&2
     exit 1
 fi
+if [ "$1" = upgrade ]; then
+    echo "SquirrelOps 2.5 retires manually configured APNs delivery and removes its credentials." >&2
+    echo "Preserve a matched backup before upgrading. Enroll phones separately after setup." >&2
+fi
 # Older installed prerm scripts did not check for failed network cleanup.
 journal=/run/squirrelops-helper/network-helper-state.json
 if [ -e "$journal" ] || [ -L "$journal" ]; then

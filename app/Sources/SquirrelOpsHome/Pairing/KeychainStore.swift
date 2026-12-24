@@ -29,6 +29,19 @@ public enum KeychainError: Error, LocalizedError {
     }
 }
 
+/// Report the operation without disclosing a label, account or sensor ID.
+struct KeychainRemovalError: LocalizedError {
+    let item: String
+    let status: OSStatus
+    var errorDescription: String? {
+        if status == errSecInvalidOwnerEdit {
+            return "Keychain refused to remove the \(item). If you moved SquirrelOps or opened another copy, quit and reopen it from the original location, then try again. (\(status))"
+        }
+        let reason = SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error"
+        return "Couldn’t remove the \(item) from the login keychain. \(reason) (\(status))"
+    }
+}
+
 // MARK: - KeychainStore
 
 public struct KeychainStore {
@@ -151,6 +164,13 @@ public struct KeychainStore {
         return data
     }
 
+    private static func removeItems(_ query: [String: Any], item: String) throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainRemovalError(item: item, status: status)
+        }
+    }
+
     /// Delete a certificate from the Keychain by label.
     /// Silently ignores itemNotFound errors.
     public static func deleteCertificate(label: String) throws {
@@ -163,11 +183,7 @@ public struct KeychainStore {
             kSecAttrAccount as String: label,
         ]
 
-        let status = SecItemDelete(query as CFDictionary)
-
-        if status != errSecSuccess && status != errSecItemNotFound {
-            throw KeychainError.unexpectedStatus(status)
-        }
+        try removeItems(query, item: label.contains(".ca.") ? "sensor CA" : "client certificate data")
     }
 
     // MARK: - Client Certificate Identity Operations
@@ -179,11 +195,7 @@ public struct KeychainStore {
         defer { operationLock.unlock() }
 
         let keyTag = keyApplicationTag(privateKeyLabel)
-        let keyQuery: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: keyTag,
-        ]
-        let deleteStatus = SecItemDelete(keyQuery as CFDictionary)
+        let deleteStatus = SecItemDelete(keyDeletionQuery(tag: keyTag) as CFDictionary)
         guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(deleteStatus)
         }
@@ -287,19 +299,28 @@ public struct KeychainStore {
             kSecClass as String: kSecClassCertificate,
             kSecAttrLabel as String: identityLabel(certificateLabel, serviceName: service),
         ]
-        let certificateStatus = SecItemDelete(certificateQuery as CFDictionary)
-        if certificateStatus != errSecSuccess && certificateStatus != errSecItemNotFound {
-            throw KeychainError.unexpectedStatus(certificateStatus)
-        }
+        try attemptAll([
+            { try removeItems(certificateQuery, item: "client certificate") },
+            { try removeItems(keyDeletionQuery(tag: keyApplicationTag(privateKeyLabel)), item: "client key pair") },
+        ])
+    }
 
-        let keyQuery: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: keyApplicationTag(privateKeyLabel),
-        ]
-        let keyStatus = SecItemDelete(keyQuery as CFDictionary)
-        if keyStatus != errSecSuccess && keyStatus != errSecItemNotFound {
-            throw KeychainError.unexpectedStatus(keyStatus)
+    static func attemptAll(_ removals: [() throws -> Void]) throws {
+        var firstError: Error?
+        for remove in removals {
+            do { try remove() } catch { firstError = firstError ?? error }
         }
+        if let firstError { throw firstError }
+    }
+
+    // The login keychain can store both halves with the same pairing-specific
+    // tag. Its default delete limit removes just one of them.
+    private static func keyDeletionQuery(tag: Data) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: tag,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
     }
 
     // MARK: - Password Operations
@@ -454,10 +475,6 @@ public struct KeychainStore {
             kSecAttrAccount as String: account,
         ]
 
-        let status = SecItemDelete(query as CFDictionary)
-
-        if status != errSecSuccess && status != errSecItemNotFound {
-            throw KeychainError.unexpectedStatus(status)
-        }
+        try removeItems(query, item: account.hasPrefix("remote.tailscale.") ? "remote address" : "saved credential")
     }
 }

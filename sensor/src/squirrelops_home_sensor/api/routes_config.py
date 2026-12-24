@@ -27,8 +27,10 @@ from squirrelops_home_sensor.api.deps import (
     verify_client_cert,
 )
 from squirrelops_home_sensor.api.routes_system import get_scan_loop
+from squirrelops_home_sensor.api.settings_revision import settings_revision
 from squirrelops_home_sensor.config import _FLAT_KEY_MAP, Settings, _deep_merge
 from squirrelops_home_sensor.config_vault import (
+    has_legacy_push,
     restore_vaulted_config_secrets,
     strip_vaulted_config_secrets,
     sync_vaulted_config_secrets,
@@ -411,7 +413,7 @@ def _discard_cross_boundary_marker(
 # ---------- Routes ----------
 
 
-@router.get("")
+@router.get("", dependencies=[Depends(settings_revision, scope="function")])
 async def get_full_config(
     config: dict = Depends(get_config),
     _auth: dict = Depends(verify_client_cert),
@@ -420,7 +422,7 @@ async def get_full_config(
     return redact_config(config)
 
 
-@router.put("")
+@router.put("", dependencies=[Depends(settings_revision, scope="function")])
 async def update_config(
     request: Request,
     body: dict,
@@ -459,6 +461,8 @@ async def update_config(
         config,
     )
 
+    if has_legacy_push(body.get("alert_methods")):
+        raise _unprocessable("Manual APNs settings are retired. Enroll a phone instead.")
     updated = _validated_runtime_update(body, config)
     previous = deepcopy(config)
     vault_snapshot: dict[str, str | None] = {}
@@ -508,7 +512,7 @@ async def update_config(
     return redact_config(config)
 
 
-@router.get("/alert-methods")
+@router.get("/alert-methods", dependencies=[Depends(settings_revision, scope="function")])
 async def get_alert_methods(
     config: dict = Depends(get_config),
     _auth: dict = Depends(verify_client_cert),
@@ -517,7 +521,7 @@ async def get_alert_methods(
     return redact_alert_methods(config.get("alert_methods", {}))
 
 
-@router.put("/alert-methods")
+@router.put("/alert-methods", dependencies=[Depends(settings_revision, scope="function")])
 async def update_alert_methods(
     request: Request,
     body: dict,
@@ -535,6 +539,8 @@ async def update_alert_methods(
         raise _unprocessable("Configuration section 'alert_methods' must be an object.")
     # Resolve echoed markers and merge each method. A client editing only an
     # enabled flag must not erase relay credentials it never received.
+    if has_legacy_push(body):
+        raise _unprocessable("Manual APNs settings are retired. Enroll a phone instead.")
     body = restore_alert_method_secrets(body, methods)
     for method_name, method_config in body.items():
         if not isinstance(method_name, str) or not method_name or len(method_name) > 64:

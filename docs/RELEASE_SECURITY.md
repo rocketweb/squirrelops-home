@@ -34,10 +34,22 @@ test builds do not create an apt repository or authorize publication.
 The helper exposes a bounded Unix-socket JSON RPC authenticated with Linux peer
 credentials. It allows LAN and host status, ARP and multicast discovery, mDNS advertising,
 owned virtual addresses, exact sensor-bound listener publication, and
-SquirrelOps-owned packet-filter state. It rejects out-of-subnet addresses,
-caller-selected forwarding destinations, arbitrary commands, oversized
-requests, and aliases it does not own. The sensor mounts the socket volume
-read-only and cannot access the Docker socket.
+SquirrelOps-owned packet-filter state. Native startup may request quarantine
+before allocation. The helper verifies that an unowned address is absent
+and installs no rules for it. It applies isolation when it takes ownership,
+before adding the address.
+
+The helper also listens for configured name queries, sends bounded name
+probes and can check a responding LAN host with a constrained TCP connection.
+Router Guard observes DHCP and IPv6 router advertisements, sends a Router
+Solicitation and reads resolver settings. Reply capture uses the verified
+local IPv4 address. Include these operations in the privilege review whenever
+the helper dispatch list or its imports change.
+
+The helper rejects out-of-subnet addresses, caller-selected forwarding
+destinations, arbitrary commands and oversized requests. The helper
+removes only aliases it owns. In Compose, the sensor mounts the helper
+socket volume read-only and cannot access the Docker socket.
 
 The `Release Sensor` workflow requires `linux_release.mode` to be
 `native-deb-reviewed` in `.github/release-policy.json`. Its scope is the
@@ -45,18 +57,39 @@ native Debian packages for amd64 and arm64. Compose and macOS reviews
 cannot authorize those packages. The Home workflow has its own protected
 approvals and publishes only macOS assets.
 
-The UTC `reviewed_at` value records the source review. For 2.4.0 the
-review covered the helper and installer at `a7135c0`. It identified a stale
-systemd failure that can block a package change after successful cleanup.
-The [recovery procedure](LINUX_INSTALLER_TESTING.md#when-removal-or-an-upgrade-stops)
-retains the removal guard and requires the operator to verify cleanup before
-clearing the failure. The reviewer of the policy change must check the
-decision and recovery evidence before merging. Keep the mode `blocked`
-with a null timestamp if the review is incomplete.
+For 2.5.0 the release owner approved the 71 native inputs in
+`2.5.0-1~test39` based on eight prior reviews and isolated upgrade,
+rollback and recovery tests on amd64 and arm64. The eighth review covered
+test38. The owner accepted one exception for the subsequent helper fix in
+`privileged/linux_sidecar.py`. That change received no further independent
+review. The UTC `reviewed_at` records the owner's decision for these inputs.
 
-The checker pins the Linux packaging directory and the helper modules
-listed in `NATIVE_HELPER_INPUTS`. Any change to these inputs requires a new
-review and updated hashes. The checker rejects container publication paths.
+Both test environments exercised the final helper fix. After removal of
+the last alias, a journal write and its periodic retry failed. A later
+mDNS update saved the current state and restored health without clearing
+the rules twice. In a separate test the monitor retried a refused request
+to clear an empty set of rules without waiting for another client request.
+These results cover unsigned development packages. The protected packages
+still need acceptance on both architectures.
+
+Before merging, check the decision and recovery evidence against the exact
+candidate. Compare `NATIVE_INPUTS`, `NATIVE_HELPER_INPUTS`,
+`NATIVE_ROOT_INPUTS` and `NATIVE_BUILD_INPUTS` with the packaging directory,
+helper, root CLI, phone console, recovery code, dependency lock and package
+builder. The checker follows static first-party imports inside functions
+and package initializers. Check dynamic loading separately.
+
+Any further change to a pinned input requires independent review and a new
+digest. Set the mode to `blocked` and the timestamp to `null` while that
+work is pending. An unset digest blocks release. The checker also rejects
+container publication paths.
+
+The 2.4.0 review at `a7135c0` identified a stale systemd failure that can
+block a package change after successful cleanup. The
+[recovery procedure](LINUX_INSTALLER_TESTING.md#when-removal-or-an-upgrade-stops)
+retains the removal guard and requires the operator to verify cleanup before
+clearing the failure.
+
 A protected sensor tag identifies the component. The release also requires
 remote control verification, acceptance of the exact packages and separate
 authorization to publish.

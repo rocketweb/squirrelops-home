@@ -1,0 +1,7548 @@
+{
+  "components": {
+    "schemas": {
+      "AcceptPortsResponse": {
+        "properties": {
+          "accepted_at": {
+            "title": "Accepted At",
+            "type": "string"
+          },
+          "baseline_ports": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Baseline Ports",
+            "type": "array"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "resolved_alert_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Alert Id"
+          }
+        },
+        "required": [
+          "device_id",
+          "baseline_ports",
+          "accepted_at"
+        ],
+        "title": "AcceptPortsResponse",
+        "type": "object"
+      },
+      "AcceptRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "gateway",
+              "dhcp_server",
+              "dns_resolver",
+              "ipv6_router"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "value": {
+            "additionalProperties": true,
+            "title": "Value",
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "value"
+        ],
+        "title": "AcceptRequest",
+        "type": "object"
+      },
+      "AcceptResponse": {
+        "properties": {
+          "pin": {
+            "$ref": "#/components/schemas/PinView"
+          },
+          "resolved_alert_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Alert Id"
+          }
+        },
+        "required": [
+          "pin"
+        ],
+        "title": "AcceptResponse",
+        "type": "object"
+      },
+      "ActionRequest": {
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "title": "ActionRequest",
+        "type": "object"
+      },
+      "ActivatedPhone": {
+        "properties": {
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "state": {
+            "const": "active",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "title": "ActivatedPhone",
+        "type": "object"
+      },
+      "AlertDeliveryEntry": {
+        "description": "One delivery method's latest state for an alert.\n\n``last_error`` is an exception class name, never message text, so no\nendpoint URL or token can appear here.",
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "delivered_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivered At"
+          },
+          "enqueued_at": {
+            "title": "Enqueued At",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "label",
+          "state",
+          "attempts",
+          "enqueued_at"
+        ],
+        "title": "AlertDeliveryEntry",
+        "type": "object"
+      },
+      "AlertDeliveryStatus": {
+        "description": "One queued delivery method's health. Never carries a URL or message.",
+        "properties": {
+          "dropped_24h": {
+            "title": "Dropped 24H",
+            "type": "integer"
+          },
+          "expired_24h": {
+            "title": "Expired 24H",
+            "type": "integer"
+          },
+          "failing_since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failing Since"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "last_delivered_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Delivered At"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "pending": {
+            "title": "Pending",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "method",
+          "label",
+          "pending",
+          "expired_24h",
+          "dropped_24h"
+        ],
+        "title": "AlertDeliveryStatus",
+        "type": "object"
+      },
+      "AlertDetail": {
+        "properties": {
+          "action_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Note"
+          },
+          "actioned_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actioned At"
+          },
+          "affected_devices": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Affected Devices"
+          },
+          "alert_type": {
+            "title": "Alert Type",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "decoy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decoy Id"
+          },
+          "deliveries": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/AlertDeliveryEntry"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deliveries"
+          },
+          "detail": {
+            "title": "Detail"
+          },
+          "device_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Count"
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "incident_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incident Id"
+          },
+          "issue_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Key"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "remediation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remediation"
+          },
+          "risk_description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Risk Description"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "source_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Ip"
+          },
+          "source_mac": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mac"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "alert_type",
+          "severity",
+          "title",
+          "detail",
+          "created_at"
+        ],
+        "title": "AlertDetail",
+        "type": "object"
+      },
+      "AlertReadResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "read_at": {
+            "title": "Read At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "read_at"
+        ],
+        "title": "AlertReadResponse",
+        "type": "object"
+      },
+      "AlertSummary": {
+        "properties": {
+          "actioned_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actioned At"
+          },
+          "alert_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alert Count"
+          },
+          "alert_type": {
+            "title": "Alert Type",
+            "type": "string"
+          },
+          "connection_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Count"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "device_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Count"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "incident_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incident Id"
+          },
+          "issue_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Key"
+          },
+          "ports": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ports"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "service_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Counts"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "source_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Ip"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "alert_type",
+          "severity",
+          "title",
+          "created_at"
+        ],
+        "title": "AlertSummary",
+        "type": "object"
+      },
+      "Approval": {
+        "additionalProperties": false,
+        "properties": {
+          "claim": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Claim",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim"
+        ],
+        "title": "Approval",
+        "type": "object"
+      },
+      "Capabilities": {
+        "properties": {
+          "api_protocol_version": {
+            "title": "Api Protocol Version",
+            "type": "integer"
+          },
+          "features": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ]
+            },
+            "title": "Features",
+            "type": "object"
+          },
+          "limits": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Limits",
+            "type": "object"
+          },
+          "pairing_protocol_version": {
+            "title": "Pairing Protocol Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_protocol_version",
+          "pairing_protocol_version",
+          "features",
+          "limits"
+        ],
+        "title": "Capabilities",
+        "type": "object"
+      },
+      "ClearAlertHistoryRequest": {
+        "properties": {
+          "confirmation": {
+            "const": "DELETE ALL ALERTS",
+            "title": "Confirmation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmation"
+        ],
+        "title": "ClearAlertHistoryRequest",
+        "type": "object"
+      },
+      "ClearAlertHistoryResponse": {
+        "properties": {
+          "alerts_deleted": {
+            "title": "Alerts Deleted",
+            "type": "integer"
+          },
+          "backup_file": {
+            "title": "Backup File",
+            "type": "string"
+          },
+          "cleared_at": {
+            "title": "Cleared At",
+            "type": "string"
+          },
+          "incidents_deleted": {
+            "title": "Incidents Deleted",
+            "type": "integer"
+          },
+          "replay_events_deleted": {
+            "title": "Replay Events Deleted",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "alerts_deleted",
+          "incidents_deleted",
+          "replay_events_deleted",
+          "backup_file",
+          "cleared_at"
+        ],
+        "title": "ClearAlertHistoryResponse",
+        "type": "object"
+      },
+      "ConnectionEntry": {
+        "properties": {
+          "credential_used": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Used"
+          },
+          "decoy_id": {
+            "title": "Decoy Id",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "interaction_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interaction Type"
+          },
+          "intruder_intent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intruder Intent"
+          },
+          "narrative_stage": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narrative Stage"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol"
+          },
+          "request_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Path"
+          },
+          "source_ip": {
+            "title": "Source Ip",
+            "type": "string"
+          },
+          "source_mac": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mac"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "decoy_id",
+          "source_ip",
+          "port",
+          "timestamp"
+        ],
+        "title": "ConnectionEntry",
+        "type": "object"
+      },
+      "CredentialEntry": {
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "credential_type": {
+            "title": "Credential Type",
+            "type": "string"
+          },
+          "first_tripped_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Tripped At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "planted_location": {
+            "title": "Planted Location",
+            "type": "string"
+          },
+          "tripped": {
+            "title": "Tripped",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "credential_type",
+          "planted_location",
+          "tripped",
+          "created_at"
+        ],
+        "title": "CredentialEntry",
+        "type": "object"
+      },
+      "DecoyDetail": {
+        "properties": {
+          "bind_address": {
+            "title": "Bind Address",
+            "type": "string"
+          },
+          "config": {
+            "title": "Config"
+          },
+          "connection_count": {
+            "title": "Connection Count",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "credential_trip_count": {
+            "title": "Credential Trip Count",
+            "type": "integer"
+          },
+          "decoy_type": {
+            "title": "Decoy Type",
+            "type": "string"
+          },
+          "failure_count": {
+            "title": "Failure Count",
+            "type": "integer"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "last_failure_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Failure At"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "decoy_type",
+          "bind_address",
+          "port",
+          "status",
+          "config",
+          "connection_count",
+          "credential_trip_count",
+          "failure_count",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "DecoyDetail",
+        "type": "object"
+      },
+      "DecoyHostnameUpdate": {
+        "properties": {
+          "hostname": {
+            "title": "Hostname",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hostname"
+        ],
+        "title": "DecoyHostnameUpdate",
+        "type": "object"
+      },
+      "DecoyHostnameUpdateResponse": {
+        "properties": {
+          "bind_address": {
+            "title": "Bind Address",
+            "type": "string"
+          },
+          "decoy_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Decoy Ids",
+            "type": "array"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "integer"
+          },
+          "hostname": {
+            "title": "Hostname",
+            "type": "string"
+          },
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/DecoySummary"
+            },
+            "title": "Services",
+            "type": "array"
+          }
+        },
+        "required": [
+          "host_id",
+          "hostname",
+          "bind_address",
+          "decoy_ids",
+          "services"
+        ],
+        "title": "DecoyHostnameUpdateResponse",
+        "type": "object"
+      },
+      "DecoyListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DecoySummary"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "DecoyListResponse",
+        "type": "object"
+      },
+      "DecoySummary": {
+        "properties": {
+          "bind_address": {
+            "title": "Bind Address",
+            "type": "string"
+          },
+          "connection_count": {
+            "title": "Connection Count",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "credential_trip_count": {
+            "title": "Credential Trip Count",
+            "type": "integer"
+          },
+          "decoy_type": {
+            "title": "Decoy Type",
+            "type": "string"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "decoy_type",
+          "bind_address",
+          "port",
+          "status",
+          "connection_count",
+          "credential_trip_count",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "DecoySummary",
+        "type": "object"
+      },
+      "DeepDecoyStatus": {
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "DeepDecoyStatus",
+        "type": "object"
+      },
+      "DeviceDetail": {
+        "properties": {
+          "area": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Area"
+          },
+          "custom_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Name"
+          },
+          "device_type": {
+            "title": "Device Type",
+            "type": "string"
+          },
+          "first_seen": {
+            "title": "First Seen",
+            "type": "string"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "ip_address": {
+            "title": "Ip Address",
+            "type": "string"
+          },
+          "is_online": {
+            "title": "Is Online",
+            "type": "boolean"
+          },
+          "last_seen": {
+            "title": "Last Seen",
+            "type": "string"
+          },
+          "latest_fingerprint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FingerprintEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mac_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mac Address"
+          },
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "trust_status": {
+            "title": "Trust Status",
+            "type": "string"
+          },
+          "trust_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trust Updated At"
+          },
+          "trusted_scanner": {
+            "default": false,
+            "title": "Trusted Scanner",
+            "type": "boolean"
+          },
+          "vendor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vendor"
+          }
+        },
+        "required": [
+          "id",
+          "ip_address",
+          "device_type",
+          "trust_status",
+          "is_online",
+          "first_seen",
+          "last_seen"
+        ],
+        "title": "DeviceDetail",
+        "type": "object"
+      },
+      "DeviceOpenPortsResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OpenPortEntry"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "DeviceOpenPortsResponse",
+        "type": "object"
+      },
+      "DevicePortEventsResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PortEventEntry"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "DevicePortEventsResponse",
+        "type": "object"
+      },
+      "DeviceSummary": {
+        "properties": {
+          "area": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Area"
+          },
+          "custom_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Name"
+          },
+          "device_type": {
+            "title": "Device Type",
+            "type": "string"
+          },
+          "first_seen": {
+            "title": "First Seen",
+            "type": "string"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "ip_address": {
+            "title": "Ip Address",
+            "type": "string"
+          },
+          "is_online": {
+            "title": "Is Online",
+            "type": "boolean"
+          },
+          "last_seen": {
+            "title": "Last Seen",
+            "type": "string"
+          },
+          "mac_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mac Address"
+          },
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name"
+          },
+          "trust_status": {
+            "title": "Trust Status",
+            "type": "string"
+          },
+          "trusted_scanner": {
+            "default": false,
+            "title": "Trusted Scanner",
+            "type": "boolean"
+          },
+          "vendor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vendor"
+          }
+        },
+        "required": [
+          "id",
+          "ip_address",
+          "device_type",
+          "trust_status",
+          "is_online",
+          "first_seen",
+          "last_seen"
+        ],
+        "title": "DeviceSummary",
+        "type": "object"
+      },
+      "DeviceUpdateRequest": {
+        "properties": {
+          "custom_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Name"
+          },
+          "device_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Type"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "trusted_scanner": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trusted Scanner"
+          }
+        },
+        "title": "DeviceUpdateRequest",
+        "type": "object"
+      },
+      "EnrollmentStatus": {
+        "properties": {
+          "claim": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim"
+          },
+          "comparison": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9]{6}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comparison"
+          },
+          "expires_at": {
+            "description": "Unix time in seconds",
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "self",
+              "invite"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "claimed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "mode",
+          "expires_at",
+          "state"
+        ],
+        "title": "EnrollmentStatus",
+        "type": "object"
+      },
+      "ExpectedResponse": {
+        "properties": {
+          "accepted_at": {
+            "title": "Accepted At",
+            "type": "string"
+          },
+          "mapping_id": {
+            "title": "Mapping Id",
+            "type": "integer"
+          },
+          "resolved_alert_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Resolved Alert Ids",
+            "type": "array"
+          },
+          "updated_alert_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Updated Alert Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "mapping_id",
+          "accepted_at",
+          "resolved_alert_ids",
+          "updated_alert_ids"
+        ],
+        "title": "ExpectedResponse",
+        "type": "object"
+      },
+      "ExportResponse": {
+        "properties": {
+          "alerts": {
+            "items": {
+              "$ref": "#/components/schemas/AlertDetail"
+            },
+            "title": "Alerts",
+            "type": "array"
+          },
+          "exported_at": {
+            "title": "Exported At",
+            "type": "string"
+          },
+          "incidents": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/IncidentDetail"
+            },
+            "title": "Incidents",
+            "type": "array"
+          }
+        },
+        "required": [
+          "alerts",
+          "exported_at"
+        ],
+        "title": "ExportResponse",
+        "type": "object"
+      },
+      "ExposureStatusResponse": {
+        "properties": {
+          "established_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Established At"
+          },
+          "last_read_complete": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Read Complete"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          },
+          "last_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Status"
+          },
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/PortMappingItem"
+            },
+            "title": "Mappings",
+            "type": "array"
+          },
+          "natpmp_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Natpmp Enabled"
+          },
+          "upnp_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upnp Enabled"
+          }
+        },
+        "required": [
+          "mappings"
+        ],
+        "title": "ExposureStatusResponse",
+        "type": "object"
+      },
+      "FingerprintEntry": {
+        "properties": {
+          "composite_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Composite Hash"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "connection_pattern_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection Pattern Hash"
+          },
+          "dhcp_fingerprint_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dhcp Fingerprint Hash"
+          },
+          "first_seen": {
+            "title": "First Seen",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "last_seen": {
+            "title": "Last Seen",
+            "type": "string"
+          },
+          "mac_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mac Address"
+          },
+          "mdns_hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mdns Hostname"
+          },
+          "open_ports_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Ports Hash"
+          },
+          "signal_count": {
+            "title": "Signal Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "signal_count",
+          "first_seen",
+          "last_seen"
+        ],
+        "title": "FingerprintEntry",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "IncidentDetail": {
+        "properties": {
+          "alert_count": {
+            "title": "Alert Count",
+            "type": "integer"
+          },
+          "alerts": {
+            "items": {
+              "$ref": "#/components/schemas/AlertDetail"
+            },
+            "title": "Alerts",
+            "type": "array"
+          },
+          "closed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed At"
+          },
+          "first_alert_at": {
+            "title": "First Alert At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "last_alert_at": {
+            "title": "Last Alert At",
+            "type": "string"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "source_ip": {
+            "title": "Source Ip",
+            "type": "string"
+          },
+          "source_mac": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mac"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          }
+        },
+        "required": [
+          "id",
+          "source_ip",
+          "status",
+          "severity",
+          "alert_count",
+          "first_alert_at",
+          "last_alert_at",
+          "alerts"
+        ],
+        "title": "IncidentDetail",
+        "type": "object"
+      },
+      "IncidentReadResponse": {
+        "properties": {
+          "alerts_marked": {
+            "title": "Alerts Marked",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "read_at": {
+            "title": "Read At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "read_at",
+          "alerts_marked"
+        ],
+        "title": "IncidentReadResponse",
+        "type": "object"
+      },
+      "LearningResponse": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "hours_elapsed": {
+            "title": "Hours Elapsed",
+            "type": "number"
+          },
+          "hours_total": {
+            "title": "Hours Total",
+            "type": "integer"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "hours_elapsed",
+          "hours_total",
+          "phase"
+        ],
+        "title": "LearningResponse",
+        "type": "object"
+      },
+      "Manager": {
+        "properties": {
+          "client_name": {
+            "title": "Client Name",
+            "type": "string"
+          },
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "is_current": {
+            "title": "Is Current",
+            "type": "boolean"
+          },
+          "paired_at": {
+            "title": "Paired At",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "client_name",
+          "paired_at",
+          "fingerprint",
+          "revision",
+          "is_current"
+        ],
+        "title": "Manager",
+        "type": "object"
+      },
+      "MimicDecoySummary": {
+        "properties": {
+          "bind_address": {
+            "title": "Bind Address",
+            "type": "string"
+          },
+          "connection_count": {
+            "default": 0,
+            "title": "Connection Count",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "depth": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Depth"
+          },
+          "device_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Category"
+          },
+          "fidelity_checked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fidelity Checked"
+          },
+          "fidelity_tier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fidelity Tier"
+          },
+          "gate_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gate Reason"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "mdns_hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mdns Hostname"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          },
+          "source_device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Device Id"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "bind_address",
+          "port",
+          "status",
+          "created_at"
+        ],
+        "title": "MimicDecoySummary",
+        "type": "object"
+      },
+      "NetworkPortDevice": {
+        "properties": {
+          "banner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Banner"
+          },
+          "custom_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Name"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "device_type": {
+            "title": "Device Type",
+            "type": "string"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "ip_address": {
+            "title": "Ip Address",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "ip_address",
+          "device_type"
+        ],
+        "title": "NetworkPortDevice",
+        "type": "object"
+      },
+      "NetworkPortEntry": {
+        "properties": {
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkPortDevice"
+            },
+            "title": "Devices",
+            "type": "array"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "title": "Protocol",
+            "type": "string"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          }
+        },
+        "required": [
+          "port",
+          "protocol",
+          "device_count",
+          "devices"
+        ],
+        "title": "NetworkPortEntry",
+        "type": "object"
+      },
+      "NetworkPortsResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkPortEntry"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total_devices": {
+            "title": "Total Devices",
+            "type": "integer"
+          },
+          "total_ports": {
+            "title": "Total Ports",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total_ports",
+          "total_devices"
+        ],
+        "title": "NetworkPortsResponse",
+        "type": "object"
+      },
+      "New": {
+        "additionalProperties": false,
+        "properties": {
+          "approver_id": {
+            "anyOf": [
+              {
+                "exclusiveMaximum": 9.223372036854776e+18,
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approver Id"
+          },
+          "approver_revision": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approver Revision"
+          },
+          "mode": {
+            "enum": [
+              "self",
+              "invite"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "name"
+        ],
+        "title": "New",
+        "type": "object"
+      },
+      "OpenPortEntry": {
+        "properties": {
+          "banner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Banner"
+          },
+          "first_seen": {
+            "title": "First Seen",
+            "type": "string"
+          },
+          "last_seen": {
+            "title": "Last Seen",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "title": "Protocol",
+            "type": "string"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          }
+        },
+        "required": [
+          "port",
+          "protocol",
+          "first_seen",
+          "last_seen"
+        ],
+        "title": "OpenPortEntry",
+        "type": "object"
+      },
+      "PaginatedAlerts": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AlertSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "title": "PaginatedAlerts",
+        "type": "object"
+      },
+      "PaginatedConnections": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectionEntry"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "title": "PaginatedConnections",
+        "type": "object"
+      },
+      "PaginatedDevices": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DeviceSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "title": "PaginatedDevices",
+        "type": "object"
+      },
+      "PaginatedFingerprints": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FingerprintEntry"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PaginatedFingerprints",
+        "type": "object"
+      },
+      "PendingEnrollment": {
+        "properties": {
+          "can_approve": {
+            "title": "Can Approve",
+            "type": "boolean"
+          },
+          "console": {
+            "title": "Console",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "description": "Unix time in seconds",
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "self",
+              "invite"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "claimed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "mode",
+          "expires_at",
+          "state",
+          "console",
+          "can_approve"
+        ],
+        "title": "PendingEnrollment",
+        "type": "object"
+      },
+      "PhoneInvitation": {
+        "properties": {
+          "expires_at": {
+            "description": "Unix time in seconds",
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "invitation": {
+            "title": "Invitation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expires_at",
+          "invitation"
+        ],
+        "title": "PhoneInvitation",
+        "type": "object"
+      },
+      "PhoneRecipient": {
+        "properties": {
+          "enrollment_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Enrollment Id",
+            "type": "string"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_current": {
+            "title": "Is Current",
+            "type": "boolean"
+          },
+          "last_accepted": {
+            "anyOf": [
+              {
+                "description": "Unix time in seconds",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Accepted"
+          },
+          "last_check": {
+            "anyOf": [
+              {
+                "description": "Unix time in seconds",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Check"
+          },
+          "last_relay_contact": {
+            "anyOf": [
+              {
+                "description": "Unix time in seconds",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Relay Contact"
+          },
+          "manager_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manager Id"
+          },
+          "minimum": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "title": "Minimum",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "silence": {
+            "enum": [
+              0,
+              600,
+              3600
+            ],
+            "title": "Silence",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "active",
+              "cleanup"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "test_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Id"
+          },
+          "test_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "accepted",
+                  "refused",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test State"
+          },
+          "transport": {
+            "title": "Transport",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "platform",
+          "transport",
+          "is_current",
+          "manager_id",
+          "minimum",
+          "silence",
+          "state",
+          "revision",
+          "enrollment_id",
+          "last_accepted",
+          "last_relay_contact",
+          "last_check",
+          "failure",
+          "test_id",
+          "test_state"
+        ],
+        "title": "PhoneRecipient",
+        "type": "object"
+      },
+      "PhoneRevision": {
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "PhoneRevision",
+        "type": "object"
+      },
+      "PinDevice": {
+        "properties": {
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "ip_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ip Address"
+          },
+          "mac_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mac Address"
+          },
+          "vendor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vendor"
+          }
+        },
+        "required": [
+          "device_id"
+        ],
+        "title": "PinDevice",
+        "type": "object"
+      },
+      "PinView": {
+        "properties": {
+          "accepted_at": {
+            "title": "Accepted At",
+            "type": "string"
+          },
+          "confirmed": {
+            "title": "Confirmed",
+            "type": "boolean"
+          },
+          "device": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PinDevice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "enum": [
+              "gateway",
+              "dhcp_server",
+              "dns_resolver",
+              "ipv6_router"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "value": {
+            "additionalProperties": true,
+            "title": "Value",
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "value",
+          "accepted_at",
+          "confirmed"
+        ],
+        "title": "PinView",
+        "type": "object"
+      },
+      "PinsResponse": {
+        "properties": {
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/PinView"
+            },
+            "title": "Pins",
+            "type": "array"
+          }
+        },
+        "required": [
+          "pins"
+        ],
+        "title": "PinsResponse",
+        "type": "object"
+      },
+      "PortEventEntry": {
+        "properties": {
+          "banner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Banner"
+          },
+          "change": {
+            "title": "Change",
+            "type": "string"
+          },
+          "observed_at": {
+            "title": "Observed At",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "title": "Protocol",
+            "type": "string"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          }
+        },
+        "required": [
+          "port",
+          "protocol",
+          "change",
+          "observed_at"
+        ],
+        "title": "PortEventEntry",
+        "type": "object"
+      },
+      "PortMappingItem": {
+        "properties": {
+          "accepted_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted At"
+          },
+          "can_mark_expected": {
+            "title": "Can Mark Expected",
+            "type": "boolean"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "device_name": {
+            "title": "Device Name",
+            "type": "string"
+          },
+          "external_port": {
+            "title": "External Port",
+            "type": "integer"
+          },
+          "first_seen": {
+            "title": "First Seen",
+            "type": "string"
+          },
+          "flags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Flags",
+            "type": "array"
+          },
+          "internal_ip": {
+            "title": "Internal Ip",
+            "type": "string"
+          },
+          "internal_port": {
+            "title": "Internal Port",
+            "type": "integer"
+          },
+          "last_seen": {
+            "title": "Last Seen",
+            "type": "string"
+          },
+          "mapping_id": {
+            "title": "Mapping Id",
+            "type": "integer"
+          },
+          "protocol": {
+            "title": "Protocol",
+            "type": "string"
+          },
+          "service_name": {
+            "title": "Service Name",
+            "type": "string"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "trust_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trust Status"
+          },
+          "wan_service": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wan Service"
+          }
+        },
+        "required": [
+          "mapping_id",
+          "protocol",
+          "external_port",
+          "internal_ip",
+          "internal_port",
+          "device_name",
+          "service_name",
+          "severity",
+          "flags",
+          "first_seen",
+          "last_seen",
+          "state",
+          "can_mark_expected"
+        ],
+        "title": "PortMappingItem",
+        "type": "object"
+      },
+      "Preference": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "Preference",
+        "type": "object"
+      },
+      "Preferences": {
+        "additionalProperties": false,
+        "properties": {
+          "minimum": {
+            "anyOf": [
+              {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minimum"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "revision": {
+            "exclusiveMinimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "silence": {
+            "anyOf": [
+              {
+                "enum": [
+                  0,
+                  600,
+                  3600
+                ],
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Silence"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "Preferences",
+        "type": "object"
+      },
+      "ProbeRequest": {
+        "properties": {
+          "ip_address": {
+            "title": "Ip Address",
+            "type": "string"
+          },
+          "ports": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Ports",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ip_address",
+          "ports"
+        ],
+        "title": "ProbeRequest",
+        "type": "object"
+      },
+      "ProbeResult": {
+        "properties": {
+          "banner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Banner"
+          },
+          "ip": {
+            "title": "Ip",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          }
+        },
+        "required": [
+          "ip",
+          "port"
+        ],
+        "title": "ProbeResult",
+        "type": "object"
+      },
+      "ProfileName": {
+        "enum": [
+          "lite",
+          "standard",
+          "full"
+        ],
+        "title": "ProfileName",
+        "type": "string"
+      },
+      "ProfileResponse": {
+        "properties": {
+          "llm_classification": {
+            "title": "Llm Classification",
+            "type": "string"
+          },
+          "max_decoys": {
+            "title": "Max Decoys",
+            "type": "integer"
+          },
+          "max_mimic_decoys": {
+            "title": "Max Mimic Decoys",
+            "type": "integer"
+          },
+          "max_virtual_ips": {
+            "title": "Max Virtual Ips",
+            "type": "integer"
+          },
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "scan_interval_seconds": {
+            "title": "Scan Interval Seconds",
+            "type": "integer"
+          },
+          "scout_interval_minutes": {
+            "title": "Scout Interval Minutes",
+            "type": "integer"
+          },
+          "total_decoy_capacity": {
+            "title": "Total Decoy Capacity",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "profile",
+          "scan_interval_seconds",
+          "max_decoys",
+          "llm_classification",
+          "scout_interval_minutes",
+          "max_mimic_decoys",
+          "max_virtual_ips",
+          "total_decoy_capacity"
+        ],
+        "title": "ProfileResponse",
+        "type": "object"
+      },
+      "ProfileUpdateRequest": {
+        "properties": {
+          "profile": {
+            "$ref": "#/components/schemas/ProfileName"
+          }
+        },
+        "required": [
+          "profile"
+        ],
+        "title": "ProfileUpdateRequest",
+        "type": "object"
+      },
+      "QueuedTest": {
+        "properties": {
+          "state": {
+            "const": "pending",
+            "title": "State",
+            "type": "string"
+          },
+          "test_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Test Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "test_id",
+          "state"
+        ],
+        "title": "QueuedTest",
+        "type": "object"
+      },
+      "RunRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "delivery_methods": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Methods"
+          }
+        },
+        "title": "RunRequest",
+        "type": "object"
+      },
+      "ScoutRunResponse": {
+        "properties": {
+          "mimic_deployment_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mimic Deployment Error"
+          },
+          "mimics_deployed": {
+            "title": "Mimics Deployed",
+            "type": "integer"
+          },
+          "profiles_created": {
+            "title": "Profiles Created",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "profiles_created",
+          "mimics_deployed"
+        ],
+        "title": "ScoutRunResponse",
+        "type": "object"
+      },
+      "ScoutStatusResponse": {
+        "properties": {
+          "active_mimics": {
+            "title": "Active Mimics",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "fake_host_count": {
+            "default": 0,
+            "title": "Fake Host Count",
+            "type": "integer"
+          },
+          "interval_minutes": {
+            "title": "Interval Minutes",
+            "type": "integer"
+          },
+          "is_running": {
+            "title": "Is Running",
+            "type": "boolean"
+          },
+          "last_scout_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scout At"
+          },
+          "last_scout_duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scout Duration Ms"
+          },
+          "lifecycle_busy": {
+            "default": false,
+            "title": "Lifecycle Busy",
+            "type": "boolean"
+          },
+          "max_mimics": {
+            "title": "Max Mimics",
+            "type": "integer"
+          },
+          "service_decoy_count": {
+            "default": 0,
+            "title": "Service Decoy Count",
+            "type": "integer"
+          },
+          "total_profiles": {
+            "title": "Total Profiles",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "is_running",
+          "total_profiles",
+          "interval_minutes",
+          "active_mimics",
+          "max_mimics"
+        ],
+        "title": "ScoutStatusResponse",
+        "type": "object"
+      },
+      "ServiceProfileDetail": {
+        "properties": {
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "favicon_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Favicon Hash"
+          },
+          "http_body_snippet": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Body Snippet"
+          },
+          "http_headers": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Headers"
+          },
+          "http_server_header": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Server Header"
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "ip_address": {
+            "title": "Ip Address",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "title": "Protocol",
+            "type": "string"
+          },
+          "protocol_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol Version"
+          },
+          "scouted_at": {
+            "title": "Scouted At",
+            "type": "string"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          },
+          "tls_cn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tls Cn"
+          },
+          "tls_issuer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tls Issuer"
+          },
+          "tls_not_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tls Not After"
+          }
+        },
+        "required": [
+          "id",
+          "device_id",
+          "ip_address",
+          "port",
+          "protocol",
+          "scouted_at"
+        ],
+        "title": "ServiceProfileDetail",
+        "type": "object"
+      },
+      "ServiceProfileSummary": {
+        "properties": {
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "http_server_header": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Server Header"
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "ip_address": {
+            "title": "Ip Address",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "title": "Protocol",
+            "type": "string"
+          },
+          "protocol_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol Version"
+          },
+          "scouted_at": {
+            "title": "Scouted At",
+            "type": "string"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          },
+          "tls_cn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tls Cn"
+          }
+        },
+        "required": [
+          "id",
+          "device_id",
+          "ip_address",
+          "port",
+          "protocol",
+          "scouted_at"
+        ],
+        "title": "ServiceProfileSummary",
+        "type": "object"
+      },
+      "StatusResponse": {
+        "properties": {
+          "alert_count": {
+            "title": "Alert Count",
+            "type": "integer"
+          },
+          "alert_delivery": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/AlertDeliveryStatus"
+            },
+            "title": "Alert Delivery",
+            "type": "array"
+          },
+          "api_protocol_version": {
+            "title": "Api Protocol Version",
+            "type": "integer"
+          },
+          "coverage": {
+            "additionalProperties": true,
+            "default": {},
+            "title": "Coverage",
+            "type": "object"
+          },
+          "decoy_count": {
+            "title": "Decoy Count",
+            "type": "integer"
+          },
+          "deep_decoy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeepDecoyStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "event_seq": {
+            "title": "Event Seq",
+            "type": "integer"
+          },
+          "host": {
+            "additionalProperties": true,
+            "default": {},
+            "title": "Host",
+            "type": "object"
+          },
+          "last_scan_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scan At"
+          },
+          "learning_mode": {
+            "title": "Learning Mode",
+            "type": "boolean"
+          },
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "tripwire": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TripwireStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "api_protocol_version",
+          "profile",
+          "learning_mode",
+          "device_count",
+          "decoy_count",
+          "alert_count",
+          "event_seq"
+        ],
+        "title": "StatusResponse",
+        "type": "object"
+      },
+      "TailnetStatus": {
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "remote": {
+            "title": "Remote",
+            "type": "boolean"
+          },
+          "sensor_id": {
+            "title": "Sensor Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sensor_id",
+          "address",
+          "port",
+          "enabled",
+          "remote"
+        ],
+        "title": "TailnetStatus",
+        "type": "object"
+      },
+      "TicketRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "source_port": {
+            "maximum": 65535.0,
+            "minimum": 1024.0,
+            "title": "Source Port",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source_port"
+        ],
+        "title": "TicketRequest",
+        "type": "object"
+      },
+      "TripwireFailure": {
+        "properties": {
+          "decoy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decoy Id"
+          },
+          "method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Method"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "stage_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Name"
+          }
+        },
+        "title": "TripwireFailure",
+        "type": "object"
+      },
+      "TripwireStatus": {
+        "description": "When detection was last proven end to end (tripwire self-test).",
+        "properties": {
+          "failing": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TripwireFailure"
+            },
+            "title": "Failing",
+            "type": "array"
+          },
+          "last_passed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Passed At"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result"
+          },
+          "stale": {
+            "default": false,
+            "title": "Stale",
+            "type": "boolean"
+          }
+        },
+        "title": "TripwireStatus",
+        "type": "object"
+      },
+      "TrustActionResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "trust_status": {
+            "title": "Trust Status",
+            "type": "string"
+          },
+          "trust_updated_at": {
+            "title": "Trust Updated At",
+            "type": "string"
+          },
+          "verification_requested": {
+            "default": false,
+            "title": "Verification Requested",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "trust_status",
+          "trust_updated_at"
+        ],
+        "title": "TrustActionResponse",
+        "type": "object"
+      },
+      "UnpairResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "title": "UnpairResponse",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "pairedClient": {
+        "type": "mutualTLS"
+      }
+    }
+  },
+  "info": {
+    "title": "SquirrelOps paired management API",
+    "version": "2.5.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/alerts": {
+      "delete": {
+        "description": "Back up and permanently remove all alert and incident history.",
+        "operationId": "delete_alert_history_alerts_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearAlertHistoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearAlertHistoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Alert History",
+        "tags": [
+          "alerts"
+        ]
+      },
+      "get": {
+        "description": "List alerts with pagination and filters.\n\nAlerts belonging to an incident are collapsed: each incident appears as a\nsingle item with alert_count > 1. Standalone alerts have alert_count = None.",
+        "operationId": "list_alerts_alerts_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Severity"
+            }
+          },
+          {
+            "in": "query",
+            "name": "alert_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alert Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "unread",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Unread"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedAlerts"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Alerts",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/alerts/export": {
+      "get": {
+        "description": "Export alerts and incidents as JSON with pagination and optional date range.",
+        "operationId": "export_alerts_alerts_export_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10000,
+              "maximum": 50000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Export Alerts",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/alerts/{alert_id}": {
+      "get": {
+        "description": "Get a single alert by ID.",
+        "operationId": "get_alert_alerts__alert_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alert_id",
+            "required": true,
+            "schema": {
+              "title": "Alert Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Alert",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/alerts/{alert_id}/action": {
+      "put": {
+        "description": "Mark an alert as actioned with an optional note.\n\nThe write and its ``alert.updated`` commit together (see\n``_announce_lifecycle``).",
+        "operationId": "mark_alert_actioned_alerts__alert_id__action_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alert_id",
+            "required": true,
+            "schema": {
+              "title": "Alert Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Alert Actioned",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/alerts/{alert_id}/read": {
+      "put": {
+        "description": "Mark a single alert as read: the app's Dismiss.\n\nThe write and its ``alert.updated`` commit together (see\n``_announce_lifecycle``). Marking an alert that is already read writes\nnothing and announces nothing.",
+        "operationId": "mark_alert_read_alerts__alert_id__read_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alert_id",
+            "required": true,
+            "schema": {
+              "title": "Alert Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertReadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Alert Read",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/config": {
+      "get": {
+        "description": "Return the full sensor configuration with secrets redacted.",
+        "operationId": "get_full_config_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Full Config Config Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Full Config",
+        "tags": [
+          "config"
+        ]
+      },
+      "put": {
+        "description": "Partial update of sensor configuration (merge semantics).\n\nImmutable and unknown fields are rejected.\nTop-level and nested sections use partial deep-merge semantics.\nChanges are persisted to data_dir/config.yaml for restart survival.",
+        "operationId": "update_config_config_put",
+        "parameters": [
+          {
+            "description": "Send the ETag from the reviewed GET response.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Body",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Config Config Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "412": {
+            "description": "Reload and review the changed resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Config",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/config/ai/models": {
+      "post": {
+        "operationId": "list_models_config_ai_models_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Models Config Ai Models Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "List Models",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/config/ai/test": {
+      "post": {
+        "operationId": "validate_model_config_ai_test_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Validate Model Config Ai Test Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Validate Model",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/config/alert-methods": {
+      "get": {
+        "description": "Return configured alert/notification methods with secrets redacted.",
+        "operationId": "get_alert_methods_config_alert_methods_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Alert Methods Config Alert Methods Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Alert Methods",
+        "tags": [
+          "config"
+        ]
+      },
+      "put": {
+        "description": "Update alert/notification methods. Merges with existing methods.",
+        "operationId": "update_alert_methods_config_alert_methods_put",
+        "parameters": [
+          {
+            "description": "Send the ETag from the reviewed GET response.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Body",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Alert Methods Config Alert Methods Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "412": {
+            "description": "Reload and review the changed resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Alert Methods",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/config/ha-status": {
+      "get": {
+        "description": "Return Home Assistant connection status.",
+        "operationId": "get_ha_status_config_ha_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Ha Status Config Ha Status Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Ha Status",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/decoys": {
+      "get": {
+        "description": "List all decoys (including mimics) with status and connection counts.",
+        "operationId": "list_decoys_decoys_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "List Decoys",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}": {
+      "get": {
+        "description": "Get decoy detail including config and connection log summary.",
+        "operationId": "get_decoy_decoys__decoy_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Decoy",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/config": {
+      "put": {
+        "description": "Update decoy-specific configuration. Merges with existing config, restarts decoy.",
+        "operationId": "update_decoy_config_decoys__decoy_id__config_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Body",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Decoy Config",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/connections": {
+      "get": {
+        "description": "Get paginated connection log for a decoy, ordered by timestamp descending.",
+        "operationId": "get_decoy_connections_decoys__decoy_id__connections_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedConnections"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Decoy Connections",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/credentials": {
+      "get": {
+        "description": "List planted credentials for a decoy.",
+        "operationId": "get_decoy_credentials_decoys__decoy_id__credentials_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CredentialEntry"
+                  },
+                  "title": "Response Get Decoy Credentials Decoys  Decoy Id  Credentials Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Decoy Credentials",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/disable": {
+      "post": {
+        "description": "Stop the live listener before reporting the decoy as stopped.",
+        "operationId": "disable_decoy_decoys__decoy_id__disable_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Disable Decoy",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/enable": {
+      "post": {
+        "description": "Start a stopped decoy and only mark it active after it is reachable.",
+        "operationId": "enable_decoy_decoys__decoy_id__enable_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Enable Decoy",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/hostname": {
+      "put": {
+        "description": "Rename one virtual host and every service sharing its identity.",
+        "operationId": "update_decoy_hostname_decoys__decoy_id__hostname_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecoyHostnameUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyHostnameUpdateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Decoy Hostname",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/decoys/{decoy_id}/restart": {
+      "post": {
+        "description": "Restart the live listener and report failure instead of faking state.",
+        "operationId": "restart_decoy_decoys__decoy_id__restart_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecoyDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restart Decoy",
+        "tags": [
+          "decoys"
+        ]
+      }
+    },
+    "/devices": {
+      "get": {
+        "description": "List devices with pagination, filters, and search.",
+        "operationId": "list_devices_devices_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "trust_status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trust Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "in": "query",
+            "name": "online",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Online"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedDevices"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Devices",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}": {
+      "get": {
+        "description": "Get device detail with latest fingerprint and trust status.",
+        "operationId": "get_device_devices__device_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceDetail"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Device",
+        "tags": [
+          "devices"
+        ]
+      },
+      "put": {
+        "description": "Update device custom name and/or notes.",
+        "operationId": "update_device_devices__device_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Send the ETag from the reviewed GET response.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceDetail"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "412": {
+            "description": "Reload and review the changed resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Device",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/approve": {
+      "post": {
+        "description": "Approve a device as trusted.",
+        "operationId": "approve_device_devices__device_id__approve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Device",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/fingerprints": {
+      "get": {
+        "description": "Get fingerprint history for a device, ordered by last_seen descending.",
+        "operationId": "get_fingerprint_history_devices__device_id__fingerprints_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedFingerprints"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Fingerprint History",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/ignore": {
+      "post": {
+        "description": "Reset device trust to unknown (ignore).",
+        "operationId": "ignore_device_devices__device_id__ignore_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ignore Device",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/port-events": {
+      "get": {
+        "description": "Recorded changes to a device's open ports, newest first.",
+        "operationId": "get_device_port_events_devices__device_id__port_events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicePortEventsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Device Port Events",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/ports": {
+      "get": {
+        "description": "Get open ports for a device.",
+        "operationId": "get_device_ports_devices__device_id__ports_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOpenPortsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Device Ports",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/ports/accept": {
+      "post": {
+        "description": "Accept the device's current open ports as expected.\n\nThe current ports become the device's drift baseline and its open\n\"started offering\" alert is resolved. The accepting client certificate\nfingerprint is recorded with the baseline.",
+        "operationId": "accept_device_ports_devices__device_id__ports_accept_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptPortsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Accept Device Ports",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/reject": {
+      "post": {
+        "description": "Reject a device as untrusted.",
+        "operationId": "reject_device_devices__device_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Device",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/devices/{device_id}/verify": {
+      "post": {
+        "description": "Request re-verification of device identity.",
+        "operationId": "verify_device_devices__device_id__verify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "title": "Device Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Verify Device",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
+    "/exposure": {
+      "get": {
+        "description": "Every port the router reports forwarding from the internet now.",
+        "operationId": "get_exposure_exposure_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExposureStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Exposure",
+        "tags": [
+          "exposure"
+        ]
+      }
+    },
+    "/exposure/mappings/{mapping_id}/expected": {
+      "post": {
+        "description": "Accept a mapping as expected.\n\nAcceptance covers the mapping's device, protocol, and internal port, so a\nchanged external port or a renewed lease does not alert again. Alerts left\nwith nothing open are resolved. A forward to the sensor or one of its\ndecoys cannot be accepted (409). The accepting client certificate\nfingerprint is recorded with the mapping.",
+        "operationId": "mark_mapping_expected_exposure_mappings__mapping_id__expected_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "mapping_id",
+            "required": true,
+            "schema": {
+              "title": "Mapping Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpectedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Mapping Expected",
+        "tags": [
+          "exposure"
+        ]
+      }
+    },
+    "/incidents/{incident_id}": {
+      "get": {
+        "description": "Get an incident with all child alerts in chronological order.",
+        "operationId": "get_incident_incidents__incident_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "incident_id",
+            "required": true,
+            "schema": {
+              "title": "Incident Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IncidentDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Incident",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/incidents/{incident_id}/read": {
+      "put": {
+        "description": "Mark an incident and all its child alerts as read.\n\nEach alert it marks is announced with ``alert.updated`` in the same\ntransaction (see ``_announce_lifecycle``).",
+        "operationId": "mark_incident_read_incidents__incident_id__read_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "incident_id",
+            "required": true,
+            "schema": {
+              "title": "Incident Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IncidentReadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Incident Read",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/network/pins": {
+      "get": {
+        "description": "The accepted gateway, DHCP servers, resolvers and IPv6 routers.",
+        "operationId": "list_pins_network_pins_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PinsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "List Pins",
+        "tags": [
+          "network"
+        ]
+      }
+    },
+    "/network/pins/accept": {
+      "post": {
+        "description": "Accept what the sensor currently observes as the network's own.\n\nAlso confirms a first-use pin when ``value`` is the active pin. The\naccepting client certificate fingerprint is recorded with the pin.\nAnswers 409 when ``value`` is not what the sensor sees now, including\nwhen it has no current observation of the kind (the detail says which).",
+        "operationId": "accept_pin_network_pins_accept_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Accept Pin",
+        "tags": [
+          "network"
+        ]
+      }
+    },
+    "/pairing": {
+      "get": {
+        "operationId": "list_managers_pairing_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Manager"
+                  },
+                  "title": "Response List Managers Pairing Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "List Managers",
+        "tags": [
+          "pairing"
+        ]
+      }
+    },
+    "/pairing/{pairing_id}": {
+      "delete": {
+        "description": "Legacy clients may remove themselves. Other removals require a revision.",
+        "operationId": "unpair_pairing__pairing_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "pairing_id",
+            "required": true,
+            "schema": {
+              "title": "Pairing Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Quote the target manager's revision. Required to remove another manager.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnpairResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "412": {
+            "description": "Reload and review the changed resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "428": {
+            "description": "Review the target pairing first."
+          }
+        },
+        "summary": "Unpair",
+        "tags": [
+          "pairing"
+        ]
+      }
+    },
+    "/phones": {
+      "get": {
+        "operationId": "phones_phones_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PhoneRecipient"
+                  },
+                  "title": "Response Phones Phones Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Phones",
+        "tags": [
+          "phones"
+        ]
+      }
+    },
+    "/phones/enrollments": {
+      "get": {
+        "operationId": "enrollments_phones_enrollments_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PendingEnrollment"
+                  },
+                  "title": "Response Enrollments Phones Enrollments Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Enrollments",
+        "tags": [
+          "phones"
+        ]
+      },
+      "post": {
+        "operationId": "open_enrollment_phones_enrollments_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-zA-Z-]{16,64}$",
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/New"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhoneInvitation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "409": {
+            "description": "Review the request or enrollment state."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Wait before making another request.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Open Enrollment",
+        "tags": [
+          "phones"
+        ]
+      }
+    },
+    "/phones/enrollments/{identifier}": {
+      "delete": {
+        "operationId": "cancel_phones_enrollments__identifier__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Identifier",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-zA-Z-]{16,64}$",
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "409": {
+            "description": "Review the request or enrollment state."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Wait before making another request.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Cancel",
+        "tags": [
+          "phones"
+        ]
+      },
+      "get": {
+        "operationId": "status_phones_enrollments__identifier__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Identifier",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Status",
+        "tags": [
+          "phones"
+        ]
+      }
+    },
+    "/phones/enrollments/{identifier}/confirm": {
+      "post": {
+        "operationId": "confirm_phones_enrollments__identifier__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Identifier",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-zA-Z-]{16,64}$",
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Approval"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivatedPhone"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "409": {
+            "description": "Review the request or enrollment state."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Wait before making another request.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Confirm",
+        "tags": [
+          "phones"
+        ]
+      }
+    },
+    "/phones/{identifier}": {
+      "delete": {
+        "operationId": "remove_phones__identifier__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Identifier",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-zA-Z-]{16,64}$",
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "409": {
+            "description": "Review the request or enrollment state."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Wait before making another request.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Remove",
+        "tags": [
+          "phones"
+        ]
+      },
+      "patch": {
+        "operationId": "edit_phones__identifier__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Identifier",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-zA-Z-]{16,64}$",
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Preferences"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhoneRevision"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "409": {
+            "description": "Review the request or enrollment state."
+          },
+          "412": {
+            "description": "Reload this recipient before changing preferences."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Wait before making another request.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Edit",
+        "tags": [
+          "phones"
+        ]
+      }
+    },
+    "/phones/{identifier}/test": {
+      "post": {
+        "operationId": "test_phones__identifier__test_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Identifier",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-zA-Z-]{16,64}$",
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuedTest"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "409": {
+            "description": "Review the request or enrollment state."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Wait before making another request.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Phone alerts or the relay are unavailable."
+          }
+        },
+        "summary": "Test",
+        "tags": [
+          "phones"
+        ]
+      }
+    },
+    "/ports/network": {
+      "get": {
+        "description": "Get all open ports across all devices, grouped by port number.",
+        "operationId": "get_network_ports_ports_network_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkPortsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Network Ports",
+        "tags": [
+          "ports"
+        ]
+      }
+    },
+    "/ports/probe": {
+      "post": {
+        "description": "Probe specific ports on a device for service detection.\n\nUses nmap service detection on Linux and bounded TCP/banner probes on\nmacOS. Results are persisted back to device_open_ports for caching.",
+        "operationId": "probe_ports_ports_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ProbeResult"
+                  },
+                  "title": "Response Probe Ports Ports Probe Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Probe Ports",
+        "tags": [
+          "ports"
+        ]
+      }
+    },
+    "/scouts/mimics": {
+      "get": {
+        "description": "List all deployed mimic decoys with virtual IPs.",
+        "operationId": "list_mimics_scouts_mimics_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MimicDecoySummary"
+                  },
+                  "title": "Response List Mimics Scouts Mimics Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "List Mimics",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/mimics/deploy": {
+      "post": {
+        "description": "Manually trigger evaluate_and_deploy.",
+        "operationId": "deploy_mimics_scouts_mimics_deploy_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Deploy Mimics",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/mimics/{decoy_id}": {
+      "delete": {
+        "description": "Stop and remove a mimic decoy, releasing its virtual IP.",
+        "operationId": "remove_mimic_scouts_mimics__decoy_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Mimic",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/mimics/{decoy_id}/restart": {
+      "post": {
+        "description": "Restart a stopped mimic decoy.",
+        "operationId": "restart_mimic_scouts_mimics__decoy_id__restart_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "decoy_id",
+            "required": true,
+            "schema": {
+              "title": "Decoy Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restart Mimic",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/profiles": {
+      "get": {
+        "description": "List all service profiles with device info.",
+        "operationId": "list_profiles_scouts_profiles_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ServiceProfileSummary"
+                  },
+                  "title": "Response List Profiles Scouts Profiles Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "List Profiles",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/profiles/{profile_id}": {
+      "get": {
+        "description": "Get a single service profile with full detail.",
+        "operationId": "get_profile_scouts_profiles__profile_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "profile_id",
+            "required": true,
+            "schema": {
+              "title": "Profile Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceProfileDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Profile",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/run": {
+      "post": {
+        "description": "Run scouts and immediately fill available mimic capacity.",
+        "operationId": "run_scout_scouts_run_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoutRunResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Run Scout",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/scouts/status": {
+      "get": {
+        "description": "Get scout engine status: last run, next run, profile count.",
+        "operationId": "get_scout_status_scouts_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoutStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Scout Status",
+        "tags": [
+          "scouts"
+        ]
+      }
+    },
+    "/system/capabilities": {
+      "get": {
+        "description": "Advertise implemented controls independently of their current health.",
+        "operationId": "capabilities_system_capabilities_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Capabilities",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/system/coverage": {
+      "get": {
+        "operationId": "coverage_system_coverage_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Coverage",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/system/learning": {
+      "get": {
+        "description": "Get learning mode progress.",
+        "operationId": "get_learning_system_learning_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LearningResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Learning",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/system/profile": {
+      "get": {
+        "description": "Get current resource profile and its settings.",
+        "operationId": "get_profile_system_profile_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Get Profile",
+        "tags": [
+          "system"
+        ]
+      },
+      "put": {
+        "description": "Switch resource profile and reconcile every live governed subsystem.",
+        "operationId": "set_profile_system_profile_put",
+        "parameters": [
+          {
+            "description": "Send the ETag from the reviewed GET response.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "description": "Opaque revision for this resource, including quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "412": {
+            "description": "Reload and review the changed resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Profile",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/system/self-test": {
+      "get": {
+        "operationId": "self_test_status_system_self_test_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Self Test Status System Self Test Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Self Test Status",
+        "tags": [
+          "self-test"
+        ]
+      },
+      "post": {
+        "operationId": "run_self_test_system_self_test_post",
+        "parameters": [
+          {
+            "description": "Use the reviewed alert methods ETag for delivery tests.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Run Self Test System Self Test Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "412": {
+            "description": "Reload and review the changed resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Self Test",
+        "tags": [
+          "self-test"
+        ]
+      }
+    },
+    "/system/self-test/ticket": {
+      "post": {
+        "operationId": "issue_ticket_system_self_test_ticket_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Issue Ticket System Self Test Ticket Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Issue Ticket",
+        "tags": [
+          "self-test"
+        ]
+      }
+    },
+    "/system/self-test/ticket/{nonce}/result": {
+      "post": {
+        "operationId": "ticket_result_system_self_test_ticket__nonce__result_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "nonce",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{20,64}$",
+              "title": "Nonce",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Ticket Result System Self Test Ticket  Nonce  Result Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ticket Result",
+        "tags": [
+          "self-test"
+        ]
+      }
+    },
+    "/system/status": {
+      "get": {
+        "description": "System status with counts. Requires authentication.",
+        "operationId": "status_system_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Status",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/system/tailscale": {
+      "get": {
+        "operationId": "read_system_tailscale_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TailnetStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          }
+        },
+        "summary": "Read",
+        "tags": [
+          "remote access"
+        ]
+      },
+      "put": {
+        "operationId": "update_system_tailscale_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Preference"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TailnetStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A paired client certificate is required."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update",
+        "tags": [
+          "remote access"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "pairedClient": []
+    }
+  ]
+}

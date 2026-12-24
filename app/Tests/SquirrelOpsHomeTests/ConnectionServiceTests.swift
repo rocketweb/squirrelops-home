@@ -380,37 +380,11 @@ struct ConnectionServiceTests {
         #expect(SensorConnectionService.reconnectDelaySeconds(for: URL(string: "https://192.0.2.10:8443")!) == 30)
     }
 
-    @Test("enqueueAction adds to queue when disconnected")
-    func enqueueActionAddsToQueue() {
-        let service = SensorConnectionService(
-            sensorClient: MockSensorClient(),
-            webSocketManager: MockWSManager(),
-            onEvent: { _ in }
-        )
-
-        service.enqueueAction(.approveDevice(id: 1))
-        service.enqueueAction(.readAlert(id: 5))
-
-        #expect(service.actionQueue.count == 2)
-    }
-
-    @Test("replayQueuedActions sends all queued endpoints and clears queue")
-    func replayQueuedActionsSendsAll() async throws {
-        let client = MockSensorClient()
-        let service = SensorConnectionService(
-            sensorClient: client,
-            webSocketManager: MockWSManager(),
-            onEvent: { _ in }
-        )
-
-        service.enqueueAction(.approveDevice(id: 1))
-        service.enqueueAction(.readAlert(id: 5))
-
-        await service.replayQueuedActions()
-
-        #expect(client.requestedEndpoints.contains("/devices/1/approve"))
-        #expect(client.requestedEndpoints.contains("/alerts/5/read"))
-        #expect(service.actionQueue.isEmpty == true)
+    @Test("A live stream with another path gets one quick reconnect before normal backoff")
+    func alternateRouteReconnect() {
+        let sensor = URL(string: "https://192.0.2.10:8443")!
+        #expect(SensorConnectionService.reconnectDelaySeconds(for: sensor, tryAlternate: true) == 1)
+        #expect(SensorConnectionService.reconnectDelaySeconds(for: sensor) == 30)
     }
 
     @Test("Disconnect sets state to disconnected")
@@ -517,6 +491,25 @@ struct ConnectionServiceTests {
         service.disconnect()
         await Task.yield()
         #expect(appState.connectionState == .disconnected)
+    }
+
+    @Test("Client certificate refusal during sync is terminal, unlike connectivity or server trust errors")
+    @MainActor
+    func refusedClientCertificate() async {
+        for code in [URLError.Code.clientCertificateRequired, .clientCertificateRejected,
+                     .serverCertificateUntrusted, .timedOut] {
+            let client = MockSensorClient()
+            client.setError(.transport(URLError(code)), for: "/system/status")
+            let ws = MockWSManager()
+            let state = AppState()
+            let service = SensorConnectionService(sensorClient: client, webSocketManager: ws,
+                                                  appState: state, onEvent: { _ in })
+            await service.connect(baseURL: URL(string: "https://192.0.2.21:8443")!, certFingerprint: "test")
+            let rejected = code == .clientCertificateRequired || code == .clientCertificateRejected
+            #expect(state.connectionState == (rejected ? .authFailed : .disconnected))
+            #expect(!ws.authSent)
+            service.disconnect()
+        }
     }
 
     @Test("403 on status transitions to authFailed, not disconnected")

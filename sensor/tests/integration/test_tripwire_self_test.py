@@ -268,6 +268,60 @@ async def test_unregistered_connection_from_sensor_address_still_alerts(
     assert decoy_row["connection_count"] == 1, "only the real connection counts"
 
 
+async def test_real_trip_reaches_phone_without_reading_sensor_alert(
+    db, handler, event_bus, classic,
+):
+    """Drive a real HTTP trip through the durable outbox with a simulated phone."""
+    import os
+    import struct
+    from collections import deque
+
+    from cryptography.hazmat.primitives.asymmetric import ec, x25519
+
+    from squirrelops_home_sensor.phone import wire
+    from squirrelops_home_sensor.phone.delivery import Beat, Recipient
+
+    phone = x25519.X25519PrivateKey.generate()
+    recipient = Recipient(os.urandom(16).hex(), os.urandom(16), phone.public_key().public_bytes_raw(), 0)
+    beat = Beat(ec.generate_private_key(ec.SECP256R1()), {recipient.identifier: recipient}, AsyncMock())
+    queued = asyncio.Event()
+
+    class ObservedQueue(deque):
+        def append(self, work):
+            super().append(work)
+            queued.set()
+
+    beat.waiting = ObservedQueue()
+    dispatcher = AlertDispatcher(db=db, methods_provider=beat.methods)
+    dispatcher.subscribe_to(event_bus)
+    handler.subscribe_to(event_bus)
+    _, decoy = classic
+    await dispatcher.start()
+    try:
+        await asyncio.to_thread(_raw_request, decoy.bind_address, decoy.port, None)
+        await asyncio.wait_for(queued.wait(), timeout=8)
+        frame = beat.frame(2)
+        kind, seq, body = wire.decode(frame)
+        assert (kind, seq, body[:17]) == (1, 2, recipient.route + b"\x01")
+        assert b"127.0.0.1" not in frame and b"decoy.trip" not in frame
+        summary = wire.unseal(phone, beat.public, recipient.route, body[37:1109], body[1109:1173])
+        assert (summary["kind"], summary["severity"], summary["alert_type"]) == (
+            "alert", "high", "decoy.trip",
+        )
+        await beat.receive(3, struct.pack(">BQQBII", 0, 3, 2, 1, 0, 0).ljust(64, b"\0"))
+        await _wait_for(db, "SELECT 1 FROM alert_deliveries WHERE state='delivered'")
+        await _wait_for(db, "SELECT 1 FROM decoy_connections WHERE self_test=0")
+        [alert] = await _rows(db, "SELECT * FROM home_alerts WHERE alert_type='decoy.trip'")
+        assert alert["id"] == summary["alert_id"] and alert["title"] == summary["title"]
+        assert alert["read_at"] is None
+        [delivery] = await _rows(db, "SELECT * FROM alert_deliveries")
+        assert delivery["alert_id"] == alert["id"]
+        assert delivery["method"] == "phone:" + recipient.identifier
+    finally:
+        await dispatcher.stop()
+        await handler.stop()
+
+
 async def test_self_test_rows_are_hidden_from_recent_connections(
     app, client, db, handler, event_bus, service,
 ):
@@ -618,7 +672,8 @@ async def test_expired_app_ticket_still_reports_its_stages_once(
     result = await service.complete_ticket(grant.nonce, fingerprint="sha256:a")
     assert result.result == "failed"
     assert result.decoys[0].failed_stage == 1
-    assert "expired" in result.decoys[0].reason
+    reason = result.decoys[0].reason
+    assert reason is not None and "expired" in reason
 
     with pytest.raises(TicketError):
         await service.complete_ticket(grant.nonce, fingerprint="sha256:a")

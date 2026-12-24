@@ -107,6 +107,8 @@ _ROW_COLUMNS = (
 
 
 def method_label(method: str) -> str:
+    if method.startswith("phone:"):
+        return "Phone " + method[6:12]
     return METHOD_LABELS.get(method, method.replace("_", " ").title())
 
 

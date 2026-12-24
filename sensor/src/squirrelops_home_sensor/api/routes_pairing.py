@@ -27,13 +27,14 @@ from cryptography.x509.oid import NameOID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, field_validator
 
-from squirrelops_home_sensor.api.deps import get_config, get_db, verify_client_cert
+from squirrelops_home_sensor.api.deps import get_config, get_db, get_event_bus, verify_client_cert
 from squirrelops_home_sensor.api.pairing_authority import (
     cert_fingerprint,
     sign_client_cert,
 )
 from squirrelops_home_sensor.api.pairing_validation import validated_client_name
 from squirrelops_home_sensor.db.coordinator import transaction
+from squirrelops_home_sensor.events.bus import EventBus
 from squirrelops_home_sensor.secure_io import atomic_write_private_text
 from squirrelops_home_sensor.tls_client_auth import client_cert_fingerprint_from_scope
 
@@ -537,26 +538,130 @@ async def _complete_pairing(
 # ---------- Unpair (requires auth) ----------
 
 
+async def local_device_invitation(ps: dict, config: dict, host: str | None, port: int) -> dict:
+    """Only the root-peer enrollment socket can invoke this operation."""
+    from squirrelops_home_sensor.api.local_enrollment import LocalEnrollmentError
+
+    async with ps["lifecycle_lock"]:
+        _maybe_regenerate_code(ps)
+        expires = int(ps["code_created_at"] + CODE_EXPIRY_SECONDS)
+        if not host or expires - time.time() < 30:
+            raise LocalEnrollmentError("No current LAN invitation")
+        return {
+            "sensor_id": _sensor_value(config, "id", "sensor_id", "unknown"),
+            "host": str(host),
+            "port": port,
+            "ca_sha256": ps["ca_cert"].fingerprint(hashes.SHA256()).hex(),
+            "setup_key": ps["code"],
+            "expires_at": expires,
+        }
+
+
+class Manager(BaseModel):
+    id: int
+    client_name: str
+    paired_at: str
+    fingerprint: str
+    revision: str
+    is_current: bool
+
+
+def _revision(fingerprint: str) -> str:
+    return hashlib.sha256(fingerprint.encode()).hexdigest()
+
+
+async def managers(db, current: str | None = None) -> list[Manager]:
+    cursor = await db.execute(
+        """SELECT id, client_name, paired_at, client_cert_fingerprint
+           FROM pairing WHERE status = 'active' ORDER BY id"""
+    )
+    return [
+        Manager(
+            id=row[0], client_name=row[1], paired_at=row[2],
+            fingerprint=row[3].removeprefix("sha256:")[:16],
+            revision=_revision(row[3]), is_current=row[3] == current,
+        )
+        for row in await cursor.fetchall()
+    ]
+
+
+@router.get("", response_model=list[Manager])
+async def list_managers(
+    db: aiosqlite.Connection = Depends(get_db),
+    auth: dict = Depends(verify_client_cert),
+):
+    return await managers(db, auth["fingerprint"])
+
+
+async def revoke_manager(
+    db, ps: dict, pairing_id: int, expected: str | None, *,
+    actor: str | None = None, event_bus: EventBus | None = None,
+) -> None:
+    """Host recovery and mTLS removal share one atomic compare-and-delete."""
+    from squirrelops_home_sensor.api.ws import disconnect_manager
+
+    closing: list[asyncio.Task[None]] = []
+    async with ps["lifecycle_lock"]:
+        async with transaction(db) as tx:
+            cursor = await db.execute(
+                "SELECT client_cert_fingerprint, status FROM pairing WHERE id = ?",
+                (pairing_id,),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Pairing not found")
+            fingerprint = row[0]
+            if actor is not None:
+                caller = await db.execute(
+                    "SELECT 1 FROM pairing WHERE client_cert_fingerprint = ? AND status = 'active'",
+                    (actor,),
+                )
+                if not await caller.fetchone():
+                    raise HTTPException(status_code=403, detail="Access revoked")
+                if expected is None and actor != fingerprint:
+                    raise HTTPException(status_code=428, detail="Review the current pairing")
+            if expected is not None and (
+                row[1] != "active" or expected != _revision(fingerprint)
+            ):
+                raise HTTPException(status_code=412, detail="Pairing changed")
+            if ps.get("phones"):
+                await ps["phones"].revoke(tx, fingerprint)
+            await db.execute("DELETE FROM pairing WHERE id = ?", (pairing_id,))
+
+            def invalidate() -> None:
+                # Runs even when the caller was cancelled during commit.
+                closing.extend(disconnect_manager(fingerprint))
+                ps["code_invalidated"] = True
+                ps["sessions"].clear()
+                _regenerate_code(ps)
+
+            tx.after_commit(invalidate)
+            if event_bus is not None:
+                # Queue fan-out after disconnecting the revoked sockets. A
+                # pairing ID can be reused, so identify the removed revision.
+                async with event_bus.transaction(db) as events:
+                    await events.publish("pairing.revoked", {
+                        "id": pairing_id, "state": "revoked", "revision": _revision(fingerprint),
+                    })
+    if closing:
+        await asyncio.shield(asyncio.gather(*closing))
+
+
 @router.delete("/{pairing_id}", response_model=UnpairResponse)
 async def unpair(
     pairing_id: int,
     request: Request,
+    event_bus: EventBus = Depends(get_event_bus),
     db: aiosqlite.Connection = Depends(get_db),
     config: dict = Depends(get_config),
     _auth: dict = Depends(verify_client_cert),
 ):
-    """Remove a paired client. Requires authentication."""
-    async with transaction(db):
-        cursor = await db.execute("SELECT * FROM pairing WHERE id = ?", (pairing_id,))
-        row = await cursor.fetchone()
-        if not row:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Pairing not found"
-            )
-        await db.execute("DELETE FROM pairing WHERE id = ?", (pairing_id,))
-
-    # Regenerate a one-time setup key and resume mDNS (runtime wiring handles mDNS).
-    ps = _init_pairing_state(request.app.state, config)
-    _regenerate_code(ps)
-
+    """Legacy clients may remove themselves. Other removals require a revision."""
+    tag = request.headers.get("if-match")
+    if tag is not None and (len(tag) != 66 or not (tag.startswith('"') and tag.endswith('"'))):
+        raise HTTPException(status_code=400, detail="Invalid pairing revision")
+    await revoke_manager(
+        db, _init_pairing_state(request.app.state, config), pairing_id,
+        tag[1:-1] if tag is not None else None, actor=_auth["fingerprint"], event_bus=event_bus,
+    )
     return UnpairResponse(id=pairing_id, status="unpaired")

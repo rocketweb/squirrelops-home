@@ -18,12 +18,11 @@ for unexpected activity, recognized credential use, and scan-derived security fi
 **What stays local:** Inventory, alerts, and decoy evidence use local SQLite.
 Configuration uses local YAML and an encrypted secret store; the app keeps
 pairing keys in macOS Keychain. Core operation requires no cloud service.
-Cloud AI, Slack, the Automation Webhook, Home Assistant Events, and manually
-configured APNs relay delivery are optional;
-update checks contact GitHub when requested.
+Cloud AI, Slack, the Automation Webhook, Home Assistant Events and phone
+notifications are optional. Update checks contact GitHub when requested.
 
-This guide describes the Home 2.4 feature set. Home, app, and sensor versions
-are independent. Use the attested release document from the selected
+This guide covers SquirrelOps 2.5 in development. The iPhone app and push
+service are in testing. Distribution, app and sensor versions are independent. Use the attested release document from the selected
 [Home release](https://github.com/rocketweb/squirrelops-home/releases) for exact
 component versions, package verification, and installation.
 
@@ -35,7 +34,8 @@ component versions, package verification, and installation.
 
 Use a dedicated, always-on 64-bit Debian-based host with systemd, amd64 or
 arm64, on your trusted LAN. The package includes its own Python runtime.
-Keep the Mac app for setup and monitoring. Studio Build Mac requires a Mac.
+Use the Mac app for released versions. The 2.5 iPhone development build
+can also manage the sensor. Studio Build Mac requires a Mac.
 
 ### Docker on Linux/NAS (publication on hold)
 
@@ -91,6 +91,58 @@ Another Sensor** during setup or **Add Sensor…** in the dashboard sidebar.
 Use the same menu to return to **This Mac** or a saved remote sensor. The app
 remembers the last selection. Each pairing has its own app lock settings.
 With one unlock method enabled, the app opens that prompt automatically.
+
+### Pair an iPhone with a Linux sensor
+
+The 2.5 iPhone app is in testing. Install the native Linux sensor first
+and connect the iPhone to the same local network.
+
+1. On the Linux host, run `squirrelops status` and confirm it is the
+   sensor you intend to manage. Run `sudo squirrelops setup-key --qr`
+   on a 2.5 sensor. Keep this one-time code private.
+2. In SquirrelOps, choose **Connect to a sensor** and allow Local Network
+   access. Choose **Scan a pairing QR code**. If the terminal is on the
+   same phone, use `sudo squirrelops setup-key` instead and enter the
+   sensor's local address, management port and key manually.
+3. Check the selected sensor on **Overview**. Pairing grants management
+   access. Notifications are optional and require separate approval.
+4. For optional alerts, open **Settings → iPhone notifications**. On a
+   fresh native sensor, **Prepare this Linux sensor** shows a command.
+   Run `sudo squirrelops phones identity --environment production` once
+   on that host, then tap **Check sensor setup**. This generates a local
+   signing key. Keep the output on the host. An existing sandbox identity
+   cannot be switched to production.
+5. When enrollment is open, choose **Turn on phone alerts** and allow
+   notifications. On Linux, run `sudo squirrelops phones confirm` and
+   approve only if the number matches the one on your phone. Expect a
+   test notification. While enrollment is closed or full, you can still
+   manage the sensor and use other configured alert methods.
+
+Open **Alert privacy and removal** before you sign up to see what leaves
+the sensor and how to remove a registration. The relay and Apple see
+delivery metadata. The sensor encrypts alert summaries for the recipient.
+US relay backups use a seven-day retention setting. Cleanup runs
+periodically. Removing alerts revokes access to future alerts once the
+relay processes the request. It does not immediately erase older backups.
+
+If setup says the alert service is unavailable or has reached a limit,
+keep the sensor paired and try **Turn on phone alerts** later. The phone
+can receive enrolled alerts over cellular without a VPN. To review live
+evidence away from home, see [remote access](#where-the-sensor-api-listens).
+
+In the 2.5 relay candidate, a registration expires when the sensor has
+gone 30 days without checking in, rounded up to the next hour. The phone
+can be away from home during that time. The sensor makes the check-ins.
+After expiry, reconnect the sensor and enroll the phone again.
+
+To stop alerts, connect to the sensor, open **Settings → iPhone notifications**
+and choose **Remove alerts**. If you joined by invitation, open **Settings →
+Receive alerts only** and choose **Remove alerts** on the **Alerts only** screen.
+If the sensor shows **Relay cleanup pending**, reconnect it. The sensor
+retries automatically even after the last phone is removed. To retry
+immediately, run `sudo squirrelops phones cleanup` on Linux. A notification already
+accepted by Apple can still arrive. The sensor keeps its local alert
+history and the iPhone keeps its management pairing.
 
 ### Path A: Docker on Linux/NAS
 
@@ -329,7 +381,7 @@ encrypted certificate exchange, and mutual TLS.
 
 ### Where the Sensor API Listens
 
-The sensor's API, on port 8443, listens on two addresses only:
+The Mac sensor normally listens on port 8443 at two addresses.
 
 - The Mac's physical LAN address, the one the privileged helper verifies when
   the sensor starts (the log line `Verified physical LAN: interface=...
@@ -345,6 +397,35 @@ Wi-Fi to Ethernet that drops the old address, the sensor notices within about
 a minute, stops in order, and exits with code 75. launchd starts it again on
 the new address, where it advertises itself again. When the address is gone
 only briefly, as while Wi-Fi roams, nothing restarts.
+
+If your router assigns a new local address to a native Linux 2.5 sensor,
+connect to the same local network and select the existing sensor. On
+iPhone, open **Settings → Local address**. On Mac, open the sensor
+menu and choose **Change local address**. Enter the new private IPv4
+address and choose **Verify and save**. Repeat on each paired device.
+
+The app checks the sensor's identity on the original management port.
+A failed check leaves the saved address intact. If you replaced the
+sensor or reset its identity, pair it again. On Mac, the address option
+requires a remote pairing with a sensor identifier. Older pairings that
+only have a numeric client ID don't offer it.
+
+The native Linux sensor also supports optional Tailscale access in the
+2.5 development build. Pair on the LAN, then sign in to Tailscale on both
+devices. Limit the tailnet grant and firewall to the intended clients and
+the management port. In SquirrelOps on iPhone, choose **Settings → Remote
+access**. On a Mac, choose **Settings → Sensor → Remote access**.
+Enable and verify each client separately. This adds an encrypted management listener on the sensor’s
+Tailscale address. The sensor continues monitoring its original LAN.
+To check the connection, leave Tailscale connected and turn off Wi-Fi on
+the iPhone. With cellular data available, **Current connection** should
+show **Tailscale**. When the local network is reachable again, the app
+prefers it. If both routes are unavailable, **Alerts → On this iPhone**
+still shows saved push summaries. Live evidence and actions require a
+connection to the sensor.
+
+No router port forwarding is required. Disable access on that client to
+withdraw its permission. Revoke a lost device’s pairing from Linux.
 
 The Docker sensor listens on its private bridge address and `127.0.0.1`
 inside the container. Docker's port publication decides which host addresses
@@ -1264,7 +1345,7 @@ doubling to 15 minutes) and then sends everything that waited, oldest first.
 When more than five alerts are due for Slack at once, whether after an outage
 or in a sudden burst, they arrive as one summary message; the webhook and Home
 Assistant always get each event, because automations need each one. A Slack
-message or webhook event sent late says so; a push notification does not.
+message or webhook event sent late says so.
 An alert that cannot be delivered within 24 hours of when it was raised is
 given up, counted from when it was raised even across a sensor restart, and each method
 holds at most 500 waiting alerts (the oldest, lowest-severity ones are dropped
@@ -1828,16 +1909,19 @@ Configure how alerts are delivered. Each method has an enable/disable toggle and
 **macOS Notifications:** Local Notification Center banners and sounds, subject
 to macOS permission and Focus settings. The paired app must be running.
 
-APNs sender and relay source is present for manual sensor configuration with
-an enabled delivery method, relay URL, relay credentials, and device token.
-The app does not register an APNs token, and this repository contains no iPhone
-app. APNs delivery is not a ready-to-enable iPhone/Mac feature in Settings.
-The macOS Notifications toggle is stored on the sensor as `alert_methods.push`,
-but turning it on does not make push a sensor delivery method: the sensor sends
-push only when both an http(s) `relay_url` and a `device_token` are set. Without
-them nothing is queued for push, push is not listed under alert delivery, and a
-self-test that names push reports it as not configured (`MethodNotConfigured`)
-instead of claiming a send.
+**iPhone notifications in 2.5**
+
+Before upgrading, save a matching backup of the database, configuration,
+identity and encrypted credentials. Version 2.5 removes the old manual APNs
+settings and cancels pending deliveries to that relay. The Mac notification
+preference stays in place. No phone is enrolled automatically.
+
+For the development build, use [iPhone setup](#pair-an-iphone-with-a-linux-sensor) with a
+push-enabled test sensor. Allow notifications and compare the approval
+digits with the Linux console before confirming. An enrolled phone can
+receive alerts while the Mac is off. The phone needs an internet connection
+for push. It needs a direct connection to the sensor to load live evidence
+or change settings. See [remote access](#where-the-sensor-api-listens).
 
 **Menu Bar Alerts**: The menu bar icon changes color to indicate alert status.
 
@@ -1868,9 +1952,7 @@ severity. To make that possible the app keeps a copy of the webhook URL in its
 own macOS Keychain entry from the moment you type it in Settings; the sensor
 redacts the URL in every response, so there is no other time the app sees it.
 Clearing the Webhook URL field removes the app's copy. Like the sensor, the app
-does not follow a redirect from the webhook; it reports the message as failed. The sensor's manually
-configured APNs relay is not used by the app: the app never holds the relay
-credentials.
+refuses webhook redirects and reports a failed send.
 
 When Slack is enabled, additional options appear:
 - **Webhook URL**: Your Slack incoming webhook URL
@@ -2434,7 +2516,7 @@ After pairing, app management traffic uses mutual TLS over your local network.
 
 | Feature | Data Sent | Destination | How to Disable |
 |---------|-----------|-------------|----------------|
-| **Manually configured APNs relay** | Device token, alert title/body, type, and severity. Push has no Include Device Identifiers setting and never carries a MAC address; the body carries no IP address either. Nothing is sent unless both a relay URL and a device token are configured | Your configured relay and Apple Push Notification Service | Disable the sensor's `alert_methods.push` or `alert_methods.apns` configuration; token registration is not implemented in the app |
+| **Enrolled iPhone alerts (2.5 test)** | Provider registration, routing metadata and encrypted alert summaries | SquirrelOps test relay and Apple Push Notification service | Remove phone alerts in Settings. Removing the alert route keeps the management pairing. |
 | **Cloud AI Classification and Decoy Naming** | Classification: OUI prefix, sanitized DNS and mDNS names, open port numbers, detected services, mDNS service types, and available UPnP metadata. DHCP option codes are supported if supplied, but are not collected by the current scanner. Naming: a bounded, sanitized hostname sample. No fingerprint hashes, connection destinations, device IPs, full MAC addresses, packet contents, alerts, or credentials. | Your selected cloud or custom AI provider, using your own API key | Choose **None** or switch to Lite |
 | **Slack Webhooks** | Alert title, severity, type, summary, timestamp, and source IP. MAC addresses and device ids only if you enable "Include Device Identifiers"; with it off, no MAC address appears anywhere in the message and the summary carries no IP address. | Your Slack workspace | Toggle off in Settings > Alerts |
 | **Automation Webhook** | The `squirrelops.alert/1` event: alert id, type, severity, title, summary, timestamps, source IP, decoy name and port, campaign intent and stage, sensor id and version. Source MAC and device id unless you turn off "Include Device Identifiers" (on by default for this method). With it off, the title carries no MAC address and the summary no MAC or IP address. | The endpoint URL you configured | Toggle off in Settings > Alerts |
@@ -2503,8 +2585,7 @@ On macOS, the sensor uses pfctl packet filter rules (loaded into a dedicated `co
 The `planted_credentials` table contains generated deception bait. Separately,
 operator-supplied Home Assistant tokens, AI keys, and every alert-method field
 other than `enabled`, `min_severity`, `include_device_info`, and `relay_url`
-(including Slack and Automation Webhook URLs, the signing secret, and APNs
-delivery secrets) are stored in the encrypted secret store and redacted from
+(including Slack and Automation Webhook URLs and the signing secret) are stored in the encrypted secret store and redacted from
 configuration responses. The Mac app additionally keeps the Slack webhook URL
 in its own Keychain entry so it can report a sensor outage to Slack; that copy
 is written only when you enter the URL in Settings and is removed when you

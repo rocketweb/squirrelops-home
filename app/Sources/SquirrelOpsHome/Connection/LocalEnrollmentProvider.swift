@@ -23,17 +23,17 @@ public protocol LocalEnrollmentProviding: Sendable {
     func enroll(request: LocalEnrollmentRequest) async throws -> LocalEnrollmentResponse
 }
 
-private final class LocalEnrollmentContinuation: @unchecked Sendable {
+private final class LocalEnrollmentContinuation<Value: Sendable>: @unchecked Sendable {
     // NSLock protects every read and mutation of the single continuation.
     // The unchecked conformance is limited to this lock-backed handoff object.
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<LocalEnrollmentResponse, any Error>?
+    private var continuation: CheckedContinuation<Value, any Error>?
 
-    init(_ continuation: CheckedContinuation<LocalEnrollmentResponse, any Error>) {
+    init(_ continuation: CheckedContinuation<Value, any Error>) {
         self.continuation = continuation
     }
 
-    func resume(with result: Result<LocalEnrollmentResponse, any Error>) {
+    func resume(with result: Result<Value, any Error>) {
         let pending = lock.withLock {
             let pending = continuation
             continuation = nil
@@ -61,6 +61,31 @@ public struct PrivilegedLocalEnrollmentProvider: LocalEnrollmentProviding {
         request: LocalEnrollmentRequest
     ) async throws -> LocalEnrollmentResponse {
         let requestData = try JSONEncoder().encode(request)
+        return try await exchange({ proxy, reply in
+            proxy.enrollLocalApp(request: requestData, withReply: reply)
+        }) { data in
+            let response = try JSONDecoder().decode(LocalEnrollmentResponse.self, from: data)
+            guard response.requestID.lowercased() == request.requestID.lowercased() else {
+                throw LocalEnrollmentClientError.invalidResponse
+            }
+            return response
+        }
+    }
+
+    func invitation() async throws -> DeviceInvitation {
+        try await exchange({ proxy, reply in
+            proxy.localDeviceInvitation(withReply: reply)
+        }) { data in
+            let value = try JSONDecoder().decode(DeviceInvitation.self, from: data)
+            guard value.valid else { throw LocalEnrollmentClientError.invalidResponse }
+            return value
+        }
+    }
+
+    private func exchange<T: Sendable>(
+        _ call: (LocalEnrollmentXPCProtocol, @escaping (Data?, NSError?) -> Void) -> Void,
+        decode: @escaping @Sendable (Data) throws -> T
+    ) async throws -> T {
         let helperCodeRequirement: String
         do {
             helperCodeRequirement = try LocalEnrollmentHelperCodeRequirementResolver()
@@ -95,18 +120,14 @@ public struct PrivilegedLocalEnrollmentProvider: LocalEnrollmentProviding {
                 return
             }
 
-            proxy.enrollLocalApp(request: requestData) { responseData, error in
+            call(proxy) { responseData, error in
                 defer { connection.invalidate() }
                 if error != nil {
                     pending.resume(with: .failure(LocalEnrollmentClientError.serviceUnavailable))
                     return
                 }
                 guard let responseData,
-                      let response = try? JSONDecoder().decode(
-                        LocalEnrollmentResponse.self,
-                        from: responseData
-                      ),
-                      response.requestID.lowercased() == request.requestID.lowercased() else {
+                      let response = try? decode(responseData) else {
                     pending.resume(with: .failure(LocalEnrollmentClientError.invalidResponse))
                     return
                 }

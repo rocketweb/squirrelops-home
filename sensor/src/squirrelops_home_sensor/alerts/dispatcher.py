@@ -82,6 +82,7 @@ class MethodConfig:
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.name: str = config["name"]
+        self.after_seq = config.get("after_seq", 0)
         self.handler: AlertHandler = config["handler"]
         self.min_severity: Severity = Severity(config.get("min_severity", "low"))
         # Optional: one message when more than the digest threshold of rows
@@ -94,6 +95,10 @@ class MethodConfig:
         return severity >= self.min_severity
 
     def accepts_payload(self, payload: AlertPayload) -> bool:
+        if self.name.startswith("phone:") and payload.get("alert_type") in (
+            "system.phone_added", "system.phone_removed"
+        ):
+            return True
         try:
             return self.accepts(Severity(payload.get("severity")))
         except ValueError:
@@ -259,6 +264,7 @@ class AlertDispatcher:
         self._consume_requested = False
         self._drain_lock = asyncio.Lock()
         self._method_locks: dict[str, asyncio.Lock] = {}
+        self._phone_tasks: dict[str, asyncio.Task[None]] = {}
         self._wake = asyncio.Event()
         # The log method runs once per event in this process.
         self._logged_through = 0
@@ -295,6 +301,11 @@ class AlertDispatcher:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        outstanding = list(self._phone_tasks.values())
+        for worker in outstanding:
+            worker.cancel()
+        await asyncio.gather(*outstanding, return_exceptions=True)
+        self._phone_tasks.clear()
 
     def _methods(self) -> list[MethodConfig]:
         raw = self._methods_provider() if self._methods_provider else self._static_methods
@@ -476,7 +487,7 @@ class AlertDispatcher:
         for method in self._methods():
             if method.name in UNQUEUED_METHODS or payload.get("delivery_method") == method.name:
                 continue
-            if not method.accepts(severity):
+            if event.seq <= method.after_seq or not method.accepts_payload(payload):
                 continue
             if await self._queue(method.name, alert_id, event, episode, summary, now):
                 dropped.append(method.name)
@@ -636,7 +647,11 @@ class AlertDispatcher:
                         continue
                     if payload is not None and payload.get("delivery_method") == method.name:
                         continue
-                    if severity is not None and not method.accepts(Severity(severity)):
+                    if entry.seq <= method.after_seq:
+                        continue
+                    if severity is not None and not method.accepts_payload(
+                        {**(payload or {}), "severity": severity}
+                    ):
                         continue
                     notified = await self._outbox.notified(entry.alert_id, method.name)
                     update = notified is not None and notified.episode == episode
@@ -671,6 +686,7 @@ class AlertDispatcher:
             await self._consume(retry_held=True)
             await self._report_due_problems()
             methods = [m for m in self._methods() if m.name not in UNQUEUED_METHODS]
+            configured = {m.name for m in methods}
             try:
                 async with self._transaction():
                     # Judged inside the transaction that cancels.
@@ -681,20 +697,38 @@ class AlertDispatcher:
                     "Could not cancel the queues of methods turned off (error=%s)",
                     type(exc).__name__,
                 )
-            await asyncio.gather(*(self._drain_method(method.name) for method in methods))
+            # A phone may wait several ten-second slots. Keep one worker per route
+            # across passes so unrelated methods continue to drain during that wait.
+            foreground = []
+            for method in methods:
+                name = method.name
+                if self._task is not None and name.startswith("phone:"):
+                    worker = self._phone_tasks.get(name)
+                    if worker is None or worker.done():
+                        self._phone_tasks[name] = asyncio.create_task(self._drain_method(name))
+                else:
+                    foreground.append(name)
+            for name, worker in list(self._phone_tasks.items()):
+                if name not in configured and worker.done():
+                    del self._phone_tasks[name]
+                    self._method_locks.pop(name, None)
+            await asyncio.gather(*(self._drain_method(name) for name in foreground))
             try:
                 await self._housekeeping()
             except Exception as exc:
                 logger.error("Alert delivery housekeeping failed (error=%s)", type(exc).__name__)
 
     async def _release_stranded_claims(self) -> None:
-        """No send is in flight between passes, so a claimed row now was
+        """Except for live phone workers, a claimed row between passes was
         stranded: by a crash, or by a failure to record a send's outcome. It
         goes back to ``pending``; the send may have reached the receiver."""
         try:
             async with self._transaction():
                 now_iso = iso(self._clock())
                 for row in await self._outbox.claimed():
+                    worker = self._phone_tasks.get(row.method)
+                    if worker is not None and not worker.done():
+                        continue
                     if await self._outbox.release(
                         row, now=now_iso, error="Interrupted", attempted=True
                     ):
@@ -809,6 +843,10 @@ class AlertDispatcher:
         current = self._current_method(name)
         if current is None:
             return row  # The send step cancels a method that is off.
+        if name.startswith("phone:"):
+            event = await self._outbox.event(row.event_seq, parse_iso(now_iso))
+            if event and event.payload and current.accepts_payload(event.payload):
+                return row
         severity = await self._outbox.severity_of(row)
         if severity is None:
             return row  # Judged by its payload at send time.
@@ -834,6 +872,10 @@ class AlertDispatcher:
         """The payload as sent now: lateness is measured when the send
         starts, from when the row's first event was raised."""
         rendered = dict(claim.payload)
+        if claim.row.method.startswith("phone:"):
+            # Never add internal identifiers to webhooks or other public contracts.
+            rendered["_revision"] = (claim.row.id, claim.row.event_seq)
+            rendered["_raised"] = claim.row.raised_at
         attempt = claim.row.attempts + 1
         delayed = max(0, int((now - parse_iso(claim.row.raised_at)).total_seconds()))
         if attempt > 1 or delayed >= LATE_DELIVERY_SECONDS:
@@ -925,9 +967,12 @@ class AlertDispatcher:
         try:
             await send(argument)
         except Exception as exc:
-            await self._record_failure(name, claims, exc, now)
+            if name.startswith("phone:") and self._current_method(name) is None:
+                await self._method_off(name, claims, self._clock())
+                return False
+            await self._record_failure(name, claims, exc, self._clock())
             return False
-        await self._record_success(name, claims, now)
+        await self._record_success(name, claims, self._clock())
         return True
 
     async def _release_claims(self, claims: list[Claim], now: datetime) -> None:
@@ -1474,26 +1519,8 @@ def build_methods_from_config(
         else:
             _warn_unconfigured("slack", "Slack alert method enabled without a webhook_url")
 
-    push_cfg = alert_methods.get("push", alert_methods.get("apns", {}))
-    if isinstance(push_cfg, dict) and push_cfg.get("enabled"):
-        relay_url, device_token = _push_relay(config, push_cfg)
-        # The app's macOS Notifications toggle sets push.enabled on its own:
-        # those banners come from the app over the WebSocket. Without a relay
-        # and a device there is nothing for the sensor to send, so push is not
-        # a delivery method; queueing for it would report sends that never
-        # happened.
-        if relay_url and device_token:
-            methods.append({
-                "name": "apns",
-                "handler": create_apns_handler(
-                    relay_url,
-                    relay_token=str(
-                        push_cfg.get("relay_token", config.get("apns_relay_token", ""))
-                    ),
-                    device_token=device_token,
-                ),
-                "min_severity": push_cfg.get("min_severity", "low"),
-            })
+    # push.enabled belongs to the Mac. Only separately confirmed phone
+    # recipients can create sensor-side mobile deliveries.
 
     # The response contract: one documented JSON event per alert, for the
     # operator's own automation (router block, HA automation, SIEM).
@@ -1581,9 +1608,8 @@ def configured_min_severities(config: dict[str, Any]) -> dict[str, str]:
 def unconfigured_method_names(config: dict[str, Any]) -> list[str]:
     """Methods the config turns on that lack a setting they need to send.
 
-    None of them is a delivery method. Push is here when it is on without a
-    relay URL and device token, which is how the app's macOS Notifications
-    toggle leaves it: those banners never go through the sensor.
+    Push is a Mac preference. A legacy self-test request remains explicitly
+    unconfigured even if an older configuration included relay credentials.
     """
     alert_methods = config.get("alert_methods", {})
     if not isinstance(alert_methods, dict):
@@ -1597,13 +1623,6 @@ def unconfigured_method_names(config: dict[str, Any]) -> list[str]:
             enabled.append(name)
     built = set(configured_method_names(config))
     return [name for name in enabled if name not in built]
-
-
-def _push_relay(config: dict[str, Any], push_cfg: dict[str, Any]) -> tuple[str, str]:
-    """The relay URL (only if it is http(s)) and device token push needs."""
-    relay_url = str(push_cfg.get("relay_url", config.get("apns_relay_url", "")) or "").strip()
-    device_token = str(push_cfg.get("device_token", "") or "").strip()
-    return (relay_url if _is_http_url(relay_url) else ""), device_token
 
 
 # The method list is rebuilt for every enqueue, drain, and send. Say what is
@@ -1638,6 +1657,7 @@ class ConfigurableAlertDispatcher(AlertDispatcher):
         db: aiosqlite.Connection,
         sensor_id: str | None = None,
         sensor_version: str | None = None,
+        phone_methods: Callable[[], list[dict[str, Any]]] = list,
         **kwargs: Any,
     ) -> None:
         self._config = config
@@ -1649,7 +1669,7 @@ class ConfigurableAlertDispatcher(AlertDispatcher):
                 self._config,
                 sensor_id=self._sensor_id,
                 sensor_version=self._sensor_version,
-            ),
+            ) + phone_methods(),
             unconfigured_provider=lambda: unconfigured_method_names(self._config),
             **kwargs,
         )

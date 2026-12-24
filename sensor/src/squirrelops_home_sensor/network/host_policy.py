@@ -42,7 +42,12 @@ async def record_replies(db, replies: list, neighbors: dict[str, str]) -> None:
         if not isinstance(item, dict):
             continue
         ip, mac, kind = item.get("ip"), item.get("mac"), item.get("kind")
-        if not isinstance(ip, str) or not isinstance(mac, str) or neighbors.get(ip) != mac:
+        if not isinstance(ip, str) or not isinstance(mac, str):
+            continue
+        # ARP inventory is canonical uppercase, while Linux capture and SQL use lowercase.
+        neighbor = neighbors.get(ip)
+        mac = mac.lower()
+        if not isinstance(neighbor, str) or neighbor.lower() != mac:
             continue
         if kind not in ("udp", "echo"):
             continue

@@ -234,6 +234,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
     <string>AppIcon</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key><true/>
+        <!-- Allow manual trust evaluation for the paired sensor CA on
+             Tailscale IPv4 routes. Clients require HTTPS/WSS and refuse redirects. -->
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>100.64.0.0/10</key>
+            <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+        </dict>
+    </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>SquirrelOps Home needs local network access to discover and communicate with the sensor.</string>
     <key>NSBonjourServices</key>

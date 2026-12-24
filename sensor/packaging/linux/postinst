@@ -52,4 +52,4 @@ if [ ! -e /etc/squirrelops/lan.conf ]; then
 fi
 systemd-tmpfiles --create squirrelops.conf
 restore_service configure
-echo "Open SquirrelOps Home on another Mac on this LAN. Run sudo squirrelops setup-key and enter the key."
+echo "Open SquirrelOps on this LAN. Run sudo squirrelops setup-key for a one-time key or add --qr to scan with an iPhone."

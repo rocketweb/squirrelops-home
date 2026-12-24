@@ -7,10 +7,10 @@ observations, and event logging.
 
 from __future__ import annotations
 
-from squirrelops_home_sensor.db.versions import SCHEDULE_VERSION
+from squirrelops_home_sensor.db.versions import TAILSCALE_VERSION
 
 # Current schema version -- increment when adding migrations
-SCHEMA_VERSION = SCHEDULE_VERSION
+SCHEMA_VERSION = TAILSCALE_VERSION
 
 # All table names managed by this schema (does NOT include Pingting's tables)
 _TABLE_NAMES: list[str] = [
@@ -35,6 +35,8 @@ _TABLE_NAMES: list[str] = [
     "decoy_connections",
     "deception_campaigns",
     "pairing",
+    "phone_recipients",
+    "phone_requests",
     "canary_observations",
     "connection_baselines",
     "device_open_ports",

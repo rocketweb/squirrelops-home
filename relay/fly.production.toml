@@ -1,0 +1,44 @@
+app = "squirrelops-push-production"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  RELAY_HOST = "push.squirrelops.io"
+  APNS_ENV = "production"
+  PRODUCTION_ENROLLMENT = "disabled"
+  PRODUCTION_PUBLIC_LIMIT = "0"
+  APNS_TOPIC = "io.squirrelops.iphone"
+  DB_PATH = "/data/production.sqlite"
+  SLOT_SECONDS = "10"
+
+[[mounts]]
+  source = "relay_production_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 8080
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls","proxy_proto"]
+    [services.ports.tls_options]
+      alpn = ["http/1.1"]
+    [services.ports.proxy_proto_options]
+      version = "v1"
+
+  [[services.tcp_checks]]
+    interval = "30s"
+    timeout = "3s"
+    grace_period = "15s"

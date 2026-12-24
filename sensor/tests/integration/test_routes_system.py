@@ -142,6 +142,18 @@ class TestStatusEndpoint:
         # is excluded until its network publication is verified.
         assert response.json()["decoy_count"] == 2
 
+    def test_last_scan_uses_latest_completed_cycle_not_other_activity(self, client, db):
+        assert client.get("/system/status").json()["last_scan_at"] is None
+        loop = asyncio.get_event_loop()
+        loop.run_until_complete(db.executemany(
+            "INSERT INTO events (event_type, payload, created_at) VALUES (?, '{}', ?)",
+            [("system.scan_complete", "2026-01-01T00:00:00Z"),
+             ("system.scan_complete", "2026-01-01T00:01:00Z"),
+             ("device.updated", "2026-01-01T00:02:00Z")],
+        ))
+        loop.run_until_complete(db.commit())
+        assert client.get("/system/status").json()["last_scan_at"] == "2026-01-01T00:01:00Z"
+
     def test_status_includes_event_cursor_for_snapshot_replay(self, client, db):
         """REST bootstrap exposes the point from which WebSocket replay starts."""
         asyncio.get_event_loop().run_until_complete(
@@ -257,6 +269,45 @@ class TestProfileEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["profile"] == "lite"
+
+    def test_lite_survives_restart_and_scoped_scout_edit(self, client, sensor_config):
+        from pathlib import Path
+
+        from squirrelops_home_sensor.config import load_settings
+
+        path = Path(sensor_config["sensor"]["data_dir"]) / "config.yaml"
+        assert client.put("/system/profile", json={"profile": "lite"}).status_code == 200
+        assert load_settings(path).scouts.interval_minutes == 0
+        tag = client.get("/config").headers["etag"]
+        patch = {"scouts": {"virtual_ip_range_start": 180, "virtual_ip_range_end": 201}}
+        changed = client.put("/config", json=patch, headers={"If-Match": tag})
+        assert changed.status_code == 200
+        stale = client.put("/config", json={"scouts": {"enabled": False}}, headers={"If-Match": tag})
+        assert stale.status_code == 412
+        config = load_settings(path)
+        assert config.profile == "lite"
+        assert config.scouts.enabled
+        assert config.scouts.interval_minutes == 0
+        assert config.scouts.virtual_ip_range_start == 180
+        assert config.scouts.virtual_ip_range_end == 201
+        assert client.put("/system/profile", json={"profile": "full"}).status_code == 200
+        assert load_settings(path).scouts.interval_minutes == 30
+
+    def test_active_profile_rejects_zero_interval(self, client):
+        response = client.put("/config", json={"scouts": {"interval_minutes": 0}})
+        assert response.status_code == 422
+
+    def test_profile_rejects_too_small_pool_before_changing_runtime(self, client, sensor_config):
+        assert client.put("/config", json={"scouts": {
+            "virtual_ip_range_start": 190, "virtual_ip_range_end": 194,
+        }}).status_code == 200
+        old_tag = client.get("/system/profile").headers["etag"]
+        with patch("squirrelops_home_sensor.api.routes_config._persist_config") as persist:
+            response = client.put("/system/profile", json={"profile": "full"})
+        assert response.status_code == 422
+        persist.assert_not_called()
+        assert sensor_config["profile"] == "standard"
+        assert client.get("/system/profile").headers["etag"] == old_tag
 
     def test_put_profile_invalid_profile_returns_422(self, client):
         response = client.put(

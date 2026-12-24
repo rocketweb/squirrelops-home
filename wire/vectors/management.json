@@ -1,0 +1,30 @@
+{
+  "capabilities": {
+    "api_protocol_version": 2,
+    "pairing_protocol_version": 2,
+    "features": {
+      "conditional_device_edits": 1,
+      "conditional_settings": 1,
+      "event_replay": 1,
+      "host_recovery": 1,
+      "managers": 1,
+      "resource_profile": 1,
+      "setup_qr": 1
+    },
+    "limits": {"devices_per_page": 200, "alerts_per_page": 200}
+  },
+  "managers": [{
+    "id": 1,
+    "client_name": "test-client",
+    "paired_at": "2026-02-22T00:00:00Z",
+    "fingerprint": "testfp",
+    "revision": "b991ad17f4d429e423235bae130c108163d937f09fac2a422a1c1e17587ee4e2",
+    "is_current": true
+  }],
+  "replay": [
+    {"type": "auth"},
+    {"type": "auth_ok"},
+    {"type": "replay", "since_seq": 42},
+    {"type": "replay_complete", "last_seq": 42}
+  ]
+}
