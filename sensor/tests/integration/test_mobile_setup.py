@@ -466,14 +466,17 @@ def test_terminal_restore(setup, monkeypatch, capsys):
 
     import segno  # noqa: F401  # import before simulating the Linux terminal
 
-    monkeypatch.setattr(sys, "platform", "linux")
-    for stream in (sys.stdout, sys.stdin):
-        monkeypatch.setattr(stream, "isatty", lambda: True)
-    monkeypatch.setattr(os, "get_terminal_size", lambda: os.terminal_size((80, 20)))
+    # Pytest also calls os.get_terminal_size(fd) when reporting verbose results.
+    screen = os.terminal_size((80, 20))
+    monkeypatch.setattr(setup_qr, "os", SimpleNamespace(get_terminal_size=lambda: screen))
+    tty = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(setup_qr, "sys", SimpleNamespace(platform="linux", stdin=tty, stdout=tty))
     with pytest.raises(ValueError, match="Enlarge"):
         setup_qr.display(*setup)
-    monkeypatch.setattr(os, "get_terminal_size", lambda: os.terminal_size((160, 100)))
-    monkeypatch.setattr(select, "select", lambda *_: ([], [], []))
-    setup_qr.display(*setup)
+
+    screen = os.terminal_size((160, 100))
+    with monkeypatch.context() as terminal:
+        terminal.setattr(select, "select", lambda *_: ([], [], []))
+        setup_qr.display(*setup)
     output = capsys.readouterr().out
     assert output.endswith("\033[?1049l") and setup[2] not in output
