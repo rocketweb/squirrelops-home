@@ -30,18 +30,16 @@ struct GuestManifestDigestTests {
         return (url, expected)
     }
 
+    /// The process's physical footprint, the figure Activity Monitor shows.
     private func footprint() throws -> Int {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
-        )
+        var info = rusage_info_current()
         let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_CURRENT, $0)
             }
         }
-        try #require(result == KERN_SUCCESS)
-        return Int(info.phys_footprint)
+        try #require(result == 0)
+        return Int(info.ri_phys_footprint)
     }
 
     @Test("The digest is the SHA-256 of the whole file, in lowercase hex")
