@@ -217,12 +217,32 @@ struct ValidatedGuestManifest: Sendable {
         }
     }
 
-    private static func digest(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+    /// SHA-256 of a boot file, read through one buffer.
+    ///
+    /// The kernel and ramdisk are over a hundred megabytes together. Reading
+    /// them a chunk at a time into fresh buffers leaves every chunk allocated
+    /// until the caller's autorelease pool drains, which for the runtime is
+    /// never, so the process would carry the files' size for its whole life.
+    static func digest(_ url: URL) throws -> String {
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(descriptor) }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: 1024 * 1024,
+            alignment: MemoryLayout<UInt>.alignment
+        )
+        defer { buffer.deallocate() }
         var hasher = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
-            hasher.update(data: data)
+        while true {
+            let count = read(descriptor, buffer.baseAddress, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if count == 0 { break }
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
