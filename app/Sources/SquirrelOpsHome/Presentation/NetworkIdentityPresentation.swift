@@ -248,7 +248,8 @@ struct RouterGuardAlertPresentation {
         enum Kind: Equatable {
             /// Every new router advertises like a hub.
             case likely
-            /// It did, until the same device changed the DNS resolvers.
+            /// It did, until the DNS resolvers changed or the router began to
+            /// announce what a hub never does.
             case withdrawn
         }
 
@@ -263,12 +264,22 @@ struct RouterGuardAlertPresentation {
     /// Nil unless the alert is open and the sensor said something about a hub.
     var smartHomeHubNote: SmartHomeHubNote? {
         guard kind == .ipv6Router, !isResolved else { return nil }
-        if case .string? = fields["smart_home_hub_withdrawn"] {
+        if case .string(let reason)? = fields["smart_home_hub_withdrawn"] {
+            let cause: String
+            switch reason {
+            case "dns_resolver":
+                cause = "but the sensor host's DNS resolvers then changed. A hub does not "
+                    + "change them, and a rogue router does."
+            case "advertisement":
+                cause = "but it now announces more than a hub does, such as a default route, "
+                    + "a name server or a public prefix."
+            default:
+                cause = "but it no longer does."
+            }
             return SmartHomeHubNote(
                 kind: .withdrawn,
-                message: "This router first looked like a smart-home hub, but the same device "
-                    + "then changed the sensor host's DNS resolvers. A hub does not do that, so "
-                    + "treat it as a possible attack: find and disconnect the device."
+                message: "This router first looked like a smart-home hub, \(cause) "
+                    + "Treat it as a possible attack: find and disconnect the device."
             )
         }
         guard isLikelySmartHomeHub else { return nil }

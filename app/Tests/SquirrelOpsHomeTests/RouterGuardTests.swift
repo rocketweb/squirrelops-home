@@ -287,6 +287,34 @@ struct RouterGuardTests {
         #expect(!routerGuard.rows.contains { $0.label == "ULA Prefixes" })
     }
 
+    @Test("A hint withdrawn because the router changed what it announces says so")
+    func advertisementWithdrawnSmartHomeHubHint() throws {
+        let alert = try JSONDecoder().decode(
+            AlertDetail.self, from: Self.hubAlertJSON(likely: false, withdrawn: "advertisement")
+        )
+        let routerGuard = try #require(RouterGuardAlertPresentation(alert))
+
+        let note = try #require(routerGuard.smartHomeHubNote)
+        #expect(note.kind == .withdrawn)
+        #expect(note.message.contains("announces"))
+        #expect(!note.message.contains("DNS"))
+        #expect(!note.message.contains("choose This was me"))
+        #expect(!note.message.contains("\u{2014}"))
+    }
+
+    @Test("A hint withdrawn for a reason this app does not know still warns")
+    func unknownWithdrawnSmartHomeHubHint() throws {
+        let alert = try JSONDecoder().decode(
+            AlertDetail.self, from: Self.hubAlertJSON(likely: false, withdrawn: "something_new")
+        )
+        let routerGuard = try #require(RouterGuardAlertPresentation(alert))
+
+        let note = try #require(routerGuard.smartHomeHubNote)
+        #expect(note.kind == .withdrawn)
+        #expect(note.message.contains("no longer"))
+        #expect(!note.message.contains("DNS"))
+    }
+
     @Test("A resolved alert drops the hint")
     func resolvedSmartHomeHubHint() throws {
         let alert = try JSONDecoder().decode(
