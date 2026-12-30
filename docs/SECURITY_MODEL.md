@@ -443,10 +443,18 @@ traffic contents.
 
 On macOS it adds no helper RPC. The sensor process runs read-only queries of
 its own host state (`route -n get`, `ipconfig getpacket`, `scutil --dns`,
-`ndp -rn`, `ndp -an`) through the executable allowlist described under
+`ndp -rn`, `ndp -an`, `ndp -pn`, `netstat -rnW -f inet6`) through the
+executable allowlist described under
 [Secrets and executable integrity](#secrets-and-executable-integrity), with
-bounded output and timeouts. `route`, `ipconfig`, and `ndp` were added to the
-allowlist for this.
+bounded output and timeouts. `route`, `ipconfig`, `ndp`, and `netstat` were
+added to the allowlist for this.
+
+The prefix table and the IPv6 routing table only describe a new IPv6 router
+(the smart-home hub note on a Rogue IPv6 Router alert). Everything in them
+comes from the router's own advertisement, so a rogue router chooses it: the
+note never lowers severity, never resolves or suppresses an alert, and is
+never part of a pin. A failure to read either table leaves the router list,
+and so the alert, unchanged.
 
 On Linux the constrained network helper answers one new method,
 `observe_network_identity`, which takes no parameters and uses the helper's

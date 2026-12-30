@@ -223,7 +223,8 @@ class TestMacOSObserver:
 
         async def runner(argv: list[str]) -> str | None:
             key = argv[0] if argv[0] != "ndp" else f"ndp {argv[1]}"
-            return outputs[key]
+            # ndp -pn and netstat only explain routers; see test_smart_home_hub_hint.
+            return outputs.get(key)
 
         observer = MacOSHostObserver(
             interface="en0", subnet="192.0.2.0/24", fallback_gateway_ip=None, runner=runner

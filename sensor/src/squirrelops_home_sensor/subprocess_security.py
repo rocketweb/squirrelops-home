@@ -34,6 +34,7 @@ _TRUSTED_EXECUTABLE_PATHS: dict[str, tuple[str, ...]] = {
     # the sensor host's own lease, routing table, and neighbor cache.
     "ipconfig": ("/usr/sbin/ipconfig",),
     "ndp": ("/usr/sbin/ndp",),
+    "netstat": ("/usr/sbin/netstat",),
     "route": ("/sbin/route",),
     "iptables-restore": ("/usr/sbin/iptables-restore", "/sbin/iptables-restore"),
     **{

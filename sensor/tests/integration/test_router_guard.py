@@ -39,6 +39,7 @@ from squirrelops_home_sensor.security.network_identity import (
     HostSnapshot,
     NetworkIdentityMonitor,
     Observation,
+    RouterAdvertisement,
     dhcp_value,
     dns_value,
     ipv6_value,
@@ -801,6 +802,199 @@ class TestEscalation:
 
         router = (await _alerts(db, "security.rogue_ipv6_router"))[0]
         assert router["severity"] == "high"
+
+
+# -- Smart-home hub hint ----------------------------------------------
+
+HUB_ADDRESS = "fe80::53:a"
+HUB_MAC = "00:00:5E:00:53:0A"
+
+
+def _hub_ad(address: str = HUB_ADDRESS, **changes: object) -> RouterAdvertisement:
+    fields: dict = {
+        "address": address,
+        "prefixes": ("fd00:db8:a::/64",),
+        "routes": ("fd00:db8:b::/64",),
+        "default_route": False,
+        "rdnss": None,
+    }
+    fields.update(changes)
+    return RouterAdvertisement(**fields)
+
+
+def _routers_with(
+    routers: tuple[tuple[str, str | None], ...],
+    advertisements: tuple[RouterAdvertisement, ...],
+) -> Observation:
+    return Observation(
+        kind=IPV6_ROUTER,
+        value=ipv6_value(routers),
+        claimants=tuple(Claimant(ip=a, mac=m) for a, m in routers),
+        advertisements=advertisements,
+    )
+
+
+def _hub_routers(**changes: object) -> Observation:
+    return _routers_with(((HUB_ADDRESS, HUB_MAC),), (_hub_ad(**changes),))
+
+
+async def _detail(db: aiosqlite.Connection) -> dict:
+    row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+    return json.loads(row["detail"])
+
+
+class TestSmartHomeHubHint:
+    async def test_a_border_router_is_explained_not_suppressed(
+        self, monitor, db, published
+    ) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+
+        alerts = await _alerts(db, "security.rogue_ipv6_router")
+        assert len(alerts) == 1
+        # Severity and title are those of any new IPv6 router.
+        assert alerts[0]["severity"] == "high"
+        assert alerts[0]["title"] == (
+            f"IPv6 router {HUB_ADDRESS} appeared on a network that had none"
+        )
+        detail = json.loads(alerts[0]["detail"])
+        assert detail["likely_smart_home_hub"] is True
+        assert detail["router_advertisements"] == [
+            {
+                "address": HUB_ADDRESS,
+                "prefixes": ["fd00:db8:a::/64"],
+                "routes": ["fd00:db8:b::/64"],
+                "default_route": False,
+                "rdnss": None,
+                "likely_smart_home_hub": True,
+            }
+        ]
+        # The observed value, and so what This was me pins, is unchanged.
+        assert detail["observed"] == ipv6_value([(HUB_ADDRESS, HUB_MAC)])
+
+        event = _new_events(published, "security.rogue_ipv6_router")[0]
+        assert event["payload"]["detail"]["likely_smart_home_hub"] is True
+        assert "smart-home hub" in event["payload"]["summary"]
+
+    async def test_a_router_offering_a_default_route_is_not_a_hub(self, monitor, db) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers(default_route=True))
+
+        detail = await _detail(db)
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["router_advertisements"][0]["likely_smart_home_hub"] is False
+
+    async def test_no_advertisement_detail_is_no_hint(self, monitor, db, published) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_routers((HUB_ADDRESS, HUB_MAC)))
+
+        detail = await _detail(db)
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["router_advertisements"] == []
+        event = _new_events(published, "security.rogue_ipv6_router")[0]
+        assert "smart-home hub" not in event["payload"]["summary"]
+
+    async def test_every_new_router_must_look_like_a_hub(self, monitor, db) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(
+            _routers_with(
+                ((HUB_ADDRESS, HUB_MAC), ("fe80::66", ATTACKER_MAC)),
+                (_hub_ad(), _hub_ad("fe80::66", default_route=True)),
+            )
+        )
+
+        detail = await _detail(db)
+        assert detail["likely_smart_home_hub"] is False
+        assert [ad["likely_smart_home_hub"] for ad in detail["router_advertisements"]] == [
+            True,
+            False,
+        ]
+
+    async def test_only_new_routers_are_described(self, monitor, db) -> None:
+        await monitor.evaluate(_routers(("fe80::1", ROUTER_MAC)))
+        await monitor.evaluate(
+            _routers_with(
+                (("fe80::1", ROUTER_MAC), (HUB_ADDRESS, HUB_MAC)),
+                (_hub_ad("fe80::1", default_route=True), _hub_ad()),
+            )
+        )
+
+        detail = await _detail(db)
+        assert detail["likely_smart_home_hub"] is True
+        assert [ad["address"] for ad in detail["router_advertisements"]] == [HUB_ADDRESS]
+
+    async def test_a_resolver_change_from_the_same_device_withholds_the_hint(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns(GATEWAY_IP, HUB_ADDRESS, macs={HUB_ADDRESS: HUB_MAC}))
+
+        await monitor.evaluate(_hub_routers())
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["severity"] == "critical"
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["router_advertisements"][0]["likely_smart_home_hub"] is True
+
+    async def test_a_later_resolver_change_from_the_same_device_withdraws_the_hint(
+        self, monitor, db, published
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+        router_id = (await _alerts(db, "security.rogue_ipv6_router"))[0]["id"]
+        await db.execute("UPDATE home_alerts SET read_at = 'x' WHERE id = ?", (router_id,))
+        await db.commit()
+
+        await monitor.evaluate(_dns(GATEWAY_IP, HUB_ADDRESS, macs={HUB_ADDRESS: HUB_MAC}))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["smart_home_hub_withdrawn"] == "dns_resolver"
+        assert row["read_at"] is None
+        withdrawn = [
+            e
+            for e in published
+            if e["event_type"] == "alert.updated" and e["payload"]["id"] == router_id
+        ]
+        assert withdrawn[-1]["payload"]["detail"]["likely_smart_home_hub"] is False
+
+    async def test_losing_the_hint_reactivates_the_alert(self, monitor, db, published) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+        router_id = (await _alerts(db, "security.rogue_ipv6_router"))[0]["id"]
+        await db.execute(
+            "UPDATE home_alerts SET read_at = 'x', actioned_at = 'x' WHERE id = ?", (router_id,)
+        )
+        await db.commit()
+
+        # The same advertisement again changes nothing.
+        await monitor.evaluate(_hub_routers())
+        assert (await _alerts(db, "security.rogue_ipv6_router"))[0]["read_at"] == "x"
+
+        # The same router now offers itself as the default router.
+        await monitor.evaluate(_hub_routers(default_route=True))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["read_at"] is None
+        assert row["actioned_at"] is None
+        assert json.loads(row["detail"])["likely_smart_home_hub"] is False
+        assert published[-1]["event_type"] == "alert.updated"
+
+    async def test_accepting_a_hub_pins_only_its_address(self, monitor, db) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+
+        result = await monitor.accept(
+            IPV6_ROUTER, ipv6_value([(HUB_ADDRESS, HUB_MAC)]), accepted_by="client"
+        )
+
+        assert result.resolved_alert_id is not None
+        pin = await _active_pin(db, IPV6_ROUTER)
+        assert json.loads(pin["value"]) == ipv6_value([(HUB_ADDRESS, HUB_MAC)])
 
 
 # -- Migration --------------------------------------------------------
