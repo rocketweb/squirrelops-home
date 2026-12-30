@@ -937,6 +937,124 @@ class TestSmartHomeHubHint:
         detail = json.loads(row["detail"])
         assert detail["likely_smart_home_hub"] is False
         assert detail["router_advertisements"][0]["likely_smart_home_hub"] is True
+        # Never shown on this alert, so there is nothing to take back.
+        assert detail["smart_home_hub_ruled_out"] == "dns_resolver"
+        assert "smart_home_hub_withdrawn" not in detail
+        assert row["title"] == f"IPv6 router {HUB_ADDRESS} appeared on a network that had none"
+
+    async def test_an_escalated_alert_never_gains_the_hint(self, db, event_bus) -> None:
+        now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        changed = _dns(GATEWAY_IP, HUB_ADDRESS, macs={HUB_ADDRESS: HUB_MAC})
+        await monitor.evaluate(changed)
+        await monitor.evaluate(_hub_routers(rdnss=False))
+
+        # The resolver change is accepted and the incident window passes.
+        await monitor.accept(DNS_RESOLVER, changed.value, accepted_by="client")
+        now[0] += timedelta(hours=1)
+        # A second hub joins: the router set changes, so the alert is rewritten.
+        await monitor.evaluate(
+            _routers_with(
+                ((HUB_ADDRESS, HUB_MAC), ("fe80::53:b", "00:00:5E:00:53:0B")),
+                (_hub_ad(rdnss=False), _hub_ad("fe80::53:b", rdnss=False)),
+            )
+        )
+
+        detail = await _detail(db)
+        assert len(detail["router_advertisements"]) == 2
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["smart_home_hub_ruled_out"] == "dns_resolver"
+
+    async def test_an_open_dns_alert_withholds_a_hint_that_cannot_see_dns_options(
+        self, monitor, db
+    ) -> None:
+        # macOS cannot tell which router named a resolver, so any unaccepted
+        # resolver change stands in for it, whichever device answers there.
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns(GATEWAY_IP, ATTACKER_IP, macs={ATTACKER_IP: ATTACKER_MAC}))
+
+        await monitor.evaluate(_hub_routers(rdnss=None))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["severity"] == "high"
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert "smart_home_hub_withdrawn" not in detail
+
+    async def test_an_open_dns_alert_from_another_device_leaves_a_hint_that_saw_no_dns_options(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns(GATEWAY_IP, ATTACKER_IP, macs={ATTACKER_IP: ATTACKER_MAC}))
+
+        await monitor.evaluate(_hub_routers(rdnss=False))
+
+        assert (await _detail(db))["likely_smart_home_hub"] is True
+
+    async def test_a_later_resolver_change_from_any_device_withdraws_a_hint_that_cannot_see_dns(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers(rdnss=None))
+
+        await monitor.evaluate(_dns(GATEWAY_IP, ATTACKER_IP, macs={ATTACKER_IP: ATTACKER_MAC}))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["smart_home_hub_withdrawn"] == "dns_resolver"
+        assert row["title"].endswith(": smart-home hub note withdrawn")
+
+    async def test_a_later_resolver_change_from_another_device_leaves_a_hint_that_saw_no_dns(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers(rdnss=False))
+
+        await monitor.evaluate(_dns(GATEWAY_IP, ATTACKER_IP, macs={ATTACKER_IP: ATTACKER_MAC}))
+
+        detail = await _detail(db)
+        assert detail["likely_smart_home_hub"] is True
+        assert "smart_home_hub_withdrawn" not in detail
+
+    async def test_a_resolver_change_from_the_same_device_withdraws_after_the_incident_window(
+        self, db, event_bus
+    ) -> None:
+        now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers(rdnss=False))
+
+        now[0] += timedelta(hours=6)
+        await monitor.evaluate(_dns(GATEWAY_IP, HUB_ADDRESS, macs={HUB_ADDRESS: HUB_MAC}))
+
+        detail = await _detail(db)
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["smart_home_hub_withdrawn"] == "dns_resolver"
+
+    async def test_a_hub_that_joins_long_after_an_open_resolver_change_from_it_gets_no_hint(
+        self, db, event_bus
+    ) -> None:
+        now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns(GATEWAY_IP, HUB_ADDRESS, macs={HUB_ADDRESS: HUB_MAC}))
+
+        now[0] += timedelta(hours=6)
+        await monitor.evaluate(_hub_routers(rdnss=False))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        # Outside the incident window the alert is not escalated.
+        assert row["severity"] == "high"
+        assert json.loads(row["detail"])["likely_smart_home_hub"] is False
 
     async def test_a_later_resolver_change_from_the_same_device_withdraws_the_hint(
         self, monitor, db, published
@@ -955,12 +1073,17 @@ class TestSmartHomeHubHint:
         assert detail["likely_smart_home_hub"] is False
         assert detail["smart_home_hub_withdrawn"] == "dns_resolver"
         assert row["read_at"] is None
+        # The dispatcher notifies again only when the title or severity
+        # changes, so taking the note back has to change the title.
+        title = f"IPv6 router {HUB_ADDRESS} appeared on a network that had none: smart-home hub note withdrawn"
+        assert row["title"] == title
         withdrawn = [
             e
             for e in published
             if e["event_type"] == "alert.updated" and e["payload"]["id"] == router_id
         ]
         assert withdrawn[-1]["payload"]["detail"]["likely_smart_home_hub"] is False
+        assert withdrawn[-1]["payload"]["title"] == title
 
     async def test_losing_the_hint_reactivates_the_alert(self, monitor, db, published) -> None:
         await monitor.evaluate(_routers())
@@ -981,8 +1104,83 @@ class TestSmartHomeHubHint:
         row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
         assert row["read_at"] is None
         assert row["actioned_at"] is None
-        assert json.loads(row["detail"])["likely_smart_home_hub"] is False
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["smart_home_hub_withdrawn"] == "advertisement"
+        title = f"IPv6 router {HUB_ADDRESS} appeared on a network that had none: smart-home hub note withdrawn"
+        assert row["title"] == title
         assert published[-1]["event_type"] == "alert.updated"
+        assert published[-1]["payload"]["title"] == title
+        assert "no longer" in published[-1]["payload"]["summary"]
+
+    async def test_a_withdrawn_hint_stays_withdrawn(self, monitor, db, published) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+        await monitor.evaluate(_hub_routers(default_route=True))
+        # Reading the alert also lets the bus deliver its event.
+        assert (await _detail(db))["smart_home_hub_withdrawn"] == "advertisement"
+        events = len(published)
+
+        # Advertising like a hub again changes nothing and notifies nobody.
+        await monitor.evaluate(_hub_routers())
+        assert (await _detail(db))["smart_home_hub_withdrawn"] == "advertisement"
+        assert len(published) == events
+
+        # A second router joins: the title changes, and still says so.
+        await monitor.evaluate(
+            _routers_with(
+                ((HUB_ADDRESS, HUB_MAC), ("fe80::53:b", "00:00:5E:00:53:0B")),
+                (_hub_ad(), _hub_ad("fe80::53:b")),
+            )
+        )
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert detail["smart_home_hub_withdrawn"] == "advertisement"
+        assert row["title"] == (
+            "2 IPv6 routers appeared on a network that had none: smart-home hub note withdrawn"
+        )
+
+    async def test_a_hint_the_sensor_can_no_longer_check_is_dropped_without_a_new_title(
+        self, monitor, db, published
+    ) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+        title = (await _alerts(db, "security.rogue_ipv6_router"))[0]["title"]
+
+        # The sensor could not read what the router announces this time.
+        await monitor.evaluate(_routers((HUB_ADDRESS, HUB_MAC)))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert "smart_home_hub_withdrawn" not in detail
+        assert row["title"] == title
+
+        # It can read it again, and the router now offers a default route.
+        # The note was shown on this alert, so it is taken back out loud.
+        await monitor.evaluate(_hub_routers(default_route=True))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert json.loads(row["detail"])["smart_home_hub_withdrawn"] == "advertisement"
+        assert row["title"] == title + ": smart-home hub note withdrawn"
+        assert published[-1]["payload"]["title"] == title + ": smart-home hub note withdrawn"
+
+    async def test_a_hub_that_stops_announcing_its_route_is_not_reported_as_changed(
+        self, monitor, db
+    ) -> None:
+        # An unplugged hub's route expires before its router entry does.
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_hub_routers())
+        title = (await _alerts(db, "security.rogue_ipv6_router"))[0]["title"]
+
+        await monitor.evaluate(_hub_routers(routes=()))
+
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        assert detail["likely_smart_home_hub"] is False
+        assert "smart_home_hub_withdrawn" not in detail
+        assert row["title"] == title
 
     async def test_accepting_a_hub_pins_only_its_address(self, monitor, db) -> None:
         await monitor.evaluate(_routers())

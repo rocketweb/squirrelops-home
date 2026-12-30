@@ -11,6 +11,9 @@ Fixtures use documentation-style values only: ULA prefixes under fd00:db8::,
 
 from __future__ import annotations
 
+import ipaddress
+import struct
+
 import pytest
 
 from squirrelops_home_sensor.security.network_identity import (
@@ -20,6 +23,8 @@ from squirrelops_home_sensor.security.network_identity import (
     macos_router_advertisements,
     parse_ndp_prefixes,
     parse_netstat_inet6_routes,
+    parse_sysctl_default_routers,
+    smart_home_hub_verdict,
     snapshot_from_sidecar,
 )
 
@@ -76,6 +81,52 @@ fe80::53:a%en0 if=en0, flags=, pref=medium, expire=1h58m
 fe80::%utun4 if=utun4, flags=IST, pref=medium, expire=Never
 """
 
+EN0 = 6
+UTUN4 = 9
+# stateflags of a kernel default-router record (netinet6/nd6.h).
+INSTALLED = 0x01
+INELIGIBLE = 0x10
+
+
+def _drlist(*records: tuple[str, int, int]) -> str:
+    """``sysctl -x net.inet6.icmp6.nd6_drlist`` for (address, if_index, stateflags).
+
+    Each record is a 48-byte ``struct in6_defrouter``: a sockaddr_in6, the
+    advertisement's flags, the kernel's state flags, the router lifetime, an
+    expiry time and the interface index.
+    """
+    raw = b"".join(
+        struct.pack(
+            "<BBHI16sIBBHQH6x",
+            28,
+            30,
+            0,
+            0,
+            ipaddress.IPv6Address(address).packed,
+            index,
+            0,
+            state,
+            7200 if state & INELIGIBLE else 1800,
+            0,
+            index,
+        )
+        for address, index, state in records
+    )
+    return (
+        "net.inet6.icmp6.nd6_drlist: Format:S,in6_defrouter "
+        f"Length:{len(raw)} Dump:0x{raw.hex()}\n"
+    )
+
+
+# The real router offers itself as the default router and is installed. The
+# hub's advertisement had a router lifetime of zero, so the kernel keeps it
+# as an entry that is never eligible to be the default router.
+SYSCTL_DRLIST = _drlist(
+    ("fe80::1", EN0, INSTALLED),
+    ("fe80::53:a", EN0, INELIGIBLE),
+    ("fe80::", UTUN4, 0x07),
+)
+
 NDP_AN = """\
 Neighbor                             Linklayer Address  Netif Expire    St Flgs Prbs
 fe80::1%en0                          0:0:5e:0:53:1        en0 23h59m58s S  R
@@ -123,6 +174,42 @@ class TestNetstatRoutes:
     def test_no_routes_on_the_interface_is_empty(self) -> None:
         assert parse_netstat_inet6_routes(NETSTAT_RN, "en9") == []
 
+    def test_a_host_route_through_a_router_is_a_128_route(self) -> None:
+        # A Route Information Option for one address, or a redirect, shows
+        # as a host route. It is a route the router attracts all the same.
+        text = NETSTAT_RN + (
+            "2001:db8:9::5                                         "
+            "fe80::53:a%en0                                        UGH                   en0\n"
+        )
+        assert parse_netstat_inet6_routes(text, "en0") == [
+            ("default", ROUTER),
+            ("fd00:db8:b::/64", HUB),
+            ("2001:db8:9::5/128", HUB),
+        ]
+
+    def test_a_host_route_inside_the_routers_own_route_is_not_another_route(self) -> None:
+        # Using a route clones a host route under it, through the same router.
+        text = NETSTAT_RN + (
+            "fd00:db8:b::17                                        "
+            "fe80::53:a%en0                                        UGHW                  en0\n"
+            "2001:db8:7::9                                         "
+            "fe80::1%en0                                           UGHW                  en0\n"
+        )
+        assert parse_netstat_inet6_routes(text, "en0") == [
+            ("default", ROUTER),
+            ("fd00:db8:b::/64", HUB),
+        ]
+
+    def test_a_host_route_inside_another_routers_route_still_counts(self) -> None:
+        text = NETSTAT_RN.replace(
+            "fd00:db8:b::/64                                       fe80::53:a%en0",
+            "fd00:db8:b::/64                                       fe80::53:b%en0",
+        ) + (
+            "fd00:db8:b::17                                        "
+            "fe80::53:a%en0                                        UGH                   en0\n"
+        )
+        assert ("fd00:db8:b::17/128", HUB) in (parse_netstat_inet6_routes(text, "en0") or [])
+
     @pytest.mark.parametrize(
         "text",
         [
@@ -134,6 +221,37 @@ class TestNetstatRoutes:
     )
     def test_unparseable_is_none(self, text: str) -> None:
         assert parse_netstat_inet6_routes(text, "en0") is None
+
+
+class TestSysctlDefaultRouters:
+    def test_whether_each_router_offers_a_default_route(self) -> None:
+        assert parse_sysctl_default_routers(SYSCTL_DRLIST, EN0) == {ROUTER: True, HUB: False}
+
+    def test_other_interface(self) -> None:
+        assert parse_sysctl_default_routers(SYSCTL_DRLIST, UTUN4) == {"fe80::": True}
+
+    def test_an_eligible_router_that_is_not_installed_still_offers(self) -> None:
+        # A second default router waits its turn: it is in the list, not in
+        # the routing table.
+        text = _drlist(("fe80::1", EN0, INSTALLED), ("fe80::66", EN0, 0))
+        assert parse_sysctl_default_routers(text, EN0) == {ROUTER: True, "fe80::66": True}
+
+    def test_an_empty_list(self) -> None:
+        assert parse_sysctl_default_routers(_drlist(), EN0) == {}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "net.inet6.icmp6.nd6_drlist: Format:S,in6_defrouter Length:48 Dump:0x00",
+            SYSCTL_DRLIST.replace("in6_defrouter", "in6_defrouter_v2"),
+            SYSCTL_DRLIST.replace("Dump:0x1c1e", "Dump:0x1c02"),
+            SYSCTL_DRLIST.strip() + "00\n",
+            _drlist(("fe80::53:a", EN0, INELIGIBLE), ("fe80::53:a", EN0, 0)),
+        ],
+    )
+    def test_unparseable_is_none(self, text: str) -> None:
+        assert parse_sysctl_default_routers(text, EN0) is None
 
 
 def _hub(**changes: object) -> RouterAdvertisement:
@@ -181,6 +299,32 @@ class TestClassification:
     def test_anything_else_is_not_a_hub(self, changes: dict) -> None:
         assert not looks_like_smart_home_hub(_hub(**changes))
 
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"default_route": True},
+            {"rdnss": True},
+            {"routes": ("fd00:db8:b::/48",)},
+            {"routes": ("2001:db8:b::/64",)},
+            {"routes": ("fd00:db8:b::/64", "2001:db8:9::5/128")},
+            {"prefixes": ("2001:db8:1::/64",)},
+            # What a hub never announces outweighs what the source cannot see.
+            {"default_route": None, "prefixes": ("2001:db8:1::/64",)},
+            {"routes": (), "default_route": True},
+        ],
+    )
+    def test_announcing_what_a_hub_never_does_is_definitely_not_a_hub(self, changes: dict) -> None:
+        assert smart_home_hub_verdict(_hub(**changes)) is False
+
+    @pytest.mark.parametrize("changes", [{"default_route": None}, {"routes": ()}])
+    def test_too_little_to_go_on_is_no_verdict(self, changes: dict) -> None:
+        assert smart_home_hub_verdict(_hub(**changes)) is None
+        assert not looks_like_smart_home_hub(_hub(**changes))
+
+    def test_a_border_router_is_a_hub_by_verdict(self) -> None:
+        assert smart_home_hub_verdict(_hub()) is True
+        assert smart_home_hub_verdict(_hub(rdnss=None)) is True
+
     def test_as_dict(self) -> None:
         assert _hub().as_dict() == {
             "address": HUB,
@@ -198,7 +342,8 @@ class TestMacOSAdvertisements:
         routes = parse_netstat_inet6_routes(NETSTAT_RN, "en0")
         assert prefixes is not None and routes is not None
 
-        advertisements = macos_router_advertisements([ROUTER, HUB], prefixes, routes)
+        offers = parse_sysctl_default_routers(SYSCTL_DRLIST, EN0)
+        advertisements = macos_router_advertisements([ROUTER, HUB], prefixes, routes, offers)
 
         assert advertisements == (
             RouterAdvertisement(
@@ -219,12 +364,52 @@ class TestMacOSAdvertisements:
         assert not looks_like_smart_home_hub(advertisements[0])
         assert looks_like_smart_home_hub(advertisements[1])
 
+    def test_a_default_router_that_is_not_installed_is_not_a_hub(self) -> None:
+        # Another router holds the default route. This one offers itself too,
+        # with a ULA prefix and route like a hub's, and takes over when the
+        # first one goes away.
+        prefixes = parse_ndp_prefixes(NDP_PN, "en0")
+        routes = parse_netstat_inet6_routes(NETSTAT_RN, "en0")
+        offers = parse_sysctl_default_routers(
+            _drlist(("fe80::1", EN0, INSTALLED), ("fe80::53:a", EN0, 0)), EN0
+        )
+        assert prefixes is not None and routes is not None
+
+        hub = macos_router_advertisements([HUB], prefixes, routes, offers)[0]
+
+        assert hub.default_route is True
+        assert not looks_like_smart_home_hub(hub)
+
+    @pytest.mark.parametrize("offers", [None, {}, {ROUTER: True}])
+    def test_without_the_kernels_record_the_default_route_is_unknown(
+        self, offers: dict[str, bool] | None
+    ) -> None:
+        # No default route through a router does not mean it offers none.
+        prefixes = parse_ndp_prefixes(NDP_PN, "en0")
+        routes = parse_netstat_inet6_routes(NETSTAT_RN, "en0")
+        assert prefixes is not None and routes is not None
+
+        hub = macos_router_advertisements([HUB], prefixes, routes, offers)[0]
+
+        assert hub.default_route is None
+        assert not looks_like_smart_home_hub(hub)
+
+    def test_an_installed_default_route_outranks_the_kernels_record(self) -> None:
+        prefixes = parse_ndp_prefixes(NDP_PN, "en0")
+        routes = parse_netstat_inet6_routes(NETSTAT_RN, "en0")
+        assert prefixes is not None and routes is not None
+
+        router = macos_router_advertisements([ROUTER], prefixes, routes, {ROUTER: False})[0]
+
+        assert router.default_route is True
+
     async def test_observer_attaches_advertisements(self) -> None:
         outputs = {
             "ndp -rn": NDP_RN,
             "ndp -an": NDP_AN,
             "ndp -pn": NDP_PN,
             "netstat": NETSTAT_RN,
+            "sysctl": SYSCTL_DRLIST,
         }
         calls: list[list[str]] = []
 
@@ -234,12 +419,17 @@ class TestMacOSAdvertisements:
             return outputs.get(key)
 
         observer = MacOSHostObserver(
-            interface="en0", subnet="192.0.2.0/24", fallback_gateway_ip=None, runner=runner
+            interface="en0",
+            subnet="192.0.2.0/24",
+            fallback_gateway_ip=None,
+            runner=runner,
+            interface_index=EN0,
         )
         snapshot = await observer.observe({})
 
         assert ["netstat", "-rnW", "-f", "inet6"] in calls
         assert ["ndp", "-pn"] in calls
+        assert ["sysctl", "-x", "net.inet6.icmp6.nd6_drlist"] in calls
         # The pinned value is unchanged: addresses and MACs only.
         assert snapshot.ipv6.value == {
             "routers": [
@@ -257,6 +447,7 @@ class TestMacOSAdvertisements:
             "ndp -an": NDP_AN,
             "ndp -pn": NDP_PN,
             "netstat": NETSTAT_RN,
+            "sysctl": SYSCTL_DRLIST,
         }
         outputs[failing] = "garbage that does not parse\n"
 
@@ -265,12 +456,46 @@ class TestMacOSAdvertisements:
             return outputs.get(key)
 
         observer = MacOSHostObserver(
-            interface="en0", subnet="192.0.2.0/24", fallback_gateway_ip=None, runner=runner
+            interface="en0",
+            subnet="192.0.2.0/24",
+            fallback_gateway_ip=None,
+            runner=runner,
+            interface_index=EN0,
         )
         snapshot = await observer.observe({})
 
         assert snapshot.ipv6.known
         assert snapshot.ipv6.advertisements == ()
+
+    @pytest.mark.parametrize("drlist", [None, "garbage that does not parse\n"])
+    async def test_without_the_kernels_router_list_no_router_looks_like_a_hub(
+        self, drlist: str | None
+    ) -> None:
+        outputs = {
+            "ndp -rn": NDP_RN,
+            "ndp -an": NDP_AN,
+            "ndp -pn": NDP_PN,
+            "netstat": NETSTAT_RN,
+            "sysctl": drlist,
+        }
+
+        async def runner(argv: list[str]) -> str | None:
+            key = f"ndp {argv[1]}" if argv[0] == "ndp" else argv[0]
+            return outputs.get(key)
+
+        observer = MacOSHostObserver(
+            interface="en0",
+            subnet="192.0.2.0/24",
+            fallback_gateway_ip=None,
+            runner=runner,
+            interface_index=EN0,
+        )
+        snapshot = await observer.observe({})
+
+        assert snapshot.ipv6.known
+        hub = next(ad for ad in snapshot.ipv6.advertisements if ad.address == HUB)
+        assert hub.default_route is None
+        assert not looks_like_smart_home_hub(hub)
 
 
 class TestSidecarAdvertisements:

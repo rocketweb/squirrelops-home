@@ -42,6 +42,8 @@ import ipaddress
 import json
 import logging
 import re
+import socket
+import struct
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -217,27 +219,38 @@ def _is_ula(prefix: str) -> bool:
     return network.subnet_of(_ULA)
 
 
-def looks_like_smart_home_hub(advertisement: RouterAdvertisement) -> bool:
-    """True when a router advertises like a Matter/Thread border router.
+def smart_home_hub_verdict(advertisement: RouterAdvertisement) -> bool | None:
+    """Whether a router advertises like a Matter/Thread border router.
 
     A border router (an Echo, Apple TV, HomePod or Nest hub) announces a
     route to its Thread mesh's ULA /64 and, when the network has no usable
     prefix, a ULA on-link prefix. It does not offer itself as the default
-    router or name DNS resolvers. Anything beyond that, or anything the
-    source could not see, is not a hub.
+    router or name DNS resolvers.
+
+    True when the advertisement is that and nothing more. False when it
+    announces something a border router never does: a default route, DNS
+    resolvers, a prefix that is not ULA, or a route that is not a ULA /64.
+    None when there is too little to go on: the source could not tell
+    whether the router offers a default route, or it announces no route.
+    What a hub never announces outweighs what the source could not see.
     """
-    if advertisement.default_route is not False:
-        return False
-    if advertisement.rdnss:
-        return False
-    if not advertisement.routes:
+    if advertisement.default_route is True or advertisement.rdnss is True:
         return False
     for route in advertisement.routes:
         if not _is_ula(route):
             return False
         if ipaddress.IPv6Network(route).prefixlen != _THREAD_PREFIX_LENGTH:
             return False
-    return all(_is_ula(prefix) for prefix in advertisement.prefixes)
+    if not all(_is_ula(prefix) for prefix in advertisement.prefixes):
+        return False
+    if advertisement.default_route is None or not advertisement.routes:
+        return None
+    return True
+
+
+def looks_like_smart_home_hub(advertisement: RouterAdvertisement) -> bool:
+    """True only when the advertisement is positively a border router's."""
+    return smart_home_hub_verdict(advertisement) is True
 
 
 def _canonical_prefix(raw: str) -> str:
@@ -821,7 +834,13 @@ def parse_netstat_inet6_routes(text: str, interface: str) -> list[tuple[str, str
     Returns (destination, router) pairs, where destination is ``default`` or
     a prefix, and router is the link-local gateway address without its zone.
     Routes to a link (``link#n``) or a link-layer address are not through a
-    router and are skipped, as are host routes.
+    router and are skipped.
+
+    A host route through a router is reported as a ``/128`` prefix: a Route
+    Information Option for a single address, or a redirect, attracts traffic
+    like any other route. The exception is a host route that lies inside a
+    route through the same router. The kernel clones those when the wider
+    route is used, and they send nothing anywhere new.
     """
     lines = text.splitlines()
     header = next(
@@ -830,7 +849,8 @@ def parse_netstat_inet6_routes(text: str, interface: str) -> list[tuple[str, str
     )
     if header is None:
         return None
-    routes: list[tuple[str, str]] = []
+    # (destination, router, host address for a host route)
+    found: list[tuple[str, str, ipaddress.IPv6Address | None]] = []
     for line in lines[header + 1 :]:
         fields = line.split()
         if not fields:
@@ -844,6 +864,7 @@ def parse_netstat_inet6_routes(text: str, interface: str) -> list[tuple[str, str
             router = ipaddress.IPv6Address(gateway.split("%", 1)[0])
         except ValueError:
             continue
+        host: ipaddress.IPv6Address | None = None
         if destination == "default":
             target = "default"
         elif "/" in destination:
@@ -852,20 +873,114 @@ def parse_netstat_inet6_routes(text: str, interface: str) -> list[tuple[str, str
             except ValueError:
                 return None
         else:
+            try:
+                host = ipaddress.IPv6Address(destination.split("%", 1)[0])
+            except ValueError:
+                return None
+            target = f"{host.compressed}/128"
+        found.append((target, router.compressed, host))
+
+    def covered(host: ipaddress.IPv6Address, router: str) -> bool:
+        return any(
+            other_host is None
+            and other_router == router
+            and (target == "default" or host in ipaddress.IPv6Network(target))
+            for target, other_router, other_host in found
+        )
+
+    return [
+        (target, router)
+        for target, router, host in found
+        if host is None or not covered(host, router)
+    ]
+
+
+# ``struct in6_defrouter`` as a 64-bit kernel reports it (netinet6/nd6.h): a
+# sockaddr_in6, the advertisement's flags, the kernel's state flags, the
+# router lifetime, an expiry time and the interface index, padded to 48 bytes.
+_DEFROUTER_RECORD = struct.Struct("<BBHI16sIBBHQH6x")
+_AF_INET6_DARWIN = 30
+# The kernel sets this on a router whose advertisement had a router lifetime
+# of zero. It keeps the entry, never selects it as the default router, and
+# ``ndp -rn`` lists it like any other.
+_NDDRF_INELIGIBLE = 0x10
+_SYSCTL_DRLIST_RE = re.compile(
+    r"^net\.inet6\.icmp6\.nd6_drlist: Format:S,in6_defrouter "
+    r"Length:(?P<length>\d+) Dump:0x(?P<dump>(?:[0-9a-fA-F]{2})*)$"
+)
+_MAX_DEFROUTER_RECORDS = 256
+
+
+def parse_sysctl_default_routers(text: str, interface_index: int) -> dict[str, bool] | None:
+    """Parse ``sysctl -x net.inet6.icmp6.nd6_drlist`` for one interface.
+
+    Returns router address -> whether the router offers itself as a default
+    router. False means its advertisement had a router lifetime of zero,
+    which the kernel records as an entry ineligible for default router
+    selection. ``ndp -rn`` prints the same list without that flag. None if
+    the output is not the record layout this parser knows.
+    """
+    match = _SYSCTL_DRLIST_RE.match(text.strip())
+    if match is None:
+        return None
+    raw = bytes.fromhex(match["dump"])
+    size = _DEFROUTER_RECORD.size
+    if len(raw) != int(match["length"]) or len(raw) % size:
+        return None
+    if len(raw) // size > _MAX_DEFROUTER_RECORDS:
+        return None
+    routers: dict[str, bool] = {}
+    for offset in range(0, len(raw), size):
+        (
+            sa_len,
+            family,
+            _port,
+            _flowinfo,
+            packed,
+            _scope,
+            _ra_flags,
+            state,
+            _lifetime,
+            _expire,
+            index,
+        ) = _DEFROUTER_RECORD.unpack_from(raw, offset)
+        if sa_len != 28 or family != _AF_INET6_DARWIN:
+            return None
+        if index != interface_index:
             continue
-        routes.append((target, router.compressed))
-    return routes
+        address = ipaddress.IPv6Address(packed).compressed
+        offers = not state & _NDDRF_INELIGIBLE
+        # Two records for one router that disagree are not a known answer.
+        if routers.setdefault(address, offers) != offers:
+            return None
+    return routers
 
 
 def macos_router_advertisements(
     routers: Sequence[str],
     prefixes: Mapping[str, Sequence[str]],
     routes: Sequence[tuple[str, str]],
+    offers_default: Mapping[str, bool] | None,
 ) -> tuple[RouterAdvertisement, ...]:
     """What each default-list router advertises, rebuilt from kernel state.
 
+    ``offers_default`` is the kernel's own record of whether each router's
+    advertisement offered a default route (``parse_sysctl_default_routers``).
+    A router with no default route in the routing table may still offer one:
+    the kernel installs one default router per interface and keeps the rest
+    waiting. So without the kernel's record for a router, ``default_route``
+    is None, not False.
+
     macOS keeps no per-router record of DNS options, so ``rdnss`` is None.
     """
+
+    def default_route(router: str) -> bool | None:
+        if any(destination == "default" and gateway == router for destination, gateway in routes):
+            return True
+        if offers_default is None:
+            return None
+        return offers_default.get(router)
+
     return tuple(
         RouterAdvertisement(
             address=router,
@@ -875,9 +990,7 @@ def macos_router_advertisements(
                 for destination, gateway in routes
                 if gateway == router and destination != "default"
             ),
-            default_route=any(
-                destination == "default" and gateway == router for destination, gateway in routes
-            ),
+            default_route=default_route(router),
             rdnss=None,
         )
         for router in routers
@@ -959,6 +1072,7 @@ class MacOSHostObserver:
         subnet: str,
         fallback_gateway_ip: str | None,
         runner: CommandRunner = run_trusted_command,
+        interface_index: int | None = None,
     ) -> None:
         if not _INTERFACE_RE.match(interface):
             raise ValueError(f"invalid interface name: {interface!r}")
@@ -966,6 +1080,17 @@ class MacOSHostObserver:
         self._subnet = ipaddress.IPv4Network(subnet, strict=False)
         self._fallback_gateway_ip = fallback_gateway_ip
         self._run = runner
+        # Tests name the index; the sensor asks the host on every scan,
+        # because an interface that goes away and comes back gets a new one.
+        self._interface_index = interface_index
+
+    def _index(self) -> int | None:
+        if self._interface_index is not None:
+            return self._interface_index
+        try:
+            return socket.if_nametoindex(self._interface)
+        except OSError:
+            return None
 
     async def observe(self, neighbors: Mapping[str, str]) -> HostSnapshot:
         (
@@ -976,6 +1101,7 @@ class MacOSHostObserver:
             ndp_out,
             prefixes_out,
             routes_out,
+            drlist_out,
         ) = await asyncio.gather(
             self._run(["route", "-n", "get", "-ifscope", self._interface, "default"]),
             self._run(["ipconfig", "getpacket", self._interface]),
@@ -984,6 +1110,7 @@ class MacOSHostObserver:
             self._run(["ndp", "-an"]),
             self._run(["ndp", "-pn"]),
             self._run(["netstat", "-rnW", "-f", "inet6"]),
+            self._run(["sysctl", "-x", "net.inet6.icmp6.nd6_drlist"]),
         )
         gateway_ip = self._gateway(route_out)
 
@@ -996,7 +1123,9 @@ class MacOSHostObserver:
             gateway_ip=gateway_ip,
             dhcp=self._dhcp(lease_out, lookup),
             dns=self._dns(dns_out, lookup),
-            ipv6=self._ipv6(routers_out, ndp_out, ndp_neighbors, prefixes_out, routes_out),
+            ipv6=self._ipv6(
+                routers_out, ndp_out, ndp_neighbors, prefixes_out, routes_out, drlist_out
+            ),
         )
 
     def _gateway(self, route_out: str | None) -> str | None:
@@ -1038,6 +1167,7 @@ class MacOSHostObserver:
         ndp_neighbors: Mapping[str, str | None] | None,
         prefixes_out: str | None = None,
         routes_out: str | None = None,
+        drlist_out: str | None = None,
     ) -> Observation:
         if routers_out is None or ndp_out is None or ndp_neighbors is None:
             return Observation.unknown(IPV6_ROUTER, "ndp failed or did not parse")
@@ -1049,16 +1179,22 @@ class MacOSHostObserver:
             kind=IPV6_ROUTER,
             value=ipv6_value(pairs),
             claimants=tuple(Claimant(ip=address, mac=mac) for address, mac in pairs),
-            advertisements=self._advertisements(routers, prefixes_out, routes_out),
+            advertisements=self._advertisements(routers, prefixes_out, routes_out, drlist_out),
         )
 
     def _advertisements(
-        self, routers: Sequence[str], prefixes_out: str | None, routes_out: str | None
+        self,
+        routers: Sequence[str],
+        prefixes_out: str | None,
+        routes_out: str | None,
+        drlist_out: str | None,
     ) -> tuple[RouterAdvertisement, ...]:
-        """What each router advertises; empty when either source failed.
+        """What each router advertises; empty when a table did not parse.
 
         The router list does not depend on these sources, so a failure here
-        only means the alert cannot say what the router looks like.
+        only means the alert cannot say what the router looks like. Without
+        the kernel's router list the tables are still reported, but no
+        router is known to offer no default route, so none looks like a hub.
         """
         prefixes = parse_ndp_prefixes(prefixes_out, self._interface) if prefixes_out else None
         routes = (
@@ -1068,7 +1204,15 @@ class MacOSHostObserver:
             if routers:
                 logger.debug("IPv6 router advertisement details unavailable")
             return ()
-        return macos_router_advertisements(routers, prefixes, routes)
+        index = self._index()
+        offers_default = (
+            parse_sysctl_default_routers(drlist_out, index)
+            if drlist_out is not None and index is not None
+            else None
+        )
+        if offers_default is None and routers:
+            logger.debug("Kernel IPv6 router list unavailable; default routes unknown")
+        return macos_router_advertisements(routers, prefixes, routes, offers_default)
 
 
 class SidecarHostObserver:
@@ -1623,10 +1767,6 @@ class NetworkIdentityMonitor:
             )
         if partner is not None:
             detail["escalated_with_alert_id"] = partner["id"]
-        if kind == IPV6_ROUTER:
-            detail.update(
-                _hub_detail(observation, difference, escalated=partner is not None)
-            )
         title = difference.title
 
         # The alert row and its event are one write transaction, which Clear
@@ -1637,10 +1777,37 @@ class NetworkIdentityMonitor:
             # they are how a rogue router redirects DNS.
             withdrawn: list[_PendingEvent] = []
             if kind == DNS_RESOLVER:
-                for row in partners:
+                # Also when the two changes are further apart than the
+                # incident window, and from any device when the router
+                # alert's source could not see DNS options.
+                rows = {row["id"]: row for row in partners}
+                router_alert = await self._open_alert(IPV6_ROUTER)
+                if router_alert is not None and _dns_change_conflicts_with_hub_note(
+                    _load_json(router_alert["detail"]), claimant_macs
+                ):
+                    rows[router_alert["id"]] = router_alert
+                for row in rows.values():
                     withdrawn += await self._withdraw_hub_hint(row, reason=kind)
 
             existing = await self._open_alert(kind)
+            previous = _load_json(existing["detail"]) if existing is not None else None
+            if kind == IPV6_ROUTER:
+                detail.update(
+                    _hub_detail(
+                        observation,
+                        difference,
+                        escalated=partner is not None,
+                        dns_conflict=await self._open_dns_change_conflicts(
+                            observation, difference, claimant_macs
+                        ),
+                        previous=previous if isinstance(previous, dict) else None,
+                    )
+                )
+                if "smart_home_hub_withdrawn" in detail:
+                    # The dispatcher notifies again only when the title or
+                    # severity changes. Taking the note back is worth a
+                    # second look, so it has to change the title.
+                    title += _HUB_NOTE_WITHDRAWN_TITLE
             if existing is None:
                 summary = _summary(kind, difference, claimants, detail)
                 cursor = await self._db.execute(
@@ -1693,13 +1860,10 @@ class NetworkIdentityMonitor:
                 ]
                 return await self._stage(transaction, withdrawn + events)
 
-            previous = _load_json(existing["detail"])
-            if isinstance(previous, dict):
-                _carry_hub_withdrawal(previous, detail)
             if (
                 isinstance(previous, dict)
                 and previous.get("observed") == observed
-                and not _hub_hint_lost(previous, detail)
+                and not _hub_note_taken_back(previous, detail)
             ):
                 # Same claim as last cycle. Nobody is notified again.
                 return await self._stage(transaction, withdrawn)
@@ -1765,12 +1929,20 @@ class NetworkIdentityMonitor:
         if not isinstance(detail, dict) or detail.get("likely_smart_home_hub") is not True:
             return []
         detail["likely_smart_home_hub"] = False
+        detail["smart_home_hub_note_shown"] = True
         detail["smart_home_hub_withdrawn"] = reason
+        # The title changes so that the dispatcher notifies again.
+        title = row["title"] + _HUB_NOTE_WITHDRAWN_TITLE
+        macs = detail.get("claimant_macs")
+        summary = _hub_summary(
+            row["title"], macs if isinstance(macs, list) and _is_str_list(macs) else [], detail
+        )
         await self._db.execute(
             """UPDATE home_alerts
-               SET detail = ?, read_at = NULL, actioned_at = NULL, action_note = NULL
+               SET title = ?, detail = ?,
+                   read_at = NULL, actioned_at = NULL, action_note = NULL
                WHERE id = ?""",
-            (json.dumps(detail, sort_keys=True), row["id"]),
+            (title, json.dumps(detail, sort_keys=True), row["id"]),
         )
         issue_key = ISSUE_KEY_FOR_KIND[IPV6_ROUTER]
         return [
@@ -1780,7 +1952,7 @@ class NetworkIdentityMonitor:
                     alert_id=row["id"],
                     alert_type=ALERT_TYPE_FOR_KIND[IPV6_ROUTER],
                     severity=row["severity"],
-                    title=row["title"],
+                    title=title,
                     source_ip=row["source_ip"],
                     source_mac=row["source_mac"],
                     created_at=row["created_at"],
@@ -1788,7 +1960,7 @@ class NetworkIdentityMonitor:
                     read_at=None,
                     actioned_at=None,
                     detail=detail,
-                    summary=None,
+                    summary=summary,
                     device_count=row["device_count"],
                     issue_key=issue_key,
                 ),
@@ -1798,6 +1970,31 @@ class NetworkIdentityMonitor:
                 is_new=False,
             )
         ]
+
+    async def _open_dns_change_conflicts(
+        self,
+        observation: Observation,
+        difference: Difference,
+        claimant_macs: Sequence[str],
+    ) -> bool:
+        """Whether an open DNS Changed alert rules out the smart-home hub note.
+
+        It does when it comes from a device behind one of the new routers,
+        however long ago: together they are how a rogue router redirects
+        DNS. It also does, from any device, when the source could not see
+        whether a new router names DNS resolvers (macOS): the resolver
+        change is then the only sign of it there is. Runs inside the
+        caller's alert transaction.
+        """
+        row = await self._open_alert(DNS_RESOLVER)
+        if row is None:
+            return False
+        new = set(difference.entries)
+        if any(ad.rdnss is None for ad in observation.advertisements if ad.address in new):
+            return True
+        detail = _load_json(row["detail"])
+        macs = detail.get("claimant_macs") if isinstance(detail, dict) else None
+        return isinstance(macs, list) and bool(set(macs) & set(claimant_macs))
 
     async def _resolve(self, kind: str, *, note: str) -> list[_PendingEvent]:
         alert_type = ALERT_TYPE_FOR_KIND[kind]
@@ -2029,49 +2226,132 @@ def _summary(
     if kind == GATEWAY:
         # Gateway titles already name the claiming MAC addresses.
         return f"{difference.title}. Do not auto-block: a replaced router has a new MAC."
-    macs = sorted({c.mac for c in claimants if c.mac})
+    return _hub_summary(difference.title, sorted({c.mac for c in claimants if c.mac}), detail)
+
+
+def _hub_summary(title: str, macs: Sequence[str], detail: Mapping[str, Any]) -> str:
     suffix = f" (MAC {', '.join(macs)})" if macs else ""
-    if detail.get("likely_smart_home_hub") is True:
+    if "smart_home_hub_withdrawn" in detail:
+        suffix += ". It first looked like a smart-home hub and no longer does"
+    elif detail.get("likely_smart_home_hub") is True:
         suffix += ". It looks like a smart-home hub (Matter/Thread border router)"
-    return f"{difference.title}{suffix}"
+    return f"{title}{suffix}"
+
+
+# Appended to the title of an alert whose smart-home hub note was shown and
+# then taken back.
+_HUB_NOTE_WITHDRAWN_TITLE = ": smart-home hub note withdrawn"
+# Why a note was taken back when the router's own advertisement changed. A
+# correlated resolver change records DNS_RESOLVER instead.
+_HUB_NOTE_ADVERTISEMENT_CHANGED = "advertisement"
 
 
 def _hub_detail(
-    observation: Observation, difference: Difference, *, escalated: bool
+    observation: Observation,
+    difference: Difference,
+    *,
+    escalated: bool,
+    dns_conflict: bool,
+    previous: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """The smart-home hub hint for a new-IPv6-router alert.
 
     ``router_advertisements`` describes each new router the source could
     see the advertisement of. ``likely_smart_home_hub`` is True only when
     every new router was seen and each looks like a Matter/Thread border
-    router, and the alert is not escalated by a resolver change from the
-    same device. It explains the alert; severity and title are unchanged.
+    router, and no resolver change stands against it (``escalated``: one
+    from the same device inside the incident window; ``dns_conflict``: see
+    ``_open_dns_change_conflicts``). It explains the alert; severity is
+    unchanged.
+
+    Three more fields last for the life of the alert, carried from
+    ``previous``, the alert's stored detail:
+
+    * ``smart_home_hub_note_shown``: the note has been shown on this alert.
+    * ``smart_home_hub_withdrawn``: it was shown and taken back, and why:
+      a resolver change, or a router that began to announce what a hub
+      never does. The title says so, which notifies again.
+    * ``smart_home_hub_ruled_out``: it was never shown and never will be,
+      because the alert was escalated by a resolver change.
+
+    A note that merely cannot be checked any more (the source failed, or
+    the router stopped announcing a route) is dropped without either.
     """
     new = set(difference.entries)
     seen = [ad for ad in observation.advertisements if ad.address in new]
-    entries = [ad.as_dict() for ad in seen]
+    verdicts = [smart_home_hub_verdict(ad) for ad in seen]
+    previous = previous or {}
+
+    def carried(key: str) -> str | None:
+        value = previous.get(key)
+        return value if isinstance(value, str) else None
+
+    withdrawn = carried("smart_home_hub_withdrawn")
+    ruled_out = carried("smart_home_hub_ruled_out")
+    shown = (
+        previous.get("smart_home_hub_note_shown") is True
+        or previous.get("likely_smart_home_hub") is True
+        or withdrawn is not None
+    )
+    if shown and withdrawn is None:
+        if escalated or dns_conflict:
+            withdrawn = DNS_RESOLVER
+        elif any(verdict is False for verdict in verdicts):
+            withdrawn = _HUB_NOTE_ADVERTISEMENT_CHANGED
+    if not shown and ruled_out is None and escalated:
+        ruled_out = DNS_RESOLVER
+
     likely = (
         not escalated
-        and bool(entries)
+        and not dns_conflict
+        and withdrawn is None
+        and ruled_out is None
+        and bool(seen)
         and {ad.address for ad in seen} == new
-        and all(entry["likely_smart_home_hub"] for entry in entries)
+        and all(verdict is True for verdict in verdicts)
     )
-    return {"likely_smart_home_hub": likely, "router_advertisements": entries}
+    detail: dict[str, Any] = {
+        "likely_smart_home_hub": likely,
+        "router_advertisements": [ad.as_dict() for ad in seen],
+    }
+    if shown or likely:
+        detail["smart_home_hub_note_shown"] = True
+    if withdrawn is not None:
+        detail["smart_home_hub_withdrawn"] = withdrawn
+    if ruled_out is not None:
+        detail["smart_home_hub_ruled_out"] = ruled_out
+    return detail
 
 
-def _hub_hint_lost(previous: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
-    """The router looked like a hub and no longer does: worth a second look."""
-    return previous.get("likely_smart_home_hub") is True and (
+def _hub_note_taken_back(previous: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+    """The note was showing and is not now, or has just been withdrawn."""
+    dropped = previous.get("likely_smart_home_hub") is True and (
         detail.get("likely_smart_home_hub") is not True
     )
+    withdrawn_now = (
+        "smart_home_hub_withdrawn" in detail and "smart_home_hub_withdrawn" not in previous
+    )
+    return dropped or withdrawn_now
 
 
-def _carry_hub_withdrawal(previous: Mapping[str, Any], detail: dict[str, Any]) -> None:
-    """A hint withdrawn by a correlated change stays withdrawn for the alert."""
-    reason = previous.get("smart_home_hub_withdrawn")
-    if isinstance(reason, str) and "likely_smart_home_hub" in detail:
-        detail["likely_smart_home_hub"] = False
-        detail["smart_home_hub_withdrawn"] = reason
+def _dns_change_conflicts_with_hub_note(
+    router_detail: object, dns_claimant_macs: Sequence[str]
+) -> bool:
+    """Whether a resolver change takes back an open router alert's hub note.
+
+    The stored-detail counterpart of ``_open_dns_change_conflicts``.
+    """
+    if not isinstance(router_detail, dict):
+        return False
+    if router_detail.get("likely_smart_home_hub") is not True:
+        return False
+    advertisements = router_detail.get("router_advertisements")
+    if isinstance(advertisements, list) and any(
+        isinstance(entry, dict) and entry.get("rdnss") is None for entry in advertisements
+    ):
+        return True
+    macs = router_detail.get("claimant_macs")
+    return isinstance(macs, list) and bool(set(macs) & set(dns_claimant_macs))
 
 
 def _load_json(raw: object) -> object:

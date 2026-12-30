@@ -31,11 +31,13 @@ _TRUSTED_EXECUTABLE_PATHS: dict[str, tuple[str, ...]] = {
     "ifconfig": ("/sbin/ifconfig", "/usr/sbin/ifconfig"),
     "ip": ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"),
     # macOS network-identity observations (Router Guard). Read-only queries of
-    # the sensor host's own lease, routing table, and neighbor cache.
+    # the sensor host's own lease, routing table, neighbor cache, and IPv6
+    # router list.
     "ipconfig": ("/usr/sbin/ipconfig",),
     "ndp": ("/usr/sbin/ndp",),
     "netstat": ("/usr/sbin/netstat",),
     "route": ("/sbin/route",),
+    "sysctl": ("/usr/sbin/sysctl",),
     "iptables-restore": ("/usr/sbin/iptables-restore", "/sbin/iptables-restore"),
     **{
         tool: (f"/usr/sbin/{tool}", f"/sbin/{tool}")
