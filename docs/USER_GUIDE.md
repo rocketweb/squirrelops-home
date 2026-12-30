@@ -1311,7 +1311,7 @@ Every individual connection is still retained in the decoy's forensic log.
 | Router Impersonation | Critical | The default gateway answered from a MAC address other than the router you accepted, several devices answered for the gateway address at once, or the default gateway moved to a different address. See [Router Guard](#router-guard) |
 | Rogue DHCP Server | High, Critical when correlated | A DHCP server you have not accepted is handing out leases |
 | DNS Changed | High, Critical when correlated | The sensor host is told to use a DNS resolver you have not accepted. The title calls out an IPv6 link-local resolver appearing when none was accepted |
-| Rogue IPv6 Router | High, Critical when correlated | A device you have not accepted is advertising itself as an IPv6 router. The title calls out a router appearing on a network that had none |
+| Rogue IPv6 Router | High, Critical when correlated | A device you have not accepted is advertising itself as an IPv6 router. The title calls out a router appearing on a network that had none. The card notes when the router looks like a smart-home hub (see [Router Guard](#router-guard)) |
 | Name Poisoning | Critical | A device answered name lookups for names that no device on the network owns, a common first step for an attacker capturing credentials on a home network. Raised only when **Detect name poisoning** is on (see [Tripwires](#tripwires)). One alert per answering device; later confirmations update it and bring it back if you had read it. Devices marked as trusted scanners still raise it. Opening the alert shows which lookup protocols the device answered over, the addresses it gave, how many times it has been confirmed, and when it was first and last confirmed. It never shows the names the sensor looked up |
 | New Device | Medium | A device not already approved joined the LAN; one alert per device |
 | Device Needs Verification | Medium | The fingerprint matcher is unsure a device is the one it matched and the device is not approved; a dismissed alert returns if it recurs |
@@ -1609,6 +1609,24 @@ MAC address within 15 minutes is raised as Critical and joins the same
 incident, because that combination is how a rogue DHCP server or router
 redirects DNS.
 
+**Smart-home hubs.** A Matter or Thread smart-home hub, such as an Amazon Echo,
+Apple TV, HomePod, or Google Nest hub, is an IPv6 router: it announces a route
+to its Thread network, and on a network without IPv6 it also announces a
+private (ULA, `fd00::/8`) prefix. Adding one raises a Rogue IPv6 Router alert,
+at the same severity as any other new IPv6 router. When every new router
+announces only that much, the alert says it looks like a smart-home hub: its
+routes are all ULA `/64` networks, any prefix it announces is ULA, and it does
+not offer itself as the default router.
+The card lists the ULA prefixes under **ULA Prefixes**. If you just added a
+hub, click **This was me**; that pins the router's address and MAC address
+like any other IPv6 router. The note is an explanation, not an exemption: a
+rogue device can announce exactly the same way, so if you did not add a hub,
+find the device first. The note is left off when the sensor could not read
+what the router announces, and it is taken back, with the alert reactivated,
+if the same device also changes the sensor host's DNS resolvers or the router
+starts offering a default route while the alert is open. A sensor on Linux
+does not read what a router announces yet, so it never shows the note.
+
 **This was me.** If you replaced your router, changed its DNS settings, or
 turned on IPv6, open the alert and click **This was me**, then confirm. The
 sensor pins what it currently sees, records which paired client accepted it,
@@ -1628,8 +1646,9 @@ replace your router, the new router is the device the alert names.
 
 **Where the observations come from.** On macOS the sensor reads its own host's
 state: the live default route, the DHCP lease (`ipconfig getpacket`), the
-resolver configuration (`scutil --dns`), and the IPv6 router and neighbor
-tables (`ndp`), alongside the ARP scan. On Linux the network helper listens
+resolver configuration (`scutil --dns`), and the IPv6 router, neighbor and
+prefix tables (`ndp`), alongside the ARP scan. To describe a new IPv6 router it
+also reads the IPv6 routing table (`netstat`). On Linux the network helper listens
 for DHCP servers answering and for IPv6 routers announcing themselves, and
 reads the host's resolver list. It sends no DHCP traffic. When it starts it
 sends one IPv6 Router Solicitation, as any host does when its network
@@ -1669,6 +1688,12 @@ connection comes up.
   days the check also reports unknown between renewals. A Rogue DHCP Server
   alert resolves a day after the rogue was last seen, once your own server has
   been seen again.
+- **Smart-home hub note.** Router Guard pins an IPv6 router's address and MAC
+  address, not what it announces. A router you accepted as a hub that later
+  starts offering a default route or DNS resolvers raises nothing. The
+  sensor cannot tell which router named a DNS resolver, so the note does not
+  depend on it; a DNS change from the same device is still caught by the DNS
+  Changed alert.
 - **IPv6 on Linux.** Routers announce themselves at least every half hour.
   Until the sensor has listened that long, a router that stops announcing does
   not by itself resolve an alert. For the same reason the first IPv6 router
@@ -1729,7 +1754,9 @@ it records, and a card with nothing recorded is hidden:
 - **Port risk alerts:** **Affected Devices**
 - **Router Guard alerts:** **Network Identity**, showing what you accepted,
   when and how it was pinned, what the sensor sees now, and each device
-  answering, with the **This was me** button while the alert is open
+  answering, with the **This was me** button while the alert is open. A new
+  IPv6 router that looks like a smart-home hub also shows its **ULA Prefixes**
+  and a note saying so
 - **Name poisoning:** **Source** and **Details** (the protocols the device
   answered over, the addresses it gave, the confirmation count, and the first
   and last confirmation)
