@@ -1595,6 +1595,81 @@ class TestFurtherChangesNotify:
         for observation in (_routers((_fe80(1), None)), _routers((_fe80(1), _mac(1)))):
             assert await deliveries.scan(observation) == sent
 
+    async def test_accepting_a_new_router_keeps_the_mac_of_the_accepted_one(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_some_routers(1))
+        # The accepted router cannot be resolved when the new one is accepted.
+        await monitor.evaluate(_routers((_fe80(1), None), (_fe80(2), _mac(2))))
+        result = await monitor.accept(
+            IPV6_ROUTER, (await _detail(db))["observed"], accepted_by="client"
+        )
+        assert result.resolved_alert_id is not None
+        assert result.pin.value == _some_routers(1, 2).value
+
+        await monitor.evaluate(_routers((_fe80(1), _mac(3)), (_fe80(2), _mac(2))))
+        alert = (await _alerts(db, "security.rogue_ipv6_router"))[-1]
+        assert json.loads(alert["detail"])["new_entries"] == [_fe80(1)]
+
+    @pytest.mark.parametrize(
+        ("apart", "learned", "severity"), [(16, 1, "high"), (14, 30, "critical")]
+    )
+    async def test_correlation_measures_the_time_between_the_two_changes(
+        self, db, event_bus, apart: int, learned: int, severity: str
+    ) -> None:
+        now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_routers((_fe80(1), None)))
+        now[0] += timedelta(minutes=apart)
+        await monitor.evaluate(_dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): _mac(1)}))
+        # However long it takes until the router's MAC can be read.
+        await monitor.evaluate(_routers((_fe80(1), None)))
+        now[0] += timedelta(minutes=learned)
+        await monitor.evaluate(_routers((_fe80(1), _mac(1))))
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["severity"] == severity
+        assert ("escalated_with_alert_id" in json.loads(row["detail"])) == (
+            severity == "critical"
+        )
+
+    @pytest.mark.parametrize("kind", [DNS_RESOLVER, DHCP_SERVER])
+    async def test_a_claimant_whose_mac_is_learned_later_correlates_for_every_kind(
+        self, db, event_bus, kind: str
+    ) -> None:
+        def changed(mac: str | None) -> Observation:
+            if kind == DNS_RESOLVER:
+                return _dns(GATEWAY_IP, ATTACKER_IP, macs={ATTACKER_IP: mac} if mac else None)
+            return _dhcp(ATTACKER_IP, mac)
+
+        # The other half of the pair, from the same device, already known.
+        other = (
+            (_routers(), _routers((_fe80(1), ATTACKER_MAC)))
+            if kind == DNS_RESOLVER
+            else (_dns(GATEWAY_IP), _dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): ATTACKER_MAC}))
+        )
+        table = {DNS_RESOLVER: "security.dns_changed", DHCP_SERVER: "security.rogue_dhcp"}[kind]
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.scan(_dns(GATEWAY_IP) if kind == DNS_RESOLVER else _some_servers(1))
+        for observation in other:
+            await deliveries.monitor.evaluate(observation)
+        await deliveries.monitor.evaluate(changed(None))
+        assert (await _alerts(db, table))[0]["severity"] == "high"
+
+        await deliveries.monitor.evaluate(changed(ATTACKER_MAC))
+        row = (await _alerts(db, table))[0]
+        assert row["severity"] == "critical"
+        assert row["source_mac"] == ATTACKER_MAC
+        sent = await deliveries.scan(changed(ATTACKER_MAC))
+        assert deliveries.endpoint.sent[-1]["severity"] == "critical"
+
+        # The neighbor cache forgets it again: nothing is lost or repeated.
+        for observation in (changed(None), changed(ATTACKER_MAC)):
+            assert await deliveries.scan(observation) == sent
+        detail = json.loads((await _alerts(db, table))[0]["detail"])
+        assert detail["claimant_macs"] == [ATTACKER_MAC]
+
     @pytest.mark.parametrize(
         ("pinned", "alone", "together"),
         [

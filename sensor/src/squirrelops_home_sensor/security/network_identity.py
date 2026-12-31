@@ -601,6 +601,19 @@ def _known_router_macs(detail: object) -> dict[str, str]:
     return {a: m for a, m in known.items() if isinstance(a, str) and isinstance(m, str)}
 
 
+def _known_claimant_macs(kind: str, detail: object) -> dict[str, str]:
+    """The last MAC seen for each address behind an open alert."""
+    if kind == IPV6_ROUTER:
+        return _known_router_macs(detail)
+    claimants = detail.get("claimants") if isinstance(detail, dict) else None
+    known = {
+        claimant.get("ip"): claimant.get("mac")
+        for claimant in (claimants if isinstance(claimants, list) else [])
+        if isinstance(claimant, dict)
+    }
+    return {a: m for a, m in known.items() if isinstance(a, str) and isinstance(m, str)}
+
+
 def _same_claim(
     kind: str, detail: object, observed: Mapping[str, Any], entries: Sequence[str]
 ) -> bool:
@@ -1781,8 +1794,19 @@ class NetworkIdentityMonitor:
             open_alert = await self._open_alert(kind)
             alerted = _load_json(open_alert["detail"]) if open_alert is not None else None
             reported = _reported_names(kind, alerted)
-            if kind == IPV6_ROUTER:
-                observed = _with_last_known_macs(observed, _known_router_macs(alerted))
+            if kind != GATEWAY:
+                # An address whose MAC cannot be resolved right now still
+                # belongs to the device last seen there.
+                known = _known_claimant_macs(kind, alerted)
+                observation = replace(
+                    observation,
+                    claimants=tuple(
+                        replace(c, mac=c.mac or known.get(_safe_canonical(c.ip or "") or ""))
+                        for c in observation.claimants
+                    ),
+                )
+                if kind == IPV6_ROUTER:
+                    observed = _with_last_known_macs(observed, known)
 
             contested = kind == GATEWAY and "macs" in observed
             if pin is None:
@@ -1859,9 +1883,11 @@ class NetworkIdentityMonitor:
                     if open_alert is not None:
                         known = _known_router_macs(_load_json(open_alert["detail"]))
                     if not matches_pin:
-                        # Pin the MAC the alert showed. A pin without one
-                        # accepts any device at the address.
-                        canonical = _with_last_known_macs(canonical, known)
+                        # Pin the MAC the alert showed, or keep the one already
+                        # accepted. A pin without one accepts any device at
+                        # the address.
+                        accepted = _known_router_macs({"observed": pin.value} if pin else None)
+                        canonical = _with_last_known_macs(canonical, {**accepted, **known})
                 new_pin = await self._store.replace(kind, canonical, accepted_by=accepted_by)
                 events: list[_PendingEvent] = []
                 # Resolve only if what the sensor sees now is covered by the
@@ -1914,16 +1940,20 @@ class NetworkIdentityMonitor:
         router_macs: dict[str, str] = {}
         if kind == IPV6_ROUTER:
             router_macs = {r["address"]: r["mac"] for r in claim["routers"] if r["mac"]}
-            claimants = [
-                replace(c, mac=c.mac or router_macs.get(_safe_canonical(c.ip or "") or ""))
-                for c in claimants
-            ]
         claimant_macs = sorted({c.mac for c in claimants if c.mac})
         source_ip = next((c.ip for c in claimants if c.ip), None)
         source_mac = claimant_macs[0] if claimant_macs else None
 
+        # Read in the caller's write transaction, so the row stays as it is
+        # until this alert is written.
+        existing = await self._open_alert(kind)
+        previous = _load_json(existing["detail"]) if existing is not None else None
+        same_claim = _same_claim(kind, previous, claim, difference.entries)
+        # When the identity changed, which is what correlation asks. Seeing
+        # the same claim again, or learning more about it, is not that.
+        changed_at = _parse_time(previous.get("changed_at")) if same_claim else None
         severity = severity_for_alert_type(alert_type)
-        partners = await self._correlated_partners(kind, claimant_macs, now)
+        partners = await self._correlated_partners(kind, claimant_macs, changed_at or now)
         partner = partners[0] if partners else None
         if partner is not None:
             severity = Severity.CRITICAL
@@ -1940,7 +1970,7 @@ class NetworkIdentityMonitor:
             "claimants": await self._with_known_devices(claimants),
             "claimant_macs": claimant_macs,
             "acceptable": not (kind == GATEWAY and "macs" in observed),
-            "changed_at": now_iso,
+            "changed_at": previous["changed_at"] if changed_at is not None else now_iso,
         }
         if kind == GATEWAY and pin is not None:
             detail["pinned_device"] = await self._known_device(
@@ -1962,13 +1992,6 @@ class NetworkIdentityMonitor:
             if kind == DNS_RESOLVER:
                 withdrawn = await self._hub_note_meets_dns_change(claimant_macs)
 
-            existing = await self._open_alert(kind)
-            previous = _load_json(existing["detail"]) if existing is not None else None
-            same_claim = _same_claim(kind, previous, claim, difference.entries)
-            if same_claim and isinstance(previous.get("changed_at"), str):
-                # When the identity changed, which is what correlation asks.
-                # A change to the hub note alone is not that.
-                detail["changed_at"] = previous["changed_at"]
             hub: dict[str, Any] = {}
             if kind == IPV6_ROUTER:
                 # Severity never goes down, so a Critical alert was escalated
@@ -2042,10 +2065,9 @@ class NetworkIdentityMonitor:
                 ]
                 return await self._stage(transaction, withdrawn + events)
 
-            # A MAC learned only now can tie the router to a resolver change.
+            # A MAC learned only now can tie this alert to another one.
             escalates = (
                 same_claim
-                and kind == IPV6_ROUTER
                 and previous.get("claimant_macs") != claimant_macs
                 and severity > Severity(existing["severity"])
             )
@@ -2057,10 +2079,15 @@ class NetworkIdentityMonitor:
                 # network, what the routers advertise and which MACs can be
                 # resolved may have changed: keep what the alert says current.
                 refreshed = {**previous, **hub}
-                if previous.get("observed") != observed or (
-                    kind == IPV6_ROUTER and previous.get("router_macs") != router_macs
+                if (
+                    previous.get("observed") != observed
+                    or previous.get("claimant_macs") != claimant_macs
+                    or (kind == IPV6_ROUTER and previous.get("router_macs") != router_macs)
                 ):
                     refreshed = {**previous, **detail}
+                    if "escalated_with_alert_id" not in previous:
+                        # Known, but not what raised this alert's severity.
+                        refreshed.pop("escalated_with_alert_id", None)
                 if refreshed != previous:
                     await self._db.execute(
                         "UPDATE home_alerts SET detail = ?, title = ?, source_mac = ? WHERE id = ?",
@@ -2285,16 +2312,16 @@ class NetworkIdentityMonitor:
         self,
         kind: str,
         claimant_macs: list[str],
-        now: datetime,
+        changed_at: datetime,
     ) -> list[aiosqlite.Row]:
-        """Open alerts of a correlated kind, from the same MAC, in the window.
+        """Open alerts of a correlated kind, from the same MAC, whose change
+        came within the incident window of this one at ``changed_at``.
 
         In kind order; the first one is what an escalation names.
         """
         partners = _CORRELATED_KINDS.get(kind)
         if not partners or not claimant_macs:
             return []
-        cutoff = now - self._incident_window
         found: list[aiosqlite.Row] = []
         for partner_kind in sorted(partners):
             row = await self._open_alert(partner_kind)
@@ -2304,14 +2331,11 @@ class NetworkIdentityMonitor:
             if not isinstance(detail, dict):
                 continue
             macs = detail.get("claimant_macs")
-            changed_at = detail.get("changed_at")
-            if not isinstance(macs, list) or not isinstance(changed_at, str):
+            changed = _parse_time(detail.get("changed_at"))
+            if not isinstance(macs, list) or changed is None:
                 continue
-            try:
-                changed = datetime.fromisoformat(changed_at.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if changed >= cutoff and set(macs) & set(claimant_macs):
+            near = abs(changed - changed_at) <= self._incident_window
+            if near and set(macs) & set(claimant_macs):
                 found.append(row)
         return found
 
@@ -2585,6 +2609,17 @@ def _hub_detail(
     if shown or likely:
         detail["smart_home_hub_note_shown"] = True
     return detail
+
+
+def _parse_time(raw: object) -> datetime | None:
+    """A time as an alert's detail stores it, or None."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _load_json(raw: object) -> object:
