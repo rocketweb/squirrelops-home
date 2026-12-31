@@ -1635,6 +1635,74 @@ class TestFurtherChangesNotify:
         )
 
     @pytest.mark.parametrize("kind", [DNS_RESOLVER, DHCP_SERVER])
+    @pytest.mark.parametrize(("later", "severity"), [(20, "high"), (5, "critical")])
+    async def test_another_device_at_the_same_address_is_timed_by_itself(
+        self, db, event_bus, kind: str, later: int, severity: str
+    ) -> None:
+        def changed(mac: str) -> Observation:
+            if kind == DNS_RESOLVER:
+                return _dns(GATEWAY_IP, ATTACKER_IP, macs={ATTACKER_IP: mac})
+            return _dhcp(ATTACKER_IP, mac)
+
+        now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        # DHCP is only tied to a resolver change, DNS to a router as well.
+        first, second = (
+            (_routers(), _routers((_fe80(1), _mac(1))))
+            if kind == DNS_RESOLVER
+            else (_dns(GATEWAY_IP), _dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): _mac(1)}))
+        )
+        table = {DNS_RESOLVER: "security.dns_changed", DHCP_SERVER: "security.rogue_dhcp"}[kind]
+        await monitor.evaluate(_dns(GATEWAY_IP) if kind == DNS_RESOLVER else _some_servers(1))
+        await monitor.evaluate(first)
+        await monitor.evaluate(second)
+        # Close in time, but from a device that has nothing to do with it.
+        await monitor.evaluate(changed(_mac(2)))
+        assert (await _alerts(db, table))[0]["severity"] == "high"
+
+        now[0] += timedelta(minutes=later)
+        await monitor.evaluate(changed(_mac(1)))
+        assert (await _alerts(db, table))[0]["severity"] == severity
+
+    @pytest.mark.parametrize("second_leaves", [True, False])
+    @pytest.mark.parametrize(("source", "severity"), [(1, "high"), (2, "critical")])
+    async def test_each_router_on_an_alert_is_timed_by_itself(
+        self, db, event_bus, second_leaves: bool, source: int, severity: str
+    ) -> None:
+        now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
+        monitor = NetworkIdentityMonitor(db, event_bus, clock=lambda: now[0])
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_some_routers(1))
+        now[0] += timedelta(minutes=20)
+        await monitor.evaluate(_some_routers(1, 2))
+        if second_leaves:
+            await monitor.evaluate(_some_routers(1))
+            if source == 2:
+                severity = "high"  # Gone, so there is nothing to tie it to.
+        now[0] += timedelta(seconds=30)
+        await monitor.evaluate(
+            _dns(GATEWAY_IP, _fe80(source), macs={_fe80(source): _mac(source)})
+        )
+        assert (await _alerts(db, "security.dns_changed"))[0]["severity"] == severity
+
+    async def test_correlation_with_an_alert_an_earlier_release_stored(
+        self, db, event_bus
+    ) -> None:
+        monitor = NetworkIdentityMonitor(db, event_bus)
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_some_routers(1))
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        for key in ("claims", "router_macs"):
+            del detail[key]
+        async with transaction(db):
+            await db.execute("UPDATE home_alerts SET detail = ?", (json.dumps(detail),))
+        await monitor.evaluate(_dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): _mac(1)}))
+        assert (await _alerts(db, "security.dns_changed"))[0]["severity"] == "critical"
+
+    @pytest.mark.parametrize("kind", [DNS_RESOLVER, DHCP_SERVER])
     async def test_a_claimant_whose_mac_is_learned_later_correlates_for_every_kind(
         self, db, event_bus, kind: str
     ) -> None:

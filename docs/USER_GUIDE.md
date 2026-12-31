@@ -1655,7 +1655,8 @@ the router list), the note goes quietly: the alert is not reactivated and you
 are not notified. It comes back the same way when the sensor can see the
 hub's announcement again. A resolver change in between still counts as taking
 the note back. The prefixes on the card follow what the router announces now,
-also without a notification.
+also without a notification. A card that is already open shows such a quiet
+change the next time you open it.
 
 **This was me.** If you replaced your router, changed its DNS settings, or
 turned on IPv6, open the alert and click **This was me**, then confirm. The

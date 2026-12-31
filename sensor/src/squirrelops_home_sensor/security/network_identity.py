@@ -614,6 +614,45 @@ def _known_claimant_macs(kind: str, detail: object) -> dict[str, str]:
     return {a: m for a, m in known.items() if isinstance(a, str) and isinstance(m, str)}
 
 
+def _claims(
+    detail: object, entries: Sequence[str], macs: Mapping[str, str], now_iso: str
+) -> dict[str, dict[str, str | None]]:
+    """For each entry the pin does not cover: the device behind it, and since when.
+
+    ``detail`` is the open alert's. Another device at an address starts anew;
+    learning the MAC of the one already there does not. Correlation asks when
+    each device appeared, which one time for the whole alert cannot answer.
+    """
+    before = _stored_claims(detail)
+    claims: dict[str, dict[str, str | None]] = {}
+    for entry in entries:
+        mac = macs.get(entry)
+        known = before.get(entry)
+        same_device = known is not None and known["mac"] in (None, mac)
+        claims[entry] = {"mac": mac, "since": known["since"] if same_device else now_iso}
+    return claims
+
+
+def _stored_claims(detail: object) -> dict[str, dict[str, str | None]]:
+    """An open alert's ``claims``, or what an earlier release stored instead."""
+    if not isinstance(detail, dict):
+        return {}
+    stored = detail.get("claims")
+    if isinstance(stored, dict):
+        return {
+            entry: {"mac": claim.get("mac"), "since": claim.get("since")}
+            for entry, claim in stored.items()
+            if isinstance(claim, dict)
+        }
+    entries = detail.get("new_entries")
+    known = _known_claimant_macs(str(detail.get("kind")), detail)
+    return {
+        entry: {"mac": known.get(entry), "since": detail.get("changed_at")}
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, str)
+    }
+
+
 def _same_claim(
     kind: str, detail: object, observed: Mapping[str, Any], entries: Sequence[str]
 ) -> bool:
@@ -1949,11 +1988,14 @@ class NetworkIdentityMonitor:
         existing = await self._open_alert(kind)
         previous = _load_json(existing["detail"]) if existing is not None else None
         same_claim = _same_claim(kind, previous, claim, difference.entries)
-        # When the identity changed, which is what correlation asks. Seeing
-        # the same claim again, or learning more about it, is not that.
-        changed_at = _parse_time(previous.get("changed_at")) if same_claim else None
+        claims = _claims(
+            previous,
+            difference.entries,
+            {_safe_canonical(c.ip or "") or "": c.mac for c in claimants if c.mac},
+            now_iso,
+        )
         severity = severity_for_alert_type(alert_type)
-        partners = await self._correlated_partners(kind, claimant_macs, changed_at or now)
+        partners = await self._correlated_partners(kind, claims)
         partner = partners[0] if partners else None
         if partner is not None:
             severity = Severity.CRITICAL
@@ -1970,7 +2012,8 @@ class NetworkIdentityMonitor:
             "claimants": await self._with_known_devices(claimants),
             "claimant_macs": claimant_macs,
             "acceptable": not (kind == GATEWAY and "macs" in observed),
-            "changed_at": previous["changed_at"] if changed_at is not None else now_iso,
+            "claims": claims,
+            "changed_at": previous.get("changed_at", now_iso) if same_claim else now_iso,
         }
         if kind == GATEWAY and pin is not None:
             detail["pinned_device"] = await self._known_device(
@@ -2081,7 +2124,7 @@ class NetworkIdentityMonitor:
                 refreshed = {**previous, **hub}
                 if (
                     previous.get("observed") != observed
-                    or previous.get("claimant_macs") != claimant_macs
+                    or previous.get("claims") != claims
                     or (kind == IPV6_ROUTER and previous.get("router_macs") != router_macs)
                 ):
                     refreshed = {**previous, **detail}
@@ -2309,35 +2352,32 @@ class NetworkIdentityMonitor:
             return await self._stage(transaction, events)
 
     async def _correlated_partners(
-        self,
-        kind: str,
-        claimant_macs: list[str],
-        changed_at: datetime,
+        self, kind: str, claims: Mapping[str, Mapping[str, str | None]]
     ) -> list[aiosqlite.Row]:
-        """Open alerts of a correlated kind, from the same MAC, whose change
-        came within the incident window of this one at ``changed_at``.
+        """Open alerts of a correlated kind that share a device with ``claims``,
+        where it appeared on both within the incident window.
 
         In kind order; the first one is what an escalation names.
         """
-        partners = _CORRELATED_KINDS.get(kind)
-        if not partners or not claimant_macs:
-            return []
         found: list[aiosqlite.Row] = []
-        for partner_kind in sorted(partners):
+        for partner_kind in sorted(_CORRELATED_KINDS.get(kind, ())):
             row = await self._open_alert(partner_kind)
             if row is None:
                 continue
-            detail = _load_json(row["detail"])
-            if not isinstance(detail, dict):
-                continue
-            macs = detail.get("claimant_macs")
-            changed = _parse_time(detail.get("changed_at"))
-            if not isinstance(macs, list) or changed is None:
-                continue
-            near = abs(changed - changed_at) <= self._incident_window
-            if near and set(macs) & set(claimant_macs):
+            theirs = _stored_claims(_load_json(row["detail"])).values()
+            if any(self._correlated(a, b) for a in claims.values() for b in theirs):
                 found.append(row)
         return found
+
+    def _correlated(
+        self, one: Mapping[str, str | None], other: Mapping[str, str | None]
+    ) -> bool:
+        if one["mac"] is None or one["mac"] != other["mac"]:
+            return False
+        since, others_since = _parse_time(one["since"]), _parse_time(other["since"])
+        if since is None or others_since is None:
+            return False
+        return abs(since - others_since) <= self._incident_window
 
     @staticmethod
     async def _stage(
