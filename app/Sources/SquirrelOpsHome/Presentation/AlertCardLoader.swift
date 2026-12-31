@@ -90,9 +90,13 @@ final class AlertCardLoader {
     }
 
     private func show(_ error: any Error) {
-        errorMessage = Self.isGone(error)
-            ? "This alert is no longer on the sensor."
-            : "Failed to load alert: \(error.localizedDescription)"
+        if Self.isGone(error) {
+            // Nothing asked for before this can bring the alert back.
+            shown = started
+            errorMessage = "This alert is no longer on the sensor."
+        } else {
+            errorMessage = "Failed to load alert: \(error.localizedDescription)"
+        }
         isLoading = false
     }
 

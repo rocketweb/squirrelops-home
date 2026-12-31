@@ -162,6 +162,25 @@ struct AlertCardLoaderTests {
         #expect(requests.count == 2)
     }
 
+    @Test("An older answer does not bring back an alert that is gone", arguments: [true, false])
+    func goneAlertStaysGone(olderSucceeds: Bool) async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.arrive(1)
+        refresh()
+        await requests.fail(2, with: .badResponse(statusCode: 404))
+        #expect(await until { loader.errorMessage != nil })
+
+        if olderSucceeds {
+            await requests.succeed(1, title: "before")
+        } else {
+            await requests.fail(1)
+        }
+        await first.value
+        #expect(loader.errorMessage == "This alert is no longer on the sensor.")
+        #expect(loader.detail == nil)
+        #expect(!loader.isLoading)
+    }
+
     @Test("Changes during a load are folded into one more")
     func changesAreFolded() async {
         refresh()
