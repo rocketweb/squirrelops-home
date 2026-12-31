@@ -1238,6 +1238,8 @@ _INTERFACE_RE = re.compile(r"^[a-z]{1,8}[0-9]{1,3}$")
 
 # Far more than the kernel's neighbor, prefix and route tables ever print.
 _MAX_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024
+# How long to wait, in seconds, for a killed command to be gone.
+_STOP_TIMEOUT = 1.0
 
 
 async def _read_bounded(process: asyncio.subprocess.Process) -> bytes | None:
@@ -1254,15 +1256,23 @@ async def _read_bounded(process: asyncio.subprocess.Process) -> bytes | None:
 
 
 async def _stop(process: asyncio.subprocess.Process) -> None:
-    """Kill the process and wait until it is gone.
+    """Kill the process and wait, for a moment at most, until it is gone.
 
     What it had already written is read and dropped: Python 3.11 does not
-    report a process as finished while its output pipe is unread. That is at
-    most what the pipe and the stream buffer hold.
+    report a process as finished while its output pipe is unread. A child of
+    the process can keep that pipe open for as long as it likes, so neither
+    the end of the output nor its size is relied on.
     """
+
+    async def drain() -> None:
+        while process.stdout is not None and await process.stdout.read(65536):
+            pass
+        await process.wait()
+
     with contextlib.suppress(ProcessLookupError):
         process.kill()
-    await process.communicate()
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(drain(), timeout=_STOP_TIMEOUT)
 
 
 async def run_trusted_command(argv: list[str], *, timeout: float = 5.0) -> str | None:
@@ -1286,6 +1296,10 @@ async def run_trusted_command(argv: list[str], *, timeout: float = 5.0) -> str |
         await _stop(process)
         logger.warning("Network identity command %s timed out", argv[0])
         return None
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        raise
     if stdout is None:
         await _stop(process)
         logger.warning("Network identity command %s wrote too much output", argv[0])
