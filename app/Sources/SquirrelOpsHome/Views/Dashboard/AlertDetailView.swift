@@ -65,7 +65,7 @@ struct AlertDetailView: View {
     private struct Decision: Equatable {
         let request: NetworkPinAcceptRequest?
         let note: RouterGuardAlertPresentation.SmartHomeHubNote?
-        let isOutdated: Bool
+        let isCurrent: Bool
     }
 
     private var decision: Decision {
@@ -73,7 +73,7 @@ struct AlertDetailView: View {
         return Decision(
             request: shown?.acceptRequest,
             note: shown?.smartHomeHubNote,
-            isOutdated: loader.isOutdated
+            isCurrent: loader.isCurrent
         )
     }
 
@@ -270,7 +270,7 @@ struct AlertDetailView: View {
                     Divider()
                     HStack(spacing: Spacing.sm) {
                         Button("This was me") { isConfirmingAccept = true }
-                            .disabled(isAccepting || loader.isOutdated)
+                            .disabled(isAccepting || !loader.isCurrent)
                         if isAccepting {
                             ProgressView().controlSize(.small)
                         }

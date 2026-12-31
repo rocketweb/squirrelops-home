@@ -35,10 +35,11 @@ struct AlertCardLoaderTests {
             ))
         }
 
-        func fail(_ number: Int) async {
+        func fail(
+            _ number: Int, with error: SensorClientError = .connectionFailed("offline")
+        ) async {
             await arrive(number)
-            waiting.removeValue(forKey: number)?
-                .resume(throwing: SensorClientError.connectionFailed("offline"))
+            waiting.removeValue(forKey: number)?.resume(throwing: error)
         }
     }
 
@@ -101,6 +102,64 @@ struct AlertCardLoaderTests {
         await first.value
         #expect(loader.detail?.title == "after")
         #expect(!loader.isOutdated)
+    }
+
+    @Test("A card is not current from the change until an answer that covers it")
+    func currentOnlyWhenCovered() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.succeed(1, title: "original")
+        await first.value
+        #expect(loader.isCurrent)
+
+        refresh()
+        #expect(!loader.isCurrent)
+        #expect(!loader.isOutdated)
+        await requests.fail(2)
+        #expect(await until { loader.isOutdated })
+
+        // The retry is on its way when the alert changes once more.
+        await requests.arrive(3)
+        refresh()
+        await requests.succeed(3, title: "intermediate")
+        #expect(await until { loader.detail?.title == "intermediate" })
+        #expect(!loader.isCurrent)
+        await requests.succeed(4, title: "latest")
+        #expect(await until { loader.isCurrent })
+        #expect(loader.detail?.title == "latest")
+        #expect(!loader.isOutdated)
+    }
+
+    @Test("A background failure after a newer answer changes nothing")
+    func supersededBackgroundFailure() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.fail(1)
+        await first.value
+        refresh()
+        await requests.arrive(2)
+        let retry = Task { await loader.load(requests.request) }
+        await requests.succeed(3, title: "latest")
+        await retry.value
+        #expect(loader.isCurrent)
+
+        await requests.fail(2)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(loader.isCurrent)
+        #expect(!loader.isOutdated)
+        #expect(loader.errorMessage == nil)
+        #expect(requests.count == 3)
+    }
+
+    @Test("An alert that is gone from the sensor is said to be, once")
+    func goneAlert() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.succeed(1, title: "original")
+        await first.value
+        refresh()
+        await requests.fail(2, with: .badResponse(statusCode: 404))
+        #expect(await until { loader.errorMessage != nil })
+        #expect(loader.errorMessage == "This alert is no longer on the sensor.")
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(requests.count == 2)
     }
 
     @Test("Changes during a load are folded into one more")
