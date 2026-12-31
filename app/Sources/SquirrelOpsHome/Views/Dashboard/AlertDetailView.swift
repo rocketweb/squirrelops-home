@@ -5,9 +5,7 @@ struct AlertDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let alertId: Int
     let appState: AppState
-    @State private var alertDetail: AlertDetail?
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    @State private var loader = AlertCardLoader()
     @State private var isConfirmingAccept = false
     @State private var isAccepting = false
     @State private var isAcceptingServices = false
@@ -16,19 +14,13 @@ struct AlertDetailView: View {
     @State private var mappingError: String?
     /// How long to wait before loading a changed alert again after a failure.
     var retryDelay: Duration = .seconds(5)
-    /// The alert has changed and its latest detail could not be loaded yet.
-    @State private var isOutdated = false
-    @State private var needsRefresh = false
-    @State private var refreshTask: Task<Void, Never>?
-    @State private var loadsStarted = 0
-    @State private var loadShown = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if isLoading {
+            if loader.isLoading {
                 ProgressView("Loading alert...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = errorMessage {
+            } else if let error = loader.errorMessage {
                 VStack(spacing: Spacing.md) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 32))
@@ -46,7 +38,7 @@ struct AlertDetailView: View {
                         .keyboardShortcut(.cancelAction)
                 }
                 .padding(Spacing.md)
-            } else if let alert = alertDetail {
+            } else if let alert = loader.detail {
                 alertContent(alert)
             }
         }
@@ -55,8 +47,10 @@ struct AlertDetailView: View {
         .task { await fetchAlert() }
         // Load again when the sensor reports that this alert has changed, so
         // nobody decides on an outdated card.
-        .onChange(of: revision) { refreshAlert() }
-        .onDisappear { refreshTask?.cancel() }
+        .onChange(of: revision) { loader.refresh(retryDelay: retryDelay, requestAlert) }
+        .onDisappear { loader.stopRefreshing() }
+        // The question on screen was about something else.
+        .onChange(of: decision) { isConfirmingAccept = false }
     }
 
     /// Changes with every event about this alert. The title and severity also
@@ -65,6 +59,22 @@ struct AlertDetailView: View {
         let sequence: Int?
         let severity: String?
         let title: String?
+    }
+
+    /// What someone answering "This was me" is looking at.
+    private struct Decision: Equatable {
+        let request: NetworkPinAcceptRequest?
+        let note: RouterGuardAlertPresentation.SmartHomeHubNote?
+        let isOutdated: Bool
+    }
+
+    private var decision: Decision {
+        let shown = loader.detail.flatMap(RouterGuardAlertPresentation.init)
+        return Decision(
+            request: shown?.acceptRequest,
+            note: shown?.smartHomeHubNote,
+            isOutdated: loader.isOutdated
+        )
     }
 
     private var revision: Revision {
@@ -84,7 +94,7 @@ struct AlertDetailView: View {
             headerSection(alert)
             Divider()
 
-            if isOutdated {
+            if loader.isOutdated {
                 Label(
                     "This alert has changed. Trying to load the latest details.",
                     systemImage: "exclamationmark.triangle"
@@ -260,7 +270,7 @@ struct AlertDetailView: View {
                     Divider()
                     HStack(spacing: Spacing.sm) {
                         Button("This was me") { isConfirmingAccept = true }
-                            .disabled(isAccepting || isOutdated)
+                            .disabled(isAccepting || loader.isOutdated)
                         if isAccepting {
                             ProgressView().controlSize(.small)
                         }
@@ -801,45 +811,10 @@ struct AlertDetailView: View {
     }
 
     private func fetchAlert() async {
-        isLoading = true
-        errorMessage = nil
-        do {
-            try await loadAlert()
-        } catch {
-            guard !Task.isCancelled else { return }
-            errorMessage = "Failed to load alert: \(error.localizedDescription)"
-        }
-        isLoading = false
+        await loader.load(requestAlert)
     }
 
-    /// Bring an open card up to date after the alert changed, keeping what is
-    /// on screen meanwhile. Changes during a load are folded into one more
-    /// load, and a failed load is tried again for as long as the card is open.
-    private func refreshAlert() {
-        needsRefresh = true
-        guard refreshTask == nil else { return }
-        refreshTask = Task {
-            while needsRefresh, !Task.isCancelled {
-                needsRefresh = false
-                do {
-                    try await loadAlert()
-                } catch {
-                    guard !Task.isCancelled else { break }
-                    needsRefresh = true
-                    isOutdated = true
-                    isConfirmingAccept = false
-                    try? await Task.sleep(for: retryDelay)
-                }
-            }
-            refreshTask = nil
-        }
-    }
-
-    /// Request the alert and show the answer, unless a later request has
-    /// already been answered.
-    private func loadAlert() async throws {
-        loadsStarted += 1
-        let load = loadsStarted
+    private func requestAlert() async throws -> AlertDetail {
         guard let client = appState.sensorClient else {
             throw SensorClientError.connectionFailed("Sensor is not connected")
         }
@@ -850,19 +825,7 @@ struct AlertDetailView: View {
             // answer.
             try? await appState.refreshInternetExposure()
         }
-        guard load > loadShown else { return }
-        loadShown = load
-        let shown = alertDetail.flatMap(RouterGuardAlertPresentation.init)
-        let next = RouterGuardAlertPresentation(detail)
-        if shown?.acceptRequest != next?.acceptRequest
-            || shown?.smartHomeHubNote != next?.smartHomeHubNote {
-            // The question on screen was about something else.
-            isConfirmingAccept = false
-        }
-        alertDetail = detail
-        errorMessage = nil
-        isLoading = false
-        isOutdated = false
+        return detail
     }
 }
 

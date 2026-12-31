@@ -1,0 +1,140 @@
+import Foundation
+import Testing
+@testable import SquirrelOpsHome
+
+/// Loads of an open alert card that overlap, fail, and end out of order.
+@Suite("Alert card loader")
+@MainActor
+struct AlertCardLoaderTests {
+    /// Holds every request until the test answers it.
+    @MainActor private final class Requests {
+        private var waiting: [Int: CheckedContinuation<AlertDetail, any Error>] = [:]
+        private(set) var count = 0
+
+        func request() async throws -> AlertDetail {
+            count += 1
+            let number = count
+            return try await withCheckedThrowingContinuation { waiting[number] = $0 }
+        }
+
+        func arrive(_ number: Int) async {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while waiting[number] == nil, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+        }
+
+        func succeed(_ number: Int, title: String) async {
+            await arrive(number)
+            waiting.removeValue(forKey: number)?.resume(returning: AlertDetail(
+                id: 1, incidentId: nil, alertType: "security.rogue_ipv6_router",
+                severity: "high", title: title, detail: .object([:]),
+                sourceIp: nil, sourceMac: nil, deviceId: nil, decoyId: nil,
+                readAt: nil, actionedAt: nil, actionNote: nil,
+                createdAt: "2026-12-01T10:00:00Z"
+            ))
+        }
+
+        func fail(_ number: Int) async {
+            await arrive(number)
+            waiting.removeValue(forKey: number)?
+                .resume(throwing: SensorClientError.connectionFailed("offline"))
+        }
+    }
+
+    private let loader = AlertCardLoader()
+    private let requests = Requests()
+
+    private func until(_ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return condition()
+    }
+
+    private func refresh(retryDelay: Duration = .milliseconds(1)) {
+        loader.refresh(retryDelay: retryDelay, requests.request)
+    }
+
+    @Test("An older answer does not make a card current that a newer load could not")
+    func olderSuccessAfterNewerFailure() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.arrive(1)
+        refresh(retryDelay: .milliseconds(200))
+        await requests.fail(2)
+        #expect(await until { loader.isOutdated })
+
+        await requests.succeed(1, title: "before")
+        await first.value
+        #expect(loader.detail?.title == "before")
+        #expect(loader.isOutdated)
+
+        await requests.succeed(3, title: "after")
+        #expect(await until { !loader.isOutdated })
+        #expect(loader.detail?.title == "after")
+    }
+
+    @Test("An older failure leaves a newer answer on screen")
+    func olderFailureAfterNewerSuccess() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.arrive(1)
+        refresh()
+        await requests.succeed(2, title: "after")
+        #expect(await until { loader.detail != nil })
+
+        await requests.fail(1)
+        await first.value
+        #expect(loader.errorMessage == nil)
+        #expect(!loader.isLoading)
+        #expect(loader.detail?.title == "after")
+    }
+
+    @Test("An older answer does not replace a newer one")
+    func olderSuccessAfterNewerSuccess() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.arrive(1)
+        refresh()
+        await requests.succeed(2, title: "after")
+        #expect(await until { loader.detail != nil })
+        await requests.succeed(1, title: "before")
+        await first.value
+        #expect(loader.detail?.title == "after")
+        #expect(!loader.isOutdated)
+    }
+
+    @Test("Changes during a load are folded into one more")
+    func changesAreFolded() async {
+        refresh()
+        await requests.arrive(1)
+        for _ in 0..<5 { refresh() }
+        await requests.succeed(1, title: "one")
+        await requests.succeed(2, title: "two")
+        #expect(await until { loader.detail?.title == "two" })
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(requests.count == 2)
+    }
+
+    @Test("A first load that fails shows the error, and a refresh clears it")
+    func firstLoadFails() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.fail(1)
+        await first.value
+        #expect(loader.errorMessage?.contains("Failed to load alert") == true)
+        #expect(!loader.isLoading)
+        refresh()
+        await requests.succeed(2, title: "after")
+        #expect(await until { loader.detail != nil })
+        #expect(loader.errorMessage == nil)
+    }
+
+    @Test("A closed card stops trying")
+    func stops() async {
+        refresh(retryDelay: .milliseconds(50))
+        await requests.fail(1)
+        #expect(await until { loader.isOutdated })
+        loader.stopRefreshing()
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(requests.count == 1)
+    }
+}
