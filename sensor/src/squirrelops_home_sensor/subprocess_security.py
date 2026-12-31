@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 # Only these owners may control an executable the sensor runs. Named so the
@@ -25,51 +26,79 @@ class UntrustedExecutableError(PermissionError):
     execute as root re-raise it instead.
     """
 
-_TRUSTED_EXECUTABLE_PATHS: dict[str, tuple[str, ...]] = {
-    # Asks systemd-resolved which links it runs LLMNR on (read-only property).
-    "busctl": ("/usr/bin/busctl", "/bin/busctl"),
-    "ifconfig": ("/sbin/ifconfig", "/usr/sbin/ifconfig"),
-    "ip": ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"),
-    # macOS network-identity observations (Router Guard). Read-only queries of
-    # the sensor host's own lease, routing table, neighbor cache, and IPv6
-    # router list.
-    "ipconfig": ("/usr/sbin/ipconfig",),
-    "ndp": ("/usr/sbin/ndp",),
-    "netstat": ("/usr/sbin/netstat",),
-    "route": ("/sbin/route",),
-    "sysctl": ("/usr/sbin/sysctl",),
-    "iptables-restore": ("/usr/sbin/iptables-restore", "/sbin/iptables-restore"),
-    **{
-        tool: (f"/usr/sbin/{tool}", f"/sbin/{tool}")
-        for tool in ("iptables", "iptables-legacy", "iptables-nft", "iptables-nft-save",
-                     "iptables-legacy-save", "iptables-nft-restore", "iptables-legacy-restore")
+# ``sys.platform`` on the two hosts the sensor ships for.
+_MACOS = "darwin"
+_LINUX = "linux"
+
+# One list per platform, holding only the tools that platform's own code runs.
+# The Linux root helper imports this module, so every name in its list is a
+# program root code can be made to resolve. A macOS tool does not belong there:
+# ``sysctl`` run as root with NET_ADMIN can write network settings. A tool both
+# platforms need is listed under each, with that platform's own paths.
+_TRUSTED_EXECUTABLE_PATHS: dict[str, dict[str, tuple[str, ...]]] = {
+    _MACOS: {
+        "ifconfig": ("/sbin/ifconfig", "/usr/sbin/ifconfig"),
+        # macOS network-identity observations (Router Guard). Read-only queries
+        # of the sensor host's own lease, routing table, neighbor cache, and
+        # IPv6 router list.
+        "ipconfig": ("/usr/sbin/ipconfig",),
+        "ndp": ("/usr/sbin/ndp",),
+        "netstat": ("/usr/sbin/netstat",),
+        "route": ("/sbin/route",),
+        "scutil": ("/usr/sbin/scutil",),
+        "sysctl": ("/usr/sbin/sysctl",),
     },
-    "iptables-save": ("/usr/sbin/iptables-save", "/sbin/iptables-save"),
-    # nmap is the Linux service-scan path only; macOS uses the Swift helper's
-    # TCP/banner probes. The Homebrew prefixes that used to be listed here are
-    # macOS paths, owned by the installing admin rather than root, so they
-    # could never satisfy the trust check below. Listing a path the policy must
-    # reject is how "root-owned" stayed documented but unenforced.
-    "nmap": ("/usr/bin/nmap", "/usr/sbin/nmap"),
-    "scutil": ("/usr/sbin/scutil",),
+    _LINUX: {
+        # Asks systemd-resolved which links it runs LLMNR on (read-only property).
+        "busctl": ("/usr/bin/busctl", "/bin/busctl"),
+        "ip": ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"),
+        "iptables-restore": ("/usr/sbin/iptables-restore", "/sbin/iptables-restore"),
+        **{
+            tool: (f"/usr/sbin/{tool}", f"/sbin/{tool}")
+            for tool in ("iptables", "iptables-legacy", "iptables-nft", "iptables-nft-save",
+                         "iptables-legacy-save", "iptables-nft-restore", "iptables-legacy-restore")
+        },
+        "iptables-save": ("/usr/sbin/iptables-save", "/sbin/iptables-save"),
+        # nmap is the Linux service-scan path only; macOS uses the Swift
+        # helper's TCP/banner probes. The Homebrew prefixes that used to be
+        # listed here are macOS paths, owned by the installing admin rather
+        # than root, so they could never satisfy the trust check below. Listing
+        # a path the policy must reject is how "root-owned" stayed documented
+        # but unenforced.
+        "nmap": ("/usr/bin/nmap", "/usr/sbin/nmap"),
+    },
 }
 
 
+def _host_platform() -> str:
+    """The ``sys.platform`` value that picks this host's list.
+
+    Read at each call, as the callers' own platform checks are, so the list a
+    call gets is the one for the branch its caller took. A function so a test
+    can resolve as either platform without changing ``sys.platform`` for the
+    whole interpreter. Any value other than the two above has no list, and
+    nothing resolves there.
+    """
+    return sys.platform
+
+
 def trusted_executable(name: str) -> str:
-    """Return an absolute executable path from the fixed allowlist.
+    """Return an absolute executable path from this platform's fixed allowlist.
 
     Raises
     ------
     ValueError
-        If ``name`` is not allow-listed.
+        If ``name`` is not allow-listed on this platform. A tool that only the
+        other platform's code runs is refused exactly as an unknown name is.
     UntrustedExecutableError
         If every allow-listed path that exists fails the trust check. Returning
         the first candidate in that case would hand back the exact untrusted
         binary the allowlist exists to reject, so this fails closed instead.
     """
-    candidates = _TRUSTED_EXECUTABLE_PATHS.get(name)
+    platform = _host_platform()
+    candidates = _TRUSTED_EXECUTABLE_PATHS.get(platform, {}).get(name)
     if candidates is None:
-        raise ValueError(f"Executable is not allow-listed: {name!r}")
+        raise ValueError(f"Executable is not allow-listed on {platform}: {name!r}")
 
     present: list[str] = []
     for candidate in candidates:

@@ -82,7 +82,16 @@ passes either name, and no Linux root entry point runs that observer.
 The evidence was unsigned `1~test127` packages for amd64 and arm64, unpacked
 in Debian 13 containers and not installed. The service sandbox, upgrade and
 rollback were not exercised again. The other 69 inputs keep their 2.5.0
-approval. The UTC `reviewed_at` records this decision.
+approval. The reviewer made that decision at `2026-12-31T20:42:45Z`.
+
+Pull request 128 then split that allowlist by platform, so
+`subprocess_security.py` changed again. On Linux the tools that only macOS
+code runs no longer resolve, `netstat` and `sysctl` among them. An
+independent reviewer approved the file at commit `f1c9f91`. The reviewer
+read the diff and the pull request description and did not run the tests.
+No Debian package was built from that commit, and the helper was not run as
+root. The other 70 inputs keep their earlier approvals. The UTC
+`reviewed_at` records this decision.
 
 Before merging, check the decision and recovery evidence against the exact
 candidate. Compare `NATIVE_INPUTS`, `NATIVE_HELPER_INPUTS`,

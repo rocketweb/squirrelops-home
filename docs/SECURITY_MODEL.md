@@ -448,7 +448,7 @@ its own host state (`route -n get`, `ipconfig getpacket`, `scutil --dns`,
 described under
 [Secrets and executable integrity](#secrets-and-executable-integrity), with
 bounded output and timeouts. `route`, `ipconfig`, `ndp`, `netstat`, and
-`sysctl` were added to the allowlist for this.
+`sysctl` are on the macOS allowlist for this, and on no other.
 
 The prefix table, the IPv6 routing table and the kernel's IPv6 router list
 only describe a new IPv6 router (the smart-home hub note on a Rogue IPv6
@@ -925,6 +925,14 @@ root-owned and not group/other writable. Symlink chains are followed rather
 than rejected, because the packaged Linux layout routes these tools through
 `/etc/alternatives`; directory write permission, not link ownership, is what
 governs whether a name can be swapped.
+
+The allowlist is one list per platform, and each holds only the tools that
+platform's own code runs. macOS lists `ifconfig`, `ipconfig`, `ndp`, `netstat`,
+`route`, `scutil` and `sysctl`. Linux lists `busctl`, `ip`, `nmap` and the
+`iptables` tools. The Linux root helper imports the same module, so a name on
+the Linux list is a program root code there can resolve. A macOS tool is not
+on it, and asking for one on Linux fails the same way as asking for a name on
+no list. A platform that is neither resolves nothing.
 
 A tool that is simply absent resolves to an absolute path so the caller fails
 with `FileNotFoundError` and never falls back to `PATH`. A tool that is present
