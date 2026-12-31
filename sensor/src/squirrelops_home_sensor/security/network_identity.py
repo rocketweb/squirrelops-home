@@ -44,7 +44,7 @@ import logging
 import re
 import socket
 import struct
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -453,13 +453,14 @@ def compare(
     pinned: Mapping[str, Any],
     observed: Mapping[str, Any],
     *,
-    reported: Collection[str] = (),
+    reported: Mapping[str, str] | None = None,
 ) -> Difference:
     """Return what in ``observed`` the pin does not account for.
 
-    ``reported`` is what the open alert already names (``_reported_names``).
+    ``reported`` is what the open alert already covers (``_reported_names``).
     It only decides which names a long title shows.
     """
+    reported = reported or {}
     if kind == GATEWAY:
         return _compare_gateway(pinned, observed, reported)
     if kind == DHCP_SERVER:
@@ -544,17 +545,20 @@ _TITLE_MAX_NAMES = 4
 _TITLE_MAX_NAMES_LENGTH = 140
 
 
-def _name_list(names: Sequence[str], reported: Collection[str] = ()) -> str:
+def _name_list(names: Sequence[str], reported: Mapping[str, str] | None = None) -> str:
     """``names`` for a title, or as many of them as fit and a count of the rest.
 
-    When they do not all fit, the ones not yet ``reported`` come first. Such
-    a title starts with a name the previous one could not have had, so
-    replacing a claimant the title had no room for still changes it.
+    When they do not all fit, the newest come first: the ones not yet
+    ``reported``, then by the time ``reported`` gives. A new claimant so
+    starts the title with a name the previous one could not have had, and
+    replacing one the title had no room for still changes it.
     """
     everything = ", ".join(names)
     if len(names) <= _TITLE_MAX_NAMES and len(everything) <= _TITLE_MAX_NAMES_LENGTH:
         return everything
-    ordered = sorted(names, key=lambda name: name in reported)
+    since = reported or {}
+    ordered = sorted(names, key=lambda name: since.get(name, ""), reverse=True)
+    ordered.sort(key=lambda name: name in since)
     shown = 1
     while shown < min(_TITLE_MAX_NAMES, len(ordered) - 1) and (
         len(", ".join([*ordered[: shown + 1], f"{len(ordered)} more"])) <= _TITLE_MAX_NAMES_LENGTH
@@ -680,27 +684,36 @@ def _same_claim(
     )
 
 
-def _reported_names(kind: str, detail: object) -> frozenset[str]:
-    """The names an open alert already covers, shown in its title or not."""
-    entries = detail.get("new_entries") if isinstance(detail, dict) else None
-    if not isinstance(entries, list):
-        return frozenset()
-    if kind == IPV6_ROUTER:
-        known = _known_router_macs(detail)
-        return frozenset(
-            _router_name({"address": entry, "mac": known.get(entry)}) for entry in entries
-        )
-    return frozenset(entry for entry in entries if isinstance(entry, str))
+def _reported_names(
+    kind: str, detail: object, observed: Mapping[str, Any]
+) -> dict[str, str]:
+    """The names an open alert covers, shown in its title or not, and since when.
+
+    A router whose MAC the alert did not know goes by the name it has now
+    that ``observed`` gives it: it is not a new one.
+    """
+    claims = _stored_claims(detail)
+    learned = (
+        {router["address"]: router["mac"] for router in observed["routers"]}
+        if kind == IPV6_ROUTER
+        else {}
+    )
+    return {
+        _router_name({"address": entry, "mac": claim["mac"] or learned.get(entry)})
+        if kind == IPV6_ROUTER
+        else entry: claim["since"] or ""
+        for entry, claim in claims.items()
+    }
 
 
-def _contested_title(ip: str, macs: Sequence[str], reported: Collection[str]) -> str:
+def _contested_title(ip: str, macs: Sequence[str], reported: Mapping[str, str]) -> str:
     return (
         f"Gateway {ip} is answering from {len(macs)} MAC addresses: {_name_list(macs, reported)}"
     )
 
 
 def _compare_gateway(
-    pinned: Mapping[str, Any], observed: Mapping[str, Any], reported: Collection[str]
+    pinned: Mapping[str, Any], observed: Mapping[str, Any], reported: Mapping[str, str]
 ) -> Difference:
     ip = observed["ip"]
     if "macs" in observed:
@@ -716,7 +729,7 @@ def _compare_gateway(
 
 
 def _contested_gateway_without_pin(
-    observed: Mapping[str, Any], reported: Collection[str]
+    observed: Mapping[str, Any], reported: Mapping[str, str]
 ) -> Difference:
     macs = observed["macs"]
     return Difference(tuple(macs), _contested_title(observed["ip"], macs, reported))
@@ -1832,7 +1845,6 @@ class NetworkIdentityMonitor:
             pin = await self._store.active(kind)
             open_alert = await self._open_alert(kind)
             alerted = _load_json(open_alert["detail"]) if open_alert is not None else None
-            reported = _reported_names(kind, alerted)
             if kind != GATEWAY:
                 # An address whose MAC cannot be resolved right now still
                 # belongs to the device last seen there.
@@ -1846,6 +1858,7 @@ class NetworkIdentityMonitor:
                 )
                 if kind == IPV6_ROUTER:
                     observed = _with_last_known_macs(observed, known)
+            reported = _reported_names(kind, alerted, observed)
 
             contested = kind == GATEWAY and "macs" in observed
             if pin is None:

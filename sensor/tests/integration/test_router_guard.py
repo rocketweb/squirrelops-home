@@ -1830,6 +1830,34 @@ class TestFurtherChangesNotify:
         )
         assert result.resolved_alert_id == row["id"]
 
+    async def test_the_newest_stay_first_in_a_long_title(self, db, event_bus) -> None:
+        deliveries = _Deliveries(db, event_bus)
+
+        def hubs(*last: int, **changes: object) -> Observation:
+            return _routers_with(
+                tuple((_fe80(n), _mac(n)) for n in last),
+                tuple(_hub_ad(_fe80(n), **changes) for n in last),
+            )
+
+        async def title() -> str:
+            return (await _alerts(db, "security.rogue_ipv6_router"))[0]["title"]
+
+        await deliveries.scan(_routers())
+        await deliveries.scan(hubs(2, 3, 4, 5))
+        await deliveries.scan(hubs(2, 3, 4, 5, 9))
+        newest = await title()
+        assert f": {_fe80(9)} (" in newest
+        # Quiet: another route, and a MAC that cannot be read for a while.
+        await deliveries.scan(hubs(2, 3, 4, 5, 9, routes=("fd00:db8:9::/64",)))
+        assert await title() == newest
+        await deliveries.scan(_routers(*((_fe80(n), None) for n in (2, 3, 4, 5, 9))))
+        assert await title() == newest
+
+        await deliveries.scan(hubs(1, 2, 3, 4, 5, 9))
+        assert f": {_fe80(1)} ({_mac(1)}), {_fe80(9)} (" in await title()
+        await deliveries.scan(hubs(1, 2, 3, 4, 5, 9, default_route=True))
+        assert f": {_fe80(1)} ({_mac(1)}), {_fe80(9)} (" in deliveries.endpoint.sent[-1]["title"]
+
     async def test_long_names_fit_what_a_delivery_carries(self, db, event_bus) -> None:
         deliveries = _Deliveries(db, event_bus)
         long = [f"fe80::1111:2222:3333:{n:04x}" for n in range(0x1001, 0x1021)]
