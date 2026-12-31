@@ -62,7 +62,7 @@ For 2.5.0 the release owner approved the 71 native inputs in
 rollback and recovery tests on amd64 and arm64. The eighth review covered
 test38. The owner accepted one exception for the subsequent helper fix in
 `privileged/linux_sidecar.py`. That change received no further independent
-review. The UTC `reviewed_at` records the owner's decision for these inputs.
+review. The owner made that decision at `2026-12-24T06:04:14Z`.
 
 Both test environments exercised the final helper fix. After removal of
 the last alias, a journal write and its periodic retry failed. A later
@@ -71,6 +71,18 @@ the rules twice. In a separate test the monitor retried a refused request
 to clear an empty set of rules without waiting for another client request.
 These results cover unsigned development packages. The protected packages
 still need acceptance on both architectures.
+
+Two of those inputs then changed for Router Guard:
+`security/network_identity.py` and `subprocess_security.py`. An independent
+reviewer approved both at commit `05515a4`, in pull request 127. The helper
+still runs one function from the first file, `parse_resolv_conf`, which did
+not change. The second file adds `netstat` and `sysctl` to the shared
+executable allowlist for macOS. Only the macOS observer in the first file
+passes either name, and no Linux root entry point runs that observer.
+The evidence was unsigned `1~test127` packages for amd64 and arm64, unpacked
+in Debian 13 containers and not installed. The service sandbox, upgrade and
+rollback were not exercised again. The other 69 inputs keep their 2.5.0
+approval. The UTC `reviewed_at` records this decision.
 
 Before merging, check the decision and recovery evidence against the exact
 candidate. Compare `NATIVE_INPUTS`, `NATIVE_HELPER_INPUTS`,

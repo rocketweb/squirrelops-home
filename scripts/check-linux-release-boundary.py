@@ -246,12 +246,12 @@ NATIVE_ROOT_INPUTS: dict[str, str | None] = {
     "security/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "security/name_connect.py": "7be810d996222d149b2ff8b35f5c17e6f6cfc336979e426290bc125af2d212ac",
     "security/name_wire.py": "334bcb3da8acfafb0e22fd7b25eca257a425be6257c2bd2797826bb675b1357c",
-    "security/network_identity.py": "deee857bf02bb5882d5024760d832cf4cc267cde02ace08072a109c13cc06052",
+    "security/network_identity.py": "85746187ba22e2ea967206dcb0c20d86d31a8e496c4c06328ef832eceb430618",
     "security/precise_send.py": "61a717812207e8ff89ddb1f5ff22798ea6e818113636b1adba1109f154528297",
     "security/probe_names.py": "67b68b5652ba39266da1f1db687e91edea69280806cd4e9227407384ce780214",
     "security/resolved_timing.py": "7569b9e9d4132e36d0179ca68d958e197b6aaa9862a6e05e53f62ffc58b1bb63",
     "setup_qr.py": "fc1194174f62f4e006a1bc10f9e8b8f2601416eda20f7c31e20d57d7d0be85ef",
-    "subprocess_security.py": "a6e6796af800c27c95d188eace163ac2ae6fa4d7dbdc61dc8a55117d016395b9",
+    "subprocess_security.py": "0e50d89336a91fcc5ce32586e15e55ad5014b7b393fed65300ac84f93d49c3a5",
     "tls_client_auth.py": "f1aa1a0b4899f60addd6f3254190067268aa2b815ac402d678647025d84483ba",
 }
 
