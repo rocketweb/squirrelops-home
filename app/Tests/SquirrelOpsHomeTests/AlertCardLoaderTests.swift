@@ -230,6 +230,27 @@ struct AlertCardLoaderTests {
         #expect(loader.isCurrent)
     }
 
+    @Test("Asking again for an alert that is gone always ends", arguments: [true, false])
+    func askingAgainEnds(offline: Bool) async throws {
+        let first = Task { await loader.load(requests.request) }
+        await requests.fail(1, with: .badResponse(statusCode: 404))
+        await first.value
+
+        let again = Task { await loader.load(requests.request) }
+        await requests.fail(
+            2, with: offline ? .connectionFailed("offline") : .badResponse(statusCode: 404)
+        )
+        await again.value
+        #expect(!loader.isLoading)
+        let message = try #require(loader.errorMessage)
+        #expect(message.contains(offline ? "Failed to load alert" : "no longer on the sensor"))
+
+        // Being offline does not make the alert worth asking for on its own.
+        refresh()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(requests.count == 2)
+    }
+
     @Test("Changes during a load are folded into one more")
     func changesAreFolded() async {
         refresh()

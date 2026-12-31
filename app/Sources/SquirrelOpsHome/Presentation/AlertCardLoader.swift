@@ -40,8 +40,8 @@ final class AlertCardLoader {
         do {
             try await answer(request)
         } catch {
-            // A later request may have been answered in the meantime.
-            guard !Task.isCancelled, !isGone, shown < number else { return }
+            // This or a later request may have settled what to show already.
+            guard !Task.isCancelled, shown < number else { return }
             errorMessage = "Failed to load alert: \(error.localizedDescription)"
             isLoading = false
         }
