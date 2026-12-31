@@ -181,6 +181,55 @@ struct AlertCardLoaderTests {
         #expect(!loader.isLoading)
     }
 
+    @Test("Gone wins over an older answer that came first, and ends the refresh")
+    func newerGoneAfterOlderAnswer() async {
+        let first = Task { await loader.load(requests.request) }
+        await requests.fail(1)
+        await first.value
+        refresh()
+        await requests.arrive(2)
+        let retry = Task { await loader.load(requests.request) }
+        await requests.arrive(3)
+
+        await requests.succeed(2, title: "older")
+        #expect(await until { loader.detail != nil })
+        await requests.fail(3, with: .badResponse(statusCode: 404))
+        await retry.value
+        #expect(loader.errorMessage == "This alert is no longer on the sensor.")
+        #expect(!loader.isCurrent)
+    }
+
+    @Test("Gone ends a refresh that is still waiting for its answer", arguments: [true, false])
+    func goneEndsRefresh(olderSucceeds: Bool) async throws {
+        let first = Task { await loader.load(requests.request) }
+        await requests.fail(1)
+        await first.value
+        refresh()
+        await requests.arrive(2)
+        let retry = Task { await loader.load(requests.request) }
+        await requests.fail(3, with: .badResponse(statusCode: 404))
+        await retry.value
+
+        if olderSucceeds {
+            await requests.succeed(2, title: "older")
+        } else {
+            await requests.fail(2)
+        }
+        refresh()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(loader.errorMessage == "This alert is no longer on the sensor.")
+        // Any further request would take the place of the one below.
+        try #require(requests.count == 3)
+
+        // Asked again by hand, the sensor has the last word.
+        let again = Task { await loader.load(requests.request) }
+        await requests.succeed(4, title: "back")
+        await again.value
+        #expect(loader.detail?.title == "back")
+        #expect(loader.errorMessage == nil)
+        #expect(loader.isCurrent)
+    }
+
     @Test("Changes during a load are folded into one more")
     func changesAreFolded() async {
         refresh()
