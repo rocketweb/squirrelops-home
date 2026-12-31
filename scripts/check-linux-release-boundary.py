@@ -251,7 +251,7 @@ NATIVE_ROOT_INPUTS: dict[str, str | None] = {
     "security/probe_names.py": "67b68b5652ba39266da1f1db687e91edea69280806cd4e9227407384ce780214",
     "security/resolved_timing.py": "7569b9e9d4132e36d0179ca68d958e197b6aaa9862a6e05e53f62ffc58b1bb63",
     "setup_qr.py": "fc1194174f62f4e006a1bc10f9e8b8f2601416eda20f7c31e20d57d7d0be85ef",
-    "subprocess_security.py": "0e50d89336a91fcc5ce32586e15e55ad5014b7b393fed65300ac84f93d49c3a5",
+    "subprocess_security.py": "fed41b8e43fb80a016998bc98248e4e9c4e76beeebc95b9a96a4d6976faffad4",
     "tls_client_auth.py": "f1aa1a0b4899f60addd6f3254190067268aa2b815ac402d678647025d84483ba",
 }
 
