@@ -44,7 +44,15 @@ struct AlertDetailView: View {
         }
         .frame(minWidth: 460, idealWidth: 520, minHeight: 400, idealHeight: 560)
         .background(Theme.background(colorScheme))
-        .task { await fetchAlert() }
+        // Runs on appearance, and again when the sensor reports that what the
+        // alert says has changed, so nobody decides on an outdated card.
+        .task(id: revision) { await fetchAlert(quietly: alertDetail != nil) }
+    }
+
+    /// What the alert list says about this alert. Marking it read is not a change.
+    private var revision: [String] {
+        guard let summary = appState.alerts.first(where: { $0.id == alertId }) else { return [] }
+        return [summary.severity, summary.title]
     }
 
     // MARK: - Content
@@ -760,9 +768,13 @@ struct AlertDetailView: View {
         }
     }
 
-    private func fetchAlert() async {
-        isLoading = true
-        errorMessage = nil
+    /// Load the alert. A quiet load keeps what is on screen until the answer
+    /// arrives, and if none does.
+    private func fetchAlert(quietly: Bool = false) async {
+        if !quietly {
+            isLoading = true
+            errorMessage = nil
+        }
         do {
             guard let client = appState.sensorClient else {
                 throw SensorClientError.connectionFailed("Sensor is not connected")
@@ -774,11 +786,21 @@ struct AlertDetailView: View {
                 // answer.
                 try? await appState.refreshInternetExposure()
             }
+            // A newer load has taken over.
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                if let shown = alertDetail.flatMap(RouterGuardAlertPresentation.init),
+                   shown.acceptRequest != RouterGuardAlertPresentation(detail)?.acceptRequest
+                    || shown.smartHomeHubNote != RouterGuardAlertPresentation(detail)?.smartHomeHubNote {
+                    // The question on screen was about something else.
+                    isConfirmingAccept = false
+                }
                 alertDetail = detail
+                errorMessage = nil
                 isLoading = false
             }
         } catch {
+            guard !quietly, !Task.isCancelled else { return }
             await MainActor.run {
                 errorMessage = "Failed to load alert: \(error.localizedDescription)"
                 isLoading = false

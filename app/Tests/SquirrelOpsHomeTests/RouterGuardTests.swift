@@ -315,6 +315,60 @@ struct RouterGuardTests {
         #expect(!note.message.contains("DNS"))
     }
 
+    /// Answers every request with the alert it was last given.
+    private final class AlertSource: SensorClientProtocol, @unchecked Sendable {
+        private let lock = NSLock()
+        private var data: Data
+        private var count = 0
+        init(_ data: Data) { self.data = data }
+        var requests: Int { lock.withLock { count } }
+        func answer(with data: Data) { lock.withLock { self.data = data } }
+        func request<T: Decodable>(_ endpoint: Endpoint) async throws -> T {
+            let data = lock.withLock { count += 1; return self.data }
+            return try JSONDecoder().decode(T.self, from: data)
+        }
+        func request(_ endpoint: Endpoint) async throws {}
+    }
+
+    @Test("An open card loads the alert again when it changes, and not when it is read")
+    @MainActor func openCardFollowsTheAlert() async throws {
+        let state = AppState()
+        let source = AlertSource(Self.hubAlertJSON())
+        state.sensorClient = source
+        let summary = try JSONDecoder().decode(AlertSummary.self, from: Self.hubAlertJSON())
+        state.addAlert(summary)
+
+        let view = NSHostingView(rootView: AlertDetailView(alertId: summary.id, appState: state))
+        view.frame = NSRect(x: 0, y: 0, width: 620, height: 900)
+        let window = NSWindow(
+            contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.contentView = view
+        defer { window.contentView = nil }
+
+        func requests(reach expected: Int, within seconds: Double) async throws -> Int {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            while source.requests < expected, ContinuousClock.now < deadline {
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return source.requests
+        }
+        #expect(try await requests(reach: 1, within: 10) == 1)
+
+        state.markAlertRead(summary.id)
+        #expect(try await requests(reach: 2, within: 0.5) == 1)
+
+        source.answer(with: Self.hubAlertJSON(likely: false, withdrawn: "dns_resolver"))
+        state.updateAlert(AlertSummary(
+            id: summary.id, alertType: summary.alertType, severity: summary.severity,
+            title: summary.title + ": smart-home hub note withdrawn",
+            sourceIp: summary.sourceIp, readAt: nil, actionedAt: nil,
+            createdAt: summary.createdAt, alertCount: nil
+        ))
+        #expect(try await requests(reach: 2, within: 10) == 2)
+    }
+
     @Test("A resolved alert drops the hint")
     func resolvedSmartHomeHubHint() throws {
         let alert = try JSONDecoder().decode(
