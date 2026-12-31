@@ -206,7 +206,8 @@ class RouterAdvertisement:
         }
 
 
-_ULA = ipaddress.IPv6Network("fc00::/7")
+# RFC 4193 defines only the fd00::/8 half of fc00::/7.
+_ULA = ipaddress.IPv6Network("fd00::/8")
 # A Thread mesh's off-mesh-routable prefix is a /64 (Thread 1.3).
 _THREAD_PREFIX_LENGTH = 64
 
@@ -1772,37 +1773,36 @@ class NetworkIdentityMonitor:
         # The alert row and its event are one write transaction, which Clear
         # History cannot interleave with.
         async with self._bus.transaction(self._db) as transaction:
-            # A resolver change from the device behind an open IPv6 router
-            # alert takes back that alert's smart-home hub hint: together
-            # they are how a rogue router redirects DNS.
+            # A resolver change can take back the smart-home hub note on an
+            # open IPv6 router alert, or rule it out: together they are how
+            # a rogue router redirects DNS.
             withdrawn: list[_PendingEvent] = []
             if kind == DNS_RESOLVER:
-                # Also when the two changes are further apart than the
-                # incident window, and from any device when the router
-                # alert's source could not see DNS options.
-                rows = {row["id"]: row for row in partners}
-                router_alert = await self._open_alert(IPV6_ROUTER)
-                if router_alert is not None and _dns_change_conflicts_with_hub_note(
-                    _load_json(router_alert["detail"]), claimant_macs
-                ):
-                    rows[router_alert["id"]] = router_alert
-                for row in rows.values():
-                    withdrawn += await self._withdraw_hub_hint(row, reason=kind)
+                withdrawn = await self._hub_note_meets_dns_change(claimant_macs)
 
             existing = await self._open_alert(kind)
             previous = _load_json(existing["detail"]) if existing is not None else None
+            same_claim = isinstance(previous, dict) and previous.get("observed") == observed
+            if same_claim and isinstance(previous.get("changed_at"), str):
+                # When the identity changed, which is what correlation asks.
+                # A change to the hub note alone is not that.
+                detail["changed_at"] = previous["changed_at"]
+            hub: dict[str, Any] = {}
             if kind == IPV6_ROUTER:
-                detail.update(
-                    _hub_detail(
-                        observation,
-                        difference,
-                        escalated=partner is not None,
-                        dns_conflict=await self._open_dns_change_conflicts(
-                            observation, difference, claimant_macs
-                        ),
-                        previous=previous if isinstance(previous, dict) else None,
-                    )
+                # Severity never goes down, so a Critical alert was escalated
+                # by a resolver change, also when an earlier release raised it.
+                escalated = partner is not None or (
+                    existing is not None and existing["severity"] == Severity.CRITICAL.value
                 )
+                hub = _hub_detail(
+                    observation,
+                    difference,
+                    dns_change="same_device"
+                    if escalated
+                    else await self._open_dns_change(observation, difference, claimant_macs),
+                    previous=previous if isinstance(previous, dict) else None,
+                )
+                detail.update(hub)
                 if "smart_home_hub_withdrawn" in detail:
                     # The dispatcher notifies again only when the title or
                     # severity changes. Taking the note back is worth a
@@ -1860,15 +1860,22 @@ class NetworkIdentityMonitor:
                 ]
                 return await self._stage(transaction, withdrawn + events)
 
-            if (
-                isinstance(previous, dict)
-                and previous.get("observed") == observed
-                and not _hub_note_taken_back(previous, detail)
+            if same_claim and (
+                "smart_home_hub_withdrawn" not in hub or "smart_home_hub_withdrawn" in previous
             ):
-                # Same claim as last cycle. Nobody is notified again.
+                # Same claim as last cycle. Nobody is notified again, and a
+                # dismissed alert stays dismissed. What the routers advertise
+                # may have changed, or may only now be readable: keep what
+                # the alert says about it current.
+                refreshed = {**previous, **hub}
+                if refreshed != previous:
+                    await self._db.execute(
+                        "UPDATE home_alerts SET detail = ? WHERE id = ?",
+                        (json.dumps(refreshed, sort_keys=True), existing["id"]),
+                    )
                 return await self._stage(transaction, withdrawn)
-            # A material change: different claimants, or a router that no
-            # longer looks like a smart-home hub. Reactivate the alert even
+            # A material change: different claimants, or a smart-home hub
+            # note that has just been taken back. Reactivate the alert even
             # if it was dismissed, because what it describes is no longer
             # what the operator dismissed.
             summary = _summary(kind, difference, claimants, detail)
@@ -1917,20 +1924,47 @@ class NetworkIdentityMonitor:
             ]
             return await self._stage(transaction, withdrawn + events)
 
-    async def _withdraw_hub_hint(self, row: aiosqlite.Row, *, reason: str) -> list[_PendingEvent]:
-        """Take back the smart-home hub hint on an open IPv6 router alert.
+    async def _hub_note_meets_dns_change(
+        self, dns_claimant_macs: Sequence[str]
+    ) -> list[_PendingEvent]:
+        """Judge the open IPv6 router alert's hub note against a resolver change.
 
-        Runs inside the caller's alert transaction; the caller stages the
-        returned event. The alert reactivates, as for any material change.
+        A note that has been shown, even one not showing now, is taken back
+        and the alert reactivates. One never shown is ruled out, quietly,
+        when the change comes from a device behind the router. Runs inside
+        the caller's alert transaction; the caller stages the returned event.
         """
-        if row["alert_type"] != ALERT_TYPE_FOR_KIND[IPV6_ROUTER].value:
+        row = await self._open_alert(IPV6_ROUTER)
+        if row is None:
             return []
         detail = _load_json(row["detail"])
-        if not isinstance(detail, dict) or detail.get("likely_smart_home_hub") is not True:
+        if not isinstance(detail, dict) or _hub_note_settled(detail):
+            return []
+        entries = detail.get("router_advertisements")
+        change = _dns_change_against_hub_note(
+            detail.get("new_entries"),
+            {
+                entry.get("address"): entry.get("rdnss")
+                for entry in (entries if isinstance(entries, list) else [])
+                if isinstance(entry, dict)
+            },
+            detail.get("claimant_macs"),
+            dns_claimant_macs,
+        )
+        if change is None:
+            return []
+        if not _hub_note_shown(detail):
+            if change == "same_device":
+                detail["likely_smart_home_hub"] = False
+                detail["smart_home_hub_ruled_out"] = DNS_RESOLVER
+                await self._db.execute(
+                    "UPDATE home_alerts SET detail = ? WHERE id = ?",
+                    (json.dumps(detail, sort_keys=True), row["id"]),
+                )
             return []
         detail["likely_smart_home_hub"] = False
         detail["smart_home_hub_note_shown"] = True
-        detail["smart_home_hub_withdrawn"] = reason
+        detail["smart_home_hub_withdrawn"] = DNS_RESOLVER
         # The title changes so that the dispatcher notifies again.
         title = row["title"] + _HUB_NOTE_WITHDRAWN_TITLE
         macs = detail.get("claimant_macs")
@@ -1971,30 +2005,27 @@ class NetworkIdentityMonitor:
             )
         ]
 
-    async def _open_dns_change_conflicts(
+    async def _open_dns_change(
         self,
         observation: Observation,
         difference: Difference,
         claimant_macs: Sequence[str],
-    ) -> bool:
-        """Whether an open DNS Changed alert rules out the smart-home hub note.
+    ) -> str | None:
+        """How an open DNS Changed alert bears on the smart-home hub note.
 
-        It does when it comes from a device behind one of the new routers,
-        however long ago: together they are how a rogue router redirects
-        DNS. It also does, from any device, when the source could not see
-        whether a new router names DNS resolvers (macOS): the resolver
-        change is then the only sign of it there is. Runs inside the
-        caller's alert transaction.
+        See ``_dns_change_against_hub_note``. Runs inside the caller's alert
+        transaction.
         """
         row = await self._open_alert(DNS_RESOLVER)
         if row is None:
-            return False
-        new = set(difference.entries)
-        if any(ad.rdnss is None for ad in observation.advertisements if ad.address in new):
-            return True
+            return None
         detail = _load_json(row["detail"])
-        macs = detail.get("claimant_macs") if isinstance(detail, dict) else None
-        return isinstance(macs, list) and bool(set(macs) & set(claimant_macs))
+        return _dns_change_against_hub_note(
+            difference.entries,
+            {ad.address: ad.rdnss for ad in observation.advertisements},
+            claimant_macs,
+            detail.get("claimant_macs") if isinstance(detail, dict) else None,
+        )
 
     async def _resolve(self, kind: str, *, note: str) -> list[_PendingEvent]:
         alert_type = ALERT_TYPE_FOR_KIND[kind]
@@ -2241,71 +2272,105 @@ def _hub_summary(title: str, macs: Sequence[str], detail: Mapping[str, Any]) -> 
 # Appended to the title of an alert whose smart-home hub note was shown and
 # then taken back.
 _HUB_NOTE_WITHDRAWN_TITLE = ": smart-home hub note withdrawn"
-# Why a note was taken back when the router's own advertisement changed. A
-# correlated resolver change records DNS_RESOLVER instead.
-_HUB_NOTE_ADVERTISEMENT_CHANGED = "advertisement"
+# Why a note was taken back or ruled out, when it was the router's own
+# advertisement. A resolver change records DNS_RESOLVER instead.
+_HUB_NOTE_ADVERTISEMENT = "advertisement"
+
+
+def _hub_note_shown(detail: Mapping[str, Any]) -> bool:
+    """Whether the note has ever been shown on the alert, showing now or not."""
+    return (
+        detail.get("smart_home_hub_note_shown") is True
+        or detail.get("likely_smart_home_hub") is True
+        or "smart_home_hub_withdrawn" in detail
+    )
+
+
+def _hub_note_settled(detail: Mapping[str, Any]) -> bool:
+    """Taken back or ruled out: the note cannot be shown on the alert again."""
+    return "smart_home_hub_withdrawn" in detail or "smart_home_hub_ruled_out" in detail
+
+
+def _dns_change_against_hub_note(
+    new_routers: object,
+    rdnss: Mapping[Any, Any],
+    router_macs: object,
+    dns_macs: object,
+) -> str | None:
+    """How an unaccepted resolver change bears on the smart-home hub note.
+
+    ``same_device`` when it comes from a device behind one of the new
+    routers, however far apart the two changes are: together they are how a
+    rogue router redirects DNS. ``unattributed`` when it comes from
+    elsewhere but the source could not see whether some new router names DNS
+    resolvers (always so on macOS, and whenever its advertisement could not
+    be read): the resolver change is then the only sign of it there is.
+    None when it has nothing to do with the routers.
+    """
+    if isinstance(router_macs, list) and isinstance(dns_macs, list):
+        if set(router_macs) & set(dns_macs):
+            return "same_device"
+    routers = new_routers if isinstance(new_routers, list | tuple) else ()
+    if not routers or any(rdnss.get(address) is None for address in routers):
+        return "unattributed"
+    return None
 
 
 def _hub_detail(
     observation: Observation,
     difference: Difference,
     *,
-    escalated: bool,
-    dns_conflict: bool,
+    dns_change: str | None,
     previous: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """The smart-home hub hint for a new-IPv6-router alert.
+    """The smart-home hub note for a new-IPv6-router alert.
 
     ``router_advertisements`` describes each new router the source could
     see the advertisement of. ``likely_smart_home_hub`` is True only when
     every new router was seen and each looks like a Matter/Thread border
-    router, and no resolver change stands against it (``escalated``: one
-    from the same device inside the incident window; ``dns_conflict``: see
-    ``_open_dns_change_conflicts``). It explains the alert; severity is
-    unchanged.
+    router, and no open resolver change stands against it (``dns_change``:
+    see ``_dns_change_against_hub_note``). It explains the alert; severity
+    is unchanged.
 
     Three more fields last for the life of the alert, carried from
     ``previous``, the alert's stored detail:
 
     * ``smart_home_hub_note_shown``: the note has been shown on this alert.
-    * ``smart_home_hub_withdrawn``: it was shown and taken back, and why:
-      a resolver change, or a router that began to announce what a hub
-      never does. The title says so, which notifies again.
+    * ``smart_home_hub_withdrawn``: it was shown and taken back, and why: a
+      resolver change, or a router that began to announce what a hub never
+      does. The title says so, which notifies again.
     * ``smart_home_hub_ruled_out``: it was never shown and never will be,
-      because the alert was escalated by a resolver change.
+      because the same device changed the resolvers or a router announced
+      what a hub never does.
 
     A note that merely cannot be checked any more (the source failed, or
-    the router stopped announcing a route) is dropped without either.
+    the router stopped announcing a route) is dropped with neither, and can
+    return.
     """
     new = set(difference.entries)
     seen = [ad for ad in observation.advertisements if ad.address in new]
     verdicts = [smart_home_hub_verdict(ad) for ad in seen]
     previous = previous or {}
-
-    def carried(key: str) -> str | None:
-        value = previous.get(key)
-        return value if isinstance(value, str) else None
-
-    withdrawn = carried("smart_home_hub_withdrawn")
-    ruled_out = carried("smart_home_hub_ruled_out")
-    shown = (
-        previous.get("smart_home_hub_note_shown") is True
-        or previous.get("likely_smart_home_hub") is True
-        or withdrawn is not None
-    )
-    if shown and withdrawn is None:
-        if escalated or dns_conflict:
-            withdrawn = DNS_RESOLVER
-        elif any(verdict is False for verdict in verdicts):
-            withdrawn = _HUB_NOTE_ADVERTISEMENT_CHANGED
-    if not shown and ruled_out is None and escalated:
-        ruled_out = DNS_RESOLVER
+    lasting = {
+        key: previous[key]
+        for key in ("smart_home_hub_withdrawn", "smart_home_hub_ruled_out")
+        if key in previous
+    }
+    shown = _hub_note_shown(previous)
+    if not lasting:
+        not_a_hub = any(verdict is False for verdict in verdicts)
+        if shown and (dns_change is not None or not_a_hub):
+            lasting["smart_home_hub_withdrawn"] = (
+                DNS_RESOLVER if dns_change is not None else _HUB_NOTE_ADVERTISEMENT
+            )
+        elif dns_change == "same_device":
+            lasting["smart_home_hub_ruled_out"] = DNS_RESOLVER
+        elif not_a_hub:
+            lasting["smart_home_hub_ruled_out"] = _HUB_NOTE_ADVERTISEMENT
 
     likely = (
-        not escalated
-        and not dns_conflict
-        and withdrawn is None
-        and ruled_out is None
+        not lasting
+        and dns_change is None
         and bool(seen)
         and {ad.address for ad in seen} == new
         and all(verdict is True for verdict in verdicts)
@@ -2313,45 +2378,11 @@ def _hub_detail(
     detail: dict[str, Any] = {
         "likely_smart_home_hub": likely,
         "router_advertisements": [ad.as_dict() for ad in seen],
+        **lasting,
     }
     if shown or likely:
         detail["smart_home_hub_note_shown"] = True
-    if withdrawn is not None:
-        detail["smart_home_hub_withdrawn"] = withdrawn
-    if ruled_out is not None:
-        detail["smart_home_hub_ruled_out"] = ruled_out
     return detail
-
-
-def _hub_note_taken_back(previous: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
-    """The note was showing and is not now, or has just been withdrawn."""
-    dropped = previous.get("likely_smart_home_hub") is True and (
-        detail.get("likely_smart_home_hub") is not True
-    )
-    withdrawn_now = (
-        "smart_home_hub_withdrawn" in detail and "smart_home_hub_withdrawn" not in previous
-    )
-    return dropped or withdrawn_now
-
-
-def _dns_change_conflicts_with_hub_note(
-    router_detail: object, dns_claimant_macs: Sequence[str]
-) -> bool:
-    """Whether a resolver change takes back an open router alert's hub note.
-
-    The stored-detail counterpart of ``_open_dns_change_conflicts``.
-    """
-    if not isinstance(router_detail, dict):
-        return False
-    if router_detail.get("likely_smart_home_hub") is not True:
-        return False
-    advertisements = router_detail.get("router_advertisements")
-    if isinstance(advertisements, list) and any(
-        isinstance(entry, dict) and entry.get("rdnss") is None for entry in advertisements
-    ):
-        return True
-    macs = router_detail.get("claimant_macs")
-    return isinstance(macs, list) and bool(set(macs) & set(dns_claimant_macs))
 
 
 def _load_json(raw: object) -> object:

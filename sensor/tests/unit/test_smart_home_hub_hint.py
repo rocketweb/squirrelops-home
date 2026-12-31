@@ -307,6 +307,9 @@ class TestClassification:
             {"routes": ("fd00:db8:b::/48",)},
             {"routes": ("2001:db8:b::/64",)},
             {"routes": ("fd00:db8:b::/64", "2001:db8:9::5/128")},
+            # fc00::/8 is the half of fc00::/7 that RFC 4193 leaves undefined.
+            {"routes": ("fc00:db8:b::/64",)},
+            {"prefixes": ("fc00:db8:a::/64",)},
             {"prefixes": ("2001:db8:1::/64",)},
             # What a hub never announces outweighs what the source cannot see.
             {"default_route": None, "prefixes": ("2001:db8:1::/64",)},

@@ -1626,19 +1626,26 @@ find the device first.
 The note is left off when the sensor could not read what the router
 announces, and while a DNS Changed alert is open: the sensor cannot tell which
 router named a DNS resolver, so an unaccepted resolver change from any device
-counts against the note. A Rogue IPv6 Router alert that was raised as Critical
-with a resolver change never shows it. A sensor on Linux does not read what a
-router announces yet, so it never shows the note either.
+counts against the note. An alert never shows it once the device behind the
+router has changed the resolvers, which includes every Rogue IPv6 Router alert
+raised as Critical, or once a router on it has announced what a hub never
+does. A sensor on Linux does not read what a router announces yet, so it never
+shows the note either.
 
 Once shown, the note is taken back if the sensor host's DNS resolvers change
 while the alert is open, or if the router starts to announce what a hub never
 does: a default route, a DNS resolver, a public prefix, or a route that is not
 a ULA `/64` network. The alert is reactivated, its title gains
 "smart-home hub note withdrawn", and you are notified again. A note taken back
-does not return on that alert. If the sensor merely can no longer read what
-the router announces, or the hub stops announcing its route (an unplugged hub
-does, some time before it leaves the router list), the note is dropped and the
-alert reactivated without the new title.
+does not return on that alert.
+
+If the sensor merely can no longer read what the router announces, or the hub
+stops announcing its route (an unplugged hub does, some time before it leaves
+the router list), the note goes quietly: the alert is not reactivated and you
+are not notified. It comes back the same way when the sensor can see the
+hub's announcement again. A resolver change in between still counts as taking
+the note back. The prefixes on the card follow what the router announces now,
+also without a notification.
 
 **This was me.** If you replaced your router, changed its DNS settings, or
 turned on IPv6, open the alert and click **This was me**, then confirm. The
@@ -1710,8 +1717,8 @@ connection comes up.
   caught by the DNS Changed alert, and an open one keeps the note off. The
   note describes what the sensor's own host was offered on the interface it
   scans from. On a Mac connected to the same network twice, the system uses a
-  hub's route on one connection only, so a sensor scanning from the other one
-  shows no note.
+  hub's route on one connection at a time and can move it to the other, so the
+  note can be missing, or come and go quietly.
 - **IPv6 on Linux.** Routers announce themselves at least every half hour.
   Until the sensor has listened that long, a router that stops announcing does
   not by itself resolve an alert. For the same reason the first IPv6 router

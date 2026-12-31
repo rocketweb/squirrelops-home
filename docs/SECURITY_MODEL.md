@@ -455,7 +455,8 @@ only describe a new IPv6 router (the smart-home hub note on a Rogue IPv6
 Router alert). Everything in them comes from the router's own advertisement,
 so a rogue router chooses it: the note never lowers severity, never resolves
 or suppresses an alert, and is never part of a pin. A failure to read any of
-them leaves the router list, and so the alert, unchanged.
+them leaves the router list unchanged, and with it the alert's severity,
+title and dismissal; only the note and the prefixes it describes go away.
 
 The note has to be earned from what the sensor can see, and what it cannot
 see counts against it:
@@ -475,11 +476,21 @@ see counts against it:
   Changed alert from any device therefore keeps the note off, and one that
   opens later takes it back, however far apart the two changes are.
 
-A note that was shown and taken back changes the alert's title, because the
-dispatcher notifies again only when the title or severity changes. That is the
-one way the note reaches a title, and it only ever adds a warning. The state
-is kept in the alert for its lifetime: a withdrawn note does not return, and
-an alert escalated by a resolver change never gains one.
+A note that was shown and taken back reactivates the alert and changes its
+title, because the dispatcher notifies again about an alert that was not
+dismissed only when its title or severity changes. (A dismissed alert that is
+reactivated always notifies again.) That is the one way the note reaches a
+title, and it only ever adds a warning. Every other change to the note is
+stored without reactivating the alert or notifying, and none of them moves the
+time the router appeared, which the 15-minute correlation window is measured
+from.
+
+The state is kept in the alert for its lifetime. A withdrawn note does not
+return. An alert never gains the note after a resolver change from the device
+behind the router, or after a router on it announced what a hub never does: a
+rogue router cannot earn the note by behaving once it has been reported. An
+alert that is already Critical counts as escalated by a resolver change,
+including one that an earlier release raised.
 
 On Linux the constrained network helper answers one new method,
 `observe_network_identity`, which takes no parameters and uses the helper's
