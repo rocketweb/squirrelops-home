@@ -233,7 +233,81 @@ struct RouterGuardAlertPresentation {
                 mono: true
             ))
         }
+        if !ulaPrefixLines.isEmpty {
+            rows.append(AlertDetailRow(label: "ULA Prefixes", value: ulaPrefixLines.joined(separator: "\n"), mono: true))
+        }
         return rows
+    }
+
+    // MARK: Smart-home hub hint
+
+    /// What the card says about a new IPv6 router that advertises like a
+    /// Matter/Thread border router. The sensor never lowers the alert for
+    /// it: the note explains the alert, and an attacker can imitate a hub.
+    struct SmartHomeHubNote: Equatable {
+        enum Kind: Equatable {
+            /// Every new router advertises like a hub.
+            case likely
+            /// It did, until the DNS resolvers changed or the router began to
+            /// announce what a hub never does.
+            case withdrawn
+        }
+
+        let kind: Kind
+        let message: String
+    }
+
+    private var isLikelySmartHomeHub: Bool {
+        kind == .ipv6Router && fields["likely_smart_home_hub"] == .bool(true)
+    }
+
+    /// Nil unless the alert is open and the sensor said something about a hub.
+    var smartHomeHubNote: SmartHomeHubNote? {
+        guard kind == .ipv6Router, !isResolved else { return nil }
+        if case .string(let reason)? = fields["smart_home_hub_withdrawn"] {
+            let cause: String
+            switch reason {
+            case "dns_resolver":
+                cause = "but the sensor host's DNS resolvers then changed. A hub does not "
+                    + "change them, and a rogue router does."
+            case "advertisement":
+                cause = "but it now announces more than a hub does, such as a default route, "
+                    + "a name server or a public prefix."
+            default:
+                cause = "but it no longer does."
+            }
+            return SmartHomeHubNote(
+                kind: .withdrawn,
+                message: "This router first looked like a smart-home hub, \(cause) "
+                    + "Treat it as a possible attack: find and disconnect the device."
+            )
+        }
+        guard isLikelySmartHomeHub else { return nil }
+        return SmartHomeHubNote(
+            kind: .likely,
+            message: "This looks like a smart-home hub (Matter/Thread border router), such as an "
+                + "Echo, Apple TV, HomePod or Nest hub. It advertises only private (ULA) prefixes "
+                + "and does not offer to route your other traffic. If you just added one, choose "
+                + "This was me. A rogue device can advertise the same way, so if you did not add "
+                + "one, find the device first."
+        )
+    }
+
+    /// "fd00:db8:a::/64 · on-link" for each advertised prefix and
+    /// "fd00:db8:b::/64 · route" for each route, when the router looks like a hub.
+    var ulaPrefixLines: [String] {
+        guard isLikelySmartHomeHub,
+              case .array(let advertisements)? = fields["router_advertisements"] else { return [] }
+        var lines: [String] = []
+        for case .object(let advertisement) in advertisements {
+            func strings(_ key: String) -> [String] {
+                guard case .array(let items)? = advertisement[key] else { return [] }
+                return items.compactMap { if case .string(let s) = $0 { s } else { nil } }
+            }
+            lines += strings("prefixes").map { "\($0) · on-link" }
+            lines += strings("routes").map { "\($0) · route" }
+        }
+        return lines
     }
 
     private var pinnedDeviceLabel: String? {

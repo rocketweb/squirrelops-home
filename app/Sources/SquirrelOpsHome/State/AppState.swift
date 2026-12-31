@@ -174,7 +174,7 @@ public final class AppState {
     /// replayed frame can arrive after a newer live one. Alert ids are never
     /// reused, so an entry holds until the history is cleared or the sensor
     /// session ends.
-    @ObservationIgnored
+    /// An open alert card observes it to load the alert again.
     var appliedAlertEventSequences: [Int: Int] = [:]
 
     public var isSilenced: Bool {

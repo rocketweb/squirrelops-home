@@ -207,7 +207,9 @@ Field notes:
   your LAN. With identifiers
   off, the free text follows the same rule: `title` carries no MAC address, and
   `summary` carries neither a MAC nor an IP address. Each one is replaced by
-  `[hidden]`, so never parse an address out of `title` or `summary`; use
+  `[hidden]`, so an `alert.updated` can carry the same `title` as the event
+  before it when only a MAC address changed, as when another device takes over
+  the gateway's address. Never parse an address out of `title` or `summary`; use
   `source`. `source.ip` is unchanged.
 - For a Studio Build Mac login the runtime could not attribute to a LAN peer,
   `source.ip` is the string `unknown` and `source.mac` is absent. Never pass it

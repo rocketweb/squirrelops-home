@@ -443,10 +443,57 @@ traffic contents.
 
 On macOS it adds no helper RPC. The sensor process runs read-only queries of
 its own host state (`route -n get`, `ipconfig getpacket`, `scutil --dns`,
-`ndp -rn`, `ndp -an`) through the executable allowlist described under
+`ndp -rn`, `ndp -an`, `ndp -pn`, `netstat -rnW -f inet6`,
+`sysctl -x net.inet6.icmp6.nd6_drlist`) through the executable allowlist
+described under
 [Secrets and executable integrity](#secrets-and-executable-integrity), with
-bounded output and timeouts. `route`, `ipconfig`, and `ndp` were added to the
-allowlist for this.
+bounded output and timeouts. `route`, `ipconfig`, `ndp`, `netstat`, and
+`sysctl` were added to the allowlist for this.
+
+The prefix table, the IPv6 routing table and the kernel's IPv6 router list
+only describe a new IPv6 router (the smart-home hub note on a Rogue IPv6
+Router alert). Everything in them comes from the router's own advertisement,
+so a rogue router chooses it: the note never lowers severity, never resolves
+or suppresses an alert, and is never part of a pin. A failure to read any of
+them leaves the router list unchanged, and with it the alert's severity,
+title and dismissal; only the note and the prefixes it describes go away. The
+sources that could be read still count: one sign of what a hub never does is
+enough to take the note back, whatever else is missing. A command that prints
+more than 4 MiB is stopped and counts as one that could not be read.
+
+The note has to be earned from what the sensor can see, and what it cannot
+see counts against it:
+
+- A router with no default route in the routing table may still offer one,
+  because the kernel installs one default router per interface and keeps the
+  rest waiting. The sensor reads the kernel's router list for the entry the
+  kernel itself marks as never eligible to be the default router, which it
+  does only for an advertisement with a router lifetime of zero. `ndp -rn`
+  prints that list without the mark. Without the kernel's record for a
+  router, the sensor does not know, and shows no note.
+- A route to a single address through the router counts as a route like any
+  other, so it fails the rule that every route is a ULA `/64` network. Only a
+  host route inside a route through the same router is ignored: the kernel
+  creates those when the wider route is used.
+- macOS keeps no record of which router named a DNS resolver. An open DNS
+  Changed alert from any device therefore keeps the note off, and one that
+  opens later takes it back, however far apart the two changes are.
+
+A note that was shown and taken back reactivates the alert and changes its
+title, because the dispatcher notifies again about an alert that was not
+dismissed only when its title or severity changes. (A dismissed alert that is
+reactivated always notifies again.) That is the one way the note reaches a
+title, and it only ever adds a warning. Every other change to the note is
+stored without reactivating the alert or notifying, and none of them moves the
+time the router appeared, which the 15-minute correlation window is measured
+from.
+
+The state is kept in the alert for its lifetime. A withdrawn note does not
+return. An alert never gains the note after a resolver change from the device
+behind the router, or after a router on it announced what a hub never does: a
+rogue router cannot earn the note by behaving once it has been reported. An
+alert that is already Critical counts as escalated by a resolver change,
+including one that an earlier release raised.
 
 On Linux the constrained network helper answers one new method,
 `observe_network_identity`, which takes no parameters and uses the helper's

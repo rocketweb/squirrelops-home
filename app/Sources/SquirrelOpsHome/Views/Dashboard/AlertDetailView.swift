@@ -5,22 +5,22 @@ struct AlertDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let alertId: Int
     let appState: AppState
-    @State private var alertDetail: AlertDetail?
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    @State private var loader = AlertCardLoader()
     @State private var isConfirmingAccept = false
     @State private var isAccepting = false
     @State private var isAcceptingServices = false
     @State private var acceptError: String?
     @State private var acceptingMappingId: Int?
     @State private var mappingError: String?
+    /// How long to wait before loading a changed alert again after a failure.
+    var retryDelay: Duration = .seconds(5)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if isLoading {
+            if loader.isLoading {
                 ProgressView("Loading alert...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = errorMessage {
+            } else if let error = loader.errorMessage {
                 VStack(spacing: Spacing.md) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 32))
@@ -38,13 +38,52 @@ struct AlertDetailView: View {
                         .keyboardShortcut(.cancelAction)
                 }
                 .padding(Spacing.md)
-            } else if let alert = alertDetail {
+            } else if let alert = loader.detail {
                 alertContent(alert)
             }
         }
         .frame(minWidth: 460, idealWidth: 520, minHeight: 400, idealHeight: 560)
         .background(Theme.background(colorScheme))
         .task { await fetchAlert() }
+        // Load again when the sensor reports that this alert has changed, so
+        // nobody decides on an outdated card.
+        .onChange(of: revision) { loader.refresh(retryDelay: retryDelay, requestAlert) }
+        .onDisappear { loader.stopRefreshing() }
+        // The question on screen was about something else.
+        .onChange(of: decision) { isConfirmingAccept = false }
+    }
+
+    /// Changes with every event about this alert. The title and severity also
+    /// catch a change found by reloading the list after a lost connection.
+    private struct Revision: Equatable {
+        let sequence: Int?
+        let severity: String?
+        let title: String?
+    }
+
+    /// What someone answering "This was me" is looking at.
+    private struct Decision: Equatable {
+        let request: NetworkPinAcceptRequest?
+        let note: RouterGuardAlertPresentation.SmartHomeHubNote?
+        let isCurrent: Bool
+    }
+
+    private var decision: Decision {
+        let shown = loader.detail.flatMap(RouterGuardAlertPresentation.init)
+        return Decision(
+            request: shown?.acceptRequest,
+            note: shown?.smartHomeHubNote,
+            isCurrent: loader.isCurrent
+        )
+    }
+
+    private var revision: Revision {
+        let summary = appState.alerts.first { $0.id == alertId }
+        return Revision(
+            sequence: appState.appliedAlertEventSequences[alertId],
+            severity: summary?.severity,
+            title: summary?.title
+        )
     }
 
     // MARK: - Content
@@ -54,6 +93,17 @@ struct AlertDetailView: View {
         return VStack(alignment: .leading, spacing: 0) {
             headerSection(alert)
             Divider()
+
+            if loader.isOutdated {
+                Label(
+                    "This alert has changed. Trying to load the latest details.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(Typography.caption)
+                .foregroundStyle(Theme.statusWarning(colorScheme))
+                .padding(.horizontal, Spacing.lg)
+                .padding(.vertical, Spacing.sm)
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.lg) {
@@ -193,6 +243,23 @@ struct AlertDetailView: View {
                     }
                 }
 
+                if let note = routerGuard.smartHomeHubNote {
+                    Divider()
+                    Label {
+                        Text(note.message)
+                            .font(Typography.caption)
+                            .foregroundStyle(Theme.textSecondary(colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: note.kind == .likely ? "homekit" : "exclamationmark.triangle")
+                            .foregroundStyle(
+                                note.kind == .likely
+                                    ? Theme.textSecondary(colorScheme)
+                                    : Theme.statusError(colorScheme)
+                            )
+                    }
+                }
+
                 if routerGuard.isContested && !routerGuard.isResolved {
                     Divider()
                     Text(routerGuard.contestedExplanation)
@@ -203,7 +270,7 @@ struct AlertDetailView: View {
                     Divider()
                     HStack(spacing: Spacing.sm) {
                         Button("This was me") { isConfirmingAccept = true }
-                            .disabled(isAccepting)
+                            .disabled(isAccepting || !loader.isCurrent)
                         if isAccepting {
                             ProgressView().controlSize(.small)
                         }
@@ -744,29 +811,21 @@ struct AlertDetailView: View {
     }
 
     private func fetchAlert() async {
-        isLoading = true
-        errorMessage = nil
-        do {
-            guard let client = appState.sensorClient else {
-                throw SensorClientError.connectionFailed("Sensor is not connected")
-            }
-            let detail: AlertDetail = try await client.request(.alert(id: alertId))
-            if !AlertDetailPresentation(detail).exposureMappings.isEmpty {
-                // The card's numbering names this alert's connections; bring
-                // it up to date, or keep the last one if the sensor does not
-                // answer.
-                try? await appState.refreshInternetExposure()
-            }
-            await MainActor.run {
-                alertDetail = detail
-                isLoading = false
-            }
-        } catch {
-            await MainActor.run {
-                errorMessage = "Failed to load alert: \(error.localizedDescription)"
-                isLoading = false
-            }
+        await loader.load(requestAlert)
+    }
+
+    private func requestAlert() async throws -> AlertDetail {
+        guard let client = appState.sensorClient else {
+            throw SensorClientError.connectionFailed("Sensor is not connected")
         }
+        let detail: AlertDetail = try await client.request(.alert(id: alertId))
+        if !AlertDetailPresentation(detail).exposureMappings.isEmpty {
+            // The card's numbering names this alert's connections; bring
+            // it up to date, or keep the last one if the sensor does not
+            // answer.
+            try? await appState.refreshInternetExposure()
+        }
+        return detail
     }
 }
 

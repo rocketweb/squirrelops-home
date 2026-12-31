@@ -6,8 +6,14 @@ Fixtures use documentation addresses only (192.0.2.0/24, 198.51.100.0/24,
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
+import sys
+
 import pytest
 
+from squirrelops_home_sensor.security import network_identity
 from squirrelops_home_sensor.security.network_identity import (
     DHCP_SERVER,
     DNS_RESOLVER,
@@ -22,6 +28,7 @@ from squirrelops_home_sensor.security.network_identity import (
     parse_route_get,
     parse_scutil_dns,
     partition_gateway_conflicts,
+    run_trusted_command,
     snapshot_from_sidecar,
 )
 
@@ -223,7 +230,8 @@ class TestMacOSObserver:
 
         async def runner(argv: list[str]) -> str | None:
             key = argv[0] if argv[0] != "ndp" else f"ndp {argv[1]}"
-            return outputs[key]
+            # ndp -pn and netstat only explain routers; see test_smart_home_hub_hint.
+            return outputs.get(key)
 
         observer = MacOSHostObserver(
             interface="en0", subnet="192.0.2.0/24", fallback_gateway_ip=None, runner=runner
@@ -397,3 +405,83 @@ class TestCompareAndGateway:
             ).entries
             == ()
         )
+
+
+class TestRunTrustedCommand:
+    @pytest.fixture(autouse=True)
+    def _python_is_trusted(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.subprocess_security.trusted_executable",
+            lambda name: sys.executable,
+        )
+
+    async def test_output_is_returned(self) -> None:
+        assert await run_trusted_command(["ndp", "-c", "print('ok')"]) == "ok\n"
+
+    async def test_no_output_is_not_a_failure(self) -> None:
+        assert await run_trusted_command(["ndp", "-c", ""]) == ""
+
+    async def test_a_failure_is_none(self) -> None:
+        assert await run_trusted_command(["ndp", "-c", "print('x'); raise SystemExit(1)"]) is None
+
+    async def test_endless_output_is_cut_off(self, monkeypatch) -> None:
+        monkeypatch.setattr(network_identity, "_MAX_COMMAND_OUTPUT_BYTES", 100_000)
+        endless = "import sys\nwhile True: sys.stdout.write('x' * 65536)"
+        # Python 3.11 does not report a process as finished while its output
+        # is unread, so stopping it must not wait for that.
+        run = run_trusted_command(["ndp", "-c", endless], timeout=30)
+        assert await asyncio.wait_for(run, timeout=10) is None
+
+    async def test_a_command_that_writes_and_then_hangs_is_none(self) -> None:
+        stuck = "import sys, time; sys.stdout.write('x' * 1_000_000); time.sleep(60)"
+        run = run_trusted_command(["ndp", "-c", stuck], timeout=0.5)
+        assert await asyncio.wait_for(run, timeout=10) is None
+
+    @pytest.mark.parametrize(
+        "child", ["import time; time.sleep(8)", "while True: print('x' * 65536)"]
+    )
+    @pytest.mark.parametrize("exits", [True, False])
+    async def test_a_child_that_keeps_the_output_open_is_not_waited_for(
+        self, child: str, exits: bool, tmp_path
+    ) -> None:
+        pid_file = tmp_path / "pid"
+        command = (
+            "import pathlib, subprocess, sys, time\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+            + ("" if exits else "time.sleep(60)")
+        )
+        try:
+            run = run_trusted_command(["ndp", "-c", command], timeout=0.7)
+            assert await asyncio.wait_for(run, timeout=5) is None
+        finally:
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    async def test_a_cancelled_command_is_killed(self, tmp_path) -> None:
+        pid_file = tmp_path / "pid"
+        command = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(60)"
+        )
+        task = asyncio.create_task(run_trusted_command(["ndp", "-c", command], timeout=30))
+        for _ in range(1000):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            await asyncio.sleep(0.01)
+        pid = int(pid_file.read_text())
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(500):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            await asyncio.sleep(0.01)
+        os.kill(pid, signal.SIGKILL)
+        pytest.fail("the cancelled command was still running")
+
+    async def test_a_command_that_hangs_is_none(self) -> None:
+        hang = "import time; time.sleep(60)"
+        assert await run_trusted_command(["ndp", "-c", hang], timeout=0.5) is None
