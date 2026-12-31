@@ -478,7 +478,9 @@ class TestHostObservations:
 
         alerts = await _alerts(db, "security.rogue_ipv6_router")
         assert len(alerts) == 1
-        assert alerts[0]["title"] == "IPv6 router fe80::66 appeared on a network that had none"
+        assert alerts[0]["title"] == (
+            f"IPv6 router fe80::66 ({ATTACKER_MAC}) appeared on a network that had none"
+        )
         assert alerts[0]["severity"] == "high"
 
     async def test_unreliable_empty_router_window_does_not_clear(self, monitor, db) -> None:
@@ -886,7 +888,7 @@ class TestSmartHomeHubHint:
         # Severity and title are those of any new IPv6 router.
         assert alerts[0]["severity"] == "high"
         assert alerts[0]["title"] == (
-            f"IPv6 router {HUB_ADDRESS} appeared on a network that had none"
+            f"IPv6 router {HUB_ADDRESS} ({HUB_MAC}) appeared on a network that had none"
         )
         detail = json.loads(alerts[0]["detail"])
         assert detail["likely_smart_home_hub"] is True
@@ -971,7 +973,7 @@ class TestSmartHomeHubHint:
         # Never shown on this alert, so there is nothing to take back.
         assert detail["smart_home_hub_ruled_out"] == "dns_resolver"
         assert "smart_home_hub_withdrawn" not in detail
-        assert row["title"] == f"IPv6 router {HUB_ADDRESS} appeared on a network that had none"
+        assert row["title"] == f"IPv6 router {HUB_ADDRESS} ({HUB_MAC}) appeared on a network that had none"
 
     async def test_an_escalated_alert_never_gains_the_hint(self, db, event_bus) -> None:
         now = [datetime(2026, 1, 1, 12, 0, tzinfo=UTC)]
@@ -1106,7 +1108,7 @@ class TestSmartHomeHubHint:
         assert row["read_at"] is None
         # The dispatcher notifies again only when the title or severity
         # changes, so taking the note back has to change the title.
-        title = f"IPv6 router {HUB_ADDRESS} appeared on a network that had none: smart-home hub note withdrawn"
+        title = f"IPv6 router {HUB_ADDRESS} ({HUB_MAC}) appeared on a network that had none: smart-home hub note withdrawn"
         assert row["title"] == title
         withdrawn = [
             e
@@ -1138,7 +1140,7 @@ class TestSmartHomeHubHint:
         detail = json.loads(row["detail"])
         assert detail["likely_smart_home_hub"] is False
         assert detail["smart_home_hub_withdrawn"] == "advertisement"
-        title = f"IPv6 router {HUB_ADDRESS} appeared on a network that had none: smart-home hub note withdrawn"
+        title = f"IPv6 router {HUB_ADDRESS} ({HUB_MAC}) appeared on a network that had none: smart-home hub note withdrawn"
         assert row["title"] == title
         assert published[-1]["event_type"] == "alert.updated"
         assert published[-1]["payload"]["title"] == title
@@ -1169,7 +1171,8 @@ class TestSmartHomeHubHint:
         assert detail["likely_smart_home_hub"] is False
         assert detail["smart_home_hub_withdrawn"] == "advertisement"
         assert row["title"] == (
-            "2 IPv6 routers appeared on a network that had none: smart-home hub note withdrawn"
+            f"2 IPv6 routers appeared on a network that had none: {HUB_ADDRESS} ({HUB_MAC}), "
+            "fe80::53:b (00:00:5E:00:53:0B): smart-home hub note withdrawn"
         )
 
     async def test_a_hint_the_sensor_can_no_longer_check_is_dropped_without_a_new_title(
@@ -1391,6 +1394,202 @@ class TestSmartHomeHubHint:
         assert result.resolved_alert_id is not None
         pin = await _active_pin(db, IPV6_ROUTER)
         assert json.loads(pin["value"]) == ipv6_value([(HUB_ADDRESS, HUB_MAC)])
+
+
+# -- Telling the operator about a further change ----------------------
+
+
+def _mac(last: int) -> str:
+    return f"00:00:5E:00:53:{last:02X}"
+
+
+def _fe80(last: int) -> str:
+    return f"fe80::53:{last:x}"
+
+
+def _some_routers(*last: int) -> Observation:
+    return _routers(*((_fe80(n), _mac(n)) for n in last))
+
+
+def _some_servers(*last: int) -> Observation:
+    servers = [f"192.0.2.{n}" for n in last]
+    return Observation(
+        kind=DHCP_SERVER,
+        value=dhcp_value(servers),
+        claimants=tuple(Claimant(ip=server, mac=None) for server in servers),
+    )
+
+
+def _contested(*last: int) -> Observation:
+    macs = [_mac(n) for n in last]
+    return Observation(
+        kind=GATEWAY,
+        value={"ip": GATEWAY_IP, "macs": macs},
+        claimants=tuple(Claimant(ip=GATEWAY_IP, mac=mac) for mac in macs),
+    )
+
+
+class _Deliveries:
+    """Scans with the real dispatcher behind the monitor."""
+
+    def __init__(self, db: aiosqlite.Connection, event_bus: EventBus) -> None:
+        self.clock, self.endpoint = Clock(), Endpoint()
+        self.monitor = NetworkIdentityMonitor(db, event_bus, clock=self.clock)
+        self.dispatcher = make_dispatcher(
+            db, event_bus, self.clock, [("webhook", self.endpoint)]
+        )
+
+    async def scan(self, observation: Observation) -> int:
+        """One scan and its deliveries; the number sent so far."""
+        await self.monitor.evaluate(observation)
+        self.clock.advance(700)
+        await settle()
+        await self.dispatcher.drain_once()
+        await settle()
+        return len(self.endpoint.sent)
+
+
+class TestFurtherChangesNotify:
+    @pytest.mark.parametrize(
+        ("pinned", "first", "then"),
+        [
+            pytest.param(_routers(), _some_routers(1, 2), _some_routers(1, 3), id="router"),
+            pytest.param(
+                _some_routers(9), _some_routers(9, 1, 2), _some_routers(9, 1, 3), id="router-pinned"
+            ),
+            pytest.param(
+                _routers(),
+                _routers((_fe80(1), _mac(1))),
+                _routers((_fe80(1), _mac(2))),
+                id="router-mac",
+            ),
+            pytest.param(
+                _routers(),
+                _some_routers(1, 2, 3, 4, 5, 6),
+                _some_routers(1, 2, 3, 4, 5, 7),
+                id="router-beyond-the-title",
+            ),
+            pytest.param(_some_servers(1), _some_servers(1, 5, 6), _some_servers(1, 5, 7), id="dhcp"),
+            pytest.param(
+                _some_servers(1),
+                _some_servers(1, 11, 12, 13, 14, 15, 16),
+                _some_servers(1, 11, 12, 13, 14, 15, 17),
+                id="dhcp-beyond-the-title",
+            ),
+            pytest.param(
+                _dns(GATEWAY_IP),
+                _dns(GATEWAY_IP, "fe80::66", "192.0.2.5"),
+                _dns(GATEWAY_IP, "fe80::66", "192.0.2.6"),
+                id="dns-beside-link-local",
+            ),
+            pytest.param(
+                _dns(GATEWAY_IP),
+                _dns(GATEWAY_IP, *(f"192.0.2.{n}" for n in (11, 12, 13, 14, 15, 16))),
+                _dns(GATEWAY_IP, *(f"192.0.2.{n}" for n in (11, 12, 13, 14, 15, 17))),
+                id="dns-beyond-the-title",
+            ),
+            pytest.param(
+                Observation(
+                    kind=GATEWAY,
+                    value={"ip": GATEWAY_IP, "mac": _mac(1)},
+                    claimants=(Claimant(ip=GATEWAY_IP, mac=_mac(1)),),
+                ),
+                _contested(1, 2, 3, 4, 5, 6),
+                _contested(1, 2, 3, 4, 5, 7),
+                id="gateway-beyond-the-title",
+            ),
+        ],
+    )
+    async def test_a_different_device_on_an_open_alert_notifies_once(
+        self, db, event_bus, pinned: Observation, first: Observation, then: Observation
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.scan(pinned)
+        assert await deliveries.scan(first) == 1
+        assert await deliveries.scan(first) == 1
+        assert await deliveries.scan(then) == 2
+        for _ in range(3):
+            assert await deliveries.scan(then) == 2
+        sent = deliveries.endpoint.sent
+        assert sent[0]["id"] == sent[1]["id"]
+        assert sent[0]["title"] != sent[1]["title"]
+        # A title longer than this is cut before it is sent.
+        assert all(len(event["title"]) <= 256 for event in sent)
+
+    async def test_a_mac_that_cannot_be_resolved_for_a_while_is_not_a_change(
+        self, db, event_bus
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        resolved, unresolved = _routers((_fe80(1), _mac(1))), _routers((_fe80(1), None))
+        await deliveries.scan(_routers())
+        assert await deliveries.scan(unresolved) == 1
+        await _dismiss(db)
+
+        for observation in (resolved, unresolved, resolved, unresolved):
+            assert await deliveries.scan(observation) == 1
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        detail = json.loads(row["detail"])
+        assert row["read_at"] == "x"
+        assert _mac(1) in row["title"]
+        assert row["source_mac"] == _mac(1)
+        assert detail["claimant_macs"] == [_mac(1)]
+        # What This was me sends is still what the sensor sees now.
+        assert detail["observed"] == unresolved.value
+
+        # Another device at the same address is a change all the same.
+        assert await deliveries.scan(_routers((_fe80(1), _mac(2)))) == 2
+        result = await deliveries.monitor.accept(
+            IPV6_ROUTER, ipv6_value([(_fe80(1), _mac(2))]), accepted_by="client"
+        )
+        assert result.resolved_alert_id == row["id"]
+
+    async def test_an_unresolved_mac_can_still_be_accepted(self, monitor, db) -> None:
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_routers((_fe80(1), _mac(1))))
+        await monitor.evaluate(_routers((_fe80(1), None)))
+        result = await monitor.accept(
+            IPV6_ROUTER, (await _detail(db))["observed"], accepted_by="client"
+        )
+        assert result.resolved_alert_id is not None
+
+    async def test_an_unresolved_mac_does_not_clear_an_impersonated_router(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_routers((_fe80(1), _mac(1))))
+        await monitor.evaluate(_routers((_fe80(1), _mac(2))))
+        await monitor.evaluate(_routers((_fe80(1), None)))
+        alert = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert not alert["title"].startswith("Resolved:")
+
+        await monitor.evaluate(_routers((_fe80(1), _mac(1))))
+        alert = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert alert["title"].startswith("Resolved:")
+
+    async def test_confirming_the_old_router_does_not_clear_its_impersonator(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_routers((_fe80(1), _mac(1))))
+        await monitor.evaluate(_routers((_fe80(1), _mac(2))))
+        await monitor.evaluate(_routers((_fe80(1), None)))
+        result = await monitor.accept(
+            IPV6_ROUTER, ipv6_value([(_fe80(1), _mac(1))]), accepted_by="client"
+        )
+        assert result.resolved_alert_id is None
+        alert = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert not alert["title"].startswith("Resolved:")
+
+    async def test_a_delayed_notice_says_when_the_router_looked_like_a_hub(
+        self, db, event_bus
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.scan(_routers())
+        deliveries.endpoint.fail_times = 1
+        assert await deliveries.scan(_hub_routers()) == 0
+        assert await deliveries.scan(_routers((HUB_ADDRESS, HUB_MAC))) == 1
+        # The note is gone by now, and the message does not claim otherwise.
+        assert "When it appeared it looked like a smart-home hub" in (
+            deliveries.endpoint.sent[0]["summary"]
+        )
 
 
 # -- Migration --------------------------------------------------------

@@ -1599,7 +1599,12 @@ pins:
   its title is prefixed with "Resolved:".
 - **It differs:** one alert per identity is raised or updated. A further
   change to who is answering reactivates the alert and notifies again;
-  repeated scans of the same change do not.
+  repeated scans of the same change do not. The title names what is answering:
+  MAC addresses for the gateway, IP addresses for DHCP servers and DNS
+  resolvers, and both for an IPv6 router. When there are too many to list, the
+  newest come first and the rest are counted. An IPv6 router whose MAC address
+  cannot be read for a while is still the same router: the alert keeps the
+  last MAC address it saw, and neither notifies nor resolves because of it.
 - **The sensor could not tell** (a command failed, its output did not parse,
   or nothing answered): nothing is raised and nothing is cleared. A failed
   check is never treated as a change, nor as the end of one.
@@ -1637,7 +1642,8 @@ while the alert is open, or if the router starts to announce what a hub never
 does: a default route, a DNS resolver, a public prefix, or a route that is not
 a ULA `/64` network. The alert is reactivated, its title gains
 "smart-home hub note withdrawn", and you are notified again. A note taken back
-does not return on that alert.
+does not return on that alert. A notification says how the router looked when
+it appeared, because it can arrive after the note has gone.
 
 If the sensor merely can no longer read what the router announces, or the hub
 stops announcing its route (an unplugged hub does, some time before it leaves

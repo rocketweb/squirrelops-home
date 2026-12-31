@@ -6,8 +6,11 @@ Fixtures use documentation addresses only (192.0.2.0/24, 198.51.100.0/24,
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
+from squirrelops_home_sensor.security import network_identity
 from squirrelops_home_sensor.security.network_identity import (
     DHCP_SERVER,
     DNS_RESOLVER,
@@ -22,6 +25,7 @@ from squirrelops_home_sensor.security.network_identity import (
     parse_route_get,
     parse_scutil_dns,
     partition_gateway_conflicts,
+    run_trusted_command,
     snapshot_from_sidecar,
 )
 
@@ -398,3 +402,30 @@ class TestCompareAndGateway:
             ).entries
             == ()
         )
+
+
+class TestRunTrustedCommand:
+    @pytest.fixture(autouse=True)
+    def _python_is_trusted(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "squirrelops_home_sensor.subprocess_security.trusted_executable",
+            lambda name: sys.executable,
+        )
+
+    async def test_output_is_returned(self) -> None:
+        assert await run_trusted_command(["ndp", "-c", "print('ok')"]) == "ok\n"
+
+    async def test_no_output_is_not_a_failure(self) -> None:
+        assert await run_trusted_command(["ndp", "-c", ""]) == ""
+
+    async def test_a_failure_is_none(self) -> None:
+        assert await run_trusted_command(["ndp", "-c", "print('x'); raise SystemExit(1)"]) is None
+
+    async def test_endless_output_is_cut_off(self, monkeypatch) -> None:
+        monkeypatch.setattr(network_identity, "_MAX_COMMAND_OUTPUT_BYTES", 100_000)
+        endless = "import sys\nwhile True: sys.stdout.write('x' * 65536)"
+        assert await run_trusted_command(["ndp", "-c", endless], timeout=30) is None
+
+    async def test_a_command_that_hangs_is_none(self) -> None:
+        hang = "import time; time.sleep(60)"
+        assert await run_trusted_command(["ndp", "-c", hang], timeout=0.5) is None

@@ -456,7 +456,10 @@ Router alert). Everything in them comes from the router's own advertisement,
 so a rogue router chooses it: the note never lowers severity, never resolves
 or suppresses an alert, and is never part of a pin. A failure to read any of
 them leaves the router list unchanged, and with it the alert's severity,
-title and dismissal; only the note and the prefixes it describes go away.
+title and dismissal; only the note and the prefixes it describes go away. The
+sources that could be read still count: one sign of what a hub never does is
+enough to take the note back, whatever else is missing. A command that prints
+more than 4 MiB is stopped and counts as one that could not be read.
 
 The note has to be earned from what the sensor can see, and what it cannot
 see counts against it:

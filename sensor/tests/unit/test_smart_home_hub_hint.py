@@ -314,12 +314,17 @@ class TestClassification:
             # What a hub never announces outweighs what the source cannot see.
             {"default_route": None, "prefixes": ("2001:db8:1::/64",)},
             {"routes": (), "default_route": True},
+            {"routes": None, "prefixes": None, "default_route": True},
+            {"routes": None, "prefixes": ("2001:db8:1::/64",)},
         ],
     )
     def test_announcing_what_a_hub_never_does_is_definitely_not_a_hub(self, changes: dict) -> None:
         assert smart_home_hub_verdict(_hub(**changes)) is False
 
-    @pytest.mark.parametrize("changes", [{"default_route": None}, {"routes": ()}])
+    @pytest.mark.parametrize(
+        "changes",
+        [{"default_route": None}, {"routes": ()}, {"routes": None}, {"prefixes": None}],
+    )
     def test_too_little_to_go_on_is_no_verdict(self, changes: dict) -> None:
         assert smart_home_hub_verdict(_hub(**changes)) is None
         assert not looks_like_smart_home_hub(_hub(**changes))
@@ -443,20 +448,15 @@ class TestMacOSAdvertisements:
         hub = next(ad for ad in snapshot.ipv6.advertisements if ad.address == HUB)
         assert looks_like_smart_home_hub(hub)
 
-    @pytest.mark.parametrize("failing", ["ndp -pn", "netstat"])
-    async def test_a_failed_detail_source_leaves_the_routers_known(self, failing: str) -> None:
-        outputs = {
-            "ndp -rn": NDP_RN,
-            "ndp -an": NDP_AN,
-            "ndp -pn": NDP_PN,
-            "netstat": NETSTAT_RN,
-            "sysctl": SYSCTL_DRLIST,
-        }
-        outputs[failing] = "garbage that does not parse\n"
+    @staticmethod
+    async def _advertisement(address: str, **outputs: str | None) -> RouterAdvertisement:
+        """What the observer reports for a router, with some sources replaced."""
+        sources = {"rn": NDP_RN, "an": NDP_AN, "pn": NDP_PN, "netstat": NETSTAT_RN}
+        sources["sysctl"] = SYSCTL_DRLIST
+        sources.update(outputs)
 
         async def runner(argv: list[str]) -> str | None:
-            key = f"ndp {argv[1]}" if argv[0] == "ndp" else argv[0]
-            return outputs.get(key)
+            return sources.get(argv[1].lstrip("-") if argv[0] == "ndp" else argv[0])
 
         observer = MacOSHostObserver(
             interface="en0",
@@ -466,9 +466,26 @@ class TestMacOSAdvertisements:
             interface_index=EN0,
         )
         snapshot = await observer.observe({})
-
         assert snapshot.ipv6.known
-        assert snapshot.ipv6.advertisements == ()
+        return next(ad for ad in snapshot.ipv6.advertisements if ad.address == address)
+
+    @pytest.mark.parametrize("output", [None, "garbage that does not parse\n"])
+    @pytest.mark.parametrize("failing", ["pn", "netstat", "sysctl"])
+    async def test_a_failed_source_is_unknown_and_the_others_still_count(
+        self, failing: str, output: str | None
+    ) -> None:
+        # Too little to call the hub a hub.
+        assert smart_home_hub_verdict(await self._advertisement(HUB, **{failing: output})) is None
+        # The real router announces a public prefix and a default route:
+        # either one is enough, whichever source the other came from.
+        router = await self._advertisement(ROUTER, **{failing: output})
+        assert smart_home_hub_verdict(router) is False
+
+    @pytest.mark.parametrize("empty", ["", "\n"])
+    async def test_an_empty_prefix_table_is_an_answer(self, empty: str) -> None:
+        hub = await self._advertisement(HUB, pn=empty)
+        assert hub.prefixes == ()
+        assert smart_home_hub_verdict(hub) is True
 
     @pytest.mark.parametrize("drlist", [None, "garbage that does not parse\n"])
     async def test_without_the_kernels_router_list_no_router_looks_like_a_hub(
