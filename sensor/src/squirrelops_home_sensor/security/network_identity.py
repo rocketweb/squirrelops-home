@@ -38,6 +38,7 @@ Platform sources:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import json
 import logging
@@ -1252,6 +1253,18 @@ async def _read_bounded(process: asyncio.subprocess.Process) -> bytes | None:
     return bytes(output)
 
 
+async def _stop(process: asyncio.subprocess.Process) -> None:
+    """Kill the process and wait until it is gone.
+
+    What it had already written is read and dropped: Python 3.11 does not
+    report a process as finished while its output pipe is unread. That is at
+    most what the pipe and the stream buffer hold.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        process.kill()
+    await process.communicate()
+
+
 async def run_trusted_command(argv: list[str], *, timeout: float = 5.0) -> str | None:
     """Run an allow-listed tool and return stdout, or None on any failure."""
     from squirrelops_home_sensor.subprocess_security import trusted_executable
@@ -1270,13 +1283,11 @@ async def run_trusted_command(argv: list[str], *, timeout: float = 5.0) -> str |
     try:
         stdout = await asyncio.wait_for(_read_bounded(process), timeout=timeout)
     except TimeoutError:
-        process.kill()
-        await process.wait()
+        await _stop(process)
         logger.warning("Network identity command %s timed out", argv[0])
         return None
     if stdout is None:
-        process.kill()
-        await process.wait()
+        await _stop(process)
         logger.warning("Network identity command %s wrote too much output", argv[0])
         return None
     if process.returncode != 0:
@@ -1999,7 +2010,8 @@ class NetworkIdentityMonitor:
         # Read in the caller's write transaction, so the row stays as it is
         # until this alert is written.
         existing = await self._open_alert(kind)
-        previous = _load_json(existing["detail"]) if existing is not None else None
+        stored = _load_json(existing["detail"]) if existing is not None else None
+        previous: dict[str, Any] = stored if isinstance(stored, dict) else {}
         same_claim = _same_claim(kind, previous, claim, difference.entries)
         claims = _claims(
             previous,
@@ -2074,7 +2086,7 @@ class NetworkIdentityMonitor:
                     dns_change="same_device"
                     if escalated
                     else await self._open_dns_change(observation, difference, claimant_macs),
-                    previous=previous if isinstance(previous, dict) else None,
+                    previous=previous,
                 )
                 detail.update(hub)
                 if "smart_home_hub_withdrawn" in detail:

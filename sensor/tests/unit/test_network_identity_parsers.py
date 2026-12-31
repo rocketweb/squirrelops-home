@@ -6,6 +6,7 @@ Fixtures use documentation addresses only (192.0.2.0/24, 198.51.100.0/24,
 
 from __future__ import annotations
 
+import asyncio
 import sys
 
 import pytest
@@ -424,7 +425,15 @@ class TestRunTrustedCommand:
     async def test_endless_output_is_cut_off(self, monkeypatch) -> None:
         monkeypatch.setattr(network_identity, "_MAX_COMMAND_OUTPUT_BYTES", 100_000)
         endless = "import sys\nwhile True: sys.stdout.write('x' * 65536)"
-        assert await run_trusted_command(["ndp", "-c", endless], timeout=30) is None
+        # Python 3.11 does not report a process as finished while its output
+        # is unread, so stopping it must not wait for that.
+        run = run_trusted_command(["ndp", "-c", endless], timeout=30)
+        assert await asyncio.wait_for(run, timeout=10) is None
+
+    async def test_a_command_that_writes_and_then_hangs_is_none(self) -> None:
+        stuck = "import sys, time; sys.stdout.write('x' * 1_000_000); time.sleep(60)"
+        run = run_trusted_command(["ndp", "-c", stuck], timeout=0.5)
+        assert await asyncio.wait_for(run, timeout=10) is None
 
     async def test_a_command_that_hangs_is_none(self) -> None:
         hang = "import time; time.sleep(60)"
