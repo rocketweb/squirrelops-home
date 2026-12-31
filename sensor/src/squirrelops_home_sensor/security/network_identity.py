@@ -515,14 +515,14 @@ def compare(
                 f"IPv6 router {names[0]} appeared on a network that had none"
                 if len(new) == 1
                 else f"{len(new)} IPv6 routers appeared on a network that had none: "
-                f"{_name_list(names, reported, limit=_TITLE_MAX_ROUTERS)}"
+                f"{_name_list(names, reported)}"
             )
         elif len(new) == 1:
             title = f"Unrecognized IPv6 router {names[0]}"
         else:
             title = (
                 f"{len(new)} unrecognized IPv6 routers: "
-                f"{_name_list(names, reported, limit=_TITLE_MAX_ROUTERS)}"
+                f"{_name_list(names, reported)}"
             )
         return Difference(tuple(router["address"] for router in new), title)
     raise ValueError(f"unknown pin kind: {kind!r}")
@@ -539,24 +539,28 @@ def _router_matches(observed: Mapping[str, Any], pinned: Mapping[str, Any]) -> b
 # when its title or severity changes, so a new claimant has to change the title
 # or the operator is never told about it.
 _TITLE_MAX_NAMES = 4
-# An IPv6 router is named by address and MAC. Three of them still fit the 256
-# characters of a title that a delivery carries.
-_TITLE_MAX_ROUTERS = 3
+# A delivery carries 256 characters of a title. The longest text around the
+# names, with a withdrawn hub note, leaves this much for them.
+_TITLE_MAX_NAMES_LENGTH = 140
 
 
-def _name_list(
-    names: Sequence[str], reported: Collection[str], *, limit: int = _TITLE_MAX_NAMES
-) -> str:
-    """``names`` for a title, the first ``limit`` of them if there are more.
+def _name_list(names: Sequence[str], reported: Collection[str] = ()) -> str:
+    """``names`` for a title, or as many of them as fit and a count of the rest.
 
     When they do not all fit, the ones not yet ``reported`` come first. Such
     a title starts with a name the previous one could not have had, so
     replacing a claimant the title had no room for still changes it.
     """
-    if len(names) <= limit:
-        return ", ".join(names)
+    everything = ", ".join(names)
+    if len(names) <= _TITLE_MAX_NAMES and len(everything) <= _TITLE_MAX_NAMES_LENGTH:
+        return everything
     ordered = sorted(names, key=lambda name: name in reported)
-    return ", ".join([*ordered[:limit], f"{len(names) - limit} more"])
+    shown = 1
+    while shown < min(_TITLE_MAX_NAMES, len(ordered) - 1) and (
+        len(", ".join([*ordered[: shown + 1], f"{len(ordered)} more"])) <= _TITLE_MAX_NAMES_LENGTH
+    ):
+        shown += 1
+    return ", ".join([*ordered[:shown], f"{len(ordered) - shown} more"])
 
 
 def _router_name(router: Mapping[str, Any]) -> str:
@@ -597,22 +601,31 @@ def _known_router_macs(detail: object) -> dict[str, str]:
     return {a: m for a, m in known.items() if isinstance(a, str) and isinstance(m, str)}
 
 
-def _same_claim(kind: str, detail: object, observed: Mapping[str, Any]) -> bool:
-    """Whether ``observed`` is what the open alert already describes.
+def _same_claim(
+    kind: str, detail: object, observed: Mapping[str, Any], entries: Sequence[str]
+) -> bool:
+    """Whether the open alert already describes what the pin does not cover.
 
-    ``observed`` carries the last known MAC of each IPv6 router. Learning a
-    MAC that could not be resolved before is not another claim.
+    That is ``entries``, and for an IPv6 router its last known MAC, which
+    ``observed`` carries. An accepted router, server or resolver that comes
+    or goes beside them is not another claim. Nor is learning a MAC that
+    could not be resolved before, unless it adds an entry: a pinned router
+    can turn out to be another device.
     """
-    previous = detail.get("observed") if isinstance(detail, dict) else None
-    if kind != IPV6_ROUTER:
-        return previous is not None and previous == observed
-    routers = previous.get("routers") if isinstance(previous, dict) else None
-    if not isinstance(routers, list):
+    if not isinstance(detail, dict):
         return False
+    if kind == GATEWAY:
+        return detail.get("observed") == observed
+    if detail.get("new_entries") != list(entries):
+        return False
+    if kind != IPV6_ROUTER:
+        return True
     known = _known_router_macs(detail)
-    return {r.get("address") for r in routers if isinstance(r, dict)} == {
-        r["address"] for r in observed["routers"]
-    } and all(known.get(r["address"]) in (None, r["mac"]) for r in observed["routers"])
+    return all(
+        known.get(router["address"]) in (None, router["mac"])
+        for router in observed["routers"]
+        if router["address"] in entries
+    )
 
 
 def _reported_names(kind: str, detail: object) -> frozenset[str]:
@@ -886,6 +899,9 @@ def parse_ndp_prefixes(text: str, interface: str) -> dict[str, list[str]] | None
     prefix: str | None = None
     on_interface = False
     in_routers = False
+    # Whether the block so far says who advertises its prefix. One that stops
+    # before that is output cut short, not a prefix nobody advertises.
+    complete = True
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -894,6 +910,9 @@ def parse_ndp_prefixes(text: str, interface: str) -> dict[str, list[str]] | None
                 if prefix is None:
                     return None
                 continue
+            if not complete:
+                return None
+            complete = False
             match = _NDP_PREFIX_RE.match(line.strip())
             if match is None:
                 return None
@@ -914,6 +933,7 @@ def parse_ndp_prefixes(text: str, interface: str) -> dict[str, list[str]] | None
             continue
         if stripped == "No advertising router":
             in_routers = False
+            complete = True
             continue
         router = _NDP_PREFIX_ROUTER_RE.match(stripped)
         if not in_routers or router is None:
@@ -922,8 +942,11 @@ def parse_ndp_prefixes(text: str, interface: str) -> dict[str, list[str]] | None
             address = _canonical_ip(router["address"])
         except ValueError:
             return None
+        complete = True
         if on_interface:
             by_router.setdefault(address, set()).add(prefix)
+    if not complete:
+        return None
     return {
         router: sorted(prefixes, key=_prefix_sort_key)
         for router, prefixes in sorted(by_router.items(), key=lambda item: _ip_sort_key(item[0]))
@@ -1830,6 +1853,15 @@ class NetworkIdentityMonitor:
             # The new pin and the resolution it brings are one write
             # transaction.
             async with transaction(self._db):
+                known: dict[str, str] = {}
+                if kind == IPV6_ROUTER:
+                    open_alert = await self._open_alert(kind)
+                    if open_alert is not None:
+                        known = _known_router_macs(_load_json(open_alert["detail"]))
+                    if not matches_pin:
+                        # Pin the MAC the alert showed. A pin without one
+                        # accepts any device at the address.
+                        canonical = _with_last_known_macs(canonical, known)
                 new_pin = await self._store.replace(kind, canonical, accepted_by=accepted_by)
                 events: list[_PendingEvent] = []
                 # Resolve only if what the sensor sees now is covered by the
@@ -1838,11 +1870,7 @@ class NetworkIdentityMonitor:
                 # any pin while the sensor cannot see the kind.
                 seen = current.value if current is not None else None
                 if seen is not None and kind == IPV6_ROUTER:
-                    open_alert = await self._open_alert(kind)
-                    if open_alert is not None and seen != canonical:
-                        seen = _with_last_known_macs(
-                            seen, _known_router_macs(_load_json(open_alert["detail"]))
-                        )
+                    seen = _with_last_known_macs(seen, known)
                 if seen is not None and not compare(kind, canonical, seen).entries:
                     events = await self._resolve(kind, note="Accepted as an intended change")
         await self._emit(events)
@@ -1936,7 +1964,7 @@ class NetworkIdentityMonitor:
 
             existing = await self._open_alert(kind)
             previous = _load_json(existing["detail"]) if existing is not None else None
-            same_claim = _same_claim(kind, previous, claim)
+            same_claim = _same_claim(kind, previous, claim, difference.entries)
             if same_claim and isinstance(previous.get("changed_at"), str):
                 # When the identity changed, which is what correlation asks.
                 # A change to the hub note alone is not that.
@@ -2014,17 +2042,23 @@ class NetworkIdentityMonitor:
                 ]
                 return await self._stage(transaction, withdrawn + events)
 
-            if same_claim and (
+            # A MAC learned only now can tie the router to a resolver change.
+            escalates = (
+                same_claim
+                and kind == IPV6_ROUTER
+                and previous.get("claimant_macs") != claimant_macs
+                and severity > Severity(existing["severity"])
+            )
+            if same_claim and not escalates and (
                 "smart_home_hub_withdrawn" not in hub or "smart_home_hub_withdrawn" in previous
             ):
                 # Same claim as last cycle. Nobody is notified again, and a
-                # dismissed alert stays dismissed. What the routers advertise
-                # may have changed, or may only now be readable, and so may
-                # their MACs: keep what the alert says about them current.
+                # dismissed alert stays dismissed. What else is on the
+                # network, what the routers advertise and which MACs can be
+                # resolved may have changed: keep what the alert says current.
                 refreshed = {**previous, **hub}
-                if kind == IPV6_ROUTER and (
-                    previous.get("observed") != observed
-                    or previous.get("router_macs") != router_macs
+                if previous.get("observed") != observed or (
+                    kind == IPV6_ROUTER and previous.get("router_macs") != router_macs
                 ):
                     refreshed = {**previous, **detail}
                 if refreshed != previous:
@@ -2426,7 +2460,7 @@ def _summary(
 
 def _hub_summary(title: str, macs: Sequence[str], detail: Mapping[str, Any]) -> str:
     unnamed = [mac for mac in macs if mac not in title]
-    suffix = f" (MAC {', '.join(unnamed)})" if unnamed else ""
+    suffix = f" (MAC {_name_list(unnamed)})" if unnamed else ""
     if "smart_home_hub_withdrawn" in detail:
         suffix += ". It first looked like a smart-home hub and no longer does"
     elif detail.get("likely_smart_home_hub") is True:

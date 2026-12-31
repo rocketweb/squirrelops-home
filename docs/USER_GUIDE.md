@@ -1599,12 +1599,14 @@ pins:
   its title is prefixed with "Resolved:".
 - **It differs:** one alert per identity is raised or updated. A further
   change to who is answering reactivates the alert and notifies again;
-  repeated scans of the same change do not. The title names what is answering:
+  repeated scans of the same change do not, and nor does an accepted router,
+  server or resolver that comes and goes beside it. The title names what is answering:
   MAC addresses for the gateway, IP addresses for DHCP servers and DNS
   resolvers, and both for an IPv6 router. When there are too many to list, the
   newest come first and the rest are counted. An IPv6 router whose MAC address
   cannot be read for a while is still the same router: the alert keeps the
   last MAC address it saw, and neither notifies nor resolves because of it.
+  **This was me** pins that MAC address.
 - **The sensor could not tell** (a command failed, its output did not parse,
   or nothing answered): nothing is raised and nothing is cleared. A failed
   check is never treated as a change, nor as the end of one.
@@ -1612,7 +1614,9 @@ pins:
 A resolver change together with a new DHCP server or IPv6 router from the same
 MAC address within 15 minutes is raised as Critical and joins the same
 incident, because that combination is how a rogue DHCP server or router
-redirects DNS.
+redirects DNS. When the link only shows on an alert that is already open, for
+example because the router's MAC address could not be read at first, that alert
+turns Critical and notifies again but stays in its own incident.
 
 **Smart-home hubs.** A Matter or Thread smart-home hub, such as an Amazon Echo,
 Apple TV, HomePod, or Google Nest hub, is an IPv6 router: it announces a route

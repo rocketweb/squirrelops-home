@@ -1551,6 +1551,109 @@ class TestFurtherChangesNotify:
             IPV6_ROUTER, (await _detail(db))["observed"], accepted_by="client"
         )
         assert result.resolved_alert_id is not None
+        # The pin holds the MAC the alert showed, not "any MAC".
+        assert result.pin.value == ipv6_value([(_fe80(1), _mac(1))])
+        await monitor.evaluate(_routers((_fe80(1), _mac(2))))
+        alert = (await _alerts(db, "security.rogue_ipv6_router"))[-1]
+        assert not alert["title"].startswith("Resolved:")
+
+    async def test_a_pinned_router_that_resolves_to_another_mac_joins_the_alert(
+        self, db, event_bus
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.scan(_some_routers(1))
+        # A new router raises the alert while the pinned one is unresolved.
+        other = (_fe80(2), _mac(2))
+        assert await deliveries.scan(_routers((_fe80(1), None), other)) == 1
+        await _dismiss(db)
+
+        assert await deliveries.scan(_routers((_fe80(1), _mac(3)), other)) == 2
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["read_at"] is None
+        assert json.loads(row["detail"])["new_entries"] == [_fe80(1), _fe80(2)]
+
+    async def test_a_mac_learned_later_still_correlates_with_a_resolver_change(
+        self, db, event_bus
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.scan(_dns(GATEWAY_IP))
+        await deliveries.scan(_routers())
+        await deliveries.monitor.evaluate(
+            _dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): _mac(1)})
+        )
+        await deliveries.monitor.evaluate(_routers((_fe80(1), None)))
+        assert (await _alerts(db, "security.rogue_ipv6_router"))[0]["severity"] == "high"
+        await _dismiss(db)
+
+        await deliveries.monitor.evaluate(_routers((_fe80(1), _mac(1))))
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["severity"] == "critical"
+        assert row["read_at"] is None
+        assert "escalated_with_alert_id" in json.loads(row["detail"])
+        sent = await deliveries.scan(_routers((_fe80(1), _mac(1))))
+        assert deliveries.endpoint.sent[-1]["severity"] == "critical"
+        for observation in (_routers((_fe80(1), None)), _routers((_fe80(1), _mac(1)))):
+            assert await deliveries.scan(observation) == sent
+
+    @pytest.mark.parametrize(
+        ("pinned", "alone", "together"),
+        [
+            pytest.param(
+                _some_routers(1), _some_routers(2), _some_routers(1, 2), id="router"
+            ),
+            pytest.param(_some_servers(1), _some_servers(5), _some_servers(1, 5), id="dhcp"),
+            pytest.param(
+                _dns(GATEWAY_IP), _dns("192.0.2.5"), _dns(GATEWAY_IP, "192.0.2.5"), id="dns"
+            ),
+        ],
+    )
+    async def test_an_accepted_one_coming_and_going_is_not_a_change(
+        self, db, event_bus, pinned: Observation, alone: Observation, together: Observation
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.scan(pinned)
+        assert await deliveries.scan(together) == 1
+        row = await (await db.execute("SELECT * FROM home_alerts")).fetchone()
+        changed_at = json.loads(row["detail"])["changed_at"]
+        async with transaction(db):
+            await db.execute("UPDATE home_alerts SET read_at = 'x'")
+
+        for observation in (alone, together, alone):
+            assert await deliveries.scan(observation) == 1
+        row = await (await db.execute("SELECT * FROM home_alerts")).fetchone()
+        detail = json.loads(row["detail"])
+        assert row["read_at"] == "x"
+        assert detail["changed_at"] == changed_at
+        # This was me sends what the sensor sees now.
+        result = await deliveries.monitor.accept(
+            alone.kind, detail["observed"], accepted_by="client"
+        )
+        assert result.resolved_alert_id == row["id"]
+
+    async def test_long_names_fit_what_a_delivery_carries(self, db, event_bus) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        long = [f"fe80::1111:2222:3333:{n:04x}" for n in range(0x1001, 0x1021)]
+        routers = tuple((address, _mac(n)) for n, address in enumerate(long))
+        await deliveries.scan(_dns(GATEWAY_IP))
+        await deliveries.scan(_routers())
+        await deliveries.scan(
+            _routers_with(routers, tuple(_hub_ad(address) for address, _ in routers))
+        )
+        # Resolvers with the longest addresses there are, and a withdrawal.
+        await deliveries.scan(
+            _dns(
+                GATEWAY_IP,
+                "fe80::1111:2222:3333:4444",
+                *(f"2001:db8:1111:2222:3333:4444:5555:{n:04x}" for n in range(0x1001, 0x1009)),
+            )
+        )
+        sent = deliveries.endpoint.sent
+        assert len(sent) == 3
+        assert all(len(event["title"]) <= 256 for event in sent)
+        assert all(len(event["summary"]) <= 512 for event in sent)
+        withdrawn = next(event for event in sent if "withdrawn" in event["title"])
+        assert withdrawn["title"].endswith(" more: smart-home hub note withdrawn")
+        assert withdrawn["summary"].endswith("no longer does")
 
     async def test_an_unresolved_mac_does_not_clear_an_impersonated_router(
         self, monitor, db

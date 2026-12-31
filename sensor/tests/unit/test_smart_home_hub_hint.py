@@ -146,6 +146,19 @@ class TestNdpPrefixes:
         assert parse_ndp_prefixes("", "en0") == {}
 
     @pytest.mark.parametrize(
+        "cut_off",
+        [
+            "2001:db8:2::/64 if=en0\n",
+            "2001:db8:2::/64 if=en0\nflags=LAO vltime=1, pltime=1, expire=1s, ref=1\n",
+            "2001:db8:2::/64 if=en0\nflags=LAO vltime=1, pltime=1, expire=1s, ref=1\n"
+            "  advertised by\n",
+        ],
+    )
+    def test_a_block_that_stops_short_is_none(self, cut_off: str) -> None:
+        assert parse_ndp_prefixes(NDP_PN + cut_off, "en0") is None
+        assert parse_ndp_prefixes(cut_off + NDP_PN, "en0") is None
+
+    @pytest.mark.parametrize(
         "text",
         [
             NDP_PN + "something unexpected\n",
