@@ -315,38 +315,49 @@ struct RouterGuardTests {
         #expect(!note.message.contains("DNS"))
     }
 
-    /// Answers every request with the alert it was last given.
+    /// Answers every request with the alert it was last given, or fails.
     private final class AlertSource: SensorClientProtocol, @unchecked Sendable {
         private let lock = NSLock()
-        private var data: Data
+        private var data: Data?
         private var count = 0
         init(_ data: Data) { self.data = data }
         var requests: Int { lock.withLock { count } }
-        func answer(with data: Data) { lock.withLock { self.data = data } }
+        func answer(with data: Data?) { lock.withLock { self.data = data } }
         func request<T: Decodable>(_ endpoint: Endpoint) async throws -> T {
             let data = lock.withLock { count += 1; return self.data }
+            guard let data else { throw SensorClientError.connectionFailed("offline") }
             return try JSONDecoder().decode(T.self, from: data)
         }
         func request(_ endpoint: Endpoint) async throws {}
     }
 
-    @Test("An open card loads the alert again when it changes, and not when it is read")
-    @MainActor func openCardFollowsTheAlert() async throws {
+    /// An alert card on screen, and the alert as the list shows it.
+    @MainActor private final class OpenCard {
         let state = AppState()
-        let source = AlertSource(Self.hubAlertJSON())
-        state.sensorClient = source
-        let summary = try JSONDecoder().decode(AlertSummary.self, from: Self.hubAlertJSON())
-        state.addAlert(summary)
+        let source: AlertSource
+        let summary: AlertSummary
+        private let window: NSWindow
+        private let view: NSView
 
-        let view = NSHostingView(rootView: AlertDetailView(alertId: summary.id, appState: state))
-        view.frame = NSRect(x: 0, y: 0, width: 620, height: 900)
-        let window = NSWindow(
-            contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false
-        )
-        window.contentView = view
-        defer { window.contentView = nil }
+        init(_ data: Data) throws {
+            source = AlertSource(data)
+            state.sensorClient = source
+            summary = try JSONDecoder().decode(AlertSummary.self, from: data)
+            state.addAlert(summary)
+            view = NSHostingView(rootView: AlertDetailView(
+                alertId: summary.id, appState: state, retryDelay: .milliseconds(50)
+            ))
+            view.frame = NSRect(x: 0, y: 0, width: 620, height: 900)
+            window = NSWindow(
+                contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.contentView = view
+        }
 
-        func requests(reach expected: Int, within seconds: Double) async throws -> Int {
+        func close() { window.contentView = nil }
+
+        /// The number of requests once it reaches `expected`, or when time is up.
+        func requests(reach expected: Int, within seconds: Double = 10) async throws -> Int {
             let deadline = ContinuousClock.now + .seconds(seconds)
             while source.requests < expected, ContinuousClock.now < deadline {
                 view.layoutSubtreeIfNeeded()
@@ -354,19 +365,46 @@ struct RouterGuardTests {
             }
             return source.requests
         }
-        #expect(try await requests(reach: 1, within: 10) == 1)
+    }
 
-        state.markAlertRead(summary.id)
-        #expect(try await requests(reach: 2, within: 0.5) == 1)
+    @Test("An open card loads the alert again when it changes, and not when another does")
+    @MainActor func openCardFollowsTheAlert() async throws {
+        let card = try OpenCard(Self.hubAlertJSON())
+        defer { card.close() }
+        #expect(try await card.requests(reach: 1) == 1)
 
-        source.answer(with: Self.hubAlertJSON(likely: false, withdrawn: "dns_resolver"))
-        state.updateAlert(AlertSummary(
-            id: summary.id, alertType: summary.alertType, severity: summary.severity,
-            title: summary.title + ": smart-home hub note withdrawn",
-            sourceIp: summary.sourceIp, readAt: nil, actionedAt: nil,
-            createdAt: summary.createdAt, alertCount: nil
+        card.state.markAlertRead(card.summary.id)
+        card.state.appliedAlertEventSequences[card.summary.id + 1] = 7
+        #expect(try await card.requests(reach: 2, within: 0.5) == 1)
+
+        // An event that leaves the title and severity as they were.
+        card.state.appliedAlertEventSequences[card.summary.id] = 8
+        #expect(try await card.requests(reach: 2) == 2)
+
+        // A list reloaded after a lost connection carries no sequence.
+        card.state.updateAlert(AlertSummary(
+            id: card.summary.id, alertType: card.summary.alertType,
+            severity: card.summary.severity,
+            title: card.summary.title + ": smart-home hub note withdrawn",
+            createdAt: card.summary.createdAt
         ))
-        #expect(try await requests(reach: 2, within: 10) == 2)
+        #expect(try await card.requests(reach: 3) == 3)
+        #expect(try await card.requests(reach: 4, within: 0.5) == 3)
+    }
+
+    @Test("An open card keeps trying to load a change until it succeeds")
+    @MainActor func openCardRetries() async throws {
+        let card = try OpenCard(Self.hubAlertJSON())
+        defer { card.close() }
+        #expect(try await card.requests(reach: 1) == 1)
+
+        card.source.answer(with: nil)
+        card.state.appliedAlertEventSequences[card.summary.id] = 8
+        #expect(try await card.requests(reach: 4) >= 4)
+
+        card.source.answer(with: Self.hubAlertJSON(likely: false, withdrawn: "dns_resolver"))
+        let answered = try await card.requests(reach: card.source.requests + 1)
+        #expect(try await card.requests(reach: answered + 1, within: 0.5) == answered)
     }
 
     @Test("A resolved alert drops the hint")

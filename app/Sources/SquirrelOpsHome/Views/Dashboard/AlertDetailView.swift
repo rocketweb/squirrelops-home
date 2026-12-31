@@ -14,6 +14,14 @@ struct AlertDetailView: View {
     @State private var acceptError: String?
     @State private var acceptingMappingId: Int?
     @State private var mappingError: String?
+    /// How long to wait before loading a changed alert again after a failure.
+    var retryDelay: Duration = .seconds(5)
+    /// The alert has changed and its latest detail could not be loaded yet.
+    @State private var isOutdated = false
+    @State private var needsRefresh = false
+    @State private var refreshTask: Task<Void, Never>?
+    @State private var loadsStarted = 0
+    @State private var loadShown = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -44,15 +52,28 @@ struct AlertDetailView: View {
         }
         .frame(minWidth: 460, idealWidth: 520, minHeight: 400, idealHeight: 560)
         .background(Theme.background(colorScheme))
-        // Runs on appearance, and again when the sensor reports that what the
-        // alert says has changed, so nobody decides on an outdated card.
-        .task(id: revision) { await fetchAlert(quietly: alertDetail != nil) }
+        .task { await fetchAlert() }
+        // Load again when the sensor reports that this alert has changed, so
+        // nobody decides on an outdated card.
+        .onChange(of: revision) { refreshAlert() }
+        .onDisappear { refreshTask?.cancel() }
     }
 
-    /// What the alert list says about this alert. Marking it read is not a change.
-    private var revision: [String] {
-        guard let summary = appState.alerts.first(where: { $0.id == alertId }) else { return [] }
-        return [summary.severity, summary.title]
+    /// Changes with every event about this alert. The title and severity also
+    /// catch a change found by reloading the list after a lost connection.
+    private struct Revision: Equatable {
+        let sequence: Int?
+        let severity: String?
+        let title: String?
+    }
+
+    private var revision: Revision {
+        let summary = appState.alerts.first { $0.id == alertId }
+        return Revision(
+            sequence: appState.appliedAlertEventSequences[alertId],
+            severity: summary?.severity,
+            title: summary?.title
+        )
     }
 
     // MARK: - Content
@@ -62,6 +83,17 @@ struct AlertDetailView: View {
         return VStack(alignment: .leading, spacing: 0) {
             headerSection(alert)
             Divider()
+
+            if isOutdated {
+                Label(
+                    "This alert has changed. Trying to load the latest details.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(Typography.caption)
+                .foregroundStyle(Theme.statusWarning(colorScheme))
+                .padding(.horizontal, Spacing.lg)
+                .padding(.vertical, Spacing.sm)
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.lg) {
@@ -228,7 +260,7 @@ struct AlertDetailView: View {
                     Divider()
                     HStack(spacing: Spacing.sm) {
                         Button("This was me") { isConfirmingAccept = true }
-                            .disabled(isAccepting)
+                            .disabled(isAccepting || isOutdated)
                         if isAccepting {
                             ProgressView().controlSize(.small)
                         }
@@ -768,44 +800,69 @@ struct AlertDetailView: View {
         }
     }
 
-    /// Load the alert. A quiet load keeps what is on screen until the answer
-    /// arrives, and if none does.
-    private func fetchAlert(quietly: Bool = false) async {
-        if !quietly {
-            isLoading = true
-            errorMessage = nil
-        }
+    private func fetchAlert() async {
+        isLoading = true
+        errorMessage = nil
         do {
-            guard let client = appState.sensorClient else {
-                throw SensorClientError.connectionFailed("Sensor is not connected")
-            }
-            let detail: AlertDetail = try await client.request(.alert(id: alertId))
-            if !AlertDetailPresentation(detail).exposureMappings.isEmpty {
-                // The card's numbering names this alert's connections; bring
-                // it up to date, or keep the last one if the sensor does not
-                // answer.
-                try? await appState.refreshInternetExposure()
-            }
-            // A newer load has taken over.
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                if let shown = alertDetail.flatMap(RouterGuardAlertPresentation.init),
-                   shown.acceptRequest != RouterGuardAlertPresentation(detail)?.acceptRequest
-                    || shown.smartHomeHubNote != RouterGuardAlertPresentation(detail)?.smartHomeHubNote {
-                    // The question on screen was about something else.
-                    isConfirmingAccept = false
-                }
-                alertDetail = detail
-                errorMessage = nil
-                isLoading = false
-            }
+            try await loadAlert()
         } catch {
-            guard !quietly, !Task.isCancelled else { return }
-            await MainActor.run {
-                errorMessage = "Failed to load alert: \(error.localizedDescription)"
-                isLoading = false
-            }
+            guard !Task.isCancelled else { return }
+            errorMessage = "Failed to load alert: \(error.localizedDescription)"
         }
+        isLoading = false
+    }
+
+    /// Bring an open card up to date after the alert changed, keeping what is
+    /// on screen meanwhile. Changes during a load are folded into one more
+    /// load, and a failed load is tried again for as long as the card is open.
+    private func refreshAlert() {
+        needsRefresh = true
+        guard refreshTask == nil else { return }
+        refreshTask = Task {
+            while needsRefresh, !Task.isCancelled {
+                needsRefresh = false
+                do {
+                    try await loadAlert()
+                } catch {
+                    guard !Task.isCancelled else { break }
+                    needsRefresh = true
+                    isOutdated = true
+                    isConfirmingAccept = false
+                    try? await Task.sleep(for: retryDelay)
+                }
+            }
+            refreshTask = nil
+        }
+    }
+
+    /// Request the alert and show the answer, unless a later request has
+    /// already been answered.
+    private func loadAlert() async throws {
+        loadsStarted += 1
+        let load = loadsStarted
+        guard let client = appState.sensorClient else {
+            throw SensorClientError.connectionFailed("Sensor is not connected")
+        }
+        let detail: AlertDetail = try await client.request(.alert(id: alertId))
+        if !AlertDetailPresentation(detail).exposureMappings.isEmpty {
+            // The card's numbering names this alert's connections; bring
+            // it up to date, or keep the last one if the sensor does not
+            // answer.
+            try? await appState.refreshInternetExposure()
+        }
+        guard load > loadShown else { return }
+        loadShown = load
+        let shown = alertDetail.flatMap(RouterGuardAlertPresentation.init)
+        let next = RouterGuardAlertPresentation(detail)
+        if shown?.acceptRequest != next?.acceptRequest
+            || shown?.smartHomeHubNote != next?.smartHomeHubNote {
+            // The question on screen was about something else.
+            isConfirmingAccept = false
+        }
+        alertDetail = detail
+        errorMessage = nil
+        isLoading = false
+        isOutdated = false
     }
 }
 
