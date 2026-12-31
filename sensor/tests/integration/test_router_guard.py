@@ -1686,6 +1686,63 @@ class TestFurtherChangesNotify:
         )
         assert (await _alerts(db, "security.dns_changed"))[0]["severity"] == severity
 
+    async def test_a_second_address_of_the_same_device_correlates_when_identified(
+        self, db, event_bus
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        monitor, clock = deliveries.monitor, deliveries.clock
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_some_routers(1))
+        clock.advance(3600)
+        # The same device at a second address, not identified yet.
+        await monitor.evaluate(_routers((_fe80(1), _mac(1)), (_fe80(2), None)))
+        await deliveries.scan(
+            _dns(GATEWAY_IP, _fe80(2), macs={_fe80(2): _mac(1)})
+        )
+        await _dismiss(db)
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["severity"] == "high"
+
+        identified = _routers((_fe80(1), _mac(1)), (_fe80(2), _mac(1)))
+        sent = await deliveries.scan(identified)
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert row["severity"] == "critical"
+        assert row["read_at"] is None
+        assert deliveries.endpoint.sent[-1]["severity"] == "critical"
+        assert await deliveries.scan(identified) == sent
+
+    async def test_identifying_an_unrelated_router_does_not_escalate(
+        self, db, event_bus
+    ) -> None:
+        deliveries = _Deliveries(db, event_bus)
+        await deliveries.monitor.evaluate(_dns(GATEWAY_IP))
+        await deliveries.monitor.evaluate(_routers())
+        await deliveries.monitor.evaluate(_routers((_fe80(1), _mac(1)), (_fe80(2), None)))
+        # The resolver change is the later of the two, so it carries Critical.
+        sent = await deliveries.scan(
+            _dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): _mac(1)})
+        )
+        assert (await _alerts(db, "security.dns_changed"))[0]["severity"] == "critical"
+        await _dismiss(db)
+
+        assert await deliveries.scan(_some_routers(1, 2)) == sent
+        row = (await _alerts(db, "security.rogue_ipv6_router"))[0]
+        assert (row["severity"], row["read_at"]) == ("high", "x")
+        assert "escalated_with_alert_id" not in json.loads(row["detail"])
+
+    async def test_an_escalated_alert_keeps_what_it_was_escalated_with(
+        self, monitor, db
+    ) -> None:
+        await monitor.evaluate(_dns(GATEWAY_IP))
+        await monitor.evaluate(_routers())
+        await monitor.evaluate(_dns(GATEWAY_IP, _fe80(1), macs={_fe80(1): _mac(1)}))
+        await monitor.evaluate(_some_routers(1))
+        partner = (await _detail(db))["escalated_with_alert_id"]
+        for observation in (_routers((_fe80(1), None)), _some_routers(1)):
+            await monitor.evaluate(observation)
+            assert (await _detail(db))["escalated_with_alert_id"] == partner
+
     async def test_correlation_with_an_alert_an_earlier_release_stored(
         self, db, event_bus
     ) -> None:

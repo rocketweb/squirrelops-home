@@ -1995,7 +1995,18 @@ class NetworkIdentityMonitor:
             now_iso,
         )
         severity = severity_for_alert_type(alert_type)
-        partners = await self._correlated_partners(kind, claims)
+        # On an alert that already describes this, only a device identified
+        # just now can tie it to another alert. What was known before has been
+        # judged: the later of two correlated alerts carries the escalation.
+        before = _stored_claims(previous) if same_claim else {}
+        partners = await self._correlated_partners(
+            kind,
+            {
+                entry: claim
+                for entry, claim in claims.items()
+                if entry not in before or before[entry]["mac"] != claim["mac"]
+            },
+        )
         partner = partners[0] if partners else None
         if partner is not None:
             severity = Severity.CRITICAL
@@ -2023,6 +2034,8 @@ class NetworkIdentityMonitor:
             detail["router_macs"] = router_macs
         if partner is not None:
             detail["escalated_with_alert_id"] = partner["id"]
+        elif same_claim and "escalated_with_alert_id" in previous:
+            detail["escalated_with_alert_id"] = previous["escalated_with_alert_id"]
         title = difference.title
 
         # The alert row and its event are one write transaction, which Clear
@@ -2108,12 +2121,7 @@ class NetworkIdentityMonitor:
                 ]
                 return await self._stage(transaction, withdrawn + events)
 
-            # A MAC learned only now can tie this alert to another one.
-            escalates = (
-                same_claim
-                and previous.get("claimant_macs") != claimant_macs
-                and severity > Severity(existing["severity"])
-            )
+            escalates = same_claim and severity > Severity(existing["severity"])
             if same_claim and not escalates and (
                 "smart_home_hub_withdrawn" not in hub or "smart_home_hub_withdrawn" in previous
             ):
@@ -2128,9 +2136,6 @@ class NetworkIdentityMonitor:
                     or (kind == IPV6_ROUTER and previous.get("router_macs") != router_macs)
                 ):
                     refreshed = {**previous, **detail}
-                    if "escalated_with_alert_id" not in previous:
-                        # Known, but not what raised this alert's severity.
-                        refreshed.pop("escalated_with_alert_id", None)
                 if refreshed != previous:
                     await self._db.execute(
                         "UPDATE home_alerts SET detail = ?, title = ?, source_mac = ? WHERE id = ?",
