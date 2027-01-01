@@ -43,7 +43,7 @@ dev = [
     "segno==1.6.6",
     "httpx>=0.28.0",
     "ruff>=0.9.0",
-    "smbprotocol==1.17.0",
+    "smbprotocol==1.18.0",
     "pyright>=1.1.0",
     "pyyaml>=6.0.0",
 ]
